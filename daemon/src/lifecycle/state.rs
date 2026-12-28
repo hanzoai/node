@@ -65,7 +65,7 @@ pub fn effective_cloud_image(current: &str, strict_registry: bool) -> String {
 pub fn canonical_service_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cloud" | "hanzo-cloud" | "cloud-oss" => Some("cloud"),
-        "iam" | "hanzo-iam" | "casdoor" => Some("iam"),
+        "iam" | "hanzo-iam" => Some("iam"),
         "engine" | "hanzo-engine" | "ai" => Some("engine"),
         "datastore" | "clickhouse" | "db" => Some("datastore"),
         "analytics" | "umami" => Some("analytics"),

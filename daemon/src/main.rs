@@ -28,6 +28,8 @@ mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
+#[allow(dead_code)]
+mod disagg_router;
 mod engine;
 mod engine_spec;
 mod events;
@@ -48,12 +50,19 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod local_models;
+#[allow(dead_code)]
+mod local_zap;
+#[allow(dead_code)]
+mod zap_client;
+#[allow(dead_code)]
+mod zap_ws;
 mod machine;
 mod me;
 mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+mod network_worker;
 mod o11y;
 mod paths;
 mod pins;
@@ -73,6 +82,7 @@ mod si_at_home_api;
 mod si_at_home_cli;
 #[allow(dead_code)]
 mod si_at_home_zap;
+mod settle;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -110,6 +120,12 @@ fn config() -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
+    // Install aws-lc-rs as the process-level rustls CryptoProvider before any
+    // Tokio task or HTTP/WebTransport client initializes TLS; daemon enables
+    // both `aws_lc_rs` (ML-KEM-1024 Pure-PQ) and `ring` features, so rustls
+    // 0.23 panics without an explicit default provider.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let active_brand = brand::current();
 
     // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
@@ -440,6 +456,9 @@ async fn run() -> std::io::Result<()> {
     let chain_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let embedded_chain =
         chain::EmbeddedMultiChain::spawn_from_env(active_brand, chain_running.clone());
+    if embedded_chain.is_some() {
+        settle::start(chain_running.clone());
+    }
 
     let engine = Arc::new(engine::Engine::new(pins.clone()));
     engine.spawn_idle_reaper();
@@ -470,6 +489,7 @@ async fn run() -> std::io::Result<()> {
         ledger.clone(),
     ));
     let supervisor = lifecycle_sub.spawn_supervisor(std::time::Duration::from_secs(1));
+    let shared_zap = zap_client::ZapClient::spawn_default();
     let tasks_worker = tasks_worker::TasksWorker::new(
         dev_sub.clone(),
         research_sub.clone(),
@@ -477,8 +497,15 @@ async fn run() -> std::io::Result<()> {
         team_sub.clone(),
         engine.clone(),
         cluster_core.clone(),
+        idle_notify.clone(),
+    );
+    tasks_worker.set_shared_zap(shared_zap.clone());
+    let network_worker = network_worker::NetworkWorker::new(
+        dev_sub.clone(),
+        research_sub.clone(),
         idle_notify,
     );
+    network_worker.set_shared_zap(shared_zap);
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
@@ -497,6 +524,7 @@ async fn run() -> std::io::Result<()> {
             upstream: upstream.clone(),
             ledger: ledger.clone(),
             tasks_worker: tasks_worker.clone(),
+            network_worker: network_worker.clone(),
             engine: Some(engine.clone()),
             mesh: mesh_fabric.clone(),
             sync: sync_core.clone(),
@@ -578,6 +606,7 @@ async fn run() -> std::io::Result<()> {
     let o11y_handle = o11y::maybe_spawn(&config());
     let zt_handle = zt::maybe_spawn(&config());
     let _worker_handle = tasks_worker.spawn();
+    let _network_worker_handle = network_worker.spawn();
     cluster_core.spawn_vm_node();
     let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -623,6 +652,24 @@ async fn run() -> std::io::Result<()> {
     let pidfile = paths::data().join("hanzod.pid");
     std::fs::write(&pidfile, std::process::id().to_string())?;
     tokio::spawn(socket::serve(sock, d.clone()));
+    #[cfg(unix)]
+    let local_zap_sock_path = {
+        let p = local_zap::socket_path();
+        if p != paths::socket() {
+            match local_zap::bind_at(&p).await {
+                Ok(l) => {
+                    tokio::spawn(local_zap::serve(l, events_bus.clone()));
+                    Some(p)
+                }
+                Err(e) => {
+                    eprintln!("hanzod: local binary ZAP socket {}: {e}", p.display());
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
     if let Some(l) = http_listener {
         tokio::spawn(http::serve(l, d.clone()));
     }
@@ -672,6 +719,7 @@ async fn run() -> std::io::Result<()> {
     sync_core.stop();
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
+    network_worker.shutdown();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
         table.stop_all().await;
@@ -686,6 +734,10 @@ async fn run() -> std::io::Result<()> {
     })
     .await;
     let _ = std::fs::remove_file(paths::socket());
+    #[cfg(unix)]
+    if let Some(p) = local_zap_sock_path {
+        let _ = std::fs::remove_file(p);
+    }
     let _ = std::fs::remove_file(pidfile);
     Ok(())
 }

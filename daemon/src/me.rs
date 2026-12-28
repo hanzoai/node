@@ -67,15 +67,33 @@ pub(crate) fn lease_binding(token: &str) -> String {
     use sha2::{Digest, Sha256};
     if let Some(v) = payload(token).filter(|p| {
         p.get("exp").and_then(|e| e.as_i64()).is_some()
-            && p.get("sub").and_then(|s| s.as_str()).is_some_and(|s| !s.trim().is_empty())
+            && p.get("sub")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
     }) {
         let labels = [
-            "iss", "sub", "aud", "azp", "client_id", "owner", "name", "org", "orgs", "tenant", "type",
+            "iss",
+            "sub",
+            "aud",
+            "azp",
+            "client_id",
+            "owner",
+            "name",
+            "org",
+            "orgs",
+            "tenant",
+            "type",
         ];
         // Keep absent distinct from explicit null and retain the original
         // equality of JSON values including array order.
-        let parts: Vec<_> = labels.iter().map(|name| (v.get(*name).is_some(), v.get(*name))).collect();
-        return format!("iam:{:x}", Sha256::digest(serde_json::to_vec(&parts).expect("JSON labels")));
+        let parts: Vec<_> = labels
+            .iter()
+            .map(|name| (v.get(*name).is_some(), v.get(*name)))
+            .collect();
+        return format!(
+            "iam:{:x}",
+            Sha256::digest(serde_json::to_vec(&parts).expect("JSON labels"))
+        );
     }
     format!("key:{:x}", Sha256::digest(token.as_bytes()))
 }
@@ -129,46 +147,107 @@ fn owner_of(access_token: &str) -> Option<Owner> {
 fn home_org(access_token: &str) -> Option<String> {
     use base64::Engine;
     let p = access_token.split('.').nth(1)?;
-    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(p.trim_end_matches('='))
+        .ok()?;
     let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
-    let org = v.get("orgs")?.as_array()?.first()?.get("org")?.as_str()?.trim();
+    let org = v
+        .get("orgs")?
+        .as_array()?
+        .first()?
+        .get("org")?
+        .as_str()?
+        .trim();
     (!org.is_empty()).then(|| org.to_string())
+}
+
+/// Derives the served org for an IAM system-hosted fleet grid application token
+/// (e.g. `type: "application"`, `owner: "admin"`, `name: "hanzo-grid"` or
+/// `sub: "app:admin/hanzo-grid"` -> `"hanzo"`). Never matches human user tokens.
+fn fleet_app_served_org(v: &serde_json::Value) -> Option<String> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("application") {
+        return None;
+    }
+    let app_name = v
+        .get("name")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("sub")
+                .and_then(|s| s.as_str())
+                .and_then(|sub| sub.rsplit_once('/').map(|(_, n)| n.trim()))
+                .filter(|s| !s.is_empty())
+        })?;
+    let brand = app_name
+        .strip_suffix("-grid")
+        .or_else(|| app_name.strip_suffix("_grid"))
+        .map(str::trim)?;
+    if brand.is_empty()
+        || !brand
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(brand.to_ascii_lowercase())
 }
 
 /// The org carried by a local credential JWT: `orgs[0].org` first, then an explicit
 /// `org` claim, and for an application `client_credentials` token (`type: "application"`,
-/// such as a headless fleet node's `hanzo-grid` token), its `owner` org. A person's
-/// token naming no `orgs` or `org` returns `None` rather than falling back to the
-/// app's `owner`.
+/// such as a headless fleet node's `app:admin/hanzo-grid` token), its served org
+/// (`hanzo` when hosted under IAM's `admin` org as `<org>-grid`) or `owner` org.
+/// A person's token naming no `orgs` or `org` returns `None` rather than falling
+/// back to the app's `owner`.
 pub fn token_org(access_token: &str) -> Option<String> {
+    let v = payload(access_token)?;
+    let is_app = is_application_jwt(access_token);
     if let Some(org) = home_org(access_token) {
+        if is_app && org.eq_ignore_ascii_case("admin") {
+            if let Some(served) = fleet_app_served_org(&v) {
+                return Some(served);
+            }
+        }
         return Some(org);
     }
-    let v = payload(access_token)?;
     if let Some(org) = v
         .get("org")
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if is_app && org.eq_ignore_ascii_case("admin") {
+            if let Some(served) = fleet_app_served_org(&v) {
+                return Some(served);
+            }
+        }
         return Some(org.to_string());
     }
-    if is_application_jwt(access_token) {
+    if is_app {
         if let Some(owner) = v
             .get("owner")
             .and_then(|s| s.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            if owner.eq_ignore_ascii_case("admin") {
+                if let Some(served) = fleet_app_served_org(&v) {
+                    return Some(served);
+                }
+            }
             return Some(owner.to_string());
+        }
+        if let Some(served) = fleet_app_served_org(&v) {
+            return Some(served);
         }
     }
     None
 }
 
 /// The org this machine is signed in or linked under: the interactive vault
-/// owner's home org first, falling back to `HANZO_TOKEN_COMMAND` or
-/// `HANZOD_TASKS_TOKEN` on headless fleet nodes. Returns `None` when unlinked.
+/// owner's home org first, falling back to `HANZO_TOKEN_COMMAND`,
+/// `HANZOD_TASKS_TOKEN`, or `~/.hanzo/link/token` on headless fleet nodes.
+/// Returns `None` when unlinked.
 pub fn active_org() -> Option<String> {
     if let Some(o) = owner() {
         return Some(o.org);
@@ -181,6 +260,9 @@ pub fn active_org() -> Option<String> {
         if !trimmed.is_empty() {
             return token_org(trimmed);
         }
+    }
+    if let Some(tok) = default_link_token_command().and_then(|cmd| command_token(&cmd)) {
+        return token_org(&tok);
     }
     None
 }
@@ -217,6 +299,11 @@ pub fn is_application_jwt(token: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a JWT represents a fleet/org service account (e.g. `app:admin/hanzo-grid`).
+pub fn is_fleet_application_jwt(token: &str) -> bool {
+    is_application_jwt(token) || is_worker_only_jwt(token)
+}
+
 /// The configured `HANZO_TOKEN_COMMAND`, when it is set and not blank.
 pub fn token_command() -> Option<String> {
     std::env::var("HANZO_TOKEN_COMMAND")
@@ -225,31 +312,81 @@ pub fn token_command() -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
+/// Default executable machine link-token command (`~/.hanzo/link/token`), used as
+/// an on-demand fallback when `HANZO_TOKEN_COMMAND` is unset and the stored vault
+/// token is missing, expired, or rejected with HTTP 401.
+pub fn default_link_token_command() -> Option<String> {
+    default_link_token_command_in(dirs::home_dir()?)
+}
+
+fn default_link_token_command_in(home: std::path::PathBuf) -> Option<String> {
+    let path = home.join(".hanzo/link/token");
+    if !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).ok()?.permissions().mode();
+        if mode & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(path.display().to_string())
+}
+
+/// Whether an upstream error string reports an HTTP 401 Unauthorized response.
+pub fn is_http_401(err: &str) -> bool {
+    err.contains("HTTP 401")
+}
+
+struct CachedCmdToken {
+    cmd: String,
+    token: Option<String>,
+    retry_after: i64,
+}
+
+static LAST_CMD_TOKEN: std::sync::Mutex<Option<CachedCmdToken>> = std::sync::Mutex::new(None);
+
+/// Clear any cached token for `cmd` (or all commands when `None`) so the next
+/// on-demand fetch re-executes the token command immediately (e.g. after HTTP 401).
+pub fn invalidate_command_token(cmd: Option<&str>) {
+    let mut last = LAST_CMD_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    match cmd {
+        Some(target) => {
+            if last.as_ref().is_some_and(|e| e.cmd == target) {
+                *last = None;
+            }
+        }
+        None => *last = None,
+    }
+}
+
 /// The token `cmd` prints: the credential a host configured with a token command
 /// links and beats with (the org's application token on a fleet node). Positive
 /// tokens are cached until they near expiry; empty/failing results are negative-cached
 /// briefly so a broken token command never stalls the request path with repeated forks.
 pub fn command_token(cmd: &str) -> Option<String> {
-    struct CachedCmdToken {
-        cmd: String,
-        token: Option<String>,
-        retry_after: i64,
-    }
+    command_token_inner(cmd, false)
+}
+
+fn command_token_inner(cmd: &str, force: bool) -> Option<String> {
     const NEGATIVE_CACHE_SECS: i64 = 15;
     const OPAQUE_CACHE_SECS: i64 = 60;
-    static LAST: std::sync::Mutex<Option<CachedCmdToken>> = std::sync::Mutex::new(None);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = last.as_ref().filter(|e| e.cmd == cmd) {
-        match entry.token.as_deref() {
-            Some(t) if expiry(t).map_or(now < entry.retry_after, |exp| exp > now + 30) => {
-                return Some(t.to_string());
+    let mut last = LAST_CMD_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !force {
+        if let Some(entry) = last.as_ref().filter(|e| e.cmd == cmd) {
+            match entry.token.as_deref() {
+                Some(t) if expiry(t).map_or(now < entry.retry_after, |exp| exp > now + 30) => {
+                    return Some(t.to_string());
+                }
+                None if now < entry.retry_after => return None,
+                _ => {}
             }
-            None if now < entry.retry_after => return None,
-            _ => {}
         }
     }
     let tok = run_token_shell(cmd)
@@ -311,7 +448,10 @@ pub fn fresh_inference_token() -> Option<String> {
             .find(|p| p.is_file())
         })
         .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
-    if let Ok(out) = crate::proc::bg_std_cmd(&cli_bin).args(["auth", "token"]).output() {
+    if let Ok(out) = crate::proc::bg_std_cmd(&cli_bin)
+        .args(["auth", "token"])
+        .output()
+    {
         if out.status.success() {
             let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !tok.is_empty() && !is_worker_only_jwt(&tok) {
@@ -372,35 +512,60 @@ pub fn refresh_command(hanzo_bin: Option<std::path::PathBuf>) -> Vec<String> {
     Vec::new()
 }
 
-/// Obtain a fresh IAM token via `HANZO_TOKEN_COMMAND` or `hanzo auth token` when
-/// the vault token is missing or near expiry.
+/// Obtain a fresh IAM token on demand via `HANZO_TOKEN_COMMAND`, `hanzo auth token`,
+/// or an executable `~/.hanzo/link/token` script when the vault token is missing or
+/// near expiry (100% reactive on-demand; zero timers or background refresh loops).
 pub fn refresh_token() -> Option<String> {
-    std::env::var("HANZO_TOKEN_COMMAND")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|cmd| run_token_shell(&cmd))
-        .filter(|o| o.status.success())
-        .or_else(|| {
-            let bin_name = if cfg!(windows) { "hanzo.exe" } else { "hanzo" };
-            let cli_bin = dirs::home_dir()
-                .and_then(|h| {
-                    [
-                        h.join(".local/bin").join(bin_name),
-                        h.join(".hanzo/bin").join(bin_name),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file())
-                })
-                .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
-            crate::proc::bg_std_cmd(cli_bin)
-                .args(["auth", "token"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
+    refresh_token_inner(false)
+}
+
+/// Force-mint a fresh IAM token reactively (e.g. after HTTP 401), bypassing any
+/// cached command-token entry so the machine mints a brand-new credential immediately.
+pub fn force_refresh_token() -> Option<String> {
+    invalidate_command_token(None);
+    refresh_token_inner(true)
+}
+
+fn refresh_token_inner(force: bool) -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let unexpired = |tok: &str| !tok.is_empty() && expiry(tok).is_none_or(|exp| exp > now + 30);
+
+    if let Some(cmd) = token_command() {
+        if let Some(tok) = command_token_inner(&cmd, force).filter(|t| unexpired(t)) {
+            return Some(tok);
+        }
+    }
+    let bin_name = if cfg!(windows) { "hanzo.exe" } else { "hanzo" };
+    let cli_bin = dirs::home_dir()
+        .and_then(|h| {
+            [
+                h.join(".local/bin").join(bin_name),
+                h.join(".hanzo/bin").join(bin_name),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
         })
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::path::PathBuf::from(bin_name));
+    if let Ok(out) = crate::proc::bg_std_cmd(cli_bin)
+        .args(["auth", "token"])
+        .output()
+    {
+        if out.status.success() {
+            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if unexpired(&tok) {
+                return Some(tok);
+            }
+        }
+    }
+    if let Some(cmd) = default_link_token_command() {
+        if let Some(tok) = command_token_inner(&cmd, force).filter(|t| unexpired(t)) {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 /// Active unexpired IAM access token, falling back to [`refresh_token`] or `HANZO_API_KEY`.
@@ -534,7 +699,10 @@ mod owner_tests {
         assert_eq!(lease_token(&old, 70, || Some(fresh.clone())), Some(fresh));
         assert!(lease_token(&old, 120, || None).is_none());
         assert!(lease_token(&old, 120, || Some(old.clone())).is_none());
-        assert_eq!(lease_token("pinned", 100, || panic!()).as_deref(), Some("pinned"));
+        assert_eq!(
+            lease_token("pinned", 100, || panic!()).as_deref(),
+            Some("pinned")
+        );
         assert!(lease_token("", 100, || panic!()).is_none());
         for invalid in [
             r#"{"sub":"other","iss":"iam","aud":"tasks","org":"team","exp":700}"#,
@@ -550,25 +718,43 @@ mod owner_tests {
     #[test]
     fn the_owner_is_the_vault_persons_subject_home_org_and_client() {
         // Signed in through a shared `lux` app: `owner` is the app's org, `orgs[0]` the person's.
-        let t = jwt(r#"{"owner":"lux","name":"z","sub":"u-1","aud":["lux-cli"],"azp":"lux-cli","orgs":[{"org":"acme","role":"member"},{"org":"zoo"}]}"#);
+        let t = jwt(
+            r#"{"owner":"lux","name":"z","sub":"u-1","aud":["lux-cli"],"azp":"lux-cli","orgs":[{"org":"acme","role":"member"},{"org":"zoo"}]}"#,
+        );
         let o = owner_of(&t).unwrap();
-        assert_eq!((o.sub.as_str(), o.org.as_str(), o.client.as_str()), ("u-1", "acme", "lux-cli"));
+        assert_eq!(
+            (o.sub.as_str(), o.org.as_str(), o.client.as_str()),
+            ("u-1", "acme", "lux-cli")
+        );
     }
 
     #[test]
     fn a_token_without_a_subject_or_client_owns_nothing() {
         let orgs = r#""orgs":[{"org":"hanzo"}]"#;
-        assert!(owner_of(&jwt(&format!(r#"{{"owner":"hanzo","aud":["hanzo-cli"],{orgs}}}"#))).is_none());
+        assert!(owner_of(&jwt(&format!(
+            r#"{{"owner":"hanzo","aud":["hanzo-cli"],{orgs}}}"#
+        )))
+        .is_none());
         assert!(owner_of(&jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1",{orgs}}}"#))).is_none());
         assert!(owner_of("not-a-jwt").is_none());
     }
 
     #[test]
     fn a_token_naming_no_home_org_owns_nothing() {
-        for orgs in ["", r#","orgs":[]"#, r#","orgs":[{"role":"admin"}]"#, r#","orgs":[{"org":" "}]"#] {
-            let t = jwt(&format!(r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#));
+        for orgs in [
+            "",
+            r#","orgs":[]"#,
+            r#","orgs":[{"role":"admin"}]"#,
+            r#","orgs":[{"org":" "}]"#,
+        ] {
+            let t = jwt(&format!(
+                r#"{{"owner":"hanzo","sub":"u-1","aud":["hanzo-cli"]{orgs}}}"#
+            ));
             assert!(owner_of(&t).is_none(), "{orgs}");
-            assert!(token_org(&t).is_none(), "user token without orgs/org must not fall back to app owner: {orgs}");
+            assert!(
+                token_org(&t).is_none(),
+                "user token without orgs/org must not fall back to app owner: {orgs}"
+            );
         }
     }
 
@@ -578,8 +764,27 @@ mod owner_tests {
         assert_eq!(token_org(&user).as_deref(), Some("hanzo"));
         let explicit = jwt(r#"{"owner":"lux","sub":"u-1","org":"hanzo"}"#);
         assert_eq!(token_org(&explicit).as_deref(), Some("hanzo"));
-        let fleet_app = jwt(r#"{"owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:hanzo/hanzo-grid"}"#);
+        let fleet_app = jwt(
+            r#"{"owner":"hanzo","name":"hanzo-grid","type":"application","sub":"app:hanzo/hanzo-grid"}"#,
+        );
         assert_eq!(token_org(&fleet_app).as_deref(), Some("hanzo"));
+        // Fleet service account hosted in IAM's `admin` org (`app:admin/hanzo-grid`)
+        // resolves to its served org (`hanzo`), NOT `"admin"`.
+        let admin_hosted = jwt(
+            r#"{"owner":"admin","name":"hanzo-grid","type":"application","sub":"app:admin/hanzo-grid"}"#,
+        );
+        assert_eq!(token_org(&admin_hosted).as_deref(), Some("hanzo"));
+        let admin_with_org = jwt(
+            r#"{"owner":"admin","org":"admin","name":"hanzo-grid","type":"application","sub":"app:admin/hanzo-grid"}"#,
+        );
+        assert_eq!(token_org(&admin_with_org).as_deref(), Some("hanzo"));
+        let admin_sub_only =
+            jwt(r#"{"owner":"admin","type":"application","sub":"app:admin/lux-grid"}"#);
+        assert_eq!(token_org(&admin_sub_only).as_deref(), Some("lux"));
+        // Non-application human user token naming no orgs/org NEVER falls back to app/name.
+        let human_spoof =
+            jwt(r#"{"owner":"admin","name":"hanzo-grid","type":"normal-user","sub":"u-9"}"#);
+        assert!(token_org(&human_spoof).is_none());
         assert!(token_org("not-a-jwt").is_none());
     }
 
@@ -594,5 +799,38 @@ mod owner_tests {
         assert!(command_token(&cmd).is_none());
         let hits = std::fs::read_to_string(&counter).unwrap().lines().count();
         assert_eq!(hits, 1, "failing token command must be negative-cached");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_link_token_command_requires_executable_file_and_force_refresh_remints() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let link_dir = dir.path().join(".hanzo/link");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let script = link_dir.join("token");
+        let counter = dir.path().join("calls");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nn=$(($(cat {c} 2>/dev/null || echo 0) + 1))\necho \"$n\" > {c}\necho \"tok-$n\"\n",
+                c = counter.display()
+            ),
+        )
+        .unwrap();
+        // Non-executable file is ignored.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(default_link_token_command_in(dir.path().to_path_buf()).is_none());
+        // Executable file is discovered and cached until force-invalidated.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cmd = default_link_token_command_in(dir.path().to_path_buf()).unwrap();
+        assert_eq!(command_token(&cmd).as_deref(), Some("tok-1"));
+        assert_eq!(command_token(&cmd).as_deref(), Some("tok-1"));
+        invalidate_command_token(Some(&cmd));
+        assert_eq!(command_token(&cmd).as_deref(), Some("tok-2"));
+        assert!(is_http_401(
+            "HTTP 401 on /v1/workflow/namespaces/gpu/activities/claim: expired"
+        ));
+        assert!(!is_http_401("HTTP 403 on /v1/workflow: forbidden"));
     }
 }

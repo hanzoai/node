@@ -187,6 +187,59 @@ pub fn uname_arch(canonical: &str) -> &str {
     }
 }
 
+/// The Apple silicon chip a `machdep.cpu.brand_string` names, as CI label parts:
+/// `Apple M4 Max` is `("m4", Some("max"))`, `Apple M1` is `("m1", None)`. Anything that is
+/// not an `Apple M<n> [Pro|Max|Ultra]` string is not Apple silicon here.
+pub fn apple_chip(cpu_model: &str) -> Option<(String, Option<String>)> {
+    let mut words = cpu_model.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("apple") {
+        return None;
+    }
+    let family = words.next()?.to_ascii_lowercase();
+    let digits = family.strip_prefix('m')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let tier = words
+        .next()
+        .map(str::to_ascii_lowercase)
+        .filter(|t| matches!(t.as_str(), "pro" | "max" | "ultra"));
+    Some((family, tier))
+}
+
+/// Every label a node's CI runner answers to, in the order they are advertised.
+///
+/// All nodes: `<os>-<arch>`, the hostname, and the `uname -m` spelling older runner configs
+/// select by. A Mac adds what a job actually targets it by: `macos`, `macos-<arch>` (both
+/// spellings), and for Apple silicon `apple-silicon`, the chip family (`m4`) and the chip
+/// (`m4-max`). Linux and Windows nodes keep exactly the labels they always had.
+pub fn ci_labels_for(os: &str, arch: &str, hostname: &str, cpu_model: &str) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut add = |l: String| {
+        if !l.is_empty() && !labels.contains(&l) {
+            labels.push(l);
+        }
+    };
+    add(format!("{os}-{arch}"));
+    add(hostname.to_string());
+    add(format!("{os}-{}", uname_arch(arch)));
+    if os == "darwin" {
+        add("macos".into());
+        add(format!("macos-{arch}"));
+        add(format!("macos-{}", uname_arch(arch)));
+        if arch == "arm64" {
+            if let Some((family, tier)) = apple_chip(cpu_model) {
+                add("apple-silicon".into());
+                if let Some(tier) = tier {
+                    add(format!("{family}-{tier}"));
+                }
+                add(family);
+            }
+        }
+    }
+    labels
+}
+
 pub fn detect_hardware() -> HardwareInventory {
     let hostname = detect_short_hostname();
     let os = canonical_os(std::env::consts::OS);
@@ -712,6 +765,77 @@ pub fn gpu_backend(gpu: &GpuInventory, host_backends: &[String]) -> &'static str
         }
     }
     "UNKNOWN"
+}
+
+#[cfg(test)]
+mod ci_label_tests {
+    use super::{apple_chip, ci_labels_for};
+
+    fn labels(os: &str, arch: &str, host: &str, cpu: &str) -> Vec<String> {
+        ci_labels_for(os, arch, host, cpu)
+    }
+
+    #[test]
+    fn apple_chip_names_the_family_and_tier() {
+        assert_eq!(apple_chip("Apple M1"), Some(("m1".into(), None)));
+        assert_eq!(apple_chip("Apple M1 Pro"), Some(("m1".into(), Some("pro".into()))));
+        assert_eq!(apple_chip("Apple M4 Max"), Some(("m4".into(), Some("max".into()))));
+        assert_eq!(apple_chip("apple m3 ultra"), Some(("m3".into(), Some("ultra".into()))));
+        assert_eq!(apple_chip("Apple M2 Neo"), Some(("m2".into(), None)));
+        assert_eq!(apple_chip("Intel(R) Core(TM) i9-9980HK"), None);
+        assert_eq!(apple_chip("Apple A18 Pro"), None);
+        assert_eq!(apple_chip("Apple M"), None);
+        assert_eq!(apple_chip(""), None);
+    }
+
+    #[test]
+    fn an_m4_max_mac_answers_to_macos_its_arch_and_its_chip() {
+        assert_eq!(
+            labels("darwin", "arm64", "isis", "Apple M4 Max"),
+            [
+                "darwin-arm64",
+                "isis",
+                "darwin-aarch64",
+                "macos",
+                "macos-arm64",
+                "macos-aarch64",
+                "apple-silicon",
+                "m4-max",
+                "m4"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_m1_mac_has_a_family_label_and_no_tier() {
+        let l = labels("darwin", "arm64", "ra", "Apple M1");
+        for want in ["macos", "macos-arm64", "apple-silicon", "m1", "ra"] {
+            assert!(l.iter().any(|x| x == want), "{want} missing from {l:?}");
+        }
+        assert!(!l.iter().any(|x| x.starts_with("m1-")));
+    }
+
+    #[test]
+    fn an_intel_mac_is_macos_but_not_apple_silicon() {
+        let l = labels("darwin", "amd64", "old-mac", "Intel(R) Core(TM) i9-9980HK");
+        assert!(l.contains(&"macos".to_string()));
+        assert!(l.contains(&"macos-amd64".to_string()));
+        assert!(l.contains(&"macos-x86_64".to_string()));
+        assert!(!l.contains(&"apple-silicon".to_string()));
+    }
+
+    #[test]
+    fn linux_and_windows_keep_exactly_the_labels_they_had() {
+        assert_eq!(
+            labels("linux", "amd64", "dgx", "AMD EPYC"),
+            ["linux-amd64", "dgx", "linux-x86_64"]
+        );
+        assert_eq!(
+            labels("linux", "arm64", "evo", "Neoverse"),
+            ["linux-arm64", "evo", "linux-aarch64"]
+        );
+        assert_eq!(labels("windows", "amd64", "pc", ""), ["windows-amd64", "pc", "windows-x86_64"]);
+    }
 }
 
 #[cfg(test)]

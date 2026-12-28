@@ -251,8 +251,11 @@ impl Probe {
 async fn verify_http(url: &str, timeout: Duration) -> Verdict {
     let url = url.to_string();
     tokio::task::spawn_blocking(move || {
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-        match agent.get(&url).call() {
+        match crate::zap_client::shared_http_agent()
+            .get(&url)
+            .timeout(timeout)
+            .call()
+        {
             Ok(resp) if (200..300).contains(&resp.status()) => Verdict::Primary,
             Ok(_) | Err(ureq::Error::Status(_, _)) => Verdict::NotPrimary,
             Err(ureq::Error::Transport(_)) => Verdict::Unreachable,
@@ -1186,7 +1189,13 @@ impl Elector {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
-        if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &self.promotion.members, &records) {
+        let live_members = backend.members();
+        let active_members = if live_members.len() <= 1 && !self.promotion.members.is_empty() {
+            &self.promotion.members
+        } else {
+            &live_members
+        };
+        if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, active_members, &records) {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         let epoch = lease.epoch.max(st.high_water) + 1;

@@ -711,13 +711,11 @@ impl MeshFabric {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        // `<os>-<arch>` in the one spelling the detector already uses, the hostname, and
-        // the `uname -m` spelling older runner configs still select by (`linux-x86_64`).
-        let mut default_labels = vec![format!("{}-{}", hw.os, hw.arch), hostname.clone()];
-        let legacy = format!("{}-{}", hw.os, crate::tasks_worker::uname_arch(&hw.arch));
-        if legacy != default_labels[0] {
-            default_labels.push(legacy);
-        }
+        // `<os>-<arch>`, the hostname and the `uname -m` spelling older runner configs select
+        // by (`linux-x86_64`); a Mac also answers to `macos`, its arch and its Apple chip
+        // (`m4-max`). One function owns the list so it is the same wherever it is read.
+        let default_labels =
+            crate::tasks_worker::ci_labels_for(&hw.os, &hw.arch, &hostname, &hw.cpu_model);
         let seeds: BTreeSet<String> = cfg.seed_peers.iter().cloned().collect();
         let port = cfg.bind_addr.port() as u64;
 
@@ -1056,10 +1054,12 @@ impl MeshFabric {
         let mut stream = tokio::time::timeout(Duration::from_millis(900), TcpStream::connect(target))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
+        let _ = stream.set_nodelay(true);
         let payload = serde_json::to_vec(&self.gossip_envelope()).map_err(io::Error::other)?;
-        let len = (payload.len() as u32).to_be_bytes();
-        stream.write_all(&len).await?;
-        stream.write_all(&payload).await?;
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).await?;
         stream.flush().await?;
 
         let mut rlen = [0u8; 4];
@@ -1098,6 +1098,7 @@ impl MeshFabric {
         tokio::spawn(async move {
             while !me_tcp.stopped.load(Ordering::Relaxed) {
                 let Ok((mut conn, _)) = tcp.accept().await else { break };
+                let _ = conn.set_nodelay(true);
                 let fabric = Arc::clone(&me_tcp);
                 tokio::spawn(async move {
                     let mut len_buf = [0u8; 4];

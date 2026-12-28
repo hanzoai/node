@@ -93,7 +93,7 @@ bs58 = "0.5"
 # vulnerability with a schedule. serde_json is the one that is already in this
 # workspace's tree; serde's traits read a document member by member, as Go
 # reads one (`document`).
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Signals, and `flock`. `SIGTERM` has to reach a flag the loops can read, and a

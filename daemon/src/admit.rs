@@ -34,7 +34,10 @@ pub fn decide(
 ) -> Result<(), String> {
     let need_mem = need_mem_gb.saturating_mul(GIB);
     let held = if is_p1 { 0 } else { f.p1_reserve_gb };
-    let keep_mem = f.min_free_memory_gb.saturating_add(held).saturating_mul(GIB);
+    let keep_mem = f
+        .min_free_memory_gb
+        .saturating_add(held)
+        .saturating_mul(GIB);
     if avail_mem < need_mem.saturating_add(keep_mem) {
         return Err(format!(
             "memory: {} GiB available, needs {need_mem_gb} GiB plus {} GiB headroom",
@@ -56,17 +59,49 @@ pub fn decide(
 
 /// Reads the live host and decides. Fails closed when telemetry is missing.
 pub fn check(need_mem_gb: u64, need_disk_gb: u64, f: Floors, is_p1: bool) -> Result<(), String> {
-    let avail = crate::memory_admission::measured_available()
-        .map_err(|e| format!("memory telemetry: {e}"))? as u64;
+    check_at(
+        &crate::memory_admission::default_ledger_path(),
+        need_mem_gb,
+        need_disk_gb,
+        f,
+        is_p1,
+        0,
+    )
+}
+
+/// Reads the live host against an explicit `ledger_path` and adds `extra_reclaimable_bytes`
+/// (e.g. RAM recoverable by unloading an idle daemon-managed resident engine).
+pub fn check_at(
+    ledger_path: &std::path::Path,
+    need_mem_gb: u64,
+    need_disk_gb: u64,
+    f: Floors,
+    is_p1: bool,
+    extra_reclaimable_bytes: u64,
+) -> Result<(), String> {
+    let avail = (crate::memory_admission::measured_available_at(ledger_path)
+        .map_err(|e| format!("memory telemetry: {e}"))? as u64)
+        .saturating_add(extra_reclaimable_bytes);
     let disk = storage_admission::sample_host_metrics(&storage_admission::default_mount_path())
         .map_err(|e| format!("disk telemetry: {e}"))?;
-    decide(avail, disk.available_bytes, need_mem_gb, need_disk_gb, f, is_p1)
+    decide(
+        avail,
+        disk.available_bytes,
+        need_mem_gb,
+        need_disk_gb,
+        f,
+        is_p1,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const F: Floors = Floors { min_free_memory_gb: 24, min_free_disk_gb: Some(150), p1_reserve_gb: 0 };
+    const F: Floors = Floors {
+        min_free_memory_gb: 24,
+        min_free_disk_gb: Some(150),
+        p1_reserve_gb: 0,
+    };
 
     #[test]
     fn memory_waits_without_headroom() {
@@ -76,7 +111,10 @@ mod tests {
 
     #[test]
     fn p1_may_use_the_reserve_the_others_may_not() {
-        let f = Floors { p1_reserve_gb: 10, ..F };
+        let f = Floors {
+            p1_reserve_gb: 10,
+            ..F
+        };
         // 60 free: others keep 24+10, P1 keeps 24.
         assert!(decide(60 * GIB, 400 * GIB, 26, 0, f, false).is_ok());
         assert!(decide(60 * GIB, 400 * GIB, 27, 0, f, false).is_err());
@@ -93,7 +131,10 @@ mod tests {
 
     #[test]
     fn no_disk_floor_means_no_disk_gate() {
-        let f = Floors { min_free_disk_gb: None, ..F };
+        let f = Floors {
+            min_free_disk_gb: None,
+            ..F
+        };
         assert!(decide(30 * GIB, 0, 0, 500, f, false).is_ok());
     }
 }

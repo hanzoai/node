@@ -75,6 +75,26 @@ pub fn current_cloud_state() -> Option<Value> {
     Some(val)
 }
 
+/// A process-wide provider of one chain's methods under one prefix.
+pub type MethodProvider = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
+
+static METHOD_PROVIDERS: RwLock<Vec<(String, &str, MethodProvider)>> = RwLock::new(Vec::new());
+
+/// Serve every method of the chain `alias` that starts with `prefix` from
+/// `provider`. The first registration of an alias and prefix stands.
+pub fn register_method_provider(alias: &str, prefix: &'static str, provider: MethodProvider) {
+    if let Ok(mut all) = METHOD_PROVIDERS.write() {
+        all.push((alias.to_string(), prefix, provider));
+    }
+}
+
+fn method_provider(alias: &str, method: &str) -> Option<MethodProvider> {
+    let all = METHOD_PROVIDERS.read().ok()?;
+    all.iter()
+        .find(|(a, p, _)| a.eq_ignore_ascii_case(alias) && method.starts_with(p))
+        .map(|(_, _, provider)| provider.clone())
+}
+
 /// Keys that must never appear in any public blockchain/RPC state payload.
 const FORBIDDEN_PUBLIC_KEYS: &[&str] = &[
     "addr",
@@ -213,12 +233,120 @@ const ARCHIVE_MAX: usize = 16 * 1024 * 1024;
 /// The longest chain name a path may carry. A CB58 blockchain id is 50.
 const ALIAS_MAX: usize = 64;
 
+/// Discovery metadata for one logical chain served by [`Rpc`] on `GET /v1/chains`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainMeta {
+    /// Canonical uppercase chain identifier (e.g. `"C"`, `"HANZO"`, `"ZOO"`, `"Q"`, `"B"`, `"M"`, `"F"`, `"Z"`, `"A"`).
+    pub id: String,
+    /// Human-readable chain name (e.g. `"lux/mainnet"`, `"Q-Chain"`, `"B-Chain"`).
+    pub name: String,
+    /// All route aliases bound to this logical chain (e.g. `["M", "T"]`, `["C", "C-MAINNET"]`).
+    pub aliases: Vec<String>,
+    /// `"evm"` or `"native"`.
+    pub chain_type: String,
+    /// Specialized VM role (`"evm"`, `"quasar"`, `"bridge"`, `"mpc"`, `"fhe"`, `"zk"`, `"ai"`).
+    pub kind: String,
+    pub brand: Option<String>,
+    pub network: Option<String>,
+    pub network_id: Option<u32>,
+    pub chain_id: Option<u64>,
+}
+
+impl ChainMeta {
+    /// Construct discovery metadata for a native chain VM (`Q`, `B`, `M`/`T`, `F`, `Z`, `A`).
+    pub fn native(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        kind: impl Into<String>,
+        aliases: Vec<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            aliases,
+            chain_type: "native".to_string(),
+            kind: kind.into(),
+            brand: None,
+            network: None,
+            network_id: None,
+            chain_id: None,
+        }
+    }
+
+    /// Construct discovery metadata for an EVM chain slot.
+    pub fn evm(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        brand: impl Into<String>,
+        network: impl Into<String>,
+        network_id: u32,
+        chain_id: u64,
+        aliases: Vec<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            aliases,
+            chain_type: "evm".to_string(),
+            kind: "evm".to_string(),
+            brand: Some(brand.into()),
+            network: Some(network.into()),
+            network_id: Some(network_id),
+            chain_id: Some(chain_id),
+        }
+    }
+
+    fn infer(alias: &str, vm: &dyn Vm) -> Self {
+        let up = alias.to_ascii_uppercase();
+        let ver = vm.version().to_ascii_lowercase();
+        let (chain_type, kind, name) = if ver.contains("qchain") {
+            ("native", "quasar", "Q-Chain".to_string())
+        } else if ver.contains("bchain") {
+            ("native", "bridge", "B-Chain".to_string())
+        } else if ver.contains("mchain") {
+            ("native", "mpc", "M-Chain".to_string())
+        } else if ver.contains("fchain") {
+            ("native", "fhe", "F-Chain".to_string())
+        } else if ver.contains("zchain") {
+            ("native", "zk", "Z-Chain".to_string())
+        } else if ver.contains("achain") {
+            ("native", "ai", "A-Chain".to_string())
+        } else {
+            ("evm", "evm", up.clone())
+        };
+        let chain_id = if chain_type == "evm" {
+            vm.call("eth_chainId", &json!([]))
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+        } else {
+            None
+        };
+        Self {
+            id: up.clone(),
+            name,
+            aliases: vec![up],
+            chain_type: chain_type.to_string(),
+            kind: kind.to_string(),
+            brand: None,
+            network: None,
+            network_id: None,
+            chain_id,
+        }
+    }
+}
+
 /// The chains this node serves, and the answers that are the node's own rather
 /// than any chain's.
 pub struct Rpc {
     network: u64,
     version: String,
     chains: BTreeMap<String, Arc<dyn Vm>>,
+    /// Discovery metadata keyed by canonical lowercase route alias.
+    chain_meta: BTreeMap<String, ChainMeta>,
+    /// Secondary route aliases pointing to a canonical lowercase route alias
+    /// (so `GET /v1/chains` lists each logical chain once with all its aliases).
+    alias_of: BTreeMap<String, String>,
     /// The chain served first, which `/` advertises as this node's RPC.
     primary: Option<String>,
     archive: Option<Archive>,
@@ -269,6 +397,8 @@ impl Rpc {
             network,
             version: version.into(),
             chains: BTreeMap::new(),
+            chain_meta: BTreeMap::new(),
+            alias_of: BTreeMap::new(),
             primary: None,
             archive: None,
             info_handler: None,
@@ -307,9 +437,39 @@ impl Rpc {
     /// The name is the node's to give, not the chain's: one EVM is Lux's
     /// C-chain on one node and a brand's chain on another.
     pub fn with(mut self, name: &str, vm: Arc<dyn Vm>) -> Self {
-        let name = name.to_ascii_lowercase();
-        self.primary.get_or_insert_with(|| name.clone());
-        self.chains.insert(name, vm);
+        let key = name.to_ascii_lowercase();
+        let meta = ChainMeta::infer(&key, vm.as_ref());
+        self.primary.get_or_insert_with(|| key.clone());
+        self.chains.insert(key.clone(), vm);
+        self.chain_meta.entry(key).or_insert(meta);
+        self
+    }
+
+    /// Serve `vm` at `/v1/chain/<name>` with explicit [`ChainMeta`] discovery metadata.
+    pub fn with_meta(mut self, name: &str, vm: Arc<dyn Vm>, meta: ChainMeta) -> Self {
+        let key = name.to_ascii_lowercase();
+        self.primary.get_or_insert_with(|| key.clone());
+        self.chains.insert(key.clone(), vm);
+        self.chain_meta.insert(key.clone(), meta);
+        self.alias_of.remove(&key);
+        self
+    }
+
+    /// Register a secondary route alias (e.g. `"t"` -> `"m"`, `"c-mainnet"` -> `"c"`)
+    /// pointing to the same `vm` instance without duplicating the entry in `GET /v1/chains`.
+    pub fn with_alias(mut self, alias: &str, canonical: &str, vm: Arc<dyn Vm>) -> Self {
+        let alias_key = alias.to_ascii_lowercase();
+        let canon_key = canonical.to_ascii_lowercase();
+        self.chains.insert(alias_key.clone(), vm);
+        if alias_key != canon_key {
+            self.alias_of.insert(alias_key.clone(), canon_key.clone());
+            if let Some(meta) = self.chain_meta.get_mut(&canon_key) {
+                let up = alias.to_ascii_uppercase();
+                if !meta.aliases.iter().any(|a| a.eq_ignore_ascii_case(&up)) {
+                    meta.aliases.push(up);
+                }
+            }
+        }
         self
     }
 
@@ -384,9 +544,10 @@ impl Rpc {
                 Ok(json!(self.version))
             }
             Some(name) => {
-                let answered = match self.chain(name) {
-                    Some(vm) => vm.call(method, &params),
-                    None => Err(Error::NotFound),
+                let answered = match (method_provider(name, method), self.chain(name)) {
+                    (Some(provide), _) => provide(method, &params).map_err(Error::Invalid),
+                    (None, Some(vm)) => vm.call(method, &params),
+                    (None, None) => Err(Error::NotFound),
                 };
                 match answered {
                     // What this node does not hold, an archive may.
@@ -435,6 +596,7 @@ impl Rpc {
             "info.getBlockchainID" => Ok(json!({
                 "blockchains": self.chains.keys().map(|k| k.to_ascii_uppercase()).collect::<Vec<_>>(),
             })),
+            "info.getChains" => Ok(self.chains_json()),
             "hanzo.getCloudState" | "quasar.getState" => Ok(self.cloud_state_json()),
             other => {
                 if let Some(ref handler) = self.info_handler {
@@ -479,6 +641,81 @@ impl Rpc {
         self.archive.as_ref().and_then(|a| proxy(a, name, request))
     }
 
+    /// Auto-discovery payload served by `GET /v1/chains` and `info.getChains`.
+    /// Lists every active EVM and native chain with type, RPC paths, and live height.
+    pub fn chains_json(&self) -> Value {
+        let mut entries = Vec::new();
+        let mut evm_count = 0usize;
+        let mut native_count = 0usize;
+
+        for (key, vm) in &self.chains {
+            if self.alias_of.contains_key(key) {
+                continue;
+            }
+            let meta = self
+                .chain_meta
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| ChainMeta::infer(key, vm.as_ref()));
+            if meta.chain_type == "evm" {
+                evm_count += 1;
+            } else {
+                native_count += 1;
+            }
+            let tip_id = vm.last_accepted();
+            let height = vm.get(&tip_id).map(|b| b.height()).unwrap_or(0);
+            let healthy = vm.health().is_ok();
+            let primary_route = &meta.id;
+            let aliases = if meta.aliases.is_empty() {
+                vec![primary_route.clone()]
+            } else {
+                meta.aliases.clone()
+            };
+            let alias_rpc_paths: Vec<String> =
+                aliases.iter().map(|a| format!("/v1/chain/{a}/rpc")).collect();
+
+            let mut item = json!({
+                "id": meta.id,
+                "name": meta.name,
+                "aliases": aliases,
+                "type": meta.chain_type,
+                "kind": meta.kind,
+                "vm": vm.version(),
+                "rpcPath": format!("/v1/chain/{primary_route}/rpc"),
+                "extRpcPath": format!("/ext/bc/{primary_route}/rpc"),
+                "aliasRpcPaths": alias_rpc_paths,
+                "healthPath": format!("/v1/chain/{primary_route}/health"),
+                "height": height,
+                "tipHash": format!("0x{}", alloy_primitives::hex::encode(tip_id)),
+                "healthy": healthy,
+            });
+            if let Some(brand) = meta.brand {
+                item["brand"] = json!(brand);
+            }
+            if let Some(network) = meta.network {
+                item["network"] = json!(network);
+            }
+            if let Some(net_id) = meta.network_id {
+                item["networkId"] = json!(net_id);
+            }
+            if let Some(cid) = meta.chain_id {
+                item["chainId"] = json!(cid);
+            }
+            entries.push(item);
+        }
+
+        let mut val = json!({
+            "networkId": self.network,
+            "version": self.version,
+            "count": entries.len(),
+            "evmCount": evm_count,
+            "nativeCount": native_count,
+            "chains": entries,
+        });
+        sanitize_public_value(&mut val);
+        val
+    }
+
     /// What `/` advertises: the chains this node serves, each under the name it
     /// answers to, and nothing it does not.
     fn directory(&self) -> Value {
@@ -486,6 +723,7 @@ impl Rpc {
             self.chains.keys().map(|k| (k.clone(), json!(format!("/v1/chain/{k}")))).collect();
         let mut endpoints = json!({
             "info": "/v1/info",
+            "chains": "/v1/chains",
             "health": "/v1/health",
             "committee": "/v1/committee",
             "cloudState": "/v1/cloud/state",
@@ -576,6 +814,7 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
     let target = route(&request.path);
     match target {
         Route::Directory => respond(&stream, 200, &node.directory()),
+        Route::Chains => respond(&stream, 200, &node.chains_json()),
         Route::Health => {
             let (status, body) = node.health();
             respond(&stream, status, &body)
@@ -644,6 +883,7 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Directory,
+    Chains,
     Health,
     Committee,
     CloudState,
@@ -672,6 +912,7 @@ fn route(path: &str) -> Route {
     }
     match parts.as_slice() {
         [] => Route::Directory,
+        ["v1", "chains"] => Route::Chains,
         ["v1", "health"] | ["health"] | ["healthz"] => Route::Health,
         ["v1", "committee"] => Route::Committee,
         ["v1", "cloud", "state"] | ["v1", "quasar", "state"] => Route::CloudState,
@@ -867,8 +1108,15 @@ mod tests {
         assert_eq!(route("/v1/chain/p"), Route::Chain("P".into()));
         assert_eq!(route("/"), Route::Directory);
         assert_eq!(route(""), Route::Directory);
+        assert_eq!(route("/v1/chains"), Route::Chains);
         assert_eq!(route("/v1/health"), Route::Health);
         assert_eq!(route("/v1/info"), Route::Node);
+        assert_eq!(route("/v1/chain/B/rpc"), Route::Chain("B".into()));
+        assert_eq!(route("/v1/chain/M/rpc"), Route::Chain("M".into()));
+        assert_eq!(route("/v1/chain/T/rpc"), Route::Chain("T".into()));
+        assert_eq!(route("/v1/chain/F/rpc"), Route::Chain("F".into()));
+        assert_eq!(route("/v1/chain/Z/rpc"), Route::Chain("Z".into()));
+        assert_eq!(route("/v1/chain/A/rpc"), Route::Chain("A".into()));
     }
 
     /// The server is only a server if something can talk to it.

@@ -929,21 +929,17 @@ mod tests {
     #[tokio::test]
     async fn restore_from_dir_loads_backup_tree_into_decentralized_s3() {
         let received = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let sink_addr = sink.local_addr().unwrap().to_string();
         let rec_clone = Arc::clone(&received);
-        tokio::spawn(async move {
+        std::thread::spawn(move || {
+            use std::io::Write;
             for _ in 0..3 {
-                if let Ok((mut s, _)) = sink.accept().await {
-                    let mut buf = [0u8; 2048];
-                    let n = s.read(&mut buf).await.unwrap_or(0);
-                    let first = String::from_utf8_lossy(&buf[..n])
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                if let Ok((mut s, _)) = sink.accept() {
+                    let raw = crate::proc::read_request(&mut s);
+                    let first = raw.lines().next().unwrap_or("").to_string();
                     rec_clone.lock().unwrap().push(first);
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 }
             }
         });
@@ -991,7 +987,7 @@ mod tests {
                 &[],
             )
             .await;
-        assert_eq!(resp.status, 200);
+        assert_eq!(resp.status, 200, "{} {:?}", String::from_utf8_lossy(&resp.body), received.lock().unwrap());
         let v: Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["buckets_restored"], 1);
         assert_eq!(v["objects_restored"], 2);

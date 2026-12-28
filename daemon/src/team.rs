@@ -700,7 +700,8 @@ impl Team {
         let method = req.method.clone();
         let body = req.body.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let r = ureq::request(&method, &url)
+            let r = crate::zap_client::shared_http_agent()
+                .request(&method, &url)
                 .timeout(Duration::from_secs(15))
                 .set("Authorization", &format!("Bearer {tok}"))
                 .set("Content-Type", "application/json");
@@ -786,7 +787,8 @@ fn dispatch_board_task(
         },
         "requestId": format!("{}-{}", task.id, task.updated_at),
     });
-    ureq::post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
+    crate::zap_client::shared_http_agent()
+        .post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -799,7 +801,7 @@ fn dispatch_board_task(
 mod tests {
     use super::*;
     use crate::pins::Pins;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
     #[tokio::test]
@@ -809,8 +811,7 @@ mod tests {
         std::thread::spawn(move || {
             for _ in 0..2 {
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 4096];
-                    let _ = s.read(&mut buf);
+                    crate::proc::read_request(&mut s);
                     let body = r#"{"choices":[{"message":{"content":"Pods healthy."}}]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

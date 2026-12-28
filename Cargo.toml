@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["chain", "chain/steward", "daemon", "o11y", "zap", "vendor/lux-node"]
+members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap", "vendor/lux-node"]
 
 # hanzo-mcp's in-process search engine pulls tgrep-core, which asks for a newer
 # git rusqlite. hanzod's Dev store links libsqlite3-sys 0.30; a second SQLite
@@ -14,6 +14,8 @@ rusqlite = "=0.32.1"
 lux-evm = { path = "vendor/lux-evm" }
 [patch."https://github.com/lux-rs/evm.git"]
 lux-evm = { path = "vendor/lux-evm" }
+[patch."https://github.com/lux-rs/zapdb.git"]
+zapdb = { path = "vendor/zapdb" }
 
 [workspace.package]
 edition = "2021"

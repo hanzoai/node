@@ -11,12 +11,17 @@ mod bft_tests;
 mod chaos_tests;
 pub mod backend;
 pub mod cluster;
+#[cfg(feature = "k3s-etcd-compat")]
 pub mod etcd_proto;
 pub mod hardstate;
 pub mod hooks;
 pub mod keeper_adapter;
 pub mod keeper_server;
+#[cfg(feature = "k3s-etcd-compat")]
 pub mod kine;
+pub mod metrics;
+#[cfg(unix)]
+mod bootstrap_zap;
 pub mod lease_coordinator;
 pub mod lease_tls;
 pub mod pg_tls;
@@ -36,7 +41,9 @@ use crate::ha::keeper_adapter::{parse_digest_users, KeeperAdapter, KeeperAuthCon
 use crate::ha::keeper_server::{
     KeeperServer, KeeperServerConfig, KeeperServerHandle, KeeperTlsConfig,
 };
-use crate::ha::kine::{KineAdapter, KineServerHandle};
+#[cfg(feature = "k3s-etcd-compat")]
+use crate::ha::kine::KineAdapter;
+use crate::ha::metrics::HaServerHandle;
 use crate::ha::lease_coordinator::{
     ha_config_key, validate_service_name, HaWriterLease, LeaseCoordinatorConfig,
     LeaseCoordinatorHandle, ServiceHaPolicy, DEFAULT_LEASE_TTL_SECS, DEFAULT_RENEW_INTERVAL_SECS,
@@ -73,6 +80,8 @@ pub struct HaConfig {
     pub disabled: bool,
     pub backend: BackendKind,
     pub adapter: String,
+    pub bootstrap_zap_socket: Option<String>,
+    pub bootstrap_zap_tls_dir: Option<String>,
     pub node_id: String,
     pub listen_addr: String,
     pub metrics_addr: String,
@@ -225,6 +234,8 @@ impl HaConfig {
                 "config_error": cfg.config_error,
                 "node_id": cfg.node_id,
                 "endpoint": cfg.client_endpoint(),
+                "adapter": cfg.adapter,
+                "bootstrap_zap_socket": cfg.bootstrap_zap_socket,
                 "keeper_listen": cfg.keeper_listen,
                 "keeper_tls_mtls": cfg.keeper_tls.is_enabled(),
                 "keeper_require_auth": cfg.keeper_require_auth,
@@ -335,8 +346,13 @@ impl HaConfig {
             str_opt(&["HANZO_HA_BACKEND"], "backend").unwrap_or_else(|| "quasar".to_string());
         let backend = BackendKind::parse(&backend_raw).unwrap_or(BackendKind::Quasar);
 
-        let adapter =
-            str_opt(&["HANZO_HA_ADAPTER"], "adapter").unwrap_or_else(|| "kine".to_string());
+        let adapter = str_opt(&["HANZO_HA_ADAPTER"], "adapter").unwrap_or_else(|| {
+            if cfg!(feature = "k3s-etcd-compat") {
+                "kine".to_string()
+            } else {
+                "native".to_string()
+            }
+        });
         let peers = str_opt(&["HANZO_HA_PEERS"], "peers").unwrap_or_default();
         let clustered = !peers.is_empty();
 
@@ -637,6 +653,35 @@ impl HaConfig {
             (node_id, quasar_listen, peers, quorum)
         };
 
+        let bootstrap_zap_socket = str_opt(
+            &["HANZO_HA_BOOTSTRAP_ZAP_SOCKET"],
+            "bootstrap_zap_socket",
+        );
+        let bootstrap_zap_tls_dir = str_opt(
+            &["HANZO_HA_BOOTSTRAP_ZAP_TLS_DIR"],
+            "bootstrap_zap_tls_dir",
+        );
+        if let Some(dir) = &bootstrap_zap_tls_dir {
+            if !std::path::Path::new(dir).is_absolute() || bootstrap_zap_socket.is_none() {
+                keeper_config_errors.push("bootstrap mTLS requires an absolute TLS directory and a socket".into());
+            }
+        }
+        if let Some(path) = &bootstrap_zap_socket {
+            if !path.ends_with(".sock") && bootstrap_zap_tls_dir.is_none() {
+                keeper_config_errors.push("bootstrap VSOCK requires dedicated mTLS credentials".into());
+            }
+            if !cfg!(unix) || !std::path::Path::new(path).is_absolute() {
+                keeper_config_errors.push("bootstrap ZAP requires an absolute Unix socket path".into());
+            }
+        }
+        if adapter == "zap-only" {
+            if keeper_listen.is_some() {
+                keeper_config_errors.push("zap-only cannot start a legacy Keeper listener".into());
+            }
+            if quasar_zap_listen.is_none() && bootstrap_zap_socket.is_none() {
+                keeper_config_errors.push("zap-only requires a Quasar ZAP listener or bootstrap socket".into());
+            }
+        }
         let mut config_error = retired_settings_error(root, env.keys().map(String::as_str));
         for ke in keeper_config_errors {
             config_error = Some(match config_error {
@@ -666,6 +711,8 @@ impl HaConfig {
             disabled,
             backend,
             adapter,
+            bootstrap_zap_socket,
+            bootstrap_zap_tls_dir,
             node_id,
             listen_addr,
             metrics_addr,
@@ -780,7 +827,7 @@ impl Drop for DedicatedHaRuntime {
 
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
-    server: KineServerHandle,
+    server: HaServerHandle,
     keeper_server: Option<KeeperServerHandle>,
     quasar_zap_server: Option<QuasarZapServerHandle>,
     lease_tls_server: Option<LeaseTlsServerHandle>,
@@ -959,7 +1006,8 @@ impl Ha {
             return Ok(true);
         }
 
-        if Self::probe_addr_open(self.cfg.probe_addr()).await {
+        let no_grpc = self.cfg.adapter == "zap-only" || self.cfg.adapter == "native";
+        if !no_grpc && Self::probe_addr_open(self.cfg.probe_addr()).await {
             *self.mode.lock().unwrap() = "external".into();
             return Ok(true);
         }
@@ -1002,6 +1050,11 @@ impl Ha {
             .handle()
             .expect("dedicated ha runtime initialized");
         let listen_addr = self.cfg.listen_addr.clone();
+        let no_grpc = self.cfg.adapter == "zap-only" || self.cfg.adapter == "native";
+        #[cfg(unix)]
+        let bootstrap = self.cfg.bootstrap_zap_socket.clone().map(|p| (p, self.cfg.node_id.clone()));
+        #[cfg(unix)]
+        let bootstrap_tls = self.cfg.bootstrap_zap_tls_dir.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
         let keeper_listen = self.cfg.keeper_listen.clone();
         let keeper_auth = KeeperAuthConfig {
@@ -1037,7 +1090,7 @@ impl Ha {
         let boot_res: Result<
             (
                 Arc<dyn StorageBackend>,
-                KineServerHandle,
+                HaServerHandle,
                 Option<KeeperServerHandle>,
                 Option<QuasarZapServerHandle>,
                 Option<LeaseTlsServerHandle>,
@@ -1051,14 +1104,43 @@ impl Ha {
                     backend.stop().await;
                     return Err(e.to_string());
                 }
-                let adapter = KineAdapter::new(Arc::clone(&backend));
-                let server = match adapter.serve(&listen_addr, &metrics_addr).await {
+                let listener = if no_grpc {
+                    HaServerHandle::metrics_only(Arc::clone(&backend), &metrics_addr).await
+                } else {
+                    #[cfg(feature = "k3s-etcd-compat")]
+                    {
+                        KineAdapter::new(Arc::clone(&backend))
+                            .serve(&listen_addr, &metrics_addr)
+                            .await
+                    }
+                    #[cfg(not(feature = "k3s-etcd-compat"))]
+                    {
+                        let _ = &listen_addr;
+                        Err(
+                            "HANZO_HA_ADAPTER=kine requires hanzod compiled with feature `k3s-etcd-compat`; set HANZO_HA_ADAPTER=zap-only for Pure-PQ ZAP mode"
+                                .to_string(),
+                        )
+                    }
+                };
+                let mut server = match listener {
                     Ok(h) => h,
                     Err(e) => {
                         backend.stop().await;
                         return Err(e);
                     }
                 };
+                #[cfg(unix)]
+                if let Some((path, id)) = bootstrap {
+                    let tls = bootstrap_tls.as_deref().map(std::path::Path::new);
+                    match bootstrap_zap::Server::bind(path.into(), id, Arc::clone(&backend), tls).await {
+                        Ok(s) => server.bootstrap = Some(s),
+                        Err(e) => {
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(format!("bootstrap ZAP: {e}"));
+                        }
+                    }
+                }
                 // Share ONE KeeperAdapter across optional legacy :9181 and native Pure-PQ ZAP :9182.
                 let shared_keeper = if keeper_listen.is_some() || quasar_zap_listen.is_some() {
                     match KeeperAdapter::start_with_auth(Arc::clone(&backend), keeper_auth).await {
@@ -1335,7 +1417,7 @@ impl Ha {
 
     pub fn status(&self) -> Value {
         let native = self.is_native_running();
-        let open = native || Self::probe_addr_open_sync(self.cfg.probe_addr());
+        let open = native || (self.cfg.adapter != "zap-only" && Self::probe_addr_open_sync(self.cfg.probe_addr()));
         let mode = if self.cfg.config_error.is_some() {
             "error".to_string()
         } else if self.cfg.disabled {
@@ -1374,8 +1456,11 @@ impl Ha {
             "current_revision": bstat.current_revision,
             "compact_revision": bstat.compact_revision,
             "alive_peers": bstat.alive_peers,
+            "members": bstat.members,
+            "quorum": bstat.quorum,
             "db_size": bstat.db_size,
-            "listen": self.cfg.listen_addr,
+            "listen": (self.cfg.adapter != "zap-only").then_some(&self.cfg.listen_addr),
+            "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
             "metrics": self.cfg.metrics_addr,
             "keeper_listen": self.cfg.keeper_listen,
             "keeper": self
@@ -1568,7 +1653,7 @@ impl Ha {
             bstat.term,
             bstat.has_quorum,
             bstat.alive_peers.len(),
-            self.cfg.quorum,
+            if bstat.quorum > 0 { bstat.quorum as u32 } else { self.cfg.quorum },
         )
         .await?;
         let mut val = json!(pub_snap);
@@ -1934,6 +2019,73 @@ impl Ha {
                 401,
                 "authentication required for /v1/ha/config",
             )),
+        }
+    }
+
+    async fn members_get_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        let bstat = backend.status();
+        let members = if bstat.members.is_empty() {
+            bstat.alive_peers.clone()
+        } else {
+            bstat.members.clone()
+        };
+        let quorum = if bstat.quorum > 0 {
+            bstat.quorum
+        } else {
+            crate::ha::promoter::majority_quorum(members.len().max(1))
+        };
+        Response::json(
+            200,
+            &json!({
+                "node_id": bstat.node_id,
+                "writer_id": bstat.writer_id,
+                "has_quorum": bstat.has_quorum,
+                "members": members,
+                "alive_peers": bstat.alive_peers,
+                "quorum": quorum,
+                "majority_threshold": crate::ha::promoter::majority_quorum(members.len().max(1)),
+            }),
+        )
+    }
+
+    async fn members_post_response(&self, body: &[u8]) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        #[derive(serde::Deserialize)]
+        struct MemberSpec {
+            id: String,
+            addr: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct ReconfigReq {
+            members: Vec<MemberSpec>,
+        }
+        let Ok(req) = serde_json::from_slice::<ReconfigReq>(body) else {
+            return Response::error(400, "invalid JSON body; expected {\"members\":[{\"id\":\"...\",\"addr\":\"...\"}]}");
+        };
+        let peers: Vec<(String, String)> = req
+            .members
+            .into_iter()
+            .map(|m| (m.id, m.addr))
+            .collect();
+        match backend.reconfigure_members(peers).await {
+            Ok((members, quorum)) => Response::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "members": members,
+                    "quorum": quorum,
+                    "majority_threshold": crate::ha::promoter::majority_quorum(members.len().max(1)),
+                }),
+            ),
+            Err(BackendError::NoLeader) => Response::error(503, "quasar has no active quorum"),
+            Err(e) => Response::error(400, &e.to_string()),
         }
     }
 
@@ -2446,6 +2598,15 @@ impl Subsystem for Ha {
                 ("POST", "/v1/ha/leases/cas") => {
                     Ok(Reply::Whole(self.lease_cas_response(who, &req.body).await))
                 }
+                ("GET", "/v1/ha/members") => {
+                    Ok(Reply::Whole(self.members_get_response().await))
+                }
+                ("POST", "/v1/ha/members") => {
+                    if let Err(resp) = Self::require_ha_admin(who, standing) {
+                        return Ok(Reply::Whole(resp));
+                    }
+                    Ok(Reply::Whole(self.members_post_response(&req.body).await))
+                }
                 ("GET", "/v1/ha/config") => {
                     if let Err(resp) = Self::require_ha_admin(who, standing) {
                         return Ok(Reply::Whole(resp));
@@ -2521,6 +2682,7 @@ mod tests {
     use super::*;
     use crate::ha::backend::{run_conformance_suite, StorageBackend};
     use crate::ha::cluster::{PeerInfo, QuasarConfig};
+    #[cfg(feature = "k3s-etcd-compat")]
     use crate::ha::etcd_proto::{
         CompactionRequest, CompactionResponse, Compare, CompareTargetUnion, DeleteRangeRequest,
         HealthCheckRequest, HealthCheckResponse, LeaseGrantRequest, LeaseGrantResponse,
@@ -2532,7 +2694,9 @@ mod tests {
     use crate::ha::store::MvccStore;
     use std::collections::HashMap;
     use std::net::TcpListener;
+    #[cfg(feature = "k3s-etcd-compat")]
     use tokio_stream::wrappers::ReceiverStream;
+    #[cfg(feature = "k3s-etcd-compat")]
     use tokio_stream::StreamExt;
 
     fn free_addr() -> String {
@@ -2540,6 +2704,7 @@ mod tests {
         l.local_addr().unwrap().to_string()
     }
 
+    #[cfg(feature = "k3s-etcd-compat")]
     #[tokio::test]
     async fn watch_progress_advances_across_unrelated_prefixes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2548,7 +2713,7 @@ mod tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
         let adapter = KineAdapter::new(Arc::clone(&backend));
         let handle = adapter.serve("127.0.0.1:0", "0").await.unwrap();
-        let endpoint = format!("http://{}", handle.grpc_addr);
+        let endpoint = format!("http://{}", handle.grpc_addr.unwrap());
         let ch = tonic::transport::Endpoint::from_shared(endpoint).unwrap().connect().await.unwrap();
 
         let mut kv_client = tonic::client::Grpc::new(ch.clone());
@@ -2826,7 +2991,13 @@ mod tests {
         let cfg = HaConfig {
             disabled: false,
             backend: BackendKind::Quasar,
-            adapter: "kine".into(),
+            adapter: if cfg!(feature = "k3s-etcd-compat") {
+                "kine".into()
+            } else {
+                "native".into()
+            },
+            bootstrap_zap_socket: None,
+            bootstrap_zap_tls_dir: None,
             node_id: "route-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
@@ -3848,6 +4019,7 @@ mod tests {
         node_c.stop().await;
     }
 
+    #[cfg(feature = "k3s-etcd-compat")]
     #[tokio::test]
     async fn etcd_v3_grpc_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4142,7 +4314,13 @@ mod tests {
         let make_cfg = || HaConfig {
             disabled: false,
             backend: BackendKind::Quasar,
-            adapter: "kine".into(),
+            adapter: if cfg!(feature = "k3s-etcd-compat") {
+                "kine".into()
+            } else {
+                "zap-only".into()
+            },
+            bootstrap_zap_socket: None,
+            bootstrap_zap_tls_dir: None,
             node_id: "rebind-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
@@ -4188,6 +4366,7 @@ mod tests {
         ha2.stop_embedded().await;
     }
 
+    #[cfg(feature = "k3s-etcd-compat")]
     #[tokio::test]
     async fn grpc_health_reflects_quorum_and_peer_probes_backoff() {
         use crate::ha::etcd_proto::{
@@ -4362,7 +4541,13 @@ mod tests {
         let make_cfg = |d: &std::path::Path, gp: u16, qp: u16, mp: u16| HaConfig {
             disabled: false,
             backend: BackendKind::Quasar,
-            adapter: "kine".into(),
+            adapter: if cfg!(feature = "k3s-etcd-compat") {
+                "kine".into()
+            } else {
+                "zap-only".into()
+            },
+            bootstrap_zap_socket: None,
+            bootstrap_zap_tls_dir: None,
             node_id: "sigterm-cancel-node".into(),
             listen_addr: format!("127.0.0.1:{gp}"),
             metrics_addr: format!("127.0.0.1:{mp}"),
@@ -4447,6 +4632,7 @@ mod tests {
             .expect("graceful stop_embedded should complete well within SIGTERM budget");
     }
 
+    #[cfg(feature = "k3s-etcd-compat")]
     #[tokio::test]
     async fn ha_subsystem_wires_keeper_server_on_shared_quasar_backend() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4545,7 +4731,7 @@ mod tests {
         missing_pq_tls.insert("HANZO_HA_QUASAR_ZAP_REQUIRE_TLS".into(), "true".into());
         let bad_cfg = HaConfig::from_sources(&Value::Null, &missing_pq_tls);
         assert!(bad_cfg.config_error.is_some());
-        let (ok, pf) = HaConfig::preflight(&Value::Null, &missing_pq_tls).await;
+        let (ok, _pf) = HaConfig::preflight(&Value::Null, &missing_pq_tls).await;
         assert!(!ok);
 
         // 2. Native Quasar ZAP starts cleanly inside Ha with ZERO legacy :9181 Keeper listener.
@@ -4557,6 +4743,8 @@ mod tests {
 
         let mut env = HashMap::new();
         env.insert("HANZO_HA_NODE_ID".into(), "hanzod-qz-0".into());
+        env.insert("HANZO_HA_ADAPTER".into(), "zap-only".into());
+        assert!(HaConfig::from_sources(&Value::Null, &env).config_error.is_some());
         env.insert("HANZO_HA_LISTEN_ADDRESS".into(), format!("127.0.0.1:{grpc_port}"));
         env.insert("HANZO_HA_METRICS_BIND_ADDRESS".into(), format!("127.0.0.1:{metrics_port}"));
         env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
@@ -4578,6 +4766,9 @@ mod tests {
         assert_eq!(st["keeper"], Value::Null);
         assert_eq!(st["quasar_zap"]["running"], true);
         assert_eq!(st["quasar_zap"]["protocol"], "zap+pq");
+        assert_eq!(st["listen"], Value::Null);
+        let _unused_grpc = std::net::TcpListener::bind(("127.0.0.1", grpc_port)).unwrap();
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await.is_ok());
         assert_eq!(st["quasar_zap"]["opcodes"], "0x39-0x3D");
         assert_eq!(st["quasar_zap"]["listen"], qz_addr);
         assert_eq!(st["quasar_zap"]["chain_id"], HANZO_NETWORK_CHAIN_ID);

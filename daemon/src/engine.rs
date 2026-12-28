@@ -63,6 +63,25 @@ mod swap;
 pub use swap::Target;
 
 const MAX_LOG_LINES: usize = 1000;
+
+/// Environment variables forwarded from the daemon into child `hanzo-engine`
+/// processes after `env_clear()`.
+const ENGINE_ENV_PASSTHROUGH: &[&str] = &[
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "XDG_RUNTIME_DIR",
+    "CUDA_VISIBLE_DEVICES",
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "HSA_OVERRIDE_GFX_VERSION",
+    "HANZO_INFRA_RESERVE_GIB",
+    "HANZO_INFRA_RESERVE_MIB",
+    "HANZO_MAX_CONCURRENT_LARGE_MODELS",
+    "HANZO_NO_MMAP_PREFETCH",
+    "HANZO_PARALLEL_LOAD",
+    "HANZO_RESIDENT_CONTENT_DEDUP",
+    "IGPU_MEMORY_FRACTION",
+];
 const IDLE_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_ENGINE_PORT: u16 = 36900;
 
@@ -147,6 +166,7 @@ struct LocalMetrics {
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
     cached_tokens: AtomicU64,
+    avg_tps_milli: AtomicU64,
 }
 
 fn is_zen7_model_id(id: &str) -> bool {
@@ -1051,21 +1071,9 @@ impl Engine {
             cmd.env("HSA_XNACK", "1");
         }
         cmd.envs(
-            [
-                "HF_HOME",
-                "HF_HUB_CACHE",
-                "XDG_RUNTIME_DIR",
-                "CUDA_VISIBLE_DEVICES",
-                "HIP_VISIBLE_DEVICES",
-                "ROCR_VISIBLE_DEVICES",
-                "HSA_OVERRIDE_GFX_VERSION",
-                "HANZO_INFRA_RESERVE_GIB",
-                "HANZO_INFRA_RESERVE_MIB",
-                "HANZO_MAX_CONCURRENT_LARGE_MODELS",
-                "IGPU_MEMORY_FRACTION",
-            ]
-            .iter()
-            .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
+            ENGINE_ENV_PASSTHROUGH
+                .iter()
+                .filter_map(|k| std::env::var_os(k).map(|v| (*k, v))),
         );
         if let Some(env_map) = ecfg.get("env").and_then(|v| v.as_object()) {
             for (k, v) in env_map {
@@ -2718,6 +2726,10 @@ impl Engine {
         self.metrics
             .completion_tokens
             .fetch_add(comp_toks, Ordering::Relaxed);
+        if gen_tps.is_finite() && gen_tps > 0.0 {
+            let milli = (gen_tps * 1000.0).round().clamp(0.0, u32::MAX as f64) as u64;
+            self.metrics.avg_tps_milli.store(milli, Ordering::Relaxed);
+        }
 
         Response::json(
             200,
@@ -3117,7 +3129,11 @@ impl Engine {
         body: &[u8],
     ) -> Result<crate::attest::Hash, crate::attest::Refusal> {
         let origin = crate::attest::Origin { who, model, port, auth, generation: self.generation() };
-        self.attest.record(&origin, plan, body).await
+        let outcome = self.attest.record(&origin, plan, body).await;
+        if let Ok(id) = &outcome {
+            crate::settle::observe(*id, self.attest.line(&hex::encode(id)), body).await;
+        }
+        outcome
     }
 
     /// What this engine measured of the model that serves `model` now, as the attest ledger
@@ -3186,7 +3202,44 @@ impl Engine {
                     self.metrics.cached_tokens.fetch_add(k, Ordering::Relaxed);
                 }
             }
+            if let Some(tps) = v
+                .pointer("/timings/predicted_per_second")
+                .or_else(|| v.pointer("/usage/avg_compl_tok_per_sec"))
+                .and_then(|x| x.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)
+            {
+                let milli = (tps * 1000.0).round().clamp(0.0, u32::MAX as f64) as u64;
+                self.metrics.avg_tps_milli.store(milli, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Lock-free / zero-HTTP binary telemetry summary for local ZAP push frames:
+    /// `(engine_rss_bytes, avg_tps_milli, cache_hit_bps)`.
+    pub fn binary_telemetry(&self) -> (u64, u32, u16) {
+        let rss = self
+            .child_pid
+            .lock()
+            .unwrap()
+            .map(process_rss_bytes)
+            .unwrap_or(0);
+        let avg_tps_milli = self
+            .metrics
+            .avg_tps_milli
+            .load(Ordering::Relaxed)
+            .min(u32::MAX as u64) as u32;
+        let prompt = self.metrics.prompt_tokens.load(Ordering::Relaxed);
+        let cached = self.metrics.cached_tokens.load(Ordering::Relaxed);
+        let cache_hit_bps = if prompt > 0 {
+            cached
+                .saturating_mul(10_000)
+                .checked_div(prompt)
+                .unwrap_or(0)
+                .min(10_000) as u16
+        } else {
+            0
+        };
+        (rss, avg_tps_milli, cache_hit_bps)
     }
 }
 
@@ -4891,20 +4944,17 @@ http.server.HTTPServer((host, port), H).serve_forever()
     //
     // The "engine" is this test binary re-executed through a shell shim at
     // `$HOME/.hanzo/bin/hanzo-engine`; `engine.env` selects its behaviour. Env and data dir
-    // are process-wide, so every lifecycle test holds ENV_LOCK.
-
-    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+    // are process-wide, so every lifecycle test holds the data directory alone.
 
     struct Rig {
         _tmp: tempfile::TempDir,
         pins: Arc<Pins>,
         model: PathBuf,
         port: u16,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _data: paths::TestData,
     }
 
     fn rig(mode: &str, extra: Value) -> Rig {
-        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -4941,7 +4991,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             serde_json::to_vec(&json!({ "engine": engine })).unwrap(),
         )
         .unwrap();
-        std::env::set_var("HANZO_DATA_DIR", &data);
+        let held = paths::TestData::at(&data);
         // The shim is pinned by digest, so no HOME or pin-policy change is needed.
         let pins = Arc::new(Pins::of(
             "{}",
@@ -4950,7 +5000,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             } } })
             .to_string(),
         ));
-        Rig { _tmp: tmp, pins, model, port, _lock: lock }
+        Rig { _tmp: tmp, pins, model, port, _data: held }
     }
 
     /// The fake engine. A no-op unless spawned by a rig through the shim.
@@ -5611,5 +5661,19 @@ http.server.HTTPServer((host, port), H).serve_forever()
         );
 
         eng.unload().await;
+    }
+
+    #[test]
+    fn engine_env_passthrough_includes_fast_load_tuning_vars() {
+        for key in [
+            "HANZO_NO_MMAP_PREFETCH",
+            "HANZO_PARALLEL_LOAD",
+            "HANZO_RESIDENT_CONTENT_DEDUP",
+        ] {
+            assert!(
+                ENGINE_ENV_PASSTHROUGH.contains(&key),
+                "missing fast-load env var {key} from ENGINE_ENV_PASSTHROUGH"
+            );
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! 16-byte header (`ZAP\0`, version, flags, root offset, size); the high byte of
 //! `flags` is the frame type: 0x01..0x05 are ZAP-HTTP, 200 is a router envelope.
 
-use std::io;
+use std::io::{self, IoSlice};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAGIC: &[u8; 4] = b"ZAP\0";
@@ -85,8 +85,44 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Ve
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &[u8]) -> io::Result<()> {
-    w.write_all(&(f.len() as u32).to_be_bytes()).await?;
-    w.write_all(f).await?;
+    let prefix = (f.len() as u32).to_be_bytes();
+    if f.is_empty() {
+        w.write_all(&prefix).await?;
+    } else if w.is_write_vectored() {
+        let mut head: &[u8] = &prefix;
+        let mut tail: &[u8] = f;
+        while !head.is_empty() || !tail.is_empty() {
+            let bufs = [IoSlice::new(head), IoSlice::new(tail)];
+            let slices: &[IoSlice<'_>] = if head.is_empty() {
+                &bufs[1..2]
+            } else if tail.is_empty() {
+                &bufs[0..1]
+            } else {
+                &bufs[..]
+            };
+            let n = w.write_vectored(slices).await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "zaphttp: short write"));
+            }
+            if n < head.len() {
+                head = &head[n..];
+            } else {
+                let rem = n - head.len();
+                head = &[];
+                tail = &tail[rem..];
+            }
+        }
+    } else if 4 + f.len() <= 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..4].copy_from_slice(&prefix);
+        stack[4..4 + f.len()].copy_from_slice(f);
+        w.write_all(&stack[..4 + f.len()]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(4 + f.len());
+        buf.extend_from_slice(&prefix);
+        buf.extend_from_slice(f);
+        w.write_all(&buf).await?;
+    }
     w.flush().await
 }
 

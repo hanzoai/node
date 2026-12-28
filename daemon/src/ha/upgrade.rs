@@ -1207,6 +1207,8 @@ mod tests {
             current_revision: 10,
             compact_revision: 0,
             alive_peers: alive_peers.iter().map(|s| s.to_string()).collect(),
+            members: alive_peers.iter().map(|s| s.to_string()).collect(),
+            quorum: crate::ha::promoter::majority_quorum(alive_peers.len().max(1)),
             db_size: 4096,
             last_sync_error: String::new(),
             sync_failures: 0,
@@ -1418,7 +1420,7 @@ mod tests {
         step_down_calls: Arc<AtomicUsize>,
     }
 
-    #[tonic::async_trait]
+    #[async_trait::async_trait]
     impl StorageBackend for NodeBackendView {
         async fn start(&self) -> Result<(), BackendError> {
             self.inner.start().await

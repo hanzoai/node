@@ -104,6 +104,10 @@ pub struct BackendStatus {
     pub current_revision: i64,
     pub compact_revision: i64,
     pub alive_peers: Vec<String>,
+    /// Configured quorum members (live membership when dynamically scaled).
+    pub members: Vec<String>,
+    /// Active strict-majority quorum threshold (`floor(n/2) + 1` by default).
+    pub quorum: usize,
     pub db_size: i64,
     /// Why this node last could not take the writer role (empty when it could).
     pub last_sync_error: String,
@@ -146,20 +150,6 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-impl BackendError {
-    pub fn to_tonic_status(&self) -> tonic::Status {
-        match self {
-            Self::KeyExists => tonic::Status::invalid_argument(self.to_string()),
-            Self::Compacted { .. } => tonic::Status::out_of_range(self.to_string()),
-            Self::FutureRev => tonic::Status::out_of_range(self.to_string()),
-            Self::NoLeader => tonic::Status::unavailable(self.to_string()),
-            Self::OutcomeUnknown(_) => tonic::Status::unavailable(self.to_string()),
-            Self::Unsupported(_) => tonic::Status::invalid_argument(self.to_string()),
-            Self::Internal(_) => tonic::Status::internal(self.to_string()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchOp {
     Create {
@@ -183,7 +173,7 @@ pub enum BatchOp {
     },
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 pub trait StorageBackend: Send + Sync {
     async fn start(&self) -> Result<(), BackendError>;
     async fn stop(&self);
@@ -222,12 +212,31 @@ pub trait StorageBackend: Send + Sync {
         Err(BackendError::Unsupported("commit_batch not supported".into()))
     }
     async fn watch(&self, revision: i64) -> WatchResult;
+    /// A hint for backends that can skip unrelated payloads before hydration.
+    /// The adapter still filters deliveries so unfiltered backends work too.
+    async fn watch_with_range(&self, revision: i64, _key: &str, _end: &str) -> WatchResult {
+        self.watch(revision).await
+    }
     async fn db_size(&self) -> Result<i64, BackendError>;
     /// Voluntarily step down from the Quasar leader/writer role before a planned
     /// rolling restart so a healthy peer can take leadership cleanly.
     /// Returns `Ok(true)` when leadership was yielded, `Ok(false)` when not applicable.
     async fn step_down(&self) -> Result<bool, BackendError> {
         Ok(false)
+    }
+    /// Live configured quorum member ids (used by HA promotion and elastic scaling).
+    fn members(&self) -> Vec<String> {
+        self.status().members
+    }
+    /// Live membership reconfiguration (`3 <-> 4 <-> 5`, etc.) committed through
+    /// consensus. Recalculates strict >50% majority quorum (`n/2 + 1`) automatically.
+    async fn reconfigure_members(
+        &self,
+        _peers: Vec<(String, String)>,
+    ) -> Result<(Vec<String>, usize), BackendError> {
+        Err(BackendError::Unsupported(
+            "dynamic membership reconfiguration not supported by this backend".into(),
+        ))
     }
     fn status(&self) -> BackendStatus;
 }

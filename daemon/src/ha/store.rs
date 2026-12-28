@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use tokio::sync::watch;
 
 /// Minimum payload size (bytes) for offloading compacted floor values out of RAM
@@ -21,10 +21,13 @@ use tokio::sync::watch;
 const DEFAULT_FLOOR_OFFLOAD_MIN_BYTES: usize = 64;
 
 fn floor_offload_min_bytes() -> usize {
-    std::env::var("HANZO_HA_FLOOR_OFFLOAD_MIN_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_FLOOR_OFFLOAD_MIN_BYTES)
+    static CACHED: OnceLock<usize> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("HANZO_HA_FLOOR_OFFLOAD_MIN_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_FLOOR_OFFLOAD_MIN_BYTES)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +84,14 @@ impl Entry {
             key: self.key.clone(),
             value: self.value.clone(),
             compact_revision: 0,
+        }
+    }
+
+    /// The record of a key's oldest kept version: nothing precedes it.
+    fn to_floor_record(&self) -> WalRecord {
+        WalRecord {
+            created: !self.deleted,
+            ..self.to_wal_record()
         }
     }
 
@@ -164,8 +175,16 @@ const FULL: u8 = 1;
 const BROKEN: u8 = 2;
 
 struct StoreInner {
+    // Local only. A repaired fork may reuse an existing revision for a different key.
+    generation: u64,
     log: Vec<Arc<Entry>>,
     keys: BTreeMap<String, Vec<Arc<Entry>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LeaseCursor {
+    pub(super) generation: u64,
+    revision: i64,
 }
 
 pub struct MvccStore {
@@ -185,6 +204,24 @@ pub struct MvccStore {
     wal: ZapdbWal,
     notify_tx: watch::Sender<i64>,
     pub replay_stats: ReplayStats,
+}
+
+/// Result of comparing incoming log entries against this store's retained log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogCheck {
+    Ok,
+    CompactedPast {
+        compact_rev: i64,
+    },
+    Conflict {
+        reason: &'static str,
+        rev: i64,
+        local_rev: i64,
+        compact_rev: i64,
+        log_len: usize,
+        local_term: u64,
+        peer_term: u64,
+    },
 }
 
 impl MvccStore {
@@ -324,7 +361,9 @@ impl MvccStore {
                 "quasar store: the reopened log lacks an acknowledged entry",
             ));
         }
+        let generation = inner.generation.wrapping_add(1);
         *inner = loaded.inner;
+        inner.generation = generation;
         self.set_term(loaded.term);
         self.compact_revision
             .store(loaded.compact_rev, Ordering::Release);
@@ -374,6 +413,32 @@ impl MvccStore {
 
     pub fn subscribe_rev(&self) -> watch::Receiver<i64> {
         self.notify_tx.subscribe()
+    }
+
+    /// Changes since the last applied revision, or just live leases when
+    /// starting up or catching up across compaction. Never load value bytes.
+    pub(super) fn lease_changes(
+        &self,
+        since: Option<LeaseCursor>,
+    ) -> (LeaseCursor, bool, Vec<Arc<Entry>>) {
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let cursor = LeaseCursor { generation: inner.generation, revision: rev };
+        let floor = self.compact_revision.load(Ordering::Acquire);
+        if let Some(idx) = since
+            .filter(|c| c.generation == cursor.generation && c.revision <= rev)
+            .and_then(|c| log_index_after(c.revision, floor).ok())
+        {
+            if let Some(delta) = inner.log.get(idx..) {
+                return (cursor, false, delta.to_vec());
+            }
+        }
+        let live = inner.keys.values()
+            .filter_map(|hist| hist.last())
+            .filter(|e| !e.deleted && e.lease > 0)
+            .cloned()
+            .collect();
+        (cursor, true, live)
     }
 
     // ── Write Preparation (caller holds cluster write_mu) ────────────────────
@@ -633,7 +698,13 @@ impl MvccStore {
                     results.push(Ok(GroupOut::Changed(rev, Some(kv(key, &next)), true)));
                     seen.insert(key.clone(), Some(next));
                 }
-                GroupOp::Delete { key, revision } => {
+                // A queued expiry can outlive a snapshot installed during
+                // writer catch-up. Check its origin under the same read lock
+                // as the revision comparison before preparing any deletion.
+                GroupOp::Expire { generation, .. } if *generation != inner.generation => {
+                    results.push(Ok(GroupOut::Changed(rev, None, false)));
+                }
+                GroupOp::Delete { key, revision } | GroupOp::Expire { key, revision, .. } => {
                     let Some(c) = current(&mut seen, key).filter(|c| !c.deleted) else {
                         results.push(Ok(GroupOut::Changed(rev, None, false)));
                         continue;
@@ -942,12 +1013,21 @@ impl MvccStore {
         let _cguard = self
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
+        // An entry already held is passed over below, which is right only for the same entry. The
+        // caller compared them before this lock, and a log that came back from a full disk can
+        // hold one more: the write the disk refused. Passing over a different entry would confirm
+        // one that is not here.
+        if let LogCheck::Conflict { reason, rev, .. } = self.check_log(records) {
+            return Err(BackendError::Internal(format!(
+                "quasar store: revision {rev} holds another entry ({reason})"
+            )));
+        }
         let mut expected_rev = self.current_revision.load(Ordering::Acquire);
         let mut compact_rev = self.compact_revision.load(Ordering::Acquire);
         let mut max_term = self.term.load(Ordering::Acquire);
         let mut next_last_term = self.last_entry_term.load(Ordering::Acquire);
         let mut max_compact_target = 0i64;
-        let mut log_to_apply = Vec::with_capacity(records.len());
+        let mut log_to_apply: Vec<&WalRecord> = Vec::with_capacity(records.len());
 
         for rec in records {
             if rec.term > max_term {
@@ -967,7 +1047,7 @@ impl MvccStore {
                     }
                     expected_rev = rec.revision;
                     next_last_term = rec.term;
-                    log_to_apply.push(rec.clone());
+                    log_to_apply.push(rec);
                 }
                 MSG_COMPACT => {
                     if rec.compact_revision <= compact_rev || rec.compact_revision > expected_rev {
@@ -1120,6 +1200,7 @@ impl MvccStore {
             let mut rev = 0i64;
             let mut last_term = 0u64;
             load_snapshot_into(&mut inner, &mut term, &mut crev, &mut rev, &mut last_term, snap, None, floor_offload_min_bytes());
+            inner.generation = inner.generation.wrapping_add(1);
             self.set_term(term);
             self.compact_revision.store(crev, Ordering::Release);
             self.current_revision.store(rev, Ordering::Release);
@@ -1214,7 +1295,13 @@ impl MvccStore {
                 e.to_wal_record()
             }
         };
-        let floor_entries = floor_arcs.iter().map(to_rec).collect();
+        let floor_entries = floor_arcs
+            .iter()
+            .map(|e| WalRecord {
+                created: !e.deleted,
+                ..to_rec(e)
+            })
+            .collect();
         let log_entries = log_arcs.iter().map(to_rec).collect();
         SnapshotData {
             term,
@@ -1226,6 +1313,91 @@ impl MvccStore {
         }
     }
 
+    /// Compare incoming log entries against this store's retained log.
+    /// Entries past `compact_revision` cannot be compared and yield
+    /// `LogCheck::CompactedPast` unless another entry actually forks.
+    pub fn check_log(&self, records: &[WalRecord]) -> LogCheck {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let log_len = inner.log.len();
+        let mut compacted_past = None;
+        for rec in records {
+            if rec.rec_type != MSG_LOG_ENTRY || rec.revision > cur_rev {
+                continue;
+            }
+            if rec.revision <= 0 {
+                return LogCheck::Conflict {
+                    reason: "invalid_rev",
+                    rev: rec.revision,
+                    local_rev: cur_rev,
+                    compact_rev,
+                    log_len,
+                    local_term: 0,
+                    peer_term: rec.term,
+                };
+            }
+            let idx = match log_index_after(rec.revision - 1, compact_rev) {
+                Ok(i) => i,
+                Err(_) if compact_rev > 0 && rec.revision < compact_rev => {
+                    compacted_past = Some(compact_rev);
+                    continue;
+                }
+                Err(_) => {
+                    return LogCheck::Conflict {
+                        reason: "invalid_rev",
+                        rev: rec.revision,
+                        local_rev: cur_rev,
+                        compact_rev,
+                        log_len,
+                        local_term: 0,
+                        peer_term: rec.term,
+                    };
+                }
+            };
+            let Some(held) = inner.log.get(idx) else {
+                return LogCheck::Conflict {
+                    reason: "missing_slot",
+                    rev: rec.revision,
+                    local_rev: cur_rev,
+                    compact_rev,
+                    log_len,
+                    local_term: 0,
+                    peer_term: rec.term,
+                };
+            };
+            let held = held.to_wal_record_with(&self.wal);
+            let reason = if held.revision != rec.revision {
+                Some("revision_mismatch")
+            } else if held.term != rec.term {
+                Some("term_mismatch")
+            } else if held.key != rec.key {
+                Some("key_mismatch")
+            } else if held.value != rec.value {
+                Some("value_mismatch")
+            } else if held.deleted != rec.deleted {
+                Some("deleted_mismatch")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return LogCheck::Conflict {
+                    reason,
+                    rev: rec.revision,
+                    local_rev: cur_rev,
+                    compact_rev,
+                    log_len,
+                    local_term: held.term,
+                    peer_term: rec.term,
+                };
+            }
+        }
+        match compacted_past {
+            Some(compact_rev) => LogCheck::CompactedPast { compact_rev },
+            None => LogCheck::Ok,
+        }
+    }
+
     /// True when an incoming log entry names a revision this store already
     /// holds but differs from the entry held there (term, key, value or
     /// deletion). A writer whose log forked from the committed one must not be
@@ -1233,30 +1405,7 @@ impl MvccStore {
     /// although this replica kept the other. An entry that is already
     /// compacted cannot be compared and is treated as conflicting.
     pub fn conflicts_with_log(&self, records: &[WalRecord]) -> bool {
-        let inner = self.inner.read().unwrap();
-        let cur_rev = self.current_revision.load(Ordering::Acquire);
-        let compact_rev = self.compact_revision.load(Ordering::Acquire);
-        for rec in records {
-            if rec.rec_type != MSG_LOG_ENTRY || rec.revision > cur_rev {
-                continue;
-            }
-            let held = log_index_after(rec.revision - 1, compact_rev)
-                .ok()
-                .and_then(|i| inner.log.get(i));
-            let Some(held) = held else {
-                return true;
-            };
-            let held = held.to_wal_record_with(&self.wal);
-            if held.revision != rec.revision
-                || held.term != rec.term
-                || held.key != rec.key
-                || held.value != rec.value
-                || held.deleted != rec.deleted
-            {
-                return true;
-            }
-        }
-        false
+        self.check_log(records) != LogCheck::Ok
     }
 
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
@@ -1362,35 +1511,245 @@ impl MvccStore {
 
     // ── MVCC Reads ───────────────────────────────────────────────────────────
 
+    /// Non-blocking in-memory read path for async callers (`QuasarBackend::get`).
+    /// Returns `Some(Ok(kv))` immediately when no disk floor read is needed
+    /// (`!entry.value_on_disk || keys_only`), avoiding `spawn_blocking` thread-pool
+    /// hops and `String` key copies on the hot path; returns `Some(Err(entry))`
+    /// only when disk hydration via [`Self::hydrate_entry`] is required.
+    pub fn get_in_memory(
+        &self,
+        key: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Option<Result<KeyValue, Arc<Entry>>>), BackendError> {
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+        let Some(entry) = (if revision > 0 {
+            at_revision_in(&inner, key, revision)
+        } else {
+            latest_in(&inner, key)
+        })
+        .filter(|e| !e.deleted) else {
+            return Ok((rev, None));
+        };
+        if keys_only || !entry.value_on_disk {
+            let kv = KeyValue {
+                key: entry.key.clone(),
+                value: if keys_only {
+                    Vec::new()
+                } else {
+                    entry.value.clone().unwrap_or_default()
+                },
+                create_revision: entry.create_revision,
+                mod_revision: entry.revision,
+                version: entry.version,
+                lease: entry.lease,
+            };
+            Ok((rev, Some(Ok(kv))))
+        } else {
+            Ok((rev, Some(Err(Arc::clone(entry)))))
+        }
+    }
+
+    /// Hydrates a single offloaded floor entry from disk (intended for `spawn_blocking`).
+    pub fn hydrate_entry(&self, entry: &Entry) -> KeyValue {
+        entry.to_key_value_with(&self.wal, false)
+    }
+
     pub fn get(
         &self,
         key: &str,
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Option<KeyValue>), BackendError> {
-        let (rev, entry) = {
-            let inner = self.inner.read().unwrap();
-            let rev = self.current_revision.load(Ordering::Acquire);
-            let compact_rev = self.compact_revision.load(Ordering::Acquire);
-            if revision > 0 {
-                if revision > rev {
-                    return Err(BackendError::FutureRev);
-                }
-                if revision < compact_rev {
-                    return Err(BackendError::Compacted { compact_rev });
+        match self.get_in_memory(key, revision, keys_only)? {
+            (rev, None) => Ok((rev, None)),
+            (rev, Some(Ok(kv))) => Ok((rev, Some(kv))),
+            (rev, Some(Err(entry))) => Ok((rev, Some(self.hydrate_entry(&entry)))),
+        }
+    }
+
+    // Count and list must see the same revision and tombstones. Keep the
+    // visitor cheap under the read lock and hydrate values only after release.
+    fn scan_visible(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        mut visit: impl FnMut(&Arc<Entry>),
+    ) -> Result<(i64, i64), BackendError> {
+        use std::ops::Bound;
+        let inner = self.inner.read().unwrap();
+        let rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        if revision > 0 {
+            if revision > rev {
+                return Err(BackendError::FutureRev);
+            }
+            if revision < compact_rev {
+                return Err(BackendError::Compacted { compact_rev });
+            }
+        }
+
+        // Exact single-key match when `key` is non-empty and `end` is empty.
+        if !key.is_empty() && end.is_empty() {
+            if let Some(hist) = inner.keys.get(key) {
+                let e = if revision > 0 {
+                    at_revision_hist(hist, revision)
+                } else {
+                    hist.last()
+                };
+                if let Some(e) = e {
+                    if !e.deleted {
+                        visit(e);
+                        return Ok((rev, 1));
+                    }
                 }
             }
-            let entry = if revision > 0 {
-                at_revision_in(&inner, key, revision)
-            } else {
-                latest_in(&inner, key)
-            }
-            .filter(|e| !e.deleted)
-            .cloned();
-            (rev, entry)
+            return Ok((rev, 0));
+        }
+
+        // Empty range when `[key, end)` is inverted.
+        if !key.is_empty() && !end.is_empty() && key >= end {
+            return Ok((rev, 0));
+        }
+
+        let bounds: (Bound<&str>, Bound<&str>) = if key.is_empty() {
+            (Bound::Unbounded, Bound::Unbounded)
+        } else {
+            (Bound::Included(key), Bound::Excluded(end))
         };
-        let kv = entry.map(|e| e.to_key_value_with(&self.wal, keys_only));
-        Ok((rev, kv))
+
+        let mut count = 0;
+        for (k, hist) in inner.keys.range::<str, _>(bounds) {
+            if k.is_empty() {
+                continue;
+            }
+            let e = if revision > 0 {
+                at_revision_hist(hist, revision)
+            } else {
+                hist.last()
+            };
+            if let Some(e) = e {
+                if !e.deleted {
+                    visit(e);
+                    count += 1;
+                    if limit > 0 && count >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((rev, count))
+    }
+
+    /// Hydrates a list of matched entries that contains at least one disk-offloaded floor value.
+    pub fn hydrate_list(&self, entries: &[Arc<Entry>]) -> Vec<KeyValue> {
+        let mut wanted: HashSet<&str> = HashSet::new();
+        let mut first: Option<&str> = None;
+        let mut last: Option<&str> = None;
+        for e in entries {
+            if e.value_on_disk {
+                let k = e.key.as_str();
+                if first.is_none() {
+                    first = Some(k);
+                }
+                last = Some(k);
+                wanted.insert(k);
+            }
+        }
+        let mut floor_vals = if wanted.len() >= 4 {
+            match (first, last) {
+                (Some(s), Some(e)) => self.wal.read_floor_subset(s, e, &wanted).unwrap_or_default(),
+                _ => std::collections::HashMap::new(),
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let mut kvs = Vec::with_capacity(entries.len());
+        for e in entries {
+            if e.value_on_disk {
+                let value = floor_vals
+                    .remove(e.key.as_str())
+                    .flatten()
+                    .unwrap_or_else(|| e.resolve_value(&self.wal).unwrap_or_default());
+                kvs.push(KeyValue {
+                    key: e.key.clone(),
+                    value,
+                    create_revision: e.create_revision,
+                    mod_revision: e.revision,
+                    version: e.version,
+                    lease: e.lease,
+                });
+            } else {
+                kvs.push(KeyValue {
+                    key: e.key.clone(),
+                    value: e.value.clone().unwrap_or_default(),
+                    create_revision: e.create_revision,
+                    mod_revision: e.revision,
+                    version: e.version,
+                    lease: e.lease,
+                });
+            }
+        }
+        kvs
+    }
+
+    /// Non-blocking in-memory list path for async callers (`QuasarBackend::list`).
+    /// Returns `Ok(kvs)` directly when `keys_only` or no matched entry is offloaded
+    /// to disk; returns `Err(entries)` only when disk floor hydration is needed.
+    pub fn list_in_memory(
+        &self,
+        key: &str,
+        end: &str,
+        limit: i64,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Result<Vec<KeyValue>, Vec<Arc<Entry>>>), BackendError> {
+        let cap = if limit > 0 {
+            (limit as usize).min(4096)
+        } else {
+            16
+        };
+        let mut entries = Vec::with_capacity(cap);
+        let mut any_on_disk = false;
+        let (rev, _) = self.scan_visible(key, end, limit, revision, |e| {
+            if !keys_only && e.value_on_disk {
+                any_on_disk = true;
+            }
+            entries.push(Arc::clone(e));
+        })?;
+
+        if keys_only || !any_on_disk {
+            let mut kvs = Vec::with_capacity(entries.len());
+            for e in &entries {
+                kvs.push(KeyValue {
+                    key: e.key.clone(),
+                    value: if keys_only {
+                        Vec::new()
+                    } else {
+                        e.value.clone().unwrap_or_default()
+                    },
+                    create_revision: e.create_revision,
+                    mod_revision: e.revision,
+                    version: e.version,
+                    lease: e.lease,
+                });
+            }
+            return Ok((rev, Ok(kvs)));
+        }
+        Ok((rev, Err(entries)))
     }
 
     pub fn list(
@@ -1401,90 +1760,26 @@ impl MvccStore {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Vec<KeyValue>), BackendError> {
-        let (rev, entries) = {
-            let inner = self.inner.read().unwrap();
-            let rev = self.current_revision.load(Ordering::Acquire);
-            let compact_rev = self.compact_revision.load(Ordering::Acquire);
-            if revision > 0 {
-                if revision > rev {
-                    return Err(BackendError::FutureRev);
-                }
-                if revision < compact_rev {
-                    return Err(BackendError::Compacted { compact_rev });
-                }
-            }
-
-            let mut entries = Vec::new();
-            let range = inner.keys.range::<str, _>((std::ops::Bound::Included(key), std::ops::Bound::Unbounded));
-            for (k, hist) in range {
-                if k.is_empty() {
-                    continue;
-                }
-                if !key_in_range(k, key, end) {
-                    break;
-                }
-                let e = if revision > 0 {
-                    at_revision_hist(hist, revision)
-                } else {
-                    hist.last()
-                };
-                if let Some(e) = e {
-                    if !e.deleted {
-                        entries.push(Arc::clone(e));
-                    }
-                }
-                if limit > 0 && entries.len() as i64 >= limit {
-                    break;
-                }
-            }
-            (rev, entries)
-        };
-
-        if keys_only {
-            let kvs = entries
-                .iter()
-                .map(|e| e.to_key_value_with(&self.wal, true))
-                .collect();
-            return Ok((rev, kvs));
+        match self.list_in_memory(key, end, limit, revision, keys_only)? {
+            (rev, Ok(kvs)) => Ok((rev, kvs)),
+            (rev, Err(entries)) => Ok((rev, self.hydrate_list(&entries))),
         }
-
-        let offloaded_count = entries.iter().filter(|e| e.value_on_disk).count();
-        let floor_vals = if offloaded_count >= 4 {
-            self.wal.read_floor_range(key, end).unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        let kvs = entries
-            .iter()
-            .map(|e| {
-                if e.value_on_disk {
-                    let value = floor_vals
-                        .get(&e.key)
-                        .and_then(|v| v.clone())
-                        .unwrap_or_else(|| e.resolve_value(&self.wal).unwrap_or_default());
-                    KeyValue {
-                        key: e.key.clone(),
-                        value,
-                        create_revision: e.create_revision,
-                        mod_revision: e.revision,
-                        version: e.version,
-                        lease: e.lease,
-                    }
-                } else {
-                    e.to_key_value_with(&self.wal, false)
-                }
-            })
-            .collect();
-        Ok((rev, kvs))
     }
 
     pub fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
-        let (rev, kvs) = self.list(key, end, 0, revision, true)?;
-        Ok((rev, kvs.len() as i64))
+        self.scan_visible(key, end, 0, revision, |_| {})
     }
 
     pub fn after(&self, revision: i64) -> Result<(EventBatch, i64), (EventBatch, i64, BackendError)> {
+        self.after_range(revision, "", "")
+    }
+
+    pub fn after_range(
+        &self,
+        revision: i64,
+        key: &str,
+        end: &str,
+    ) -> Result<(EventBatch, i64), (EventBatch, i64, BackendError)> {
         let (cur_rev, compact_rev, pairs) = {
             let inner = self.inner.read().unwrap();
             let cur_rev = self.current_revision.load(Ordering::Acquire);
@@ -1525,9 +1820,22 @@ impl MvccStore {
                 .log
                 .iter()
                 .skip(idx)
+                .filter(|e| key_in_range(&e.key, key, end))
                 .map(|e| (Arc::clone(e), e.prev.as_ref().and_then(|w| w.upgrade())))
                 .collect();
-            (cur_rev, compact_rev, pairs)
+            if pairs.iter().any(|(e, prev)| !e.created && prev.is_none()) {
+                return Err((
+                    EventBatch {
+                        events: Vec::new(),
+                        current_rev: cur_rev,
+                    },
+                    compact_rev,
+                    BackendError::Compacted { compact_rev },
+                ));
+            }
+            // Advance through all scanned revisions, even for an empty match.
+            let through = inner.log.get(idx..).and_then(|log| log.last());
+            (through.map_or(cur_rev, |e| e.revision), compact_rev, pairs)
         };
         let mut batch = EventBatch {
             events: Vec::with_capacity(pairs.len()),
@@ -1540,7 +1848,6 @@ impl MvccStore {
                 kv: e.to_key_value_with(&self.wal, false),
                 prev_kv: prev.map(|p| p.to_key_value_with(&self.wal, false)),
             });
-            batch.current_rev = e.revision;
         }
         Ok((batch, compact_rev))
     }
@@ -1558,15 +1865,12 @@ fn at_revision_in<'a>(inner: &'a StoreInner, key: &str, revision: i64) -> Option
 }
 
 fn at_revision_hist(hist: &[Arc<Entry>], revision: i64) -> Option<&Arc<Entry>> {
-    let mut res = None;
-    for e in hist {
-        if e.revision <= revision {
-            res = Some(e);
-        } else {
-            break;
-        }
+    let idx = hist.partition_point(|e| e.revision <= revision);
+    if idx == 0 {
+        None
+    } else {
+        Some(&hist[idx - 1])
     }
-    res
 }
 
 fn log_index_after(mut rev: i64, compact_rev: i64) -> Result<usize, BackendError> {
@@ -1591,6 +1895,7 @@ struct Loaded {
 impl Loaded {
     fn from(snap: &SnapshotData, pre_offloaded: Option<&HashSet<String>>) -> Self {
         let mut inner = StoreInner {
+            generation: 0,
             log: Vec::new(),
             keys: BTreeMap::new(),
         };
@@ -1692,7 +1997,10 @@ fn apply_entry_into(
     last_entry_term: &mut u64,
     rec: &WalRecord,
 ) {
-    let hist = inner.keys.entry(rec.key.clone()).or_default();
+    let hist = match inner.keys.get_mut(&rec.key) {
+        Some(h) => h,
+        None => inner.keys.entry(rec.key.clone()).or_default(),
+    };
     let prev = hist.last().map(Arc::downgrade);
     let e = Entry::from_record(rec, prev);
     *cur_rev = e.revision;
@@ -1729,15 +2037,8 @@ fn apply_compact_into(
             }
             continue;
         }
-        let mut floor_idx: Option<usize> = None;
-        for (i, e) in hist.iter().enumerate() {
-            if e.revision <= revision {
-                floor_idx = Some(i);
-            } else {
-                break;
-            }
-        }
-        let start = floor_idx.unwrap_or(0);
+        let pp = hist.partition_point(|e| e.revision <= revision);
+        let start = pp.saturating_sub(1);
         if start > 0 {
             hist.drain(0..start);
             if hist.capacity() > hist.len().max(4) * 2 {
@@ -1749,9 +2050,10 @@ fn apply_compact_into(
                 || (hist.len() == 1 && hist[0].deleted && hist[0].revision < revision))
         {
             to_remove.push(k.clone());
-            removed_floor_keys.push(k.clone());
         } else if !hist.is_empty() {
-            if start > 0 && hist[0].prev.is_some() {
+            // The entry after the floor points at the floor: replacing the floor
+            // would take the previous value from that entry's watchers.
+            if start > 0 && hist.len() == 1 && hist[0].prev.is_some() {
                 let mut first = (*hist[0]).clone();
                 first.prev = None;
                 first.created = !first.deleted;
@@ -1761,7 +2063,7 @@ fn apply_compact_into(
             if first.revision < revision {
                 if !first.deleted {
                     if !first.value_on_disk && (start > 0 || first.revision >= old_compact_rev) {
-                        promoted_floor.push(first.to_wal_record());
+                        promoted_floor.push(first.to_floor_record());
                     }
                 } else if !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
                     removed_floor_keys.push(k.clone());
@@ -1774,6 +2076,7 @@ fn apply_compact_into(
     }
     for k in to_remove {
         inner.keys.remove(&k);
+        removed_floor_keys.push(k);
     }
 
     if let Ok(idx) = log_index_after(revision, *compact_rev) {
@@ -1795,6 +2098,7 @@ pub enum GroupOp {
     Create { key: String, value: Vec<u8>, lease: i64 },
     Update { key: String, value: Vec<u8>, revision: i64, lease: i64 },
     Delete { key: String, revision: i64 },
+    Expire { key: String, revision: i64, generation: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -1878,6 +2182,145 @@ mod fault_tests {
                 .unwrap();
         }
         (dir, store)
+    }
+
+    #[test]
+    fn snapshot_reusing_revisions_rebuilds_leases_and_rejects_queued_expiry() {
+        let (_dir, store) = open_with(0);
+        let mut old = entry(1, 1, "/same", "old");
+        old.lease = 1;
+        store.commit_records(&[old, entry(1, 2, "/other", "x")]).unwrap();
+        let (before, _, live) = store.lease_changes(None);
+        assert_eq!(live.len(), 1);
+        let stale = GroupOp::Expire {
+            key: "/same".into(),
+            revision: 1,
+            generation: before.generation,
+        };
+        let mut replacement = entry(2, 1, "/same", "new");
+        replacement.lease = 300;
+        let mut added = entry(2, 2, "/added", "new");
+        added.lease = 5;
+        let snapshot = SnapshotData {
+            term: 2,
+            compact_revision: 0,
+            current_revision: 2,
+            last_entry_term: 2,
+            floor_entries: Vec::new(),
+            log_entries: vec![replacement, added],
+        };
+        assert!(store.install_snapshot(&snapshot).unwrap());
+        // Another commit may coalesce the replacement notification.
+        store.commit_records(&[entry(2, 3, "/ordinary", "x")]).unwrap();
+        let (after, reset, live) = store.lease_changes(Some(before));
+        assert!(reset);
+        assert_ne!(before.generation, after.generation);
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().any(|e| e.key == "/same" && e.lease == 300));
+        assert!(live.iter().any(|e| e.key == "/added" && e.lease == 5));
+        let (_, reset, delta) = store.lease_changes(Some(after));
+        assert!(!reset && delta.is_empty());
+        let valid = GroupOp::Expire {
+            key: "/added".into(),
+            revision: 2,
+            generation: after.generation,
+        };
+        let (records, _, _, results) = store.prepare_group(2, &[stale, valid]);
+        assert!(matches!(results[0], Ok(GroupOut::Changed(_, _, false))));
+        assert_eq!(records.len(), 1);
+        assert!(records[0].deleted && records[0].key == "/added");
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn range_watch_matches_late_filter_and_advances_over_unrelated_events() {
+        let (_dir, store) = open_with(5);
+        let (record, ..) = store.prepare_update(1, "/k2", b"updated".to_vec(), 2, 0);
+        store.commit_records(&[record.unwrap()]).unwrap();
+        let (record, ..) = store.prepare_delete(1, "/k3", 3);
+        store.commit_records(&[record.unwrap()]).unwrap();
+        let (all, compact) = store.after(0).unwrap();
+        assert_eq!(all.current_rev, 7);
+        for (key, end) in [("", ""), ("/k2", ""), ("/k1", "/k4"), ("/none", "")] {
+            let (filtered, floor) = store.after_range(0, key, end).unwrap();
+            let expected: Vec<_> = all.events.iter().filter(|e| e.in_range(key, end)).cloned().collect();
+            assert_eq!(filtered.events, expected);
+            assert_eq!(filtered.current_rev, all.current_rev);
+            assert_eq!(floor, compact);
+        }
+        let (later, _) = store.after_range(6, "/k2", "").unwrap();
+        assert!(later.events.is_empty());
+        assert_eq!(later.current_rev, 7);
+        store.close().unwrap();
+    }
+
+    /// "/k2" is written at 2, 6, 7 and 9, "/k3" at 8.
+    fn open_with_updates() -> (tempfile::TempDir, Arc<MvccStore>) {
+        let (dir, store) = open_with(5);
+        let mut last = std::collections::HashMap::from([("/k2", 2), ("/k3", 3)]);
+        for (key, value) in [("/k2", b"b"), ("/k2", b"c"), ("/k3", b"x"), ("/k2", b"d")] {
+            let (record, ..) = store.prepare_update(1, key, value.to_vec(), last[key], 0);
+            let record = record.unwrap();
+            last.insert(key, record.revision);
+            store.commit_records(&[record]).unwrap();
+        }
+        (dir, store)
+    }
+
+    #[test]
+    fn an_update_keeps_its_previous_value_when_that_becomes_the_floor() {
+        let (_dir, store) = open_with_updates();
+        let (rec, _, _) = store.prepare_compact(1, 8).unwrap();
+        store.commit_records(&[rec]).unwrap();
+
+        let (batch, _) = store.after_range(8, "/k2", "").unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].kv.value, b"d");
+        assert_eq!(batch.events[0].prev_kv.as_ref().expect("previous value").value, b"c");
+
+        // The floor goes to disk and to peers as a created entry.
+        let snap = store.sync_payload(0, true).snapshot.unwrap();
+        assert!(snap.floor_entries.iter().all(|r| r.created));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn an_update_that_lost_its_previous_value_is_answered_as_compacted() {
+        let (_dir, store) = open_with_updates();
+        let (rec, _, _) = store.prepare_compact(1, 7).unwrap();
+        store.commit_records(&[rec]).unwrap();
+
+        // The entry at 7 is the floor: a watcher that asks for it must list again.
+        assert!(matches!(
+            store.after_range(6, "/k2", ""),
+            Err((_, 7, BackendError::Compacted { compact_rev: 7 }))
+        ));
+        // Later entries, and other keys, are served.
+        assert_eq!(store.after_range(7, "/k2", "").unwrap().0.events.len(), 1);
+        assert_eq!(store.after_range(6, "/k3", "").unwrap().0.events.len(), 1);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn count_visible_keys_across_revisions_and_compaction() {
+        let (_dir, store) = open_with(5);
+        let (record, ..) = store.prepare_delete(1, "/k2", 2);
+        store.commit_records(&[record.unwrap()]).unwrap();
+        assert_eq!(store.count("", "", 0).unwrap(), (6, 4));
+        assert_eq!(store.count("/k2", "", 0).unwrap(), (6, 0));
+        assert_eq!(store.count("/k2", "", 2).unwrap(), (6, 1));
+        assert_eq!(store.count("/k1", "/k4", 0).unwrap(), (6, 2));
+        assert_eq!(store.count("/k1", "/k4", 3).unwrap(), (6, 3));
+        assert!(matches!(store.count("", "", 7), Err(BackendError::FutureRev)));
+        let (rec, _, _) = store.prepare_compact(1, 5).unwrap();
+        store.commit_records(&[rec]).unwrap();
+        assert!(matches!(
+            store.count("", "", 4),
+            Err(BackendError::Compacted { .. })
+        ));
+        assert_eq!(store.count("", "", 5).unwrap().1, 5);
+        assert_eq!(store.count("", "", 0).unwrap().1, 4);
+        store.close().unwrap();
     }
 
     fn keys(store: &MvccStore) -> Vec<(String, i64, Vec<u8>)> {
@@ -2056,11 +2499,15 @@ mod fault_tests {
     fn a_store_that_ran_out_of_room_comes_back_with_everything_it_held() {
         let (_dir, store) = open_with(3);
         let before = keys(&store);
+        let (cursor, _, _) = store.lease_changes(None);
         store.log_failed(&enospc());
         assert_eq!(store.fault(), Some(Fault::Full));
         assert!(store.failed());
         store.recover().unwrap();
         assert!(!store.failed());
+        let (recovered, reset, _) = store.lease_changes(Some(cursor));
+        assert!(reset);
+        assert_ne!(recovered.generation, cursor.generation);
         assert_eq!(
             keys(&store),
             before,
@@ -2084,6 +2531,37 @@ mod fault_tests {
             3,
             "the write after recovery was not durable"
         );
+    }
+
+    #[test]
+    fn a_write_the_disk_refused_is_never_confirmed_as_another_writers() {
+        let refused = || {
+            let (dir, store) = open_with(2);
+            // The log took entry 3, and the disk reported no room before it was confirmed.
+            store
+                .wal
+                .append_records(&[entry(1, 3, "/k3", "first")], 1, 3, 1)
+                .unwrap();
+            store.log_failed(&enospc());
+            assert_eq!(store.current_revision(), 2);
+            (dir, store)
+        };
+
+        let (_dir, store) = refused();
+        let rival = [entry(2, 3, "/k3", "second"), entry(2, 4, "/k4", "second")];
+        // What a member checks before it commits finds nothing: entry 3 is not in the index yet.
+        assert!(!store.conflicts_with_log(&rival));
+        assert!(
+            store.commit_records(&rival).is_err(),
+            "an entry was confirmed that this store does not hold"
+        );
+        assert!(!store.conflicts_with_log(&[entry(1, 3, "/k3", "first")]));
+        assert_eq!(store.current_revision(), 3, "entry 4 was put after another writer's entry 3");
+
+        // The same entry, sent again, is confirmed.
+        let (_dir, store) = refused();
+        store.commit_records(&[entry(1, 3, "/k3", "first")]).unwrap();
+        assert_eq!(store.current_revision(), 3);
     }
 
     #[test]
@@ -2318,5 +2796,236 @@ mod floor_offload_tests {
             .get("/lp0400/znodes/datastore/tables/big", 0, false)
             .unwrap();
         assert_eq!(got2.unwrap().value, big_v2);
+    }
+
+    #[test]
+    fn list_with_limit_reads_only_requested_offloaded_subset() {
+        let dir = TempDir::new().unwrap();
+        let store = MvccStore::open(dir.path(), false).unwrap();
+        let mut last_rev = 0;
+        for i in 0..10 {
+            let k = format!("/registry/items/{i:02}");
+            let v = vec![b'a' + (i as u8); 256];
+            let (rec, _, _) = store.prepare_create(1, &k, v, 0).unwrap();
+            last_rev = rec.revision;
+            store.commit_records(&[rec]).unwrap();
+        }
+        let (crec, _, _) = store.prepare_compact(1, last_rev).unwrap();
+        store.commit_records(&[crec]).unwrap();
+
+        let (_, page) = store
+            .list("/registry/items/", "/registry/items0", 5, 0, false)
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        for (i, kv) in page.iter().enumerate() {
+            assert_eq!(kv.key, format!("/registry/items/{i:02}"));
+            assert_eq!(kv.value, vec![b'a' + (i as u8); 256]);
+        }
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn check_log_distinguishes_compaction_race_from_fork() {
+        let dir = TempDir::new().unwrap();
+        let store = MvccStore::open(dir.path(), false).unwrap();
+        let mut recs = Vec::new();
+        for i in 0..4 {
+            let (rec, _, _) = store
+                .prepare_create(1, &format!("/k/{i}"), format!("v{i}").into_bytes(), 0)
+                .unwrap();
+            store.commit_records(&[rec.clone()]).unwrap();
+            recs.push(rec);
+        }
+        let target = recs[2].revision;
+        let (crec, _, _) = store.prepare_compact(1, target).unwrap();
+        store.commit_records(&[crec]).unwrap();
+
+        assert_eq!(store.check_log(&[recs[2].clone()]), LogCheck::Ok);
+        assert_eq!(
+            store.check_log(&[recs[0].clone()]),
+            LogCheck::CompactedPast {
+                compact_rev: target
+            }
+        );
+        assert!(store.conflicts_with_log(&[recs[0].clone()]));
+
+        let mut forked = recs[3].clone();
+        forked.term = 99;
+        assert!(matches!(
+            store.check_log(&[recs[0].clone(), forked]),
+            LogCheck::Conflict {
+                reason: "term_mismatch",
+                local_term: 1,
+                peer_term: 99,
+                ..
+            }
+        ));
+
+        let mut zero_rev = recs[0].clone();
+        zero_rev.revision = 0;
+        assert!(matches!(
+            store.check_log(&[zero_rev]),
+            LogCheck::Conflict {
+                reason: "invalid_rev",
+                rev: 0,
+                ..
+            }
+        ));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn bench_mvcc_store_hot_paths() {
+        use std::time::Instant;
+
+        fn summarize_us(samples_ns: &mut [u64]) -> (f64, f64, f64) {
+            samples_ns.sort_unstable();
+            let pct = |p: f64| -> f64 {
+                let idx = (((samples_ns.len() as f64) * p) as usize)
+                    .min(samples_ns.len().saturating_sub(1));
+                samples_ns[idx] as f64 / 1000.0
+            };
+            (pct(0.50), pct(0.95), pct(0.99))
+        }
+
+        let dir = TempDir::new().unwrap();
+        let store = MvccStore::open(dir.path(), false).unwrap();
+
+        // 1. PUT (prepare_create + commit_records)
+        let put_iters = 500usize;
+        let payload = vec![0x5Au8; 256];
+        let mut put_ns = Vec::with_capacity(put_iters);
+        let t_put = Instant::now();
+        for i in 0..put_iters {
+            let k = format!("/bench/kv/key-{i:04}");
+            let t0 = Instant::now();
+            let (rec, _, _) = store.prepare_create(1, &k, payload.clone(), 0).unwrap();
+            store.commit_records(&[rec]).unwrap();
+            put_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+        let (p50, p95, p99) = summarize_us(&mut put_ns);
+        eprintln!(
+            "BENCH_MVCC_PUT iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            put_iters,
+            p50,
+            p95,
+            p99,
+            put_iters as f64 / t_put.elapsed().as_secs_f64()
+        );
+
+        // Build multi-version history (32 versions on hot key) for revision-lookup bench
+        let hot_key = "/bench/kv/key-0000";
+        let mut last_rev = store.get(hot_key, 0, true).unwrap().1.unwrap().mod_revision;
+        let mut hist_revs = Vec::with_capacity(32);
+        for v in 0..32u8 {
+            let (rec_opt, _, _, _, ok) =
+                store.prepare_update(1, hot_key, vec![v; 256], last_rev, 0);
+            assert!(ok);
+            let rec = rec_opt.unwrap();
+            last_rev = rec.revision;
+            hist_revs.push(last_rev);
+            store.commit_records(&[rec]).unwrap();
+        }
+
+        // 2. GET latest (5,000 ops across 500 keys)
+        let keys: Vec<String> = (0..put_iters).map(|i| format!("/bench/kv/key-{i:04}")).collect();
+        for k in &keys[..50] {
+            let _ = store.get(k, 0, false).unwrap();
+        }
+        let get_iters = 5000usize;
+        let mut get_ns = Vec::with_capacity(get_iters);
+        let t_get = Instant::now();
+        for i in 0..get_iters {
+            let k = &keys[i % keys.len()];
+            let t0 = Instant::now();
+            let (_, kv) = store.get(k, 0, false).unwrap();
+            get_ns.push(t0.elapsed().as_nanos() as u64);
+            assert!(kv.is_some());
+        }
+        let (p50, p95, p99) = summarize_us(&mut get_ns);
+        eprintln!(
+            "BENCH_MVCC_GET iters={} p50={:.2}us p95={:.2}us p99={:.2}us throughput={:.0} rps",
+            get_iters,
+            p50,
+            p95,
+            p99,
+            get_iters as f64 / t_get.elapsed().as_secs_f64()
+        );
+
+        // 3. GET at historical revision
+        let rev_iters = 2000usize;
+        let mut rev_ns = Vec::with_capacity(rev_iters);
+        let t_rev = Instant::now();
+        for i in 0..rev_iters {
+            let r = hist_revs[i % hist_revs.len()];
+            let t0 = Instant::now();
+            let (_, kv) = store.get(hot_key, r, false).unwrap();
+            rev_ns.push(t0.elapsed().as_nanos() as u64);
+            assert!(kv.is_some());
+        }
+        let (p50, p95, p99) = summarize_us(&mut rev_ns);
+        eprintln!(
+            "BENCH_MVCC_GET_REV iters={} p50={:.2}us p95={:.2}us p99={:.2}us throughput={:.0} rps",
+            rev_iters,
+            p50,
+            p95,
+            p99,
+            rev_iters as f64 / t_rev.elapsed().as_secs_f64()
+        );
+
+        // 4. RANGE / list (limit=100)
+        for _ in 0..20 {
+            let _ = store.list("/bench/kv/", "/bench/kv0", 100, 0, false).unwrap();
+        }
+        let range_iters = 1000usize;
+        let mut range_ns = Vec::with_capacity(range_iters);
+        let t_range = Instant::now();
+        for _ in 0..range_iters {
+            let t0 = Instant::now();
+            let (_, kvs) = store.list("/bench/kv/", "/bench/kv0", 100, 0, false).unwrap();
+            range_ns.push(t0.elapsed().as_nanos() as u64);
+            assert_eq!(kvs.len(), 100);
+        }
+        let (p50, p95, p99) = summarize_us(&mut range_ns);
+        eprintln!(
+            "BENCH_MVCC_RANGE limit=100 iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            range_iters,
+            p50,
+            p95,
+            p99,
+            range_iters as f64 / t_range.elapsed().as_secs_f64()
+        );
+
+        // 5. COMPACT (20 rounds of 10 updates + compact to latest)
+        let compact_iters = 20usize;
+        let mut compact_ns = Vec::with_capacity(compact_iters);
+        let t_compact = Instant::now();
+        for round in 0..compact_iters {
+            for j in 0..10usize {
+                let k = &keys[(round * 10 + j) % keys.len()];
+                let cur = store.get(k, 0, true).unwrap().1.unwrap().mod_revision;
+                let (rec_opt, _, _, _, ok) =
+                    store.prepare_update(1, k, vec![(round as u8).wrapping_add(j as u8); 256], cur, 0);
+                assert!(ok);
+                store.commit_records(&[rec_opt.unwrap()]).unwrap();
+            }
+            let target = store.current_revision();
+            let t0 = Instant::now();
+            let (crec, _, _) = store.prepare_compact(1, target).unwrap();
+            store.commit_records(&[crec]).unwrap();
+            compact_ns.push(t0.elapsed().as_nanos() as u64);
+        }
+        let (p50, p95, p99) = summarize_us(&mut compact_ns);
+        eprintln!(
+            "BENCH_MVCC_COMPACT keys={} iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            put_iters,
+            compact_iters,
+            p50,
+            p95,
+            p99,
+            compact_iters as f64 / t_compact.elapsed().as_secs_f64()
+        );
+
+        store.close().unwrap();
     }
 }

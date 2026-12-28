@@ -19,6 +19,7 @@ mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
+pub mod disagg_router;
 mod engine;
 mod engine_spec;
 mod events;
@@ -35,12 +36,16 @@ mod ledger;
 mod lifecycle;
 mod link;
 mod local_models;
+pub mod local_zap;
+pub mod zap_client;
+pub mod zap_ws;
 mod machine;
 mod me;
 mod memory_admission;
 mod mesh;
 mod mesh_cloud;
 mod mine;
+pub mod network_worker;
 mod o11y;
 mod paths;
 mod pins;
@@ -57,6 +62,7 @@ pub mod si_at_home;
 pub mod si_at_home_api;
 pub mod si_at_home_cli;
 pub mod si_at_home_zap;
+mod settle;
 mod socket;
 mod storage;
 mod storage_admission;
@@ -194,6 +200,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     ledger.clone(),
                 ));
                 let supervisor = lifecycle_sub.spawn_supervisor(std::time::Duration::from_secs(1));
+                let shared_zap = zap_client::ZapClient::spawn_default();
                 let tasks_worker = tasks_worker::TasksWorker::new(
                     dev_sub.clone(),
                     research_sub.clone(),
@@ -201,8 +208,15 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     team_sub.clone(),
                     engine.clone(),
                     cluster_core.clone(),
+                    idle_notify.clone(),
+                );
+                tasks_worker.set_shared_zap(shared_zap.clone());
+                let network_worker = network_worker::NetworkWorker::new(
+                    dev_sub.clone(),
+                    research_sub.clone(),
                     idle_notify,
                 );
+                network_worker.set_shared_zap(shared_zap);
                 let mesh_fabric =
                     mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
@@ -210,7 +224,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
                 sync_core.attach_ha(ha_sub.clone());
                 let apps_sub = Arc::new(app_services::AppServices::new());
-                let si_at_home = Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
+                let si_at_home =
+                    Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
                         table: table_cell.clone(),
@@ -222,6 +237,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         upstream: upstream.clone(),
                         ledger: ledger.clone(),
                         tasks_worker: tasks_worker.clone(),
+                        network_worker: network_worker.clone(),
                         engine: Some(engine.clone()),
                         mesh: mesh_fabric.clone(),
                         sync: sync_core.clone(),
@@ -275,7 +291,11 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
                     si_at_home.clone(),
-                    Arc::new(chain::Chain { steward, ledger, embedded: None }),
+                    Arc::new(chain::Chain {
+                        steward,
+                        ledger,
+                        embedded: None,
+                    }),
                 ];
                 let table = Arc::new(table::Table::new(subs));
                 if let Err(violations) = table.validate_canonical_prefixes() {
@@ -289,6 +309,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 cluster_core.autostart_if_enabled().await;
                 let _ha_handle = ha_sub.spawn_supervisor();
                 let _worker_handle = tasks_worker.spawn();
+                let _network_worker_handle = network_worker.spawn();
                 cluster_core.spawn_vm_node();
                 let target_runner = gen_runner::maybe_spawn_target_runner();
 
@@ -308,13 +329,28 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     verifier: Arc::new(auth::Verifier::new(origin)),
                     engine: engine.clone(),
                     apps: apps_sub,
-                    events: events_bus,
+                    events: events_bus.clone(),
                     si_at_home: Some(si_at_home),
                 });
 
                 if let Ok(sock) = socket::bind().await {
                     tokio::spawn(socket::serve(sock, d.clone()));
                 }
+                #[cfg(unix)]
+                let local_zap_sock_path = {
+                    let p = local_zap::socket_path();
+                    if p != paths::socket() {
+                        match local_zap::bind_at(&p).await {
+                            Ok(l) => {
+                                tokio::spawn(local_zap::serve(l, events_bus.clone()));
+                                Some(p)
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
                 let _ = mesh_fabric.spawn_background().await;
                 storage_core.spawn_watcher();
                 sync_core.spawn_background();
@@ -338,9 +374,14 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 sync_core.stop();
                 mesh_fabric.shutdown();
                 tasks_worker.shutdown();
+                network_worker.shutdown();
                 table.stop_all().await;
                 engine.unload().await;
                 let _ = std::fs::remove_file(paths::socket());
+                #[cfg(unix)]
+                if let Some(p) = local_zap_sock_path {
+                    let _ = std::fs::remove_file(p);
+                }
                 RUNNING.store(false, Ordering::SeqCst);
             });
         });
@@ -404,6 +445,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
         "port": port,
         "dataDir": data_dir,
         "sole_desktop_backend": true,
+        "disagg_routing": disagg_router::disagg_routing_summary(),
         "capabilities": {
             "dev": dev_native::HARNESS_NAME,
             "coding": dev_native::HARNESS_NAME,
@@ -421,7 +463,7 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
             "apps": "dir+zip+mcp",
             "zap": true
         },
-        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
+        "routes": ["/healthz", "/readyz", "/metrics", "/.well-known/hanzo-standard.json", "/v1/platform/health", "/v1/platform/capabilities", "/v1/node", "/v1/node/health", "/v1/node/capacity", "/v1/node/worker", "/v1/node/network-worker", "/v1/node/worker/grants", "/v1/node/mine", "/v1/node/share-policy", "/v1/iam", "/v1/apps", "/v1/mcp", "/apps/{id}/", "/v1/lifecycle", "/v1/reconcile", "/v1/dev", "/v1/agent", "/v1/agents", "/v1/research", "/v1/research/harnesses", "/v1/research/bench", "/v1/bot", "/v1/team", "/v1/cluster", "/v1/k3s", "/v1/chain", "/v1/ai", "/v1/ai/catalog", "/v1/ai/profiles", "/v1/si-at-home"],
     });
     match CString::new(payload.to_string()) {
         Ok(cs) => cs.into_raw(),
@@ -479,6 +521,7 @@ mod route_conformance_tests {
             dev_sub.clone(),
             ledger.clone(),
         ));
+        let shared_zap = zap_client::ZapClient::spawn_default();
         let tasks_worker = tasks_worker::TasksWorker::new(
             dev_sub.clone(),
             research_sub.clone(),
@@ -486,8 +529,15 @@ mod route_conformance_tests {
             team_sub.clone(),
             engine.clone(),
             cluster_core.clone(),
+            idle_notify.clone(),
+        );
+        tasks_worker.set_shared_zap(shared_zap.clone());
+        let network_worker = network_worker::NetworkWorker::new(
+            dev_sub.clone(),
+            research_sub.clone(),
             idle_notify,
         );
+        network_worker.set_shared_zap(shared_zap);
         let mesh_fabric =
             mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
         let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
@@ -505,6 +555,7 @@ mod route_conformance_tests {
                 upstream: upstream.clone(),
                 ledger: ledger.clone(),
                 tasks_worker,
+                network_worker,
                 engine: Some(engine.clone()),
                 mesh: mesh_fabric.clone(),
                 sync: sync_core.clone(),
@@ -558,7 +609,11 @@ mod route_conformance_tests {
             Arc::new(si_at_home_api::SiAtHomeService::open_default(
                 tmp.path().to_path_buf(),
             )),
-            Arc::new(chain::Chain { steward, ledger, embedded: None }),
+            Arc::new(chain::Chain {
+                steward,
+                ledger,
+                embedded: None,
+            }),
         ];
 
         let table = table::Table::new(subs);

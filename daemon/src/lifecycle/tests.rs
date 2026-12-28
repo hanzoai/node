@@ -10,9 +10,9 @@ use super::reconciler::{
     ServiceActionReq,
 };
 use super::state::{
-    default_service_endpoint, AppState, BackoffPolicy, LifecycleState, PlatformState,
-    RuntimeComponents, RuntimeState, SandboxState, StateStore, StorePaths, DEFAULT_CLOUD_IMAGE,
-    STRICT_CLOUD_IMAGE,
+    canonical_service_name, default_service_endpoint, AppState, BackoffPolicy, LifecycleState,
+    PlatformState, RuntimeComponents, RuntimeState, SandboxState, StateStore, StorePaths,
+    DEFAULT_CLOUD_IMAGE, STRICT_CLOUD_IMAGE,
 };
 use super::{Lifecycle, SystemExecutor};
 use crate::auth::Verifier;
@@ -803,4 +803,43 @@ async fn system_executor_recovers_killed_os_child_process() {
 
     // Cleanly terminate respawned child process
     rec.app_action("hanzo/z", AppActionReq { action: "stop".into(), name: Some("sleeper-app".into()), ..Default::default() }).await.unwrap();
+}
+
+#[test]
+fn assign_endpoints_uses_zero_trust_zt_host_without_cluster_local() {
+    let tmp = tempfile::tempdir().unwrap();
+    let solar_dir = tmp.path().join("solar-crm");
+    std::fs::create_dir_all(&solar_dir).unwrap();
+    std::fs::write(
+        solar_dir.join("hanzo.toml"),
+        "[project]\nslug = \"solar-crm\"\nport = 15200\n",
+    )
+    .unwrap();
+
+    let Some(DetectedRepo::UserApp(app)) = discover_project(&solar_dir) else {
+        panic!("expected UserApp");
+    };
+    let (port, endpoints) = app.assign_endpoints(&BTreeSet::new());
+    assert_eq!(port, 15200);
+    assert_eq!(
+        endpoints,
+        vec![
+            "http://solar-crm.hanzo.localhost".to_string(),
+            "http://127.0.0.1:15200".to_string(),
+            "http://solar-crm.zt:15200".to_string(),
+        ]
+    );
+    assert!(
+        endpoints.iter().all(|ep| !ep.contains("svc.cluster.local")),
+        "legacy k8s cluster-local endpoint leaked: {endpoints:?}"
+    );
+}
+
+#[test]
+fn canonical_service_name_accepts_iam_and_rejects_legacy_casdoor_alias() {
+    assert_eq!(canonical_service_name("iam"), Some("iam"));
+    assert_eq!(canonical_service_name("hanzo-iam"), Some("iam"));
+    assert_eq!(canonical_service_name("HANZO-IAM"), Some("iam"));
+    assert_eq!(canonical_service_name("casdoor"), None);
+    assert_eq!(canonical_service_name("Casdoor"), None);
 }

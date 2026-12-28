@@ -8,9 +8,90 @@
 
 use super::*;
 use crate::ha::backend::StorageBackend;
-use crate::ha::zap::SnapshotData;
+use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
+
+#[tokio::test]
+async fn acknowledged_snapshot_can_take_longer_than_the_first_response_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+        assert_eq!(frame.flags, SYNC_WANT_ACK);
+        frame.flags = SYNC_ACCEPTED;
+        frame.payload.clear();
+        write_frame_async(&mut socket, &frame).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        frame.flags = 0;
+        frame.msg_type = MSG_SYNC_RESP;
+        frame.payload = vec![42];
+        write_frame_async(&mut socket, &frame).await.unwrap();
+    });
+    let transport = ZapTransport::new(Duration::from_millis(200));
+    let result = transport.call(&addr, MSG_SYNC_REQ, vec![], Duration::from_secs(3)).await.unwrap();
+    assert_eq!(result.payload, vec![42]);
+    peer.await.unwrap();
+    transport.close().await;
+}
+
+#[tokio::test]
+async fn committed_changes_reschedule_expiry_without_deleting_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("quasar://{}?node-id=ttl&sync=false", dir.path().display());
+    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+    b.start().await.unwrap();
+    let rev = b.create("/keep", vec![1], 1).await.unwrap();
+    assert!(b.update("/keep", vec![2], rev, 0).await.unwrap().2);
+    b.create("/later", vec![3], 60).await.unwrap();
+    let mut events = b.watch_with_range(0, "/soon", "").await.events;
+    b.create("/soon", vec![4], 1).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(batch) = events.recv().await {
+            if batch.events.iter().any(|e| e.delete && e.kv.key == "/soon") {
+                return;
+            }
+        }
+        panic!("event stream ended before expiry");
+    }).await.unwrap();
+    assert_eq!(b.get("/keep", 0, false).await.unwrap().1.unwrap().value, vec![2]);
+    assert!(b.get("/later", 0, true).await.unwrap().1.is_some());
+    b.stop().await;
+}
+
+/// A watcher too slow for its stream must see every change or the end of the
+/// stream, never a stream that goes on after a gap.
+#[tokio::test]
+async fn a_watcher_overtaken_by_compaction_ends_without_a_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("quasar://{}?node-id=slow&sync=false", dir.path().display());
+    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+    b.start().await.unwrap();
+    let mut events = b.watch_with_range(0, "/w/", "/w0").await.events;
+    let first = b.create("/w/a", vec![0], 0).await.unwrap();
+    let mut rev = first;
+    for i in 0..400u32 {
+        rev = b.update("/w/a", i.to_be_bytes().to_vec(), rev, 0).await.unwrap().0;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    b.compact(rev).await.unwrap();
+    rev = b.update("/w/a", vec![9], rev, 0).await.unwrap().0;
+
+    let mut seen = first - 1;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(batch) = events.recv().await {
+            for e in batch.events {
+                assert_eq!(e.kv.mod_revision, seen + 1, "a change is missing");
+                seen = e.kv.mod_revision;
+            }
+        }
+    })
+    .await
+    .expect("the stream must end");
+    assert!(seen < rev, "the watcher was not overtaken");
+    b.stop().await;
+}
 
 fn peer(id: &str, addr: &str) -> PeerInfo {
     PeerInfo {
@@ -1197,6 +1278,65 @@ async fn a_batch_at_the_revision_it_was_prepared_on_is_committed() {
     StorageBackend::stop(&b).await;
 }
 
+/// A replica may hand a batch back before the writer has committed it. The same entries count as
+/// committed and what is missing of them is added; anything else is another writer's.
+#[tokio::test]
+async fn a_batch_that_came_back_from_a_replica_is_committed_and_nothing_else_is() {
+    for (what, change) in [
+        ("the same batch", None),
+        ("only its first entry", Some(4)),
+        ("another term", Some(0)),
+        ("another value", Some(1)),
+        ("another key", Some(2)),
+        ("a deletion", Some(3)),
+        ("another first entry alone", Some(5)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n1").await;
+        let first = entry(&b, 4, "/a", "1");
+        let mut second = entry(&b, 4, "/b", "2");
+        second.revision = first.revision + 1;
+        second.create_revision = second.revision;
+        let batch = vec![first, second];
+
+        let mut pulled = batch.clone();
+        match change {
+            Some(0) => pulled[1].term = 5,
+            Some(1) => pulled[1].value = Some(b"3".to_vec()),
+            Some(2) => pulled[1].key = "/c".into(),
+            Some(3) => pulled[1].deleted = true,
+            Some(4) => pulled.truncate(1),
+            Some(5) => {
+                pulled.truncate(1);
+                pulled[0].value = Some(b"3".to_vec());
+            }
+            _ => {}
+        }
+        b.store.commit_records_async(pulled.clone()).await.unwrap();
+        let held = b.store.current_revision();
+        assert_eq!(held, pulled.last().unwrap().revision, "{what}");
+
+        let answer = b.commit_own(0, batch.clone()).await;
+        if matches!(change, None | Some(4)) {
+            assert!(answer.is_ok(), "{what} was refused: {answer:?}");
+            assert_eq!(b.store.current_revision(), batch[1].revision, "{what}");
+            assert!(
+                !b.store.conflicts_with_log(&batch),
+                "{what}: the store does not hold the batch"
+            );
+            assert_eq!(value_of(&b, "/a").as_deref(), Some(&b"1"[..]), "{what}");
+            assert_eq!(value_of(&b, "/b").as_deref(), Some(&b"2"[..]), "{what}");
+        } else {
+            assert!(
+                matches!(answer, Err(BackendError::NoLeader)),
+                "{what} was taken for this batch: {answer:?}"
+            );
+            assert_eq!(b.store.current_revision(), held, "{what} was written over");
+        }
+        StorageBackend::stop(&b).await;
+    }
+}
+
 /// A peer that acknowledges every append, and on the first lets `rival` into
 /// the writer's store first: an append from another writer that passed its
 /// claim check before this writer's claim was set.
@@ -1584,6 +1724,23 @@ async fn stood_down_until_released(b: &Arc<QuasarBackend>) {
     panic!("the member never rejoined");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promise_whose_caller_went_away_does_not_trip_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    let mut term = 10;
+    for _ in 0..200 {
+        term += 1;
+        let _ = tokio::time::timeout(Duration::ZERO, b.follow(term, Some("n1"))).await;
+        term += 1;
+        assert!(matches!(b.follow(term, Some("n1")).await, Ok(Grant::Granted(t)) if t == term));
+        let kept = hardstate::load(dir.path()).unwrap().expect("state file");
+        assert_eq!(kept.term, term, "an older promise was written over a newer one");
+    }
+    assert!(!b.halted());
+    StorageBackend::stop(&b).await;
+}
+
 #[tokio::test]
 async fn a_member_that_ran_out_of_room_stands_down_and_rejoins_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -1682,7 +1839,12 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
     };
     assert!(write(&nodes, "/before".into()).await, "the cluster never took a first write");
 
-    let held: Vec<_> = futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await;
+    // No way back while these are held: a member rejoins under the first lock, and an entry still
+    // on its way, which would have the store look for room by itself, is applied under the second.
+    let held = (
+        futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await,
+        futures_join(nodes.iter().map(|n| n.sync_mu.lock())).await,
+    );
     for n in &nodes {
         n.store.log_failed(&enospc());
     }
@@ -1797,4 +1959,233 @@ async fn a_single_member_write_whose_append_failed_reports_an_unknown_outcome() 
     b.store.close().unwrap();
     let r = b.create("/k", b"v".to_vec(), 0).await;
     assert!(matches!(r, Err(BackendError::OutcomeUnknown(_))), "{r:?}");
+}
+
+#[test]
+fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
+    let five = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380,ra@10.0.0.42:2380,isis@10.0.0.31:2380";
+    let parsed = parse_quasar_dsn(five).unwrap();
+    assert_eq!(parsed.peers.len(), 5);
+    assert_eq!(parsed.quorum, 3); // 3/5 = 60% > 51%
+
+    let auto = parse_quasar_dsn(&format!("{five}&quorum=majority")).unwrap();
+    assert_eq!(auto.quorum, 3);
+
+    // Unsafe minority quorum=2 on a 5-node cluster must be rejected.
+    let err = parse_quasar_dsn(&format!("{five}&quorum=2")).unwrap_err();
+    assert!(err.contains("below strict >50% majority"), "{err}");
+
+    let three = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=auto";
+    let parsed3 = parse_quasar_dsn(three).unwrap();
+    assert_eq!(parsed3.quorum, 2); // 2/3 = 67% > 51%
+}
+
+#[tokio::test]
+async fn dynamic_membership_scales_smoothly_3_to_5_and_back_to_3_with_majority_quorum() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "dgx");
+    c.peers = vec![peer("dgx", "127.0.0.1:1")];
+    c.quorum = 1;
+    c.listen_addr = String::new();
+    let b = QuasarBackend::open(c).await.unwrap();
+
+    // Scale 1 -> 3 (quorum = 2/3)
+    let (m3, q3) = b
+        .reconfigure_members(vec![
+            ("dgx".into(), "10.0.0.19:2380".into()),
+            ("evo".into(), "10.0.0.57:2380".into()),
+            ("van".into(), "10.0.0.235:2380".into()),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(m3, vec!["dgx", "evo", "van"]);
+    assert_eq!(q3, 2);
+    assert_eq!(b.status().quorum, 2);
+    assert_eq!(b.members(), vec!["dgx", "evo", "van"]);
+
+    // Verify apply_membership_local smoothly scales 3 -> 5 (quorum = 3/5) and 5 -> 3 (quorum = 2/3)
+    let (m5, q5) = b.apply_membership_local(
+        vec![
+            peer("dgx", "10.0.0.19:2380"),
+            peer("evo", "10.0.0.57:2380"),
+            peer("isis", "10.0.0.31:2380"),
+            peer("ra", "10.0.0.42:2380"),
+            peer("van", "10.0.0.235:2380"),
+        ],
+        10,
+    );
+    assert_eq!(m5.len(), 5);
+    assert_eq!(q5, 3);
+    assert_eq!(b.status().quorum, 3);
+
+    let (m3_down, q3_down) = b.apply_membership_local(
+        vec![
+            peer("dgx", "10.0.0.19:2380"),
+            peer("evo", "10.0.0.57:2380"),
+            peer("van", "10.0.0.235:2380"),
+        ],
+        11,
+    );
+    assert_eq!(m3_down.len(), 3);
+    assert_eq!(q3_down, 2);
+    assert_eq!(b.status().quorum, 2);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "isis");
+    c.peers = vec![
+        peer("dgx", "10.0.0.19:2380"),
+        peer("evo", "10.0.0.57:2380"),
+        peer("isis", "127.0.0.1:2380"),
+        peer("ra", "10.0.0.42:2380"),
+        peer("van", "10.0.0.235:2380"),
+    ];
+    c.quorum = 3;
+    c.listen_addr = String::new();
+    let overrides = parse_peer_addr_overrides(
+        "evo@127.0.0.1:22380,dgx@127.0.0.1:22381,van@127.0.0.1:22382,ra@127.0.0.1:22384",
+    );
+    let b = QuasarBackend::open_with_overrides(c, overrides).await.unwrap();
+
+    assert_eq!(b.peer_addr("evo").as_deref(), Some("127.0.0.1:22380"));
+    assert_eq!(b.peer_addr("dgx").as_deref(), Some("127.0.0.1:22381"));
+    assert_eq!(b.peer_addr("van").as_deref(), Some("127.0.0.1:22382"));
+    assert_eq!(b.peer_addr("ra").as_deref(), Some("127.0.0.1:22384"));
+    // Self keeps its own configured address.
+    assert_eq!(b.peer_addr("isis").as_deref(), Some("127.0.0.1:2380"));
+
+    // Replicated membership update carrying LAN IPs still resolves through local ZT loopback proxies.
+    b.apply_membership_local(
+        vec![
+            peer("dgx", "10.0.0.19:2380"),
+            peer("evo", "10.0.0.57:2380"),
+            peer("isis", "127.0.0.1:2380"),
+            peer("ra", "10.0.0.42:2380"),
+            peer("van", "10.0.0.235:2380"),
+        ],
+        42,
+    );
+    let remotes: std::collections::HashMap<String, String> = b
+        .remote_peers()
+        .into_iter()
+        .map(|p| (p.id, p.addr))
+        .collect();
+    assert_eq!(remotes.get("evo").map(String::as_str), Some("127.0.0.1:22380"));
+    assert_eq!(remotes.get("dgx").map(String::as_str), Some("127.0.0.1:22381"));
+    assert_eq!(remotes.get("van").map(String::as_str), Some("127.0.0.1:22382"));
+    assert_eq!(remotes.get("ra").map(String::as_str), Some("127.0.0.1:22384"));
+    StorageBackend::stop(&b).await;
+}
+
+#[test]
+fn peer_addr_host_parses_socket_scheme_and_bare_forms() {
+    let cases = [
+        ("10.0.0.19:2380", Some("10.0.0.19")),
+        ("10.0.0.19", Some("10.0.0.19")),
+        ("http://10.0.0.19:2380", Some("10.0.0.19")),
+        ("https://node1.lan:2380/path", Some("node1.lan")),
+        ("[fd00::19]:2380", Some("fd00::19")),
+        ("fd00::19", Some("fd00::19")),
+        ("0.0.0.0:2380", None),
+        ("[::]:2380", None),
+        ("", None),
+        ("   ", None),
+    ];
+    for (input, want) in cases {
+        assert_eq!(peer_addr_host(input).as_deref(), want, "input {input:?}");
+    }
+}
+
+#[test]
+fn peer_source_allowlist_admits_only_loopback_and_configured_peers() {
+    let allowed: HashSet<IpAddr> = [
+        "10.0.0.19".parse().unwrap(),
+        "10.0.0.57".parse().unwrap(),
+        "10.0.0.235".parse().unwrap(),
+    ]
+    .into_iter()
+    .collect();
+
+    // Loopback always admitted even if cache is empty.
+    assert!(is_allowed_peer_source(
+        &"127.0.0.1".parse().unwrap(),
+        &HashSet::new()
+    ));
+    assert!(is_allowed_peer_source(
+        &"::1".parse().unwrap(),
+        &HashSet::new()
+    ));
+
+    for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
+        assert!(is_allowed_peer_source(
+            &ip.parse().unwrap(),
+            &allowed
+        ));
+    }
+
+    // Non-member LAN host (ra 10.0.0.42), K8s pod subnet and public IPs refused.
+    for ip in ["10.0.0.42", "10.0.0.99", "10.42.1.50", "192.168.1.10", "8.8.8.8"] {
+        assert!(
+            !is_allowed_peer_source(&ip.parse().unwrap(), &allowed),
+            "non-member {ip} must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resolve_peer_sources_resolves_members_without_opening_peer_sockets() {
+    let peers = vec![
+        peer("n0", "10.0.0.19:2380"),
+        peer("n1", "10.0.0.57:2380"),
+        peer("n2", "10.0.0.235:2380"),
+    ];
+    let ips = resolve_peer_source_ips("0.0.0.0:2380", "", &peers).await;
+    for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
+        assert!(
+            is_allowed_peer_source(&ip.parse().unwrap(), &ips),
+            "member {ip} must be in resolved allowlist"
+        );
+    }
+    assert!(!is_allowed_peer_source(
+        &"10.0.0.42".parse().unwrap(),
+        &ips
+    ));
+}
+
+#[tokio::test]
+async fn loopback_peer_listener_serves_read_index_over_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.listen_addr = "127.0.0.1:0".to_string();
+    c.advertise_addr = "127.0.0.1:0".to_string();
+    c.peers = vec![peer("n0", "127.0.0.1:1")];
+    c.quorum = 1;
+    let b = QuasarBackend::open(c).await.unwrap();
+    let local = b.bound_peer_addr().expect("peer listener bound in open");
+
+    // Loopback connection from local host must be admitted and served by serve_conn.
+    let mut sock = TcpStream::connect(local).await.unwrap();
+    write_frame_async(
+        &mut sock,
+        &ZapFrame {
+            msg_type: MSG_READ_INDEX_REQ,
+            flags: 0,
+            req_id: 4242,
+            payload: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let (resp, _) = tokio::time::timeout(Duration::from_secs(5), read_frame_async(&mut sock))
+        .await
+        .expect("loopback response timeout")
+        .unwrap()
+        .expect("stream closed before response");
+    assert_eq!(resp.msg_type, MSG_READ_INDEX_RESP);
+    assert_eq!(resp.req_id, 4242);
+
+    b.stop().await;
 }

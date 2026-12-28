@@ -4,6 +4,15 @@
 //! `/v1/chain`: validator custody — in-process unified 9-chain
 //! [`EmbeddedMultiChain`] (when configured via `HANZO_CHAIN_*`) or opt-in
 //! `steward` custody.
+//!
+//! Also re-exports the opt-in on-chain Stake-for-SI & Byzantine slashing
+//! settlement relay client (`SettlementClient`) for Hanzo L1 (`36963`) / Lux (`96369`).
+
+#[allow(unused_imports)]
+pub use crate::network_worker::{
+    SettlementClient, SettlementConfig, SettlementCycleReport, SettlementKind, SettlementRecord,
+    SettlementRpcPayload,
+};
 
 use crate::brand::Brand;
 use crate::ledger::Ledger;
@@ -129,7 +138,36 @@ impl EmbeddedMultiConfig {
             (None, Some(_)) => None,
         };
 
+        let zt_consensus_peers = crate::zt::parse_consensus_peers(
+            get("HANZOD_ZT_CONSENSUS_PEERS").as_deref(),
+            None,
+        );
+        let zt_self = get("HANZOD_ZT_NODE")
+            .or_else(|| get("HANZO_HA_NODE_ID"))
+            .or_else(|| get("HANZOD_WORKER_ID"))
+            .or_else(|| get("HOSTNAME"));
+
+        // ZT peer bases resolve against the configured mesh port; the bind
+        // address is finalized below once peers are known.
+        let mesh_for_peers = get("HANZO_CHAIN_MESH")
+            .unwrap_or_else(|| DEFAULT_MULTI_MESH.to_string())
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid HANZO_CHAIN_MESH: {e}"))?;
+
         let peers = match peers_env {
+            Some(ref raw) if raw.eq_ignore_ascii_case("zt") => {
+                if zt_consensus_peers.is_empty() {
+                    return Err(
+                        "HANZO_CHAIN_PEERS=zt requires HANZOD_ZT_CONSENSUS_PEERS to be set"
+                            .to_string(),
+                    );
+                }
+                crate::zt::consensus_chain_peer_bases(
+                    &zt_consensus_peers,
+                    zt_self.as_deref(),
+                    mesh_for_peers,
+                )
+            }
             Some(raw) => raw
                 .split(',')
                 .map(str::trim)
@@ -139,6 +177,11 @@ impl EmbeddedMultiConfig {
                         .map_err(|e| format!("invalid HANZO_CHAIN_PEERS entry {s:?}: {e}"))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
+            None if !zt_consensus_peers.is_empty() => crate::zt::consensus_chain_peer_bases(
+                &zt_consensus_peers,
+                zt_self.as_deref(),
+                mesh_for_peers,
+            ),
             None => {
                 let peers_file = data.join("peers.txt");
                 if let Ok(raw) = std::fs::read_to_string(&peers_file) {
@@ -438,6 +481,23 @@ impl EmbeddedMultiChain {
         }
     }
 
+    /// Zero-JSON chain summary counts for binary ZAP push frames:
+    /// `(chain_running, chain_count, peers_connected, peers_expected)`.
+    pub fn binary_counts(&self) -> (bool, u16, u16, u16) {
+        let Ok(guard) = self.state.read() else {
+            return (false, 0, 0, 0);
+        };
+        match &*guard {
+            EmbeddedState::Running(m) => (
+                true,
+                m.slots.len().min(u16::MAX as usize) as u16,
+                m.total_peers_connected().min(u16::MAX as usize) as u16,
+                m.total_peers_expected().min(u16::MAX as usize) as u16,
+            ),
+            _ => (false, 0, 0, 0),
+        }
+    }
+
     /// Concise one-line status for tray menus and tooltips.
     pub fn summary_line(&self) -> String {
         let guard = match self.state.read() {
@@ -690,5 +750,27 @@ mod tests {
         assert!(cfg.strict_sealed);
         assert_eq!(cfg.pq_finality_heights.get("hanzo/mainnet"), Some(&1));
         assert_eq!(cfg.pq_finality_heights.get("lux/mainnet"), Some(&1083868));
+    }
+
+    #[test]
+    fn derives_zt_loopback_chain_peers_from_consensus_peers() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "1".into());
+        env.insert("HANZO_CHAIN_PEERS".into(), "zt".into());
+        env.insert("HANZOD_ZT_CONSENSUS_PEERS".into(), "evo,dgx,van,isis,ra".into());
+        env.insert("HANZOD_ZT_NODE".into(), "isis".into());
+        let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(
+            cfg.peers,
+            vec![
+                "127.0.0.1:29640".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29650".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29660".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:19640".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:29680".parse::<SocketAddr>().unwrap(),
+            ]
+        );
     }
 }

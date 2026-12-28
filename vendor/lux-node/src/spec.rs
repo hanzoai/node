@@ -101,6 +101,10 @@ pub const LUX: Spec = Spec {
 };
 
 /// Hanzo: its sovereign AI chain across mainnet, testnet and devnet.
+///
+/// `genesis/hanzo/*.json` is byte-identical to `chain/genesis/*.json` (the
+/// `hanzo_chain::HANZO` single-chain spec), so single-chain and multi-chain
+/// slot genesis produce the same block-0 state root and block hash.
 pub const HANZO: Spec = Spec::new(
     "hanzo",
     "hanzod",

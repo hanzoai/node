@@ -76,11 +76,10 @@ impl HostMetricsCollector {
         let mut fs_usage = Vec::new();
         let mut fs_cap = Vec::new();
 
-        let storage_mount = if Path::new("/var/lib/hanzo/storage").exists() {
-            "/var/lib/hanzo/storage"
-        } else {
-            "/var/lib/hanzo"
-        };
+        let storage_mount = ["/var/lib/hanzo/storage", "/var/lib/rancher/k3s/storage"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("/var/lib/hanzo");
         for mount in ["/", storage_mount] {
             if let Some((used, total)) = stat_fs(Path::new(mount)) {
                 if total == 0 {

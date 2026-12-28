@@ -36,9 +36,10 @@ use crate::host::{Config, Host};
 use crate::journal::Journal;
 use crate::keys::Keys;
 use crate::ledger::Ledger;
+use crate::native_chains::{MpcCommitteeMember, MpcCommitteeSnapshot, NativeChainSuite};
 use crate::qchain::QChainVm;
 use crate::relay::Relay;
-use crate::rpc::{Rpc, Serving};
+use crate::rpc::{ChainMeta, Rpc, Serving};
 use crate::run::{Flags, L2, MESH, PRODUCE, RPC, WINDOWS};
 use crate::spec::{self, Network, Spec};
 use crate::vm::{Id, Vm};
@@ -106,13 +107,34 @@ impl ChainConfig {
 /// Resolve `--brands` and `--networks` into a deterministic sorted list of
 /// [`ChainConfig`] slots.
 pub fn resolve_slots(brands: &[String], networks: &[String]) -> Result<Vec<ChainConfig>, String> {
+    resolve_slots_for_spec(&spec::HANZO, brands, networks)
+}
+
+/// Resolve `--brands` and `--networks` for a node started with `default_spec`.
+///
+/// A brand matching `default_spec.name()` uses the caller's passed [`Spec`]
+/// (its `Network` genesis bytes) rather than re-looking up global `spec::brand`,
+/// so a caller-supplied spec never splits block-0 genesis from slot genesis.
+pub fn resolve_slots_for_spec(
+    default_spec: &Spec,
+    brands: &[String],
+    networks: &[String],
+) -> Result<Vec<ChainConfig>, String> {
     let brand_names: Vec<&str> = if brands.is_empty() {
-        DEFAULT_BRANDS.to_vec()
+        if DEFAULT_BRANDS.contains(&default_spec.name()) {
+            DEFAULT_BRANDS.to_vec()
+        } else {
+            vec![default_spec.name()]
+        }
     } else {
         brands.iter().map(String::as_str).collect()
     };
     let net_names: Vec<&str> = if networks.is_empty() {
-        DEFAULT_NETWORKS.to_vec()
+        if !DEFAULT_BRANDS.contains(&default_spec.name()) {
+            default_spec.networks().iter().map(|n| n.name).collect()
+        } else {
+            DEFAULT_NETWORKS.to_vec()
+        }
     } else {
         networks.iter().map(String::as_str).collect()
     };
@@ -123,10 +145,14 @@ pub fn resolve_slots(brands: &[String], networks: &[String]) -> Result<Vec<Chain
         if !seen_brands.insert(name) {
             return Err(format!("--brands lists {name:?} twice"));
         }
-        let s = spec::brand(name).ok_or_else(|| {
-            let known = spec::BRANDS.iter().map(|b| b.name()).collect::<Vec<_>>().join(" | ");
-            format!("{name} is not a known brand; try {known}")
-        })?;
+        let s: &Spec = if name == default_spec.name() {
+            default_spec
+        } else {
+            spec::brand(name).ok_or_else(|| {
+                let known = spec::BRANDS.iter().map(|b| b.name()).collect::<Vec<_>>().join(" | ");
+                format!("{name} is not a known brand; try {known}")
+            })?
+        };
         s.check()?;
         specs.push(s);
     }
@@ -317,7 +343,7 @@ pub fn prepare_slot_genesis(
 /// chain using the single shared validator keypair in `--data`.
 pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
     reject_single_chain_flags(flags)?;
-    let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let slots = resolve_slots_for_spec(spec, &flags.brands, &flags.networks)?;
     let upgrades = load_upgrades(flags, &slots)?;
     let data = data_dir(spec, flags)?;
     publish_slots_with_upgrades(&data, &slots, &upgrades)
@@ -326,7 +352,7 @@ pub fn publish(spec: &Spec, flags: &Flags) -> Result<String, String> {
 /// Print one 5-column BLS+ML-DSA-65 upgrade committee entry per enabled chain.
 pub fn publish_upgrade(spec: &Spec, flags: &Flags) -> Result<String, String> {
     reject_single_chain_flags(flags)?;
-    let slots = resolve_slots(&flags.brands, &flags.networks)?;
+    let slots = resolve_slots_for_spec(spec, &flags.brands, &flags.networks)?;
     let upgrades = load_upgrades(flags, &slots)?;
     let data = data_dir(spec, flags)?;
     publish_upgrade_slots_with_upgrades(&data, &slots, &upgrades)
@@ -690,7 +716,7 @@ impl MultiNode {
     pub fn start(spec: &Spec, flags: Flags) -> Result<MultiNode, String> {
         spec.check()?;
         reject_single_chain_flags(&flags)?;
-        let slots = resolve_slots(&flags.brands, &flags.networks)?;
+        let slots = resolve_slots_for_spec(spec, &flags.brands, &flags.networks)?;
         let upgrades = load_upgrades(&flags, &slots)?;
         let data = data_dir(spec, &flags)?;
         let rpc_at = flags.rpc.unwrap_or_else(|| RPC.parse().expect("literal address"));
@@ -961,19 +987,50 @@ impl MultiNode {
             });
         }
 
-        // Register all enabled chains on ONE shared HTTP JSON-RPC server.
+        // Register all enabled EVM chains on ONE shared HTTP JSON-RPC server.
         // Register Lux's canonical `c` first when present so `/` advertises it
         // as primary.
         let mut rpc = Rpc::new(rpc_network_id, agent);
+        let register_evm_slot = |mut rpc: Rpc, slot: &Slot| -> Rpc {
+            let Some(primary_alias) = slot.aliases.first() else {
+                return rpc;
+            };
+            let upper_aliases: Vec<String> =
+                slot.aliases.iter().map(|a| a.to_ascii_uppercase()).collect();
+            let meta = ChainMeta::evm(
+                primary_alias.to_ascii_uppercase(),
+                slot.key.clone(),
+                slot.config.brand.clone(),
+                slot.config.network.clone(),
+                slot.config.network_id,
+                slot.config.chain_id,
+                upper_aliases,
+            );
+            rpc = rpc.with_meta(primary_alias, slot.chain.clone(), meta);
+            for secondary in slot.aliases.iter().skip(1) {
+                rpc = rpc.with_alias(secondary, primary_alias, slot.chain.clone());
+            }
+            rpc
+        };
         if let Some(lux_primary) = slots.iter().find(|s| s.aliases.iter().any(|a| a == "c")) {
-            rpc = rpc.with("c", lux_primary.chain.clone());
+            rpc = register_evm_slot(rpc, lux_primary);
         }
         for slot in &slots {
-            for alias in &slot.aliases {
-                rpc = rpc.with(alias, slot.chain.clone());
+            if slot.aliases.first().is_some_and(|a| a == "c") {
+                continue;
             }
+            rpc = register_evm_slot(rpc, slot);
         }
-        // Mount the embedded LP-4015 Q-Chain VM at `/ext/bc/Q/rpc` & `/v1/chain/q/rpc`.
+
+        let pre_metrics = Arc::new(MultiMetrics {
+            node_id: me,
+            rpc: rpc_at,
+            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
+        });
+
+        // Mount all 6 embedded native chain VMs:
+        // Q-Chain (LP-4015 finality), B-Chain (bridge), M-Chain / T-Chain (MPC),
+        // F-Chain (FHE), Z-Chain (ZK), and A-Chain (AI / PoAI).
         let qchain_dir = data.join("qchain");
         std::fs::create_dir_all(&qchain_dir)
             .map_err(|e| format!("cannot create {}: {e}", qchain_dir.display()))?;
@@ -981,12 +1038,40 @@ impl MultiNode {
             QChainVm::open(&qchain_dir, [0u8; 32])
                 .map_err(|e| format!("cannot open Q-Chain ledger at {}: {e}", qchain_dir.display()))?,
         );
-        rpc = QChainVm::register_on_rpc(rpc, qchain.clone());
-        let pre_metrics = Arc::new(MultiMetrics {
-            node_id: me,
-            rpc: rpc_at,
-            slots: slots.iter().map(|s| s.metrics.clone()).collect(),
-        });
+        let committee_provider = {
+            let m = pre_metrics.clone();
+            Arc::new(move || {
+                // Anchor M-Chain / T-Chain to the primary mainnet validator committee
+                // (or first active slot if running a single environment).
+                let primary_slot = m
+                    .slots
+                    .iter()
+                    .find(|s| s.brand == "lux" && s.network == "mainnet")
+                    .or_else(|| m.slots.iter().find(|s| s.network == "mainnet"))
+                    .or_else(|| m.slots.first());
+                let Some(slot) = primary_slot else {
+                    return MpcCommitteeSnapshot { epoch: 1, threshold: 1, members: Vec::new() };
+                };
+                let connected: BTreeSet<NodeId> = slot.connected_peer_ids().into_iter().collect();
+                let members = slot
+                    .committee_members
+                    .iter()
+                    .enumerate()
+                    .map(|(seat, id)| MpcCommitteeMember {
+                        seat,
+                        node_id: alloy_primitives::hex::encode(id),
+                        connected: *id == m.node_id || connected.contains(id),
+                    })
+                    .collect();
+                MpcCommitteeSnapshot {
+                    epoch: 1,
+                    threshold: slot.quorum,
+                    members,
+                }
+            })
+        };
+        let native_suite = NativeChainSuite::open(data, qchain.clone(), committee_provider)?;
+        rpc = native_suite.register_on_rpc(rpc);
         {
             let m = pre_metrics.clone();
             rpc = rpc.with_info_handler(Arc::new(move |method, _params| match method {
@@ -1005,6 +1090,11 @@ impl MultiNode {
         {
             let m = pre_metrics.clone();
             let q = qchain.clone();
+            let b = native_suite.bchain.clone();
+            let mc = native_suite.mchain.clone();
+            let f = native_suite.fchain.clone();
+            let z = native_suite.zchain.clone();
+            let a = native_suite.achain.clone();
             rpc = rpc.with_cloud_state_provider(Arc::new(move || {
                 let qchain_tip = json!({
                     "height": q.height(),
@@ -1014,10 +1104,19 @@ impl MultiNode {
                         .latest_epoch_commitment()
                         .map(|e| format!("0x{}", alloy_primitives::hex::encode(e.commitment_root()))),
                 });
+                let native_chains = json!({
+                    "Q": {"height": q.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(q.last_accepted()))},
+                    "B": {"height": b.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(b.last_accepted()))},
+                    "M": {"height": mc.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(mc.last_accepted()))},
+                    "F": {"height": f.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(f.last_accepted()))},
+                    "Z": {"height": z.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(z.last_accepted()))},
+                    "A": {"height": a.height(), "tipHash": format!("0x{}", alloy_primitives::hex::encode(a.last_accepted()))},
+                });
                 let ha = crate::rpc::current_cloud_state().unwrap_or_else(|| json!(null));
                 json!({
                     "nodeID": alloy_primitives::hex::encode(m.node_id),
                     "qchain": qchain_tip,
+                    "nativeChains": native_chains,
                     "ha": ha,
                     "committee": m.public_committee_json(),
                 })
@@ -1143,6 +1242,10 @@ impl MultiNode {
                 routes.join(", "),
             );
         }
+        println!(
+            "  native        Q (/v1/chain/Q/rpc), B (/v1/chain/B/rpc), M/T (/v1/chain/M/rpc, /v1/chain/T/rpc), F (/v1/chain/F/rpc), Z (/v1/chain/Z/rpc), A (/v1/chain/A/rpc)"
+        );
+        println!("  discovery     http://{}/v1/chains", self.serving.addr());
     }
 
     /// Drive all chains on lightweight per-chain threads until `running` is
@@ -1491,6 +1594,42 @@ mod tests {
                     Some(0),
                     "hanzo/mainnet must enforce pqOnlyTimestamp from genesis"
                 );
+                continue;
+            }
+            if slot.brand == "hanzo" {
+                // hanzo/testnet and hanzo/devnet carry the same block-0 PoAI +
+                // anchoring genesis as single-chain hanzo_chain::HANZO; strict-PQ
+                // upgrades stay at PQ_UPGRADE_TIMESTAMP and do not alter block 0.
+                assert_eq!(prepared.hash(), raw_hash);
+                assert!(prepared.poai.is_some(), "{}: PoAI config present", slot.key());
+                assert!(
+                    prepared
+                        .activations
+                        .iter()
+                        .any(|a| a.address == lux_evm::poai::ADDRESS && a.at == 0),
+                    "{}: aiMiningConfig active at genesis",
+                    slot.key()
+                );
+                for (_, hex) in crate::precompile::STRICT_PQ {
+                    let addr: alloy_primitives::Address = hex.parse().unwrap();
+                    assert!(
+                        prepared
+                            .activations
+                            .iter()
+                            .any(|a| a.address == addr && a.at == crate::genesis::PQ_UPGRADE_TIMESTAMP),
+                        "{}: strict-PQ precompile {hex} scheduled at {}",
+                        slot.key(),
+                        crate::genesis::PQ_UPGRADE_TIMESTAMP
+                    );
+                }
+                if slot.network == "devnet" {
+                    assert_eq!(
+                        prepared.chain.pq_only_timestamp,
+                        Some(crate::genesis::PQ_UPGRADE_TIMESTAMP)
+                    );
+                } else {
+                    assert_eq!(prepared.chain.pq_only_timestamp, None);
+                }
                 continue;
             }
             assert_eq!(

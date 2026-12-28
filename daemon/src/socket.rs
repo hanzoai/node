@@ -13,6 +13,8 @@ use crate::zap::{self, FRAME_ROUTER};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
@@ -20,41 +22,139 @@ use tokio::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(not(unix))]
 use tokio::net::{TcpListener as Listener, TcpStream as Stream};
 
-/// Bind the socket, refusing if another hanzod already answers on it.
+/// Exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` guard held for the
+/// lifetime of a Unix `hanzod` listener so concurrent `launchd`/Desktop
+/// launches can never race and unlink each other's live socket.
 #[cfg(unix)]
-pub async fn bind() -> io::Result<Listener> {
-    let path = paths::socket();
+pub(crate) struct SocketLock {
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for SocketLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Bound local ZAP listener paired with its single-daemon Unix lock guard.
+pub struct BoundListener {
+    listener: Listener,
+    #[cfg(unix)]
+    _lock: Option<SocketLock>,
+}
+
+impl From<Listener> for BoundListener {
+    fn from(listener: Listener) -> Self {
+        Self {
+            listener,
+            #[cfg(unix)]
+            _lock: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn lock_path_for(socket_path: &Path) -> PathBuf {
+    socket_path.with_file_name("hanzod.lock")
+}
+
+#[cfg(unix)]
+pub(crate) fn acquire_lock(lock_path: &Path) -> io::Result<SocketLock> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok();
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(lock_path)?;
+
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "another hanzod already holds exclusive lock {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+        return Err(err);
+    }
+
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    let _ = file.set_len(0);
+    let _ = write!(file, "{}\n", std::process::id());
+    Ok(SocketLock { file })
+}
+
+/// Bind a Unix socket at `path`, acquiring the sibling `hanzod.lock` exclusive
+/// non-blocking `flock` BEFORE checking or removing the socket path.
+#[cfg(unix)]
+pub(crate) async fn bind_at(path: &Path) -> io::Result<BoundListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok();
     }
-    if Stream::connect(&path).await.is_ok() {
-        return Err(io::Error::new(io::ErrorKind::AddrInUse, "another hanzod is already serving this socket"));
+    let lock = acquire_lock(&lock_path_for(path))?;
+    if Stream::connect(path).await.is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another hanzod is already serving this socket",
+        ));
     }
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path);
     // No window in which the socket exists with looser permissions.
     let old = unsafe { libc::umask(0o177) };
-    let l = Listener::bind(&path);
+    let l = Listener::bind(path);
     unsafe { libc::umask(old) };
-    let l = l?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(l)
+    let listener = l?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(BoundListener {
+        listener,
+        _lock: Some(lock),
+    })
+}
+
+/// Bind the socket, refusing if another hanzod already holds the lock or answers on it.
+#[cfg(unix)]
+pub async fn bind() -> io::Result<BoundListener> {
+    bind_at(&paths::socket()).await
 }
 
 #[cfg(not(unix))]
-pub async fn bind() -> io::Result<Listener> {
+pub async fn bind() -> io::Result<BoundListener> {
     let path = paths::socket();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    Listener::bind("127.0.0.1:0").await
+    Ok(BoundListener::from(Listener::bind("127.0.0.1:0").await?))
 }
 
 #[cfg(unix)]
-pub async fn serve(l: Listener, d: Arc<Daemon>) {
+pub async fn serve(l: impl Into<BoundListener>, d: Arc<Daemon>) {
+    let bound = l.into();
     let me = unsafe { libc::geteuid() };
     loop {
-        let (conn, _) = match l.accept().await {
+        let (conn, _) = match bound.listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 crate::proc::rate_limited_eprintln(
@@ -77,9 +177,10 @@ pub async fn serve(l: Listener, d: Arc<Daemon>) {
 }
 
 #[cfg(not(unix))]
-pub async fn serve(l: Listener, d: Arc<Daemon>) {
+pub async fn serve(l: impl Into<BoundListener>, d: Arc<Daemon>) {
+    let bound = l.into();
     loop {
-        let (conn, _) = match l.accept().await {
+        let (conn, _) = match bound.listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 crate::proc::rate_limited_eprintln(
@@ -179,4 +280,54 @@ async fn session(mut conn: Stream, head: [u8; 4 + zap::HEADER], d: Arc<Daemon>) 
         d.table.down("/v1/dev");
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_daemon_lock_rejects_second_holder_and_releases_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join("hanzod.lock");
+
+        let guard1 = acquire_lock(&lock_path).expect("first lock succeeds");
+        let err = acquire_lock(&lock_path)
+            .err()
+            .expect("second lock must fail while first guard is held");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+
+        drop(guard1);
+
+        let _guard2 = acquire_lock(&lock_path)
+            .expect("lock must succeed once first guard is dropped");
+    }
+
+    #[tokio::test]
+    async fn bind_at_prevents_concurrent_socket_unlink_and_rebinds_after_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("hanzod.zap.sock");
+        let lock_path = lock_path_for(&sock_path);
+
+        let bound1 = bind_at(&sock_path).await.expect("initial bind succeeds");
+        assert!(lock_path.is_file(), "sibling hanzod.lock must exist");
+        assert!(sock_path.exists(), "unix socket must exist");
+
+        let err = bind_at(&sock_path)
+            .await
+            .err()
+            .expect("second bind must fail while first listener holds lock");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert!(
+            sock_path.exists(),
+            "second failed bind must never unlink live socket"
+        );
+
+        drop(bound1);
+
+        let _bound2 = bind_at(&sock_path)
+            .await
+            .expect("rebind succeeds cleanly after first listener drops");
+        assert!(sock_path.exists());
+    }
 }

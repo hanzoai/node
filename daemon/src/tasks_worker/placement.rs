@@ -107,10 +107,16 @@ impl TasksWorker {
             return Value::Null;
         }
         let cap = self.effective();
-        let hold = cfg.min_free_memory_gb.saturating_add(cfg.p1_reserve_gb);
+        let floor = if cfg.min_free_memory_gb > 0 {
+            cfg.min_free_memory_gb
+        } else {
+            crate::memory_admission::default_os_safety_floor_gib(self.hw.memory_bytes as usize)
+        };
+        let hold = floor.saturating_add(cfg.p1_reserve_gb);
         let limit = cfg.max_job_memory_gb.unwrap_or(u64::MAX);
+        let ledger = self.ledger_path.clone();
         let headroom = tokio::task::spawn_blocking(move || {
-            crate::memory_admission::measured_available()
+            crate::memory_admission::measured_available_at(&ledger)
                 .ok()
                 .map(|bytes| {
                     ((bytes as u64).min(cap.memory_bytes) >> 30)

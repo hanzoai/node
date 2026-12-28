@@ -6,8 +6,8 @@
 use crate::pqtls::{build_pure_pq_client_connector, verify_negotiated_client_tls, PurePqTlsConfig};
 use crate::wire::{
     decode_node_id_handshake, encode_batch_frame, encode_node_id_handshake, read_le_frame,
-    write_le_frame, LogBatch, LogRecord, MetricBatch, MetricFamily, Span, SpanBatch,
-    MSG_LOG_BATCH, MSG_METRIC_BATCH, MSG_SPAN_BATCH,
+    write_le_frame, write_le_frame_with_buf, LogBatch, LogRecord, MetricBatch, MetricFamily, Span,
+    SpanBatch, MSG_LOG_BATCH, MSG_METRIC_BATCH, MSG_SPAN_BATCH,
 };
 use rustls_pki_types::ServerName;
 use serde::Serialize;
@@ -64,7 +64,7 @@ struct ZapSender {
     transport: Transport,
     resolver: Option<TargetResolver>,
     last_host: Arc<StdMutex<Option<String>>>,
-    conn: AsyncMutex<Option<(String, Box<dyn ZapStream>)>>,
+    conn: AsyncMutex<Option<(String, Box<dyn ZapStream>, Vec<u8>)>>,
     sent: AtomicU64,
     errors: AtomicU64,
 }
@@ -181,7 +181,7 @@ impl ZapSender {
         let mut guard = self.conn.lock().await;
         if guard.is_none() {
             match self.connect().await {
-                Ok(c) => *guard = Some(c),
+                Ok((addr, stream)) => *guard = Some((addr, stream, Vec::with_capacity(4096))),
                 Err(e) => {
                     self.errors.fetch_add(1, Ordering::Relaxed);
                     return Err(e);
@@ -190,8 +190,12 @@ impl ZapSender {
         }
 
         let write_res = {
-            let (_, stream) = guard.as_mut().expect("connected");
-            tokio::time::timeout(SEND_TIMEOUT, write_le_frame(stream, &frame)).await
+            let (_, stream, scratch) = guard.as_mut().expect("connected");
+            tokio::time::timeout(
+                SEND_TIMEOUT,
+                write_le_frame_with_buf(stream, &frame, scratch),
+            )
+            .await
         };
 
         match write_res {
@@ -202,7 +206,7 @@ impl ZapSender {
             first_err => {
                 // One reconnect retry so rolling hanzo-cloud pods transition seamlessly.
                 *guard = None;
-                let conn = match self.connect().await {
+                let (addr, stream) = match self.connect().await {
                     Ok(c) => c,
                     Err(ce) => {
                         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -212,9 +216,14 @@ impl ZapSender {
                         ));
                     }
                 };
-                *guard = Some(conn);
-                let (_, stream) = guard.as_mut().expect("reconnected");
-                match tokio::time::timeout(SEND_TIMEOUT, write_le_frame(stream, &frame)).await {
+                *guard = Some((addr, stream, Vec::with_capacity(4096)));
+                let (_, stream, scratch) = guard.as_mut().expect("reconnected");
+                match tokio::time::timeout(
+                    SEND_TIMEOUT,
+                    write_le_frame_with_buf(stream, &frame, scratch),
+                )
+                .await
+                {
                     Ok(Ok(())) => {
                         self.sent.fetch_add(count, Ordering::Relaxed);
                         Ok(())

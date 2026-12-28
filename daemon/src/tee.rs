@@ -299,6 +299,11 @@ pub fn probe() -> TeeReport {
     classify_probe(&input)
 }
 
+/// Canonical alias for [`probe`] respecting `HANZO_TEE_MODE`.
+pub fn detect() -> TeeReport {
+    probe()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

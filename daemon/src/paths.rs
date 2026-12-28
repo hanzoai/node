@@ -66,6 +66,43 @@ pub fn share_policy() -> PathBuf {
     resolve_share_policy(std::env::var("HANZO_SHARE_POLICY_PATH").ok().as_deref())
 }
 
+fn resolve_contribute_file(override_path: Option<&str>, filename: &str) -> PathBuf {
+    if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(trimmed);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hanzo")
+        .join("contribute")
+        .join(filename)
+}
+
+/// `~/.hanzo/contribute/policy.json`: opt-in Zen 8 Open Network contribution policy.
+pub fn contribute_policy() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_POLICY_PATH").ok().as_deref(),
+        "policy.json",
+    )
+}
+
+/// `~/.hanzo/contribute/node.ed25519`: persistent 32-byte seed for the FIPS 204 ML-DSA-65 community node signing key (mode 0600).
+pub fn contribute_key() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_KEY_PATH").ok().as_deref(),
+        "node.ed25519",
+    )
+}
+
+/// `~/.hanzo/contribute/settlement_outbox.json`: durable idempotent on-chain settlement outbox (mode 0600).
+pub fn contribute_settlement_state() -> PathBuf {
+    resolve_contribute_file(
+        std::env::var("HANZO_CONTRIBUTE_SETTLEMENT_STATE_PATH")
+            .ok()
+            .as_deref(),
+        "settlement_outbox.json",
+    )
+}
+
 /// Loopback HTTP view of the same routes, for callers that cannot speak ZAP.
 pub const HTTP_ADDR: &str = "127.0.0.1:3690";
 
@@ -103,6 +140,38 @@ pub fn resolve_http_addr(cfg: &serde_json::Value) -> String {
     resolve_http_addr_from(env_addr.as_deref(), env_port.as_deref(), cfg_addr)
 }
 
+/// The data directory of one test. The variable belongs to the whole process, so
+/// a test that points it at its own folder holds it alone until this is dropped.
+#[cfg(test)]
+pub(crate) struct TestData {
+    prev: Option<std::ffi::OsString>,
+    _alone: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestData {
+    pub(crate) fn at(dir: &std::path::Path) -> Self {
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("HANZO_DATA_DIR");
+        std::env::set_var("HANZO_DATA_DIR", dir);
+        Self {
+            prev,
+            _alone: alone,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestData {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("HANZO_DATA_DIR", v),
+            None => std::env::remove_var("HANZO_DATA_DIR"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +195,20 @@ mod tests {
         assert_eq!(cloud_socket(), d.join("host").join("host.zap.sock"));
         assert!(bin().ends_with(PathBuf::from(".hanzo").join("bin")));
         assert!(!share_policy().as_os_str().is_empty());
+        assert_eq!(
+            resolve_contribute_file(Some(" /tmp/policy.json "), "policy.json"),
+            PathBuf::from("/tmp/policy.json")
+        );
+        assert!(contribute_policy().ends_with(
+            PathBuf::from(".hanzo")
+                .join("contribute")
+                .join("policy.json")
+        ));
+        assert!(contribute_key().ends_with(
+            PathBuf::from(".hanzo")
+                .join("contribute")
+                .join("node.ed25519")
+        ));
         assert_eq!(HTTP_ADDR, "127.0.0.1:3690");
         assert_eq!(resolve_http_addr_from(None, None, None), "127.0.0.1:3690");
         assert_eq!(

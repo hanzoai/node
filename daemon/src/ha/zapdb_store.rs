@@ -18,8 +18,9 @@ use crate::ha::hardstate::DbStopped;
 use crate::ha::store::key_fits;
 use crate::ha::wal::{ReplayStats, WAL_FILE_NAME, WAL_TMP_FILE_NAME};
 use crate::ha::zap::{
-    decode_snapshot_payload, decode_wal_record, encode_wal_record, read_frame, SnapshotData,
-    WalRecord, ZapFrame, MSG_COMPACT, MSG_LOG_ENTRY, MSG_SNAPSHOT,
+    decode_snapshot_payload, decode_wal_record, encode_wal_record, read_entry_payload, read_frame,
+    write_entry_payload_into, BinReader, SnapshotData, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY,
+    MSG_SNAPSHOT,
 };
 use zapdb::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 use std::collections::{BTreeMap, HashSet};
@@ -73,13 +74,8 @@ fn encode_entry_bytes(rec: &WalRecord) -> Vec<u8> {
 
 #[inline]
 fn decode_entry_bytes(bytes: &[u8]) -> io::Result<WalRecord> {
-    let frame = ZapFrame {
-        msg_type: MSG_LOG_ENTRY,
-        flags: 0,
-        req_id: 0,
-        payload: bytes.to_vec(),
-    };
-    decode_wal_record(&frame)
+    let mut r = BinReader::new(bytes);
+    read_entry_payload(&mut r)
 }
 
 fn read_u64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<u64>> {
@@ -106,13 +102,16 @@ fn read_i64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<i64>> {
     }
 }
 
-const ZAPDB_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const ZAPDB_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const ZAPDB_WRITE_BUF_BYTES: u64 = 16 * 1024 * 1024;
 const ZAPDB_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
 fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> {
     let db = Database::builder(path)
         .cache_size(ZAPDB_CACHE_BYTES)
+        // The index of a floor table is one block of megabytes. The cache holds no block larger
+        // than one of its shards (half a megabyte on 20 cores), so every lookup read it again.
+        .pin_lookup_blocks(true)
         .max_write_buffer_size(Some(ZAPDB_WRITE_BUF_BYTES))
         .max_journaling_size(ZAPDB_JOURNAL_BYTES)
         .open()
@@ -558,33 +557,46 @@ impl ZapdbWal {
         Ok(out)
     }
 
-    /// Sequential range scan of `zapdb.floor` for `[start, end)` (or `[start, ..)`
-    /// when `end` is empty), avoiding O(N) point lookups on large `list()` queries.
-    pub fn read_floor_range(
+    /// Bounded sequential scan of `zapdb.floor` across `[start, end_inclusive]`
+    /// returning only records whose keys are in `wanted`, skipping decode/alloc
+    /// for all other keys and stopping as soon as all wanted keys are loaded.
+    pub fn read_floor_subset(
         &self,
         start: &str,
-        end: &str,
+        end_inclusive: &str,
+        wanted: &HashSet<&str>,
     ) -> io::Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
         use std::ops::Bound;
+        if wanted.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let guard = self.inner.read().unwrap();
         let inner = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
-        let mut out = std::collections::HashMap::new();
-        let start_b = if start.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Included(start.as_bytes())
-        };
-        let end_b = if end.is_empty() {
-            Bound::Unbounded
-        } else {
-            Bound::Excluded(end.as_bytes())
-        };
-        for item in inner.floor.range::<&[u8], _>((start_b, end_b)) {
-            let val = item.value().map_err(zapdb_err)?;
+        let mut out = std::collections::HashMap::with_capacity(wanted.len());
+        let range = inner
+            .floor
+            .range::<&[u8], _>((
+                Bound::Included(start.as_bytes()),
+                Bound::Included(end_inclusive.as_bytes()),
+            ));
+        for item in range {
+            let (_key, Some(val)) = item
+                .into_inner_if(|k| {
+                    std::str::from_utf8(k.as_ref())
+                        .ok()
+                        .is_some_and(|s| wanted.contains(s))
+                })
+                .map_err(zapdb_err)?
+            else {
+                continue;
+            };
             let rec = decode_entry_bytes(val.as_ref())?;
             out.insert(rec.key, rec.value);
+            if out.len() >= wanted.len() {
+                break;
+            }
         }
         Ok(out)
     }
@@ -671,9 +683,9 @@ impl ZapdbWal {
         ))
     }
 
-    pub fn append_records(
+    pub fn append_records<R: std::borrow::Borrow<WalRecord>>(
         &self,
-        records: &[WalRecord],
+        records: &[R],
         term: u64,
         current_rev: i64,
         last_entry_term: u64,
@@ -687,12 +699,16 @@ impl ZapdbWal {
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
 
         let mut batch = inner.db.batch();
+        let mut scratch = Vec::with_capacity(512);
         for rec in records {
+            let rec = rec.borrow();
             if rec.rec_type == MSG_LOG_ENTRY {
+                scratch.clear();
+                write_entry_payload_into(&mut scratch, rec);
                 batch.insert(
                     &inner.log,
                     rec.revision.to_be_bytes(),
-                    encode_entry_bytes(rec),
+                    scratch.as_slice(),
                 );
             }
         }
@@ -733,9 +749,12 @@ impl ZapdbWal {
             ));
         }
         let mut batch = inner.db.batch();
+        let mut scratch = Vec::with_capacity(512);
         for rec in promoted_floor {
             if !rec.deleted {
-                batch.insert(&inner.floor, rec.key.as_bytes(), encode_entry_bytes(rec));
+                scratch.clear();
+                write_entry_payload_into(&mut scratch, rec);
+                batch.insert(&inner.floor, rec.key.as_bytes(), scratch.as_slice());
             } else {
                 batch.remove(&inner.floor, rec.key.as_bytes());
             }

@@ -1126,7 +1126,9 @@ fn normalize_version(v: &str) -> &str {
 }
 
 fn fetch_manifest(url: &str, bearer: Option<&str>) -> Result<ReleaseManifest, String> {
-    let mut req = ureq::get(url).timeout(Duration::from_secs(10));
+    let mut req = crate::zap_client::shared_http_agent()
+        .get(url)
+        .timeout(Duration::from_secs(10));
     if let Some(tok) = bearer {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
@@ -1183,7 +1185,9 @@ pub fn download_and_verify_to_staging(
     }
 
     let staged = staging_path_for(dest);
-    let mut req = ureq::get(&artifact.url).timeout(Duration::from_secs(120));
+    let mut req = crate::zap_client::shared_http_agent()
+        .get(&artifact.url)
+        .timeout(Duration::from_secs(120));
     if let Some(tok) = bearer {
         // Only send bearer token to Hanzo-owned hosts, never to external CDNs.
         if is_hanzo_host(&artifact.url) {
@@ -1489,7 +1493,8 @@ fn post_heartbeat(
     bearer: Option<&str>,
 ) -> Result<(u16, Value), String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
-    let mut req = ureq::post(endpoint)
+    let mut req = crate::zap_client::shared_http_agent()
+        .post(endpoint)
         .set("Content-Type", "application/json")
         .timeout(Duration::from_secs(8));
     if let Some(tok) = bearer {
@@ -1545,45 +1550,9 @@ pub(crate) fn schedule_self_reload() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proc::read_request;
     use std::io::Write;
     use std::net::TcpListener;
-
-    /// One HTTP request off `stream`: the head and the body its length names.
-    fn read_request(stream: &mut std::net::TcpStream) -> String {
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut content_len: Option<usize> = None;
-        let mut header_end: Option<usize> = None;
-        loop {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let hdrs = String::from_utf8_lossy(&buf[..pos]);
-                            for line in hdrs.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse::<usize>().ok();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(he) = header_end {
-                        if buf.len() >= he + content_len.unwrap_or(0) {
-                            break;
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        String::from_utf8_lossy(&buf).to_string()
-    }
 
     /// A cloud answering one request per entry of `replies` (status, JSON body), in
     /// order; status 0 hangs up unanswered. Joining it gives the request lines it was

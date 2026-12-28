@@ -5,12 +5,12 @@
 //! Byte-for-byte compatible with `pkg/drivers/quasar/wal.go`.
 
 use crate::ha::zap::{
-    decode_snapshot_payload, decode_wal_record, encode_snapshot_payload, encode_wal_record,
-    read_frame, write_frame, SnapshotData, WalRecord, ZapFrame, MSG_COMPACT, MSG_LOG_ENTRY,
-    MSG_SNAPSHOT,
+    decode_snapshot_payload, decode_wal_record, encode_snapshot_payload,
+    encode_wal_record_frame_into, read_frame, write_frame, SnapshotData, WalRecord, ZapFrame,
+    MSG_COMPACT, MSG_LOG_ENTRY, MSG_SNAPSHOT,
 };
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Seek, SeekFrom};
+use std::io::{self, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
@@ -21,7 +21,7 @@ pub const WAL_TMP_FILE_NAME: &str = "kine.zap.log.tmp";
 pub struct ZapWal {
     dir: PathBuf,
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    file: Mutex<Option<(File, Vec<u8>)>>,
     sync_writes: bool,
     size: AtomicI64,
 }
@@ -149,7 +149,7 @@ impl ZapWal {
             Self {
                 dir: dir.to_path_buf(),
                 path,
-                file: Mutex::new(Some(file)),
+                file: Mutex::new(Some((file, Vec::with_capacity(8 * 1024)))),
                 sync_writes,
                 size: AtomicI64::new(valid_offset as i64),
             },
@@ -162,15 +162,19 @@ impl ZapWal {
             return Ok(());
         }
         let mut guard = self.file.lock().unwrap();
-        let file = guard
+        let (file, scratch) = guard
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar wal: closed"))?;
 
-        let mut total = 0i64;
+        scratch.clear();
         for rec in records {
-            let frame = encode_wal_record(rec);
-            let n = write_frame(file, &frame)?;
-            total += n as i64;
+            encode_wal_record_frame_into(rec, scratch)?;
+        }
+        let total = scratch.len() as i64;
+        file.write_all(scratch)?;
+        if scratch.capacity() > 64 * 1024 {
+            scratch.clear();
+            scratch.shrink_to(16 * 1024);
         }
         if self.sync_writes {
             file.sync_data()?;
@@ -217,16 +221,21 @@ impl ZapWal {
         }
 
         let mut total_bytes = base_bytes;
-        for rec in tail {
-            let frame = encode_wal_record(rec);
-            match write_frame(&mut tmp_file, &frame) {
-                Ok(n) => total_bytes += n as i64,
-                Err(e) => {
+        if !tail.is_empty() {
+            let mut batch_buf = Vec::with_capacity(tail.len() * 128);
+            for rec in tail {
+                if let Err(e) = encode_wal_record_frame_into(rec, &mut batch_buf) {
                     drop(tmp_file);
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e);
                 }
             }
+            if let Err(e) = tmp_file.write_all(&batch_buf) {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            total_bytes += batch_buf.len() as i64;
         }
         if !tail.is_empty() && self.sync_writes {
             if let Err(e) = tmp_file.sync_data() {
@@ -255,7 +264,7 @@ impl ZapWal {
         }
         let mut new_file = opts.open(&self.path)?;
         new_file.seek(SeekFrom::Start(total_bytes as u64))?;
-        *guard = Some(new_file);
+        *guard = Some((new_file, Vec::with_capacity(8 * 1024)));
         self.size.store(total_bytes, Ordering::Relaxed);
         Ok(total_bytes)
     }
@@ -272,7 +281,7 @@ impl ZapWal {
 
     pub fn close(&self) -> io::Result<()> {
         let mut guard = self.file.lock().unwrap();
-        if let Some(f) = guard.take() {
+        if let Some((f, _)) = guard.take() {
             if self.sync_writes {
                 let _ = f.sync_data();
             }
