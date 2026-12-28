@@ -179,6 +179,12 @@ A run's result carries `exit_code` and `output_tail` (the last 16 KiB of the tra
 commit id) runs in a fresh checkout of that commit, fetched from the Factory with the claim's IAM token.
 The fleet heartbeat reports `memoryFree` in bytes.
 
+A job's memory is what its process tree takes (macOS physical footprint, which includes Metal memory;
+Linux resident pages plus GTT or unified NVIDIA memory), read at each job beat and sent as
+`memory_used_gb` and `memory_peak_gb`, on the completion too. Its ledger lease holds only what it has yet
+to take: what it asked for less its use, and after ten minutes `min(asked, peak + 15%)` (the peak itself
+if higher) less its use. Nothing is killed for growing.
+
 The wake stream (`sse_connected`) offers a public `https://` edge X25519+ML-KEM-768 and then ML-KEM-1024;
 a `zap+pq://` endpoint is offered ML-KEM-1024 only. Why it is down is `stream_error`.
 

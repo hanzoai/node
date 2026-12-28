@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const GIB: usize = 1024 * 1024 * 1024;
 const MIB: usize = 1024 * 1024;
@@ -358,71 +359,296 @@ fn is_pid_alive(pid: u32, expected_start_ticks: Option<u64>) -> bool {
     true
 }
 
+/// What a process or a process tree takes of this host's RAM now, and the most it has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub used: usize,
+    pub peak: usize,
+}
+
 fn live_pid_rss_bytes(pid: u32) -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
-            return 0;
-        };
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    return usize::try_from(kb.saturating_mul(1024)).unwrap_or(0);
-                }
+    pid_usage(pid).used
+}
+
+/// What the processes of the groups `groups`, and everything descended from them, take.
+/// The peak is the larger of what they take together now and the most one of them took.
+pub fn tree_usage(groups: &[u32]) -> Usage {
+    if groups.is_empty() {
+        return Usage::default();
+    }
+    let mut tree = Usage::default();
+    for pid in tree_pids(groups, &process_table()) {
+        let one = pid_usage(pid);
+        tree.used = tree.used.saturating_add(one.used);
+        tree.peak = tree.peak.max(one.peak);
+    }
+    tree.peak = tree.peak.max(tree.used);
+    tree
+}
+
+/// The members of `groups` in a table of (pid, parent, group), and their descendants,
+/// which may have left the group.
+fn tree_pids(groups: &[u32], table: &[(u32, u32, u32)]) -> Vec<u32> {
+    let mut tree: std::collections::BTreeSet<u32> = table
+        .iter()
+        .filter(|(_, _, group)| groups.contains(group))
+        .map(|&(pid, _, _)| pid)
+        .collect();
+    loop {
+        let before = tree.len();
+        for &(pid, parent, _) in table {
+            if tree.contains(&parent) {
+                tree.insert(pid);
             }
         }
-        0
+        if tree.len() == before {
+            return tree.into_iter().collect();
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return 0;
-        };
-        if pid <= 0 {
-            return 0;
-        }
-        // Query XNU's exact `ri_phys_footprint` (physical RAM + wired Metal GPU allocations) via
-        // `proc_pid_rusage` so already-materialized weights in this or peer processes are never
-        // double-subtracted from `vm_stat` available pages.
-        let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::proc_pid_rusage(
-                pid as libc::c_int,
-                libc::RUSAGE_INFO_V4,
-                (&mut ri as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
-            )
-        };
-        if rc == 0 {
-            let bytes = ri.ri_phys_footprint.max(ri.ri_resident_size);
-            return usize::try_from(bytes).unwrap_or(0);
-        }
-        // Fallback to `proc_pidinfo(PROC_PIDTASKINFO)` if `proc_pid_rusage` fails (e.g. EPERM).
-        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
-        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
-        // SAFETY: libproc fills an aligned proc_taskinfo. Only use a complete
-        // record. A vanished process or denied query gives no resident credit.
-        unsafe {
-            let n = libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTASKINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            );
-            if n != size {
-                return 0;
+}
+
+#[cfg(target_os = "linux")]
+fn process_table() -> Vec<(u32, u32, u32)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
+            let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(1);
+            Some((pid, fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn process_table() -> Vec<(u32, u32, u32)> {
+    let mut pids = vec![0 as libc::pid_t; 16 * 1024];
+    let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+    // SAFETY: libproc writes at most `bytes` into the buffer and returns how many pids.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(n).unwrap_or(0));
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    pids.into_iter()
+        .filter_map(|pid| {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+            // SAFETY: libproc fills an aligned proc_bsdinfo; only a whole one is read.
+            unsafe {
+                let got = libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                );
+                (got == size).then(|| {
+                    let info = info.assume_init();
+                    (info.pbi_pid, info.pbi_ppid, info.pbi_pgid)
+                })
             }
-            usize::try_from(info.assume_init().pti_resident_size).unwrap_or(0)
-        }
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_table() -> Vec<(u32, u32, u32)> {
+    Vec::new()
+}
+
+/// Linux: resident pages, plus the GPU memory that comes out of RAM without showing
+/// there, which is AMD GTT and, on a unified NVIDIA part, what the driver lists.
+#[cfg(target_os = "linux")]
+fn pid_usage(pid: u32) -> Usage {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.split_whitespace().next())
+            .and_then(|kb| kb.parse::<usize>().ok())
+            .map_or(0, |kb| kb.saturating_mul(1024))
+    };
+    let fdinfos: Vec<String> = fs::read_dir(format!("/proc/{pid}/fdinfo"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| fs::read_to_string(e.path()).ok())
+        .filter(|text| text.contains("drm-"))
+        .collect();
+    let gpu = gtt_of(&fdinfos).saturating_add(unified_nvidia_bytes(pid));
+    let used = field("VmRSS:").saturating_add(gpu);
+    Usage {
+        used,
+        peak: field("VmHWM:").saturating_add(gpu).max(used),
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        0
+}
+
+/// GTT a process holds, from its DRM `fdinfo` entries, each client counted once.
+#[cfg(any(target_os = "linux", test))]
+fn gtt_of(fdinfos: &[String]) -> usize {
+    let mut clients = std::collections::BTreeMap::<&str, usize>::new();
+    for text in fdinfos {
+        let value = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+                .map(str::trim)
+        };
+        let Some(held) = value("drm-resident-gtt").or_else(|| value("drm-memory-gtt")) else {
+            continue;
+        };
+        let mut parts = held.split_whitespace();
+        let number: usize = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let unit = match parts.next() {
+            Some("KiB") => 1 << 10,
+            Some("MiB") => 1 << 20,
+            _ => 1,
+        };
+        let client = clients.entry(value("drm-client-id").unwrap_or("")).or_default();
+        *client = (*client).max(number.saturating_mul(unit));
+    }
+    clients.values().sum()
+}
+
+/// What `nvidia-smi` lists for `pid` where the GPU has no memory of its own.
+#[cfg(target_os = "linux")]
+fn unified_nvidia_bytes(pid: u32) -> usize {
+    use crate::proc::{run_nvidia_smi_sync, NvidiaSmiOutcome};
+    use std::sync::{Mutex, OnceLock};
+    static UNIFIED: OnceLock<bool> = OnceLock::new();
+    static LISTED: Mutex<Option<(Instant, Vec<(u32, usize)>)>> = Mutex::new(None);
+    let ask = |args: &[&str]| match run_nvidia_smi_sync(args, Duration::from_secs(2)) {
+        NvidiaSmiOutcome::Output(o) if o.status.success() => {
+            Some(String::from_utf8_lossy(&o.stdout).into_owned())
+        }
+        _ => None,
+    };
+    let unified = *UNIFIED.get_or_init(|| {
+        Path::new("/proc/driver/nvidia").exists()
+            && ask(&["--query-gpu=memory.total", "--format=csv,noheader"])
+                .is_some_and(|total| total.contains("N/A"))
+    });
+    if !unified {
+        return 0;
+    }
+    let mut listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*listed, Some((at, _)) if at.elapsed() < Duration::from_secs(2)) {
+        let rows = ask(&[
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (pid, mib) = l.split_once(',')?;
+            let mib: usize = mib.trim().parse().ok()?;
+            Some((pid.trim().parse().ok()?, mib.saturating_mul(MIB)))
+        })
+        .collect();
+        *listed = Some((Instant::now(), rows));
+    }
+    listed.as_ref().map_or(0, |(_, rows)| {
+        rows.iter().filter(|r| r.0 == pid).map(|r| r.1).sum()
+    })
+}
+
+/// macOS: the physical footprint, which includes Metal memory that RSS does not show.
+#[cfg(target_os = "macos")]
+fn pid_usage(pid: u32) -> Usage {
+    let Some(pid) = libc::c_int::try_from(pid).ok().filter(|&p| p > 0) else {
+        return Usage::default();
+    };
+    // SAFETY: proc_pid_rusage fills the v4 record it is given.
+    let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut ri as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc == 0 {
+        let used = ri.ri_phys_footprint.max(ri.ri_resident_size) as usize;
+        let peak = (ri.ri_lifetime_max_phys_footprint as usize).max(used);
+        return Usage { used, peak };
+    }
+    // Another account's process: the task record still gives its resident size.
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: libproc fills an aligned proc_taskinfo; only a whole one is read.
+    let used = unsafe {
+        let n = libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        );
+        if n != size {
+            return Usage::default();
+        }
+        info.assume_init().pti_resident_size as usize
+    };
+    Usage { used, peak: used }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pid_usage(_pid: u32) -> Usage {
+    Usage::default()
+}
+
+/// How long a job keeps what it asked for before its reservation follows its use.
+const SETTLE_AFTER: Duration = Duration::from_secs(600);
+
+/// What a job still has to be given: its reservation less what it has taken. The
+/// reservation is what it asked for, and after ten minutes its peak and 15% more,
+/// no higher than asked unless the peak itself is.
+pub fn still_owed(asked: usize, usage: Usage, age: Duration) -> usize {
+    let reserved = if age < SETTLE_AFTER || usage.peak == 0 {
+        asked
+    } else {
+        asked
+            .min(usage.peak.saturating_add(usage.peak / 100 * 15))
+            .max(usage.peak)
+    };
+    reserved.saturating_sub(usage.used)
+}
+
+/// What running jobs have taken of what they asked, by lease: their leases carry only
+/// the rest, and the node's ceiling counts both.
+static TAKEN: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn taken() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, usize>> {
+    TAKEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One job's lease, to keep it to what the job has yet to take. It releases nothing.
+pub struct JobLease {
+    ledger_path: PathBuf,
+    lease_id: String,
+    asked: usize,
+    since: Instant,
+}
+
+impl JobLease {
+    /// Rewrites the lease for a job that now takes `usage`, peak and all. An engine
+    /// that subtracts what leases hold then counts nothing the job already has.
+    pub fn account(&self, usage: Usage) -> io::Result<()> {
+        self.account_at(usage, self.since.elapsed())
+    }
+
+    fn account_at(&self, usage: Usage, age: Duration) -> io::Result<()> {
+        let _g = FlockGuard::lock(&self.ledger_path)?;
+        let mut ledger = read_ledger(&self.ledger_path);
+        let Some(lease) = ledger.leases.iter_mut().find(|l| l.lease_id == self.lease_id) else {
+            return Ok(());
+        };
+        let owed = still_owed(self.asked, usage, age);
+        lease.total_bytes = owed;
+        lease.overhead_bytes = owed;
+        taken().insert(self.lease_id.clone(), usage.used);
+        write_ledger(&self.ledger_path, &ledger)
     }
 }
 
@@ -531,8 +757,7 @@ fn outstanding_bytes_with(
             let bytes = system_vms.entry(lease.pid).or_default();
             *bytes = bytes.saturating_add(lease.total_bytes);
         } else {
-            // General non-weight job reservations keep their full reservation:
-            // their materialized RSS belongs to job children, not the supervisor.
+            // A job's lease already holds only what its processes have yet to take.
             outstanding = outstanding.saturating_add(lease.total_bytes);
         }
     }
@@ -658,6 +883,18 @@ fn effective_available_with_gtt(
 pub struct JobReservation {
     ledger_path: PathBuf,
     lease_id: String,
+    asked: usize,
+}
+
+impl JobReservation {
+    pub fn lease(&self) -> JobLease {
+        JobLease {
+            ledger_path: self.ledger_path.clone(),
+            lease_id: self.lease_id.clone(),
+            asked: self.asked,
+            since: Instant::now(),
+        }
+    }
 }
 
 impl Drop for JobReservation {
@@ -665,6 +902,7 @@ impl Drop for JobReservation {
         if let Ok(_g) = FlockGuard::lock(&self.ledger_path) {
             let mut l = read_ledger(&self.ledger_path);
             l.leases.retain(|x| x.lease_id != self.lease_id);
+            taken().remove(&self.lease_id);
             let _ = write_ledger(&self.ledger_path, &l);
         }
     }
@@ -717,11 +955,16 @@ pub fn reserve_job_at(
         .leases
         .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
     if let Some(cap) = ceiling {
+        let held = taken();
         let reserved = ledger
             .leases
             .iter()
-            .map(|l| l.total_bytes)
+            .map(|l| {
+                let had = held.get(&l.lease_id).copied().unwrap_or(0);
+                l.total_bytes.saturating_add(had)
+            })
             .fold(0usize, usize::saturating_add);
+        drop(held);
         if reserved.saturating_add(bytes) > cap {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -763,6 +1006,7 @@ pub fn reserve_job_at(
     Ok(JobReservation {
         ledger_path,
         lease_id,
+        asked: bytes,
     })
 }
 

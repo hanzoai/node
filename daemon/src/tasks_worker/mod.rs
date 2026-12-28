@@ -22,6 +22,7 @@ mod gpu_lease_tests;
 mod hardware;
 mod heartbeat;
 mod lease;
+mod meter;
 mod placement;
 mod run;
 mod scientist_telemetry;

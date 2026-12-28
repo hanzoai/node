@@ -10,9 +10,9 @@ use super::delivery::{
     TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
 };
 use super::lease::{self, Beat, Keeper, Lease, Stop};
+use super::meter::Meter;
 use super::{TasksWorker, WorkerConfig, ENGINE_API};
-use crate::proc::RunProcesses;
-use crate::research::{LiveOutput, LIVE};
+use crate::research::LIVE;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ impl TasksWorker {
     /// `namespaces/`.
     pub(super) fn keep_lease(
         self: &Arc<Self>,
-        live: LiveOutput,
+        meter: Meter,
         lease: Lease,
         claimed: &str,
         cfg: &WorkerConfig,
@@ -40,24 +40,34 @@ impl TasksWorker {
         let wid = cfg.worker_id.clone();
         let lease_token = lease_token.to_owned();
         Keeper::start(lease, move || {
-            Arc::clone(&me).heartbeat_job(
-                claimed.clone(),
-                api.clone(),
-                path.clone(),
-                heartbeat_body(&wid, &lease_token, &live.tail()),
-            )
+            let (me, claimed, api, path) =
+                (Arc::clone(&me), claimed.clone(), api.clone(), path.clone());
+            let (meter, wid, lease_token) = (meter.clone(), wid.clone(), lease_token.clone());
+            async move {
+                let body = tokio::task::spawn_blocking(move || {
+                    meter.sample();
+                    let mut body = heartbeat_body(&wid, &lease_token, &meter.live.tail());
+                    meter.report(&mut body["details"]);
+                    body
+                })
+                .await;
+                match body {
+                    Ok(body) => me.heartbeat_job(claimed, api, path, body).await,
+                    Err(e) => Beat::Failed(format!("heartbeat task failed: {e}")),
+                }
+            }
         })
     }
 
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
         let token = job.token.clone();
         let mut keeper = job.keeper;
-        let live = job.live.clone();
         let lease = keeper.lease().clone();
 
         // `processes` follows what the run starts, so nothing the job held is released
         // while any of it may still be running.
-        let processes = RunProcesses::new();
+        let meter = job.meter.clone();
+        let processes = meter.processes.clone();
         let mut stop = None;
         let run = if keeper.has_stopped() {
             stop = Some(keeper.stopped().await);
@@ -72,7 +82,7 @@ impl TasksWorker {
                     stop = Some(ended);
                     Err(String::new())
                 }
-                r = processes.scope(LIVE.scope(live, self.execute_claimed(
+                r = processes.scope(LIVE.scope(meter.live.clone(), self.execute_claimed(
                     &job.act.r#type.name,
                     &job.wf_id,
                     &job.run_id,
@@ -153,7 +163,10 @@ impl TasksWorker {
         let paused_by_operator = stop == Some(Stop::Paused);
         // Processes left behind are a failure too, unless the job already has a worse one.
         let run = left.map_or(run, Err);
-        let outcome = lease::verdict(stop.as_ref(), run);
+        let mut outcome = lease::verdict(stop.as_ref(), run);
+        if let Ok(result @ Value::Object(_)) = &mut outcome {
+            meter.report(result);
+        }
 
         if paused_by_operator {
             return Ok(true);

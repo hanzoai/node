@@ -304,3 +304,101 @@ Anonymous pages:                              893836.
         (23474 + 6764952 + 4106) * 16384
     );
 }
+
+#[test]
+fn a_job_is_counted_once_and_settles_to_what_it_uses() {
+    // A 128 GiB Mac: a training job asked for 80, takes 42, peaked at 47.
+    let gib = |n: f64| (n * GIB as f64) as usize;
+    let usage = Usage {
+        used: gib(42.0),
+        peak: gib(47.0),
+    };
+    let phys = PhysicalMemory {
+        total_bytes: gib(128.0),
+        available_bytes: gib(128.0 - 42.0),
+        swap_used_bytes: 0,
+    };
+    let lease = |owed: usize| MemoryLeaseRecord {
+        lease_id: "job-train".into(),
+        pid: std::process::id(),
+        process_start_ticks: None,
+        model_id: "job:train".into(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: owed,
+        total_bytes: owed,
+        updated_at_unix: 0,
+    };
+    let free = |owed| effective_available_with_gtt(phys, &[lease(owed)], |_| 0, |_| Vec::new(), 0);
+
+    let early = still_owed(gib(80.0), usage, Duration::from_secs(60));
+    assert_eq!(early, gib(80.0) - gib(42.0));
+    assert_eq!(free(early), gib(128.0 - 80.0));
+
+    let settled = still_owed(gib(80.0), usage, Duration::from_secs(601));
+    assert_eq!(settled, gib(47.0) + gib(47.0) / 100 * 15 - gib(42.0));
+    assert!(free(settled) >= gib(39.24) + default_os_safety_floor_bytes(phys.total_bytes));
+
+    // Growth past what was asked is followed, not cut.
+    let grown = Usage {
+        used: gib(90.0),
+        peak: gib(95.0),
+    };
+    assert_eq!(
+        still_owed(gib(80.0), grown, Duration::from_secs(900)),
+        gib(5.0)
+    );
+    // A job never seen keeps what it asked for.
+    let unseen = Usage::default();
+    assert_eq!(
+        still_owed(gib(80.0), unseen, Duration::from_secs(900)),
+        gib(80.0)
+    );
+}
+
+#[test]
+fn a_leases_file_entry_carries_only_what_is_still_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.json");
+    let held = reserve_job_at(path.clone(), "meter", 4 * MIB, 0, None).unwrap();
+    let usage = Usage {
+        used: 3 * MIB,
+        peak: 3 * MIB,
+    };
+    held.lease().account(usage).unwrap();
+    assert_eq!(active_leases_at(&path).unwrap()[0].total_bytes, MIB);
+    drop(held);
+    assert!(active_leases_at(&path).unwrap().is_empty());
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_trees_memory_counts_the_children() {
+    use std::os::unix::process::CommandExt;
+    let mut parent = crate::proc::bg_std_cmd("sh")
+        .args(["-c", "sleep 30 & wait"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = parent.id();
+    let mut seen = 0;
+    for _ in 0..200 {
+        seen = tree_pids(&[group], &process_table()).len();
+        if seen >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let usage = tree_usage(&[group]);
+    // SAFETY: signals the group this test started.
+    unsafe { libc::kill(-(group as libc::pid_t), libc::SIGKILL) };
+    let _ = parent.wait();
+    assert!(seen >= 2, "{seen}");
+    assert!(usage.used > 0 && usage.peak >= usage.used, "{usage:?}");
+}
+
+#[test]
+fn gtt_is_counted_once_a_client() {
+    let entry = |id: u32| format!("drm-client-id:\t{id}\ndrm-memory-gtt:\t2048 KiB\n");
+    assert_eq!(gtt_of(&[entry(1), entry(1), entry(2)]), 4 * MIB);
+}

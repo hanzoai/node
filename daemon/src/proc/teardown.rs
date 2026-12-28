@@ -80,6 +80,11 @@ impl RunProcesses {
         });
     }
 
+    /// The process groups this run's commands were spawned as.
+    pub fn groups(&self) -> Vec<u32> {
+        lock(&self.0.groups).clone()
+    }
+
     /// The process group a command of the current run was spawned as.
     pub fn spawned(pid: Option<u32>) {
         let _ = RUN.try_with(|run| lock(&run.0.groups).extend(pid));

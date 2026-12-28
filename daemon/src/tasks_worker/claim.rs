@@ -30,7 +30,7 @@ use super::{
 #[path = "attempt.rs"]
 pub(super) mod attempt;
 use super::lease::{Keeper, Lease};
-use crate::research::LiveOutput;
+use super::meter::Meter;
 #[path = "slices.rs"]
 mod slices;
 use serde_json::{json, Value};
@@ -55,8 +55,8 @@ pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
     /// Keeps the lease, from the claim on.
     pub(super) keeper: Keeper,
-    /// What the running command has written, sent with each beat.
-    pub(super) live: LiveOutput,
+    /// What the running job writes and takes, read at each beat.
+    pub(super) meter: Meter,
     pub(super) namespace: String,
     pub(super) target_gpu_index: Option<usize>,
     pub(super) cfg: WorkerConfig,
@@ -312,9 +312,9 @@ impl TasksWorker {
         }
         // Beats from here, so a slow admission cannot lose a job before it starts. Every
         // return below drops the keeper, which ends it.
-        let live = LiveOutput::default();
+        let meter = Meter::new();
         let keeper = self.keep_lease(
-            live.clone(),
+            meter.clone(),
             lease,
             token,
             &cfg,
@@ -772,6 +772,10 @@ impl TasksWorker {
             None
         };
 
+        if let Some(reservation) = &reservation {
+            meter.holds(reservation.lease());
+        }
+
         let mut slice_limit = None;
         if let Some(roster) = roster {
             let idle = cfg.probe_gpu_util
@@ -817,7 +821,7 @@ impl TasksWorker {
         Ok(Some(Admitted {
             act,
             keeper,
-            live,
+            meter,
             namespace: ns.to_string(),
             target_gpu_index,
             cfg,
