@@ -103,6 +103,15 @@ impl Brand {
         }
     }
 
+    /// The name the brand's Desktop holds on the session bus while it runs.
+    pub const fn desktop_name(self) -> &'static str {
+        match self {
+            Self::Hanzo => "ai.hanzo.desktop.SingleInstance",
+            Self::Zoo => "com.zoo.desktop.SingleInstance",
+            Self::Lux => "com.lux.desktop.SingleInstance",
+        }
+    }
+
     /// Linux systemd unit name.
     pub const fn linux_unit(self) -> &'static str {
         match self {

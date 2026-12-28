@@ -7,6 +7,8 @@
 //! - On Linux desktop sessions (GNOME `ubuntu-appindicators`, KDE Plasma, etc.),
 //!   `hanzod` registers directly as a `StatusNotifierItem` over the user D-Bus
 //!   session via pure-Rust `ksni` (zero C/GTK dependencies).
+//! - The icon is up only while Hanzo Desktop, which has its own, is not running:
+//!   the daemon follows Desktop's name on the session bus.
 //! - Displays live loaded local models (both `hanzod`-managed `Engine` and local
 //!   desktop inference endpoints such as Zen7 `:36900`), live
 //!   GPU/RAM telemetry, local models on disk (click to load/unload), and local
@@ -499,6 +501,55 @@ impl TrayHandle {
     }
 }
 
+/// Whether `name` is held on the bus: how it is now, then every change. The bus
+/// says so itself; nothing is asked again.
+#[cfg(target_os = "linux")]
+async fn held(
+    bus: &zbus::Connection,
+    name: &'static str,
+) -> zbus::Result<impl futures_util::Stream<Item = bool>> {
+    use futures_util::StreamExt;
+    let daemon = zbus::fdo::DBusProxy::new(bus).await?;
+    // Subscribed before asking, so no change between the two is missed.
+    let changes = daemon
+        .receive_name_owner_changed_with_args(&[(0, name)])
+        .await?;
+    let now = daemon.name_has_owner(name.try_into()?).await?;
+    let changes = changes.map(|s| s.args().is_ok_and(|a| a.new_owner().is_some()));
+    Ok(futures_util::stream::iter([now]).chain(changes))
+}
+
+/// Puts the icon up, trying again while the desktop's tray is not there yet.
+#[cfg(target_os = "linux")]
+async fn register(tray: impl Fn() -> HanzoTray) -> Option<ksni::Handle<HanzoTray>> {
+    use ksni::TrayMethods;
+    for delay in [0u64, 2, 5, 10, 20] {
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        let tray = tray();
+        let said = (
+            tray.snapshot.loaded.len(),
+            tray.snapshot.disk_models.len(),
+            tray.snapshot.peers.len(),
+        );
+        match tray.spawn().await {
+            Ok(h) => {
+                let b = crate::brand::current();
+                eprintln!(
+                    "{}: system tray registered ({}, {} loaded models, {} on disk, {} peers)",
+                    b.daemon_name(),
+                    b.service_id(),
+                    said.0,
+                    said.1,
+                    said.2
+                );
+                return Some(h);
+            }
+            Err(e) => eprintln!("hanzod: tray registration pending ({e}); retrying"),
+        }
+    }
+    None
+}
+
 /// Spawns the native `hanzod` system tray icon if enabled and a desktop session
 /// bus is present. Subscribes directly to `StateBus` (event-driven, zero polling).
 pub fn maybe_spawn(
@@ -519,66 +570,63 @@ pub fn maybe_spawn(
         let refresh_notify = events.notifier();
         let rt = tokio::runtime::Handle::current();
         let task = tokio::spawn(async move {
-            use ksni::TrayMethods;
+            use futures_util::StreamExt;
 
             let (mut rx, _guard) = events.subscribe();
-            let initial = rx.borrow_and_update().clone();
-
-            let delays = [0u64, 2, 5, 10, 20];
+            // Desktop has an icon of its own: ours shows only while it does not run.
+            let desktop = async {
+                let bus = zbus::Connection::session().await?;
+                held(&bus, crate::brand::current().desktop_name()).await
+            };
+            let mut desktop = match desktop.await {
+                Ok(running) => running.boxed(),
+                Err(e) => {
+                    eprintln!("hanzod: tray cannot watch for Desktop: {e}");
+                    futures_util::stream::iter([false]).chain(futures_util::stream::pending()).boxed()
+                }
+            };
+            let mut running = desktop.next().await.unwrap_or(false);
             let mut handle: Option<ksni::Handle<HanzoTray>> = None;
-            for delay in delays {
-                if delay > 0 {
-                    tokio::select! {
+            loop {
+                if !running && handle.is_none() {
+                    let initial = rx.borrow_and_update().clone();
+                    let tray = || HanzoTray {
+                        node: initial.node.clone(),
+                        http_addr: http_addr.clone(),
+                        has_desktop: desktop_binary().is_some(),
+                        physical,
+                        snapshot: initial.clone(),
+                        engine: engine.clone(),
+                        rt: rt.clone(),
+                        refresh_notify: refresh_notify.clone(),
+                    };
+                    handle = tokio::select! {
                         _ = &mut stop_rx => return,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
-                    }
+                        h = register(tray) => h,
+                    };
                 }
-                let tray = HanzoTray {
-                    node: initial.node.clone(),
-                    http_addr: http_addr.clone(),
-                    has_desktop: desktop_binary().is_some(),
-                    physical,
-                    snapshot: initial.clone(),
-                    engine: engine.clone(),
-                    rt: rt.clone(),
-                    refresh_notify: refresh_notify.clone(),
-                };
-                match tray.spawn().await {
-                    Ok(h) => {
-                        let b = crate::brand::current();
-                        eprintln!(
-                            "{}: system tray registered ({}, {} loaded models, {} on disk, {} peers — event-driven)",
-                            b.daemon_name(),
-                            b.service_id(),
-                            initial.loaded.len(),
-                            initial.disk_models.len(),
-                            initial.peers.len()
-                        );
-                        handle = Some(h);
-                        break;
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let snapshot = rx.borrow_and_update().clone();
+                        if let Some(h) = &handle {
+                            h.update(move |tray: &mut HanzoTray| tray.snapshot = snapshot).await;
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("hanzod: tray registration pending ({e}); retrying");
-                    }
-                }
-            }
-
-            if let Some(h) = handle {
-                loop {
-                    tokio::select! {
-                        _ = &mut stop_rx => break,
-                        changed = rx.changed() => {
-                            if changed.is_err() {
-                                break;
+                    Some(now) = desktop.next() => {
+                        running = now;
+                        if running {
+                            if let Some(h) = handle.take() {
+                                h.shutdown().await;
                             }
-                            let snap_for_update = rx.borrow_and_update().clone();
-                            h.update(move |tray: &mut HanzoTray| {
-                                tray.snapshot = snap_for_update;
-                            })
-                            .await;
                         }
                     }
                 }
+            }
+            if let Some(h) = handle {
                 h.shutdown().await;
             }
         });
@@ -677,5 +725,48 @@ mod tests {
         let (used, total) = parse_meminfo_gib(sample).expect("valid meminfo");
         assert!((total - 122.19).abs() < 0.1, "got total={total}");
         assert!((used - 56.43).abs() < 0.1, "got used={used}");
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn soon<S: futures_util::Stream<Item = bool> + Unpin>(said: &mut S) -> Option<bool> {
+        use futures_util::StreamExt;
+        tokio::time::timeout(std::time::Duration::from_secs(5), said.next())
+            .await
+            .unwrap()
+    }
+
+    /// A private bus with a stand-in that takes and leaves Desktop's name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_icon_follows_whether_desktop_holds_its_name() {
+        use std::io::BufRead;
+        let mut daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        std::io::BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let join = || async {
+            zbus::connection::Builder::address(address.trim())
+                .unwrap()
+                .build()
+                .await
+                .unwrap()
+        };
+        let name = crate::brand::Brand::Hanzo.desktop_name();
+        let watcher = join().await;
+        let mut running = Box::pin(held(&watcher, name).await.unwrap());
+        assert_eq!(soon(&mut running).await, Some(false));
+        let desktop = join().await;
+        desktop.request_name(name).await.unwrap();
+        assert_eq!(soon(&mut running).await, Some(true));
+        // Desktop leaving, however it leaves, drops its connection.
+        drop(desktop);
+        assert_eq!(soon(&mut running).await, Some(false));
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
     }
 }
