@@ -38,13 +38,9 @@ impl TasksWorker {
                 crate::proc::NvidiaSmiOutcome::Output(o) if o.status.success() => {
                     gpu_load(&String::from_utf8_lossy(&o.stdout))
                 }
-                crate::proc::NvidiaSmiOutcome::Skipped => {
-                    return self
-                        .gpu_util_cache
-                        .lock()
-                        .unwrap()
-                        .and_then(|(_, cached)| cached);
-                }
+                // A skipped or timed-out probe has no new measurement. Only
+                // sample_gpu_util can reuse telemetry within its two-second window.
+                crate::proc::NvidiaSmiOutcome::Skipped => return None,
                 _ => None,
             }
         } else if has_rocm {
