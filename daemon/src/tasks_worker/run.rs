@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Execution lifecycle, lease heartbeating, and terminal result delivery for an
+//! Execution lifecycle, lease heartbeating (timed in `lease.rs`), and terminal result delivery for an
 //! admitted `TasksWorker` job.
 
 use super::claim::Admitted;
@@ -9,138 +9,122 @@ use super::delivery::{
     heartbeat_body, http_json_post, post_terminal_with_retry, safe_id, terminal_report,
     TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
 };
-use super::{TasksWorker, ENGINE_API, JOB_HEARTBEAT_SECS};
+use super::lease::{self, Beat, Keeper, Lease, Stop};
+use super::{TasksWorker, WorkerConfig, ENGINE_API};
+use crate::proc::RunProcesses;
 use crate::research::{LiveOutput, LIVE};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
+
+/// How often a job's leftover processes are looked for again.
+const HELD_CHECK: Duration = Duration::from_secs(5);
 
 impl TasksWorker {
+    /// Starts keeping the lease of a job just claimed. `job` is its path under
+    /// `namespaces/`.
+    pub(super) fn keep_lease(
+        self: &Arc<Self>,
+        live: LiveOutput,
+        lease: Lease,
+        claimed: &str,
+        cfg: &WorkerConfig,
+        job: &str,
+        lease_token: &str,
+    ) -> Keeper {
+        let me = Arc::clone(self);
+        let claimed = claimed.to_owned();
+        let api = cfg.cloud_api.clone();
+        let path = format!("{ENGINE_API}/namespaces/{job}/heartbeat");
+        let wid = cfg.worker_id.clone();
+        let lease_token = lease_token.to_owned();
+        Keeper::start(lease, move || {
+            Arc::clone(&me).heartbeat_job(
+                claimed.clone(),
+                api.clone(),
+                path.clone(),
+                heartbeat_body(&wid, &lease_token, &live.tail()),
+            )
+        })
+    }
+
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
         let token = job.token.clone();
-        let hb_stop = Arc::new(AtomicBool::new(false));
-        let canceled = Arc::new(Notify::new());
-        let paused = Arc::new(Notify::new());
-        let live = LiveOutput::default();
-        let hb_handle = {
-            let live = live.clone();
-            let canceled = Arc::clone(&canceled);
-            let paused = Arc::clone(&paused);
-            let me = Arc::clone(self);
-            let stop = Arc::clone(&hb_stop);
-            let tok = token.clone();
-            let api = job.cfg.cloud_api.clone();
-            let ns = job.namespace.clone();
-            let wid = job.cfg.worker_id.clone();
-            let wf = job.wf_id.clone();
-            let run = job.run_id.clone();
-            let lease = job.act.lease_token.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(JOB_HEARTBEAT_SECS));
-                tick.tick().await;
-                while !stop.load(Ordering::Relaxed) {
-                    tick.tick().await;
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Some(current) = me.lease_credential(&tok).await else {
-                        canceled.notify_one();
-                        break;
-                    };
-                    let mut active_cred = current;
-                    let said = live.tail();
-                    let mut beat = {
-                        let api_c = api.clone();
-                        let ns_c = ns.clone();
-                        let auth = format!("Bearer {active_cred}");
-                        let wid_c = wid.clone();
-                        let wf_c = wf.clone();
-                        let run_c = run.clone();
-                        let lease_c = lease.clone();
-                        let said_c = said.clone();
-                        tokio::task::spawn_blocking(move || {
-                            http_json_post(
-                                &api_c,
-                                &auth,
-                                &format!(
-                                    "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
-                                ),
-                                &heartbeat_body(&wid_c, &lease_c, &said_c),
-                            )
-                        })
-                        .await
-                    };
-                    if let Ok(Err(e)) = &beat {
-                        if crate::me::is_http_401(e) {
-                            if let Some(fresh) = me.refresh_lease_credential(&tok).await {
-                                if fresh != active_cred {
-                                    active_cred = fresh;
-                                    let api_c = api.clone();
-                                    let ns_c = ns.clone();
-                                    let auth = format!("Bearer {active_cred}");
-                                    let wid_c = wid.clone();
-                                    let wf_c = wf.clone();
-                                    let run_c = run.clone();
-                                    let lease_c = lease.clone();
-                                    let said_c = said.clone();
-                                    beat = tokio::task::spawn_blocking(move || {
-                                        http_json_post(
-                                            &api_c,
-                                            &auth,
-                                            &format!(
-                                                "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
-                                            ),
-                                            &heartbeat_body(&wid_c, &lease_c, &said_c),
-                                        )
-                                    })
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                    if let Ok(Err(e)) = &beat {
-                        if e.contains("activity conflict: paused") || e.contains("activity paused")
-                        {
-                            paused.notify_one();
-                        } else if e.contains("activity terminal") {
-                            canceled.notify_one();
-                        }
-                    }
-                    let _ = me.heartbeat_only(&active_cred).await;
-                }
-            })
-        };
+        let mut keeper = job.keeper;
+        let live = job.live.clone();
+        let lease = keeper.lease().clone();
 
-        let mut paused_by_operator = false;
-        let outcome = tokio::select! {
-            r = LIVE.scope(live, self.execute_claimed(
-                &job.act.r#type.name,
-                &job.wf_id,
-                &job.run_id,
-                job.act.attempt.max(1),
-                &job.act.input,
-                &job.cfg,
-                &token,
-                job.is_queue_job,
-                job.by_owner,
-                job.by_org_member,
-                job.by_grant,
-                job.target_gpu_index,
-                job.shared_engine_url.as_deref(),
-            )) => r,
-            _ = paused.notified() => {
-                paused_by_operator = true;
-                Err("paused".to_string())
-            }
-            _ = canceled.notified() => Err("canceled".to_string()),
-            _ = tokio::time::sleep(job.slice_limit.unwrap_or_default()), if job.slice_limit.is_some() => {
-                Err("research window ended".to_string())
+        // `processes` follows what the run starts, so nothing the job held is released
+        // while any of it may still be running.
+        let processes = RunProcesses::new();
+        let mut stop = None;
+        let run = if keeper.has_stopped() {
+            stop = Some(keeper.stopped().await);
+            Err(String::new())
+        } else if lease.expired() {
+            stop = Some(Stop::Lost(lease.lost("it ran out before the job started")));
+            Err(String::new())
+        } else {
+            tokio::select! {
+                biased;
+                ended = keeper.stopped() => {
+                    stop = Some(ended);
+                    Err(String::new())
+                }
+                r = processes.scope(LIVE.scope(live, self.execute_claimed(
+                    &job.act.r#type.name,
+                    &job.wf_id,
+                    &job.run_id,
+                    job.act.attempt.max(1),
+                    &job.act.input,
+                    &job.cfg,
+                    &token,
+                    job.is_queue_job,
+                    job.by_owner,
+                    job.by_org_member,
+                    job.by_grant,
+                    job.target_gpu_index,
+                    job.shared_engine_url.as_deref(),
+                ))) => r,
+                _ = tokio::time::sleep(job.slice_limit.unwrap_or_default()), if job.slice_limit.is_some() => {
+                    Err("research window ended".to_string())
+                }
             }
         };
-        hb_stop.store(true, Ordering::Relaxed);
-        hb_handle.abort();
+        // A run that ended as the lease did has not succeeded.
+        if stop.is_none() && lease.expired() {
+            stop = Some(Stop::Lost(lease.lost("no heartbeat was accepted in time")));
+        }
+
+        let left = processes.settle().await;
+        if let Some(why) = &left {
+            eprintln!(
+                "hanzod tasks_worker: {}/{}: {why}; keeping its memory reservation and GPU lease",
+                job.wf_id, job.run_id
+            );
+            let held = (
+                job.reservation.take(),
+                job.suspended_engine.take(),
+                job._gpu_lock.take(),
+                job._exclusive_writer.take(),
+                job._shared_reader.take(),
+                job._slot.take(),
+            );
+            let processes = processes.clone();
+            tokio::spawn(async move {
+                while processes.left().is_some() {
+                    tokio::time::sleep(HELD_CHECK).await;
+                }
+                let (reservation, suspended, _lock, _writer, _reader, _slot) = held;
+                drop(reservation);
+                if let Some(suspended) = suspended {
+                    if let Err(e) = suspended.restore().await {
+                        eprintln!("hanzod tasks_worker: failed to restore resident engine: {e}");
+                    }
+                }
+            });
+        }
 
         // Release the job's memory reservation BEFORE reloading the suspended resident
         // engine so memory_admission sees the freed RAM immediately, while keeping the
@@ -151,6 +135,25 @@ impl TasksWorker {
                 eprintln!("hanzod tasks_worker: failed to restore resident engine: {e}");
             }
         }
+
+        // Decided last, so the lease is kept while the engine is restored: a stop that
+        // arrived meanwhile, or a lease that ran out, still denies the run its result.
+        if stop.is_none() {
+            if keeper.has_stopped() {
+                stop = Some(keeper.stopped().await);
+            } else if lease.expired() {
+                stop = Some(Stop::Lost(lease.lost("no heartbeat was accepted in time")));
+            }
+        }
+        drop(keeper);
+        let lost = matches!(stop, Some(Stop::Lost(_)));
+        if let Some(Stop::Lost(cause)) = &stop {
+            eprintln!("hanzod tasks_worker: {}/{}: {cause}", job.wf_id, job.run_id);
+        }
+        let paused_by_operator = stop == Some(Stop::Paused);
+        // Processes left behind are a failure too, unless the job already has a worse one.
+        let run = left.map_or(run, Err);
+        let outcome = lease::verdict(stop.as_ref(), run);
 
         if paused_by_operator {
             return Ok(true);
@@ -232,6 +235,12 @@ impl TasksWorker {
         let api_term = api.clone();
         let auth_term = auth.clone();
         if let Err(e) = delivered {
+            if lost {
+                // Expected: the job is no longer this worker's to report on.
+                eprintln!("hanzod tasks_worker: the lost job's failure report was not taken: {e}");
+                self.metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
+                return Ok(true);
+            }
             eprintln!(
                 "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable): {e}"
             );
@@ -265,5 +274,39 @@ impl TasksWorker {
             .await;
         }
         Ok(true)
+    }
+    /// One heartbeat on a claimed job, with a fresh credential once on a 401.
+    async fn heartbeat_job(
+        self: Arc<Self>,
+        claimed: String,
+        api: String,
+        path: String,
+        body: Value,
+    ) -> Beat {
+        let Some(mut credential) = self.lease_credential(&claimed).await else {
+            return Beat::Terminal;
+        };
+        let post = |credential: &str| {
+            let (api, path, body) = (api.clone(), path.clone(), body.clone());
+            let auth = format!("Bearer {credential}");
+            tokio::task::spawn_blocking(move || http_json_post(&api, &auth, &path, &body))
+        };
+        let mut answer = post(&credential).await;
+        if matches!(&answer, Ok(Err(e)) if crate::me::is_http_401(e)) {
+            if let Some(fresh) = self.refresh_lease_credential(&claimed).await {
+                if fresh != credential {
+                    credential = fresh;
+                    answer = post(&credential).await;
+                }
+            }
+        }
+        // The machine's presence, apart from the lease, which must not wait on it.
+        tokio::spawn(async move {
+            let _ = self.heartbeat_only(&credential).await;
+        });
+        match answer {
+            Ok(answer) => lease::judge(answer),
+            Err(e) => Beat::Failed(format!("heartbeat task failed: {e}")),
+        }
     }
 }

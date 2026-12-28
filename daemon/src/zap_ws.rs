@@ -161,6 +161,8 @@ pub enum ZapTransport {
         _conn: wtransport::Connection,
         send: wtransport::SendStream,
         recv: wtransport::RecvStream,
+        /// The frame being read, so far.
+        rx: Vec<u8>,
         write_buf: Vec<u8>,
     },
     Ws(ZapWsStream),
@@ -210,6 +212,7 @@ impl ZapTransport {
             _conn: conn,
             send,
             recv,
+            rx: Vec::new(),
             write_buf: Vec::with_capacity(4096),
         })
     }
@@ -225,6 +228,7 @@ impl ZapTransport {
         }
     }
 
+    /// Cancel-safe: dropping the future loses no bytes; the next call resumes.
     pub async fn recv_event(&mut self) -> io::Result<ZapRecv> {
         match self {
             Self::Quic { .. } => match self.recv_binary().await? {
@@ -258,33 +262,59 @@ impl ZapTransport {
         }
     }
 
+    /// Cancel-safe, as [`Self::recv_event`].
     pub async fn recv_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
         match self {
-            Self::Quic { recv, .. } => {
-                let mut head = [0u8; 4];
-                match recv.read_exact(&mut head).await {
-                    Ok(_) => {}
-                    Err(wtransport::error::StreamReadExactError::FinishedEarly(_)) => {
-                        return Ok(None)
-                    }
-                    Err(e) => return Err(io::Error::other(e.to_string())),
-                }
-                let n = u32::from_le_bytes(head) as usize;
-                if n > MAX_ZAP_FRAME {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ZAP frame too large",
-                    ));
-                }
-                let mut buf = vec![0u8; n];
-                recv.read_exact(&mut buf)
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                Ok(Some(buf))
-            }
+            Self::Quic { recv, rx, .. } => read_prefixed(recv, rx).await,
             Self::Ws(ws) => ws.recv_binary().await,
         }
     }
+}
+
+/// Grows `rx` to `n` bytes. What has been taken from `r` is in `rx` at every
+/// await, so dropping this future loses nothing. `false`: the stream ended
+/// before the frame began; an end inside a frame is an error.
+async fn fill<R: AsyncRead + Unpin>(r: &mut R, rx: &mut Vec<u8>, n: usize) -> io::Result<bool> {
+    while rx.len() < n {
+        let want = n - rx.len();
+        rx.reserve(want);
+        let got = match (&mut *r).take(want as u64).read_buf(rx).await {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => 0,
+            got => got?,
+        };
+        if got == 0 {
+            if rx.is_empty() {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "zap: stream ended inside a frame",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// One `[u32 LE length][envelope]` frame of the QUIC stream; `rx` holds it
+/// while it is incomplete.
+async fn read_prefixed<R: AsyncRead + Unpin>(
+    r: &mut R,
+    rx: &mut Vec<u8>,
+) -> io::Result<Option<Vec<u8>>> {
+    if !fill(r, rx, 4).await? {
+        return Ok(None);
+    }
+    let n = u32::from_le_bytes([rx[0], rx[1], rx[2], rx[3]]) as usize;
+    if n > MAX_ZAP_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ZAP frame too large",
+        ));
+    }
+    fill(r, rx, 4 + n).await?;
+    let mut frame = std::mem::take(rx);
+    frame.drain(..4);
+    Ok(Some(frame))
 }
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -294,7 +324,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 /// zero-allocation coalesced single-syscall frame writes.
 pub struct ZapWsStream {
     io: BufReader<Box<dyn AsyncStream>>,
+    /// The WebSocket frame being read, so far.
+    rx: Vec<u8>,
+    /// The fragments of the message being read, so far.
+    assembled: Option<Vec<u8>>,
+    /// Frames not yet written out; the first `sent` bytes of them are.
     write_buf: Vec<u8>,
+    sent: usize,
     rng: SystemRandom,
 }
 
@@ -419,11 +455,19 @@ impl ZapWsStream {
             ));
         }
 
-        Ok(Self {
-            io: io_box,
+        Ok(Self::over(io_box, rng))
+    }
+
+    /// A stream whose upgrade is done.
+    fn over(io: BufReader<Box<dyn AsyncStream>>, rng: SystemRandom) -> Self {
+        Self {
+            io,
+            rx: Vec::new(),
+            assembled: None,
             write_buf: Vec::with_capacity(4096),
+            sent: 0,
             rng,
-        })
+        }
     }
 
     pub async fn send_binary(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -444,10 +488,18 @@ impl ZapWsStream {
         }
     }
 
+    /// Cancel-safe: a partial frame, a partial message and an unsent `PONG`
+    /// stay in `self` for the next call.
     pub async fn recv_event(&mut self) -> io::Result<ZapRecv> {
-        let mut assembled: Option<Vec<u8>> = None;
+        self.flush_out().await?;
         loop {
             let Some((fin, opcode, payload)) = self.read_frame().await? else {
+                if self.assembled.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "zap_ws: stream ended inside a message",
+                    ));
+                }
                 return Ok(ZapRecv::Closed);
             };
             match opcode {
@@ -455,7 +507,7 @@ impl ZapWsStream {
                     self.write_frame(OP_PONG, &payload).await?;
                 }
                 OP_PONG => {
-                    if assembled.is_none() {
+                    if self.assembled.is_none() {
                         return Ok(ZapRecv::Pong);
                     }
                 }
@@ -464,10 +516,10 @@ impl ZapWsStream {
                     return Ok(ZapRecv::Closed);
                 }
                 OP_BIN => {
-                    if fin && assembled.is_none() {
+                    if fin && self.assembled.is_none() {
                         return Ok(ZapRecv::Binary(payload));
                     }
-                    let buf = assembled.get_or_insert_with(Vec::new);
+                    let buf = self.assembled.get_or_insert_with(Vec::new);
                     if buf.len() + payload.len() > MAX_ZAP_FRAME {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
@@ -476,11 +528,11 @@ impl ZapWsStream {
                     }
                     buf.extend_from_slice(&payload);
                     if fin {
-                        return Ok(ZapRecv::Binary(assembled.take().unwrap_or_default()));
+                        return Ok(ZapRecv::Binary(self.assembled.take().unwrap_or_default()));
                     }
                 }
                 OP_CONT => {
-                    if let Some(buf) = assembled.as_mut() {
+                    if let Some(buf) = self.assembled.as_mut() {
                         if buf.len() + payload.len() > MAX_ZAP_FRAME {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -489,7 +541,7 @@ impl ZapWsStream {
                         }
                         buf.extend_from_slice(&payload);
                         if fin {
-                            return Ok(ZapRecv::Binary(assembled.take().unwrap_or_default()));
+                            return Ok(ZapRecv::Binary(self.assembled.take().unwrap_or_default()));
                         }
                     }
                 }
@@ -506,7 +558,6 @@ impl ZapWsStream {
             .map_err(|_| io::Error::other("zap_ws: mask RNG failure"))?;
 
         let len = payload.len();
-        self.write_buf.clear();
         self.write_buf.reserve(14 + len);
         self.write_buf.push(0x80 | (opcode & 0x0F));
         if len < 126 {
@@ -525,52 +576,69 @@ impl ZapWsStream {
         self.write_buf.extend_from_slice(payload);
         xor_mask_in_place(&mut self.write_buf[payload_start..], mask);
 
-        let res = self.io.get_mut().write_all(&self.write_buf).await;
-        if self.write_buf.capacity() > 64 * 1024 {
-            self.write_buf.clear();
-            self.write_buf.shrink_to(16 * 1024);
+        self.flush_out().await
+    }
+
+    /// Writes what is queued. Cancel-safe: `sent` records how far it got, so a
+    /// dropped write is finished, not restarted or cut off.
+    async fn flush_out(&mut self) -> io::Result<()> {
+        if self.write_buf.is_empty() {
+            return Ok(());
         }
-        res?;
-        self.io.get_mut().flush().await
+        while self.sent < self.write_buf.len() {
+            let n = self
+                .io
+                .get_mut()
+                .write(&self.write_buf[self.sent..])
+                .await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.sent += n;
+        }
+        self.io.get_mut().flush().await?;
+        self.write_buf.clear();
+        self.write_buf.shrink_to(64 * 1024);
+        self.sent = 0;
+        Ok(())
     }
 
     async fn read_frame(&mut self) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
-        let mut head = [0u8; 2];
-        match self.io.read_exact(&mut head).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(e),
+        if !fill(&mut self.io, &mut self.rx, 2).await? {
+            return Ok(None);
         }
-        let fin = (head[0] & 0x80) != 0;
-        let opcode = head[0] & 0x0F;
-        let masked = (head[1] & 0x80) != 0;
-        let mut len = (head[1] & 0x7F) as usize;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            self.io.read_exact(&mut ext).await?;
-            len = u16::from_be_bytes(ext) as usize;
-        } else if len == 127 {
-            let mut ext = [0u8; 8];
-            self.io.read_exact(&mut ext).await?;
-            len = u64::from_be_bytes(ext) as usize;
-        }
+        let fin = (self.rx[0] & 0x80) != 0;
+        let opcode = self.rx[0] & 0x0F;
+        let masked = (self.rx[1] & 0x80) != 0;
+        let short = self.rx[1] & 0x7F;
+        let ext = match short {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        let head = 2 + ext + if masked { 4 } else { 0 };
+        fill(&mut self.io, &mut self.rx, head).await?;
+        let len = if ext == 0 {
+            usize::from(short)
+        } else {
+            self.rx[2..2 + ext]
+                .iter()
+                .fold(0u64, |n, b| (n << 8) | u64::from(*b)) as usize
+        };
         if len > MAX_ZAP_FRAME {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "zap_ws: frame exceeds limit",
             ));
         }
-        let mut mask = [0u8; 4];
+        fill(&mut self.io, &mut self.rx, head + len).await?;
+        let mut payload = std::mem::take(&mut self.rx);
         if masked {
-            self.io.read_exact(&mut mask).await?;
+            let mut mask = [0u8; 4];
+            mask.copy_from_slice(&payload[head - 4..head]);
+            xor_mask_in_place(&mut payload[head..], mask);
         }
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.io.read_exact(&mut payload).await?;
-        }
-        if masked {
-            xor_mask_in_place(&mut payload, mask);
-        }
+        payload.drain(..head);
         Ok(Some((fin, opcode, payload)))
     }
 }

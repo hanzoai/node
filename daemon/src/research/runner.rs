@@ -78,6 +78,7 @@ pub(super) async fn run_process_bounded(
         }
     };
     let pid = child.id();
+    proc::RunProcesses::spawned(pid);
     let mut guard = GroupGuard { pid, armed: true };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -97,7 +98,6 @@ pub(super) async fn run_process_bounded(
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
-            guard.armed = false;
             #[cfg(unix)]
             if let Some(pgid) = pid {
                 if proc::process_group_alive(pgid) {
@@ -109,6 +109,7 @@ pub(super) async fn run_process_bounded(
                     .await;
                 }
             }
+            guard.armed = false;
             let (so, so_trunc) = so_task.await.unwrap_or_else(|_| (Vec::new(), false));
             let (se, se_trunc) = se_task.await.unwrap_or_else(|_| (Vec::new(), false));
             Ok(BoundedProcessOutput {
@@ -127,8 +128,8 @@ pub(super) async fn run_process_bounded(
             Err(ProcessRunError::Spawn(e))
         }
         Err(_) => {
-            guard.armed = false;
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            guard.armed = false;
             so_task.abort();
             se_task.abort();
             Err(ProcessRunError::Timeout)
@@ -237,6 +238,7 @@ pub(super) async fn run_command_bounded(
         cmd.env(k, v);
     }
     crate::capacity::confine(&mut cmd);
+    proc::RunProcesses::adopt(&mut cmd);
     // A job is the first thing the kernel should kill under memory pressure, never
     // the served model or a validator: oom_score_adj 1000.
     #[cfg(target_os = "linux")]
@@ -255,6 +257,7 @@ pub(super) async fn run_command_bounded(
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
+    proc::RunProcesses::spawned(pid);
     let mut guard = GroupGuard { pid, armed: true };
     let live = LIVE.try_with(Clone::clone).unwrap_or_default();
     let so_task = tokio::spawn(read_capped(child.stdout.take(), live.clone(), 0));
@@ -265,7 +268,6 @@ pub(super) async fn run_command_bounded(
     let wait_res = tokio::time::timeout_at(deadline, child.wait()).await;
     match wait_res {
         Ok(Ok(status)) => {
-            guard.armed = false;
             // The shell exited; cleanly tear down any stray background processes left
             // in its process group before collecting pipes so they cannot linger or hold
             // stdout/stderr open past completion.
@@ -280,6 +282,7 @@ pub(super) async fn run_command_bounded(
                     .await;
                 }
             }
+            guard.armed = false;
             let pipes = tokio::time::timeout_at(deadline, async {
                 let so = so_task.await.unwrap_or_default();
                 let se = se_task.await.unwrap_or_default();
@@ -298,15 +301,15 @@ pub(super) async fn run_command_bounded(
             }
         }
         Ok(Err(e)) => {
-            guard.armed = false;
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            guard.armed = false;
             so_abort.abort();
             se_abort.abort();
             Err(format!("spawn failed: {e}"))
         }
         Err(_) => {
-            guard.armed = false;
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            guard.armed = false;
             so_abort.abort();
             se_abort.abort();
             Err(format!(

@@ -18,6 +18,7 @@ mod attest;
 mod auth;
 mod bot;
 mod brand;
+mod bridge_plugin;
 mod capacity;
 mod catalog;
 mod chain;
@@ -40,6 +41,7 @@ mod evo_chain;
 mod evo_mining;
 #[allow(dead_code)]
 mod evo_quorum;
+mod explorer_plugin;
 mod gen_runner;
 mod ha;
 mod hardening;
@@ -124,6 +126,26 @@ fn config() -> serde_json::Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
+
+const USAGE: &str = "\
+usage: hanzod [command]
+
+With no command, runs the daemon.
+
+  status        what the running daemon reports of itself
+  version       this binary's version
+  queue         submit, list, read and cancel queue jobs
+  worker        serve queue jobs only
+  admit         exit 1 when a caller must wait
+  chain         run the chain with validator flags
+  ha-serve      run the state store only
+  ha-preflight  check the state store settings a restart would load
+  posture       report this host's hardening
+  harden        harden this host
+  tap-up        create the network device the cluster VM uses
+  si-at-home    contribute this machine
+  install       install the service
+  uninstall     remove the service";
 
 fn main() -> ExitCode {
     // Install aws-lc-rs as the process-level rustls CryptoProvider before any
@@ -308,9 +330,14 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
-        // Only a bare start runs the daemon: a mistyped command must not bring up a second one.
+        Some("--help") | Some("-h") | Some("help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        // A second daemon would take the ports of the one this host runs, so only
+        // a bare `hanzod` starts it.
         Some(other) => {
-            eprintln!("hanzod: unknown command {other:?}; run it with none to start the daemon");
+            eprintln!("hanzod: no command {other:?}\n{USAGE}");
             return ExitCode::from(2);
         }
         None => {}
@@ -597,6 +624,8 @@ async fn run() -> std::io::Result<()> {
             embedded: embedded_chain.clone(),
         }),
         Arc::new(routes::SafePlugin::from_env()),
+        Arc::new(routes::BridgePlugin::from_env()),
+        Arc::new(routes::ExplorerPlugin::from_env()),
     ];
     let table = Arc::new(table::Table::new(subs));
     if let Err(violations) = table.validate_canonical_prefixes() {
