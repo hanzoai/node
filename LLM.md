@@ -330,6 +330,13 @@ The issuer contract is Hanzo IAM `pkg/schema.AlgMLDSA65` (`MLDSA65`, `kty=MLDSA`
 base64url `x`). A change to the published key format requires a coordinated IAM and
 node release. Machine registration and CLI bearer verification are separate checks.
 
+No network: the last good issuer and key set are kept in `<data>/signin.json` (0600). After ten
+minutes a token naming a held key is judged at once and the set is read again in the background; an
+unheld key is read for while the caller waits. A key IAM withdraws stays accepted until a read
+succeeds. The socket admits only hanzod's own user, so a bearer there that cannot be verified
+(opaque key, lapsed, no keys and no network) is answered as none; a verified bearer for a person
+not signed in here is still 401. Over HTTP an unverified bearer is 401.
+
 ## This host on the device registry (`/v1/devices`)
 
 `daemon/src/machine.rs` + `sync.rs`. hanzod links at `POST /v1/devices` with the CLI's Ed25519 key

@@ -326,7 +326,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 );
                 let d = Arc::new(daemon::Daemon {
                     table: table.clone(),
-                    verifier: Arc::new(auth::Verifier::new(origin)),
+                    verifier: Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json"))),
                     engine: engine.clone(),
                     apps: apps_sub,
                     events: events_bus.clone(),

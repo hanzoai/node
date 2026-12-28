@@ -369,16 +369,21 @@ impl Daemon {
                 {
                     "ha/lease-client".into()
                 }
-                Some(b) if via == Via::Socket && (b.starts_with("sk-") || b.starts_with("hk-")) => {
-                    me::effective_identity()
-                        .map(|id| me::label(&id))
-                        .unwrap_or_default()
-                }
-                Some(b) => match self.who(b).await {
+                Some(b) => match self.verify_bearer_only(b).await {
                     Ok(p) => {
+                        if let Err(e) = me::admits(&p.label(), me::effective_identity().as_ref(), me::holds) {
+                            return refuse(401, &e);
+                        }
                         let label = p.label();
                         token = Some(p);
                         label
+                    }
+                    // The socket admits only the user hanzod runs as, so the kernel has
+                    // already named this caller. A bearer that cannot be verified (an
+                    // opaque key, a lapsed token, no network to read keys) adds nothing
+                    // to that: the call is answered as one that sent none.
+                    Err(_) if via == Via::Socket => {
+                        me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
                     }
                     Err((s, e)) => return refuse(s, &e),
                 },
@@ -699,6 +704,27 @@ mod tests {
             apps: Arc::new(crate::app_services::AppServices::new()),
             events: crate::events::StateBus::detached(),
             si_at_home: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_socket_owner_is_served_when_the_issuer_cannot_be_reached() {
+        let mut d = test_daemon();
+        // Nothing listens on port 1: every read of the issuer is refused.
+        d.verifier = Arc::new(Verifier::new("http://127.0.0.1:1".into()));
+        let seed = test_oidc::random_seed();
+        let token = test_oidc::compact(
+            &serde_json::json!({ "alg": "MLDSA65", "kid": test_oidc::PQ_KID }),
+            &serde_json::json!({ "owner": "hanzo", "name": "alice", "exp": 0 }),
+            &seed,
+            &[],
+        );
+        for bearer in [token.as_str(), "not.a.jwt", "hk-opaque"] {
+            let call = |via| d.handle(via, req_with_bearer("POST", "/v1/ai/load", Some(bearer)));
+            let (Reply::Whole(socket), _) = call(Via::Socket).await else { panic!() };
+            assert_eq!(socket.status, 200, "{bearer}");
+            let (Reply::Whole(http), _) = call(Via::Http).await else { panic!() };
+            assert_eq!(http.status, 401, "{bearer}");
         }
     }
 

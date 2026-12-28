@@ -11,14 +11,18 @@
 //! where the origin is the sign-in origin (`signin_origin` in
 //! `<data>/hanzo/hanzod.json`, `https://hanzo.ai` when unset). Whatever issuer
 //! discovery advertises is the issuer tokens must carry. Redirects are never
-//! followed, and the key set is cached for ten minutes.
+//! followed. The last good issuer and key set are kept on disk and stay good
+//! when the network does not: after ten minutes a call for a key they hold is
+//! answered from them at once while they are read again in the background.
 
 use crate::ha::quasar_zap::verify_mldsa65_signature;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine as _;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65};
-use serde::Deserialize;
-use std::sync::Mutex;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_secs(600);
@@ -116,7 +120,7 @@ impl Principal {
 /// The issuer's published key set. Discovery can list keys for other consumers;
 /// only ML-DSA-65 signing keys are verification keys here. Select by identity, never
 /// guess which key an ambiguous token intended, never retry with a different key.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SigningKeys {
     keys: Vec<serde_json::Value>,
 }
@@ -160,16 +164,27 @@ impl SigningKeys {
     }
 }
 
-struct Cached {
-    at: Instant,
+/// The last discovery and key set read for an origin.
+#[derive(Clone, Serialize, Deserialize)]
+struct Known {
     origin: String,
     issuer: String,
     keys: SigningKeys,
+    /// When it was read; none for what came off disk, which is due a read.
+    #[serde(skip)]
+    at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Held {
+    known: Mutex<Option<Known>>,
+    reading: AtomicBool,
+    file: Option<PathBuf>,
 }
 
 pub struct Verifier {
     origin: String,
-    cache: Mutex<Option<Cached>>,
+    held: Arc<Held>,
 }
 
 fn get_json(url: &str) -> Result<serde_json::Value, String> {
@@ -187,23 +202,21 @@ fn secure(url: &str) -> bool {
         || url.starts_with("http://localhost")
 }
 
-impl Verifier {
-    pub fn new(origin: String) -> Verifier {
-        Verifier {
-            origin,
-            cache: Mutex::new(None),
+impl Held {
+    fn known(&self, origin: &str) -> Option<Known> {
+        let mut known = self.known.lock().unwrap();
+        if known.is_none() {
+            *known = self
+                .file
+                .as_ref()
+                .and_then(|file| std::fs::read(file).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
+        known.clone().filter(|k| k.origin == origin)
     }
 
-    fn keys(&self, origin: &str) -> Result<(String, SigningKeys), String> {
-        if let Some(c) = self.cache.lock().unwrap().as_ref() {
-            if c.origin == origin && c.at.elapsed() < TTL {
-                return Ok((c.issuer.clone(), c.keys.clone()));
-            }
-        }
-        if !secure(origin) {
-            return Err("the sign-in origin is not https".into());
-        }
+    /// Read discovery and its key set from `origin`, and keep them.
+    fn read(&self, origin: &str) -> Result<Known, String> {
         let disco = get_json(&format!(
             "{}/.well-known/openid-configuration",
             origin.trim_end_matches('/')
@@ -222,20 +235,74 @@ impl Verifier {
         }
         let keys: SigningKeys =
             serde_json::from_value(get_json(jwks_uri)?).map_err(|e| e.to_string())?;
-        *self.cache.lock().unwrap() = Some(Cached {
-            at: Instant::now(),
+        let fresh = Known {
             origin: origin.to_string(),
-            issuer: issuer.clone(),
-            keys: keys.clone(),
+            issuer,
+            keys,
+            at: Some(Instant::now()),
+        };
+        *self.known.lock().unwrap() = Some(fresh.clone());
+        if let Some(file) = &self.file {
+            let kept = serde_json::to_vec(&fresh)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| crate::lifecycle::state::write_atomic_0600(file, &bytes));
+            if let Err(e) = kept {
+                eprintln!("sign-in keys were not kept at {}: {e}", file.display());
+            }
+        }
+        Ok(fresh)
+    }
+}
+
+impl Verifier {
+    pub fn new(origin: String) -> Verifier {
+        Verifier {
+            origin,
+            held: Arc::default(),
+        }
+    }
+
+    /// Keep the last good discovery and keys in `file`, so a restart with no
+    /// network still verifies.
+    pub fn kept_at(mut self, file: PathBuf) -> Verifier {
+        self.held = Arc::new(Held {
+            file: Some(file),
+            ..Held::default()
         });
-        Ok((issuer, keys))
+        self
+    }
+
+    /// The issuer and keys to judge a token naming `kid`. A held set that has the
+    /// key answers at once, and is read again in the background when it is due; a
+    /// key it lacks is read for while the caller waits.
+    fn keys(&self, kid: &str) -> Result<(String, SigningKeys), String> {
+        if !secure(&self.origin) {
+            return Err("the sign-in origin is not https".into());
+        }
+        if let Some(k) = self.held.known(&self.origin) {
+            if k.at.is_some_and(|at| at.elapsed() < TTL) {
+                return Ok((k.issuer, k.keys));
+            }
+            if k.keys.select(kid).is_ok() {
+                if !self.held.reading.swap(true, Ordering::SeqCst) {
+                    let (held, origin) = (self.held.clone(), self.origin.clone());
+                    std::thread::spawn(move || {
+                        // A failed read leaves the held set in place.
+                        let _ = held.read(&origin);
+                        held.reading.store(false, Ordering::SeqCst);
+                    });
+                }
+                return Ok((k.issuer, k.keys));
+            }
+        }
+        self.held.read(&self.origin).map(|k| (k.issuer, k.keys))
     }
 
     /// Verify `bearer` and return its principal. Blocking: call it from
     /// `spawn_blocking`.
     pub fn verify(&self, bearer: &str) -> Result<Principal, String> {
         let jws = Jws::parse(bearer)?;
-        let (issuer, keys) = self.keys(&self.origin)?;
+        let (issuer, keys) = self.keys(&jws.kid)?;
         let key = keys.select(&jws.kid)?;
         if !verify_mldsa65_signature(&key, jws.signing_input.as_bytes(), &jws.signature, &[]) {
             return Err("token refused: signature does not verify".into());
@@ -454,6 +521,43 @@ mod tests {
         assert_eq!(p.azp, "hanzo-cli");
         assert_eq!(p.class, "");
         assert_eq!(m.class, "application");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn kept_keys_verify_a_token_after_the_issuer_stops_answering() {
+        let oidc = crate::daemon::test_oidc::MockOidc::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("signin.json");
+        let origin = oidc.origin.clone();
+        let token = oidc.sign("hanzo", "alice");
+        let stranger = compact(
+            &serde_json::json!({ "alg": ALG, "kid": "another" }),
+            &serde_json::json!({}),
+            &random_seed(),
+            &[],
+        );
+        let (o, f, t) = (origin.clone(), file.clone(), token.clone());
+        tokio::task::spawn_blocking(move || Verifier::new(o).kept_at(f).verify(&t))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(oidc);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        tokio::task::spawn_blocking(move || {
+            // A new process, nothing in memory, the issuer refusing connections.
+            let restarted = Verifier::new(origin.clone()).kept_at(file.clone());
+            for _ in 0..2 {
+                assert_eq!(restarted.verify(&token).unwrap().label(), "hanzo/alice");
+            }
+            assert!(restarted.verify(&stranger).is_err());
+            assert!(Verifier::new(origin).verify(&token).is_err());
+            // Keys kept for one origin answer for no other.
+            let elsewhere = Verifier::new("http://127.0.0.1:1".into()).kept_at(file);
+            assert!(elsewhere.verify(&token).is_err());
+        })
+        .await
+        .unwrap();
     }
 
     // ML-DSA-65 ---------------------------------------------------------------
