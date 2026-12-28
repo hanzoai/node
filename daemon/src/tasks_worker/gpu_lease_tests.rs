@@ -443,7 +443,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         arch: "aarch64".into(),
         cpus: 20,
         cpu_model: "Cortex-X925".into(),
-        memory_bytes: 128 << 30,
+        memory_bytes: 200_000 << 30,
         cuda: "13.0".into(),
         driver: "580.178".into(),
         rocm: String::new(),

@@ -37,7 +37,6 @@ pub const MAX_SHARED_READERS_CAP: usize = 64;
 /// Default maximum time an exclusive writer waits for active shared readers to drain.
 pub const DEFAULT_READER_DRAIN_SECS: u64 = 30;
 
-const GIB: usize = 1024 * 1024 * 1024;
 const LARGE_MODEL_THRESHOLD_GIB: u64 = (LARGE_MODEL_THRESHOLD_BYTES >> 30) as u64;
 
 /// Reads `HANZO_MAX_SHARED_READERS` env override if set and valid.
