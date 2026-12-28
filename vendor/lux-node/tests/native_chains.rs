@@ -983,7 +983,7 @@ fn pulsar_four_of_five_q_m_b_receipt() {
         q.register_epoch_commitment(ec.clone()).unwrap();
         q.accept_qblock(block.clone()).unwrap();
         let b = BChainVm::new_in_memory(q.clone());
-        let m = MChainVm::new_in_memory(q, test_committee_provider());
+        let m = MChainVm::new_in_memory(q.clone(), test_committee_provider());
         let lock = json!([{
             "sourceChainId":96369,"destChainId":36963,"token":"LUX","amount":"100",
             "sender":"0x1000000000000000000000000000000000000001",
@@ -1007,6 +1007,31 @@ fn pulsar_four_of_five_q_m_b_receipt() {
         let proof = json!([{"requestId":id,"signature":encode_prefixed(signature),"receiptSignature":encode_prefixed(receipt)}]);
         let completed = m.call("mvm.submitSignResult", &proof).unwrap();
         assert_eq!(completed["status"], "completed");
+        if let Some(client) = std::env::var_os("MVM_HTTP_CLIENT") {
+            // Replay into a fresh VM through the Go client's HTTP transport.
+            let suite = NativeChainSuite::new_in_memory(q.clone(), test_committee_provider());
+            let serving = suite
+                .register_on_rpc(Rpc::new(1, "hanzod/test"))
+                .listen("127.0.0.1:0".parse().unwrap())
+                .unwrap();
+            let mut peer = Command::new(client)
+                .args(["-test.run=^TestRustReceiptHTTP$", "-test.timeout=30s", "-test.v"])
+                .env("MVM_LOOPBACK_TEST", "1")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = json!({
+                "port":serving.addr().port(),
+                "key":ec.group_public_key,
+                "tip":encode_prefixed(q.tip_snapshot().1),
+                "result":completed
+            });
+            serde_json::to_writer(peer.stdin.take().unwrap(), &input).unwrap();
+            assert!(peer.wait().unwrap().success());
+            let remote = suite.mchain.call("mvm.getSignRequest", &json!([id])).unwrap();
+            assert_eq!(remote["status"], "completed");
+            assert_eq!(remote["receiptDigest"], completed["receiptDigest"]);
+        }
         assert!(m.call("mvm.submitSignResult", &proof).is_err());
         let attestation = json!([{"transferId":locked["transferId"],"scheme":"pulsar65",
             "attester":"pulsar65-epoch-1","signature":completed["signature"]}]);
