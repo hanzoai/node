@@ -15,8 +15,8 @@
 //! * On the socket (mode 0600, peer uid checked) no bearer is needed for hanzod's
 //!   own routes; cloud's own routes enforce IAM themselves.
 //! * On the loopback port (reachable by any local process, and by a web page)
-//!   every route needs a verified bearer, except `/v1/ai` (local inference),
-//!   `/v1/computer` (the local desktop backend), and read-only health/status probes.
+//!   every route needs a verified bearer, except `/v1/ai` (local inference)
+//!   and read-only health/status probes.
 //! * The access token (`/v1/iam/token`) and cloud upstream (`/v1/node/upstream`)
 //!   routes are socket-only.
 
@@ -270,10 +270,6 @@ impl Daemon {
         let path = req.path().to_string();
         let local_inference = crate::engine::is_local_inference_path(&path)
             && !crate::engine::is_engine_mutating_admin_request(&req.method, &path);
-        // Desktop control is local by definition: the app needs it without a
-        // cloud sign-in. Reads are open; act ops carry their own approval and
-        // audit trail inside the subsystem, which is the same on either door.
-        let local_computer = path == "/v1/computer" || path.starts_with("/v1/computer/");
         // Local app catalog, static bundles, and native MCP app-control enforce their own
         // strict paid entitlement gate (402 Payment Required) and accept license bearers.
         let local_apps = path == "/v1/apps"
@@ -382,7 +378,7 @@ impl Daemon {
                     }
                     Err((s, e)) => return refuse(s, &e),
                 },
-                None if via == Via::Http && !local_inference && !local_computer && !local_probe => {
+                None if via == Via::Http && !local_inference && !local_probe => {
                     return refuse(401, "a bearer is required")
                 }
                 None if via == Via::Http && local_probe => String::new(),

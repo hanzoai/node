@@ -550,7 +550,6 @@ impl Subsystem for Hanzod {
                         "desktop",
                         "apps",
                         "mcp",
-                        "computer",
                         "bot",
                         "team",
                         "dev",
@@ -569,7 +568,6 @@ impl Subsystem for Hanzod {
                     ],
                     "capabilities": {
                         "dev": crate::dev_native::HARNESS_NAME,
-                        "computer": "hanzo-mcp native",
                         "coding": crate::dev_native::HARNESS_NAME,
                         "research": "rust-native",
                         "bot": "rust-native",

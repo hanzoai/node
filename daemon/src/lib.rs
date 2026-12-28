@@ -15,7 +15,6 @@ mod chain;
 mod cloud;
 mod cluster;
 mod coding;
-mod computer;
 mod daemon;
 mod dev;
 mod dev_native;
@@ -256,7 +255,6 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         ledger: ledger.clone(),
                     }),
                     reconcile::UniverseReconciler::new(ledger.clone()),
-                    Arc::new(computer::Computer::new()),
                     apps_sub.clone(),
                     Arc::new(app_services::McpSub::new(apps_sub.clone())),
                     lifecycle_sub,
@@ -572,7 +570,6 @@ mod route_conformance_tests {
                 ledger: ledger.clone(),
             }),
             reconcile::UniverseReconciler::new(ledger.clone()),
-            Arc::new(computer::Computer::new()),
             apps_sub.clone(),
             Arc::new(app_services::McpSub::new(apps_sub)),
             lifecycle_sub,
