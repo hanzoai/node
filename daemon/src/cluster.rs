@@ -722,6 +722,10 @@ mod tests {
         let mem_ledger = dir.path().join("memory-admission.json");
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
         let mut cfg = SystemVmConfig::default();
+        // A unique persist name: the default `k3s-node` collides with a live
+        // system VM on a production host, whose external `--persist` holder
+        // rightly refuses a second owner.
+        cfg.name = format!("svm-test-delegate-{}", std::process::id());
         cfg.enabled = true;
         cfg.tap = Some("tap-k3s0".into());
         cfg.ready_timeout = Duration::from_secs(5);
@@ -783,7 +787,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let make_core = |cfg: SystemVmConfig, sub: &str| {
+        let make_core = |mut cfg: SystemVmConfig, sub: &str| {
+            cfg.name = format!("svm-test-{sub}-{}", std::process::id());
             let mem_ledger = dir.path().join(format!("{sub}-mem.json"));
             let ledger = Arc::new(Ledger::open(dir.path().join(format!("{sub}-ledger"))));
             let vm_bin = script.clone();

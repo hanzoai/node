@@ -5388,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "hanzod"
-version = "0.6.22"
+version = "0.6.23"
 dependencies = [
  "alloy-primitives",
  "async-trait",

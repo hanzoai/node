@@ -868,8 +868,21 @@ mod tests {
             std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::set_permissions(&fake_tok, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let cfg = resolve_config_with(&json!({}), None, None, None, None, None, None, Some(dir.path()))
-            .expect("zt auto-discovers without HANZOD_ZT env");
+        let cfg = resolve_config_with(
+            &json!({}),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(dir.path()),
+        )
+        .expect("zt auto-discovers without HANZOD_ZT env");
         assert_eq!(cfg.token_command, fake_tok.to_str().unwrap());
     }
 }
