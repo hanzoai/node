@@ -32,7 +32,8 @@ const HOOK_TRANSITION_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hook {
-    /// `http://127.0.0.1:<port>`; loopback only.
+    /// Local hook endpoint: `zap+unix:///run/hanzo/{pg,kv}-ha-hook.sock` or
+    /// legacy loopback `http://127.0.0.1:<port>`.
     pub base: String,
     pub token_file: PathBuf,
 }
@@ -89,13 +90,33 @@ struct Call<'a> {
     ttl_ms: Option<u64>,
 }
 
-/// A loopback hook is the only kind there is: a hook that names another host
-/// would let a lease grant reach across the network.
+/// A local hook is the only kind there is: a hook that names another host
+/// would let a lease grant reach across the network. Accepts native
+/// `zap+unix:///abs/path/to/hook.sock` and legacy loopback `http://127.0.0.1:<port>`.
 pub fn loopback_base(url: &str) -> Result<String, String> {
-    let u = url.trim().trim_end_matches('/');
+    let raw = url.trim();
+    if raw.starts_with("zap+unix://") {
+        let rest = raw.strip_prefix("zap+unix://").unwrap();
+        if !rest.starts_with('/') || rest.len() <= 1 || rest.ends_with('/') {
+            return Err(format!("hook url {url:?} must name an absolute socket file path"));
+        }
+        if rest.chars().any(|c| c.is_whitespace() || c == '?' || c == '#') {
+            return Err(format!("hook url {url:?} must not contain whitespace, query, or fragment"));
+        }
+        if std::path::Path::new(rest)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("hook url {url:?} must not contain '..'"));
+        }
+        return Ok(raw.to_string());
+    }
+    let u = raw.trim_end_matches('/');
     let rest = u
         .strip_prefix("http://")
-        .ok_or_else(|| format!("hook url {url:?} must be http://127.0.0.1:<port>"))?;
+        .ok_or_else(|| {
+            format!("hook url {url:?} must be zap+unix:///path/to/hook.sock or http://127.0.0.1:<port>")
+        })?;
     let host = rest.rsplit_once(':').map(|(h, _)| h).unwrap_or(rest);
     if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
         return Err(format!("hook url {url:?} must be loopback"));
@@ -107,6 +128,70 @@ pub fn loopback_base(url: &str) -> Result<String, String> {
 }
 
 impl Hook {
+    #[cfg(unix)]
+    async fn request_zap_unix(
+        &self,
+        sock_path: &str,
+        method: &'static str,
+        path: &'static str,
+        body: Option<String>,
+        timeout: Duration,
+    ) -> Result<String, HookError> {
+        use crate::ha::hooks::{encode_hook_zap_request, HookOp, MAX_HOOK_ZAP_PAYLOAD};
+        use crate::ha::zap::{
+            read_frame_async_bounded, write_frame_async, ZapFrame, MSG_HOOK_REQ, MSG_HOOK_RESP,
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        static NEXT_REQ_ID: AtomicU32 = AtomicU32::new(1);
+
+        let op = HookOp::from_method_path(method, path)
+            .ok_or_else(|| HookError::Failed(format!("unsupported hook call {method} {path}")))?;
+        let token = tokio::fs::read_to_string(&self.token_file)
+            .await
+            .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
+        let payload = encode_hook_zap_request(op, &token, body.as_deref().unwrap_or("").as_bytes())
+            .map_err(HookError::Failed)?;
+        let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        let fut = async move {
+            let mut stream = tokio::net::UnixStream::connect(sock_path)
+                .await
+                .map_err(|e| HookError::Failed(format!("hook {path}: zap+unix://{sock_path}: {e}")))?;
+            write_frame_async(
+                &mut stream,
+                &ZapFrame {
+                    msg_type: MSG_HOOK_REQ,
+                    flags: 0,
+                    req_id,
+                    payload,
+                },
+            )
+            .await
+            .map_err(|e| HookError::Failed(format!("hook {path}: write: {e}")))?;
+            stream
+                .flush()
+                .await
+                .map_err(|e| HookError::Failed(format!("hook {path}: flush: {e}")))?;
+            let (resp, _) = read_frame_async_bounded(&mut stream, MAX_HOOK_ZAP_PAYLOAD)
+                .await
+                .map_err(|e| HookError::Failed(format!("hook {path}: read: {e}")))?
+                .ok_or_else(|| HookError::Failed(format!("hook {path}: closed without response")))?;
+            if resp.msg_type != MSG_HOOK_RESP || resp.req_id != req_id {
+                return Err(HookError::Failed(format!("hook {path}: invalid ZAP response frame")));
+            }
+            match resp.flags {
+                200 => String::from_utf8(resp.payload)
+                    .map_err(|e| HookError::Failed(format!("hook {path}: utf8: {e}"))),
+                409 => Err(HookError::Stale),
+                c => Err(HookError::Failed(format!("hook {path} answered {c}"))),
+            }
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| HookError::Failed(format!("hook {path}: timed out")))?
+    }
+
     async fn request(
         &self,
         method: &'static str,
@@ -114,6 +199,17 @@ impl Hook {
         body: Option<String>,
         timeout: Duration,
     ) -> Result<String, HookError> {
+        if let Some(sock_path) = self.base.strip_prefix("zap+unix://") {
+            #[cfg(unix)]
+            {
+                return self.request_zap_unix(sock_path, method, path, body, timeout).await;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (sock_path, method, path, body, timeout);
+                return Err(HookError::Failed("zap+unix:// hooks require Unix".into()));
+            }
+        }
         let url = format!("{}{}", self.base, path);
         let token_file = self.token_file.clone();
         tokio::task::spawn_blocking(move || {
@@ -358,6 +454,13 @@ mod tests {
     fn hooks_are_loopback_only() {
         assert!(loopback_base("http://127.0.0.1:9731").is_ok());
         assert!(loopback_base("http://localhost:9732/").is_ok());
+        assert_eq!(
+            loopback_base("zap+unix:///run/hanzo/pg-ha-hook.sock").unwrap(),
+            "zap+unix:///run/hanzo/pg-ha-hook.sock"
+        );
+        assert!(loopback_base("zap+unix://relative.sock").is_err());
+        assert!(loopback_base("zap+unix:///run/hanzo/").is_err());
+        assert!(loopback_base("zap+unix:///run/../etc/shadow").is_err());
         assert!(loopback_base("http://10.0.0.19:9731").is_err());
         assert!(loopback_base("https://127.0.0.1:9731").is_err());
         assert!(loopback_base("http://127.0.0.1:9731/x").is_err());

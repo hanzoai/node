@@ -28,6 +28,7 @@ pub mod pg_tls;
 pub mod promoter;
 pub mod quasar_bft;
 pub mod quasar_zap;
+pub mod quasar_zap_kv;
 pub mod state_ledger;
 pub mod store;
 pub mod upgrade;

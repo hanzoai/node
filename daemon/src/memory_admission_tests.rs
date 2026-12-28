@@ -402,3 +402,31 @@ fn gtt_is_counted_once_a_client() {
     let entry = |id: u32| format!("drm-client-id:\t{id}\ndrm-memory-gtt:\t2048 KiB\n");
     assert_eq!(gtt_of(&[entry(1), entry(1), entry(2)]), 4 * MIB);
 }
+
+#[test]
+fn job_reservation_update_pid_records_child_pid_and_cleans_up_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = dir.path().join("memory-admission.json");
+    let res = reserve_job_at(ledger.clone(), "system-vm:dgx-k3s", 1024 * 1024, 0, None).unwrap();
+    assert_eq!(res.model_id(), "job:system-vm:dgx-k3s");
+
+    // Initially recorded under hanzod's own PID.
+    let before = read_ledger(&ledger);
+    assert_eq!(before.leases.len(), 1);
+    assert_eq!(before.leases[0].pid, std::process::id());
+    assert_eq!(before.leases[0].model_id, "job:system-vm:dgx-k3s");
+
+    // Once the child spawns, update_pid replaces the PID in-place without changing lease_id.
+    let fake_child_pid = std::process::id().wrapping_add(1).max(2);
+    res.lease_handle().update_pid(fake_child_pid).unwrap();
+    let after = read_ledger(&ledger);
+    assert_eq!(after.leases.len(), 1);
+    assert_eq!(after.leases[0].lease_id, res.lease_id());
+    assert_eq!(after.leases[0].pid, fake_child_pid);
+    assert_eq!(after.leases[0].model_id, "job:system-vm:dgx-k3s");
+
+    // Dropping the reservation still removes the record by lease_id even though pid changed.
+    drop(res);
+    let final_ledger = read_ledger(&ledger);
+    assert!(final_ledger.leases.is_empty());
+}

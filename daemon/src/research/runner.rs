@@ -56,9 +56,18 @@ async fn read_stream_bounded<R: AsyncRead + Unpin>(
 }
 
 pub(super) async fn run_process_bounded(
+    cmd: Command,
+    timeout: Duration,
+    max_capture_bytes: usize,
+) -> Result<BoundedProcessOutput, ProcessRunError> {
+    run_process_bounded_with_spawn(cmd, timeout, max_capture_bytes, None).await
+}
+
+pub(super) async fn run_process_bounded_with_spawn(
     mut cmd: Command,
     timeout: Duration,
     max_capture_bytes: usize,
+    on_spawn: Option<&(dyn Fn(u32) + Send + Sync)>,
 ) -> Result<BoundedProcessOutput, ProcessRunError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -79,6 +88,9 @@ pub(super) async fn run_process_bounded(
     };
     let pid = child.id();
     proc::RunProcesses::spawned(pid);
+    if let (Some(cb), Some(p)) = (on_spawn, pid) {
+        cb(p);
+    }
     let mut guard = GroupGuard { pid, armed: true };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -181,6 +193,17 @@ pub(super) async fn run_command_bounded(
     max_secs: u64,
     extra_env: &[(String, String)],
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
+    run_command_bounded_with_spawn(workspace, command, vm_bin, max_secs, extra_env, None).await
+}
+
+pub(super) async fn run_command_bounded_with_spawn(
+    workspace: &Path,
+    command: &str,
+    vm_bin: Option<&Path>,
+    max_secs: u64,
+    extra_env: &[(String, String)],
+    on_spawn: Option<&(dyn Fn(u32) + Send + Sync)>,
+) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
         // hanzo-vm boots disposable guests with run, not exec. Keep the
@@ -191,7 +214,14 @@ pub(super) async fn run_command_bounded(
             .arg("hanzo-research")
             .arg(command);
         crate::capacity::confine(&mut vm_cmd);
-        match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
+        match run_process_bounded_with_spawn(
+            vm_cmd,
+            Duration::from_secs(max_secs),
+            MAX_CAPTURE_BYTES,
+            on_spawn,
+        )
+        .await
+        {
             Ok(out) if out.exit_code != 2 => {
                 return Ok((
                     out.exit_code,
@@ -258,6 +288,9 @@ pub(super) async fn run_command_bounded(
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
     proc::RunProcesses::spawned(pid);
+    if let (Some(cb), Some(p)) = (on_spawn, pid) {
+        cb(p);
+    }
     let mut guard = GroupGuard { pid, armed: true };
     let live = LIVE.try_with(Clone::clone).unwrap_or_default();
     let so_task = tokio::spawn(read_capped(child.stdout.take(), live.clone(), 0));

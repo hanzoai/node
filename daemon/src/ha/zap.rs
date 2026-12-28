@@ -87,6 +87,10 @@ pub const MSG_BFT_COMMIT_RESP: u8 = 0x23;
 pub const MSG_BFT_SYNC_REQ: u8 = 0x24;
 pub const MSG_BFT_SYNC_RESP: u8 = 0x25;
 
+// Local HA engine hook RPC types (over zap+unix://).
+pub const MSG_HOOK_REQ: u8 = 0x40;
+pub const MSG_HOOK_RESP: u8 = 0x41;
+
 // Entry flags encoded inside WalRecord.
 pub const ENTRY_FLAG_CREATED: u8 = 1 << 0;
 pub const ENTRY_FLAG_DELETED: u8 = 1 << 1;
@@ -351,6 +355,13 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(ZapFrame, usize)>> {
 pub async fn read_frame_async<R: AsyncRead + Unpin>(
     r: &mut R,
 ) -> io::Result<Option<(ZapFrame, usize)>> {
+    read_frame_async_bounded(r, MAX_FRAME_SIZE).await
+}
+
+pub async fn read_frame_async_bounded<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_payload: usize,
+) -> io::Result<Option<(ZapFrame, usize)>> {
     let mut hdr = [0u8; ZAP_HEADER_SIZE];
     let mut read_so_far = 0;
     while read_so_far < ZAP_HEADER_SIZE {
@@ -367,6 +378,12 @@ pub async fn read_frame_async<R: AsyncRead + Unpin>(
         read_so_far += n;
     }
     let (msg_type, flags, plen, req_id, want_crc) = parse_header(&hdr)?;
+    if plen > max_payload {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("zap: frame payload exceeds limit: {plen} > {max_payload}"),
+        ));
+    }
     let mut payload = vec![0u8; plen];
     if plen > 0 {
         r.read_exact(&mut payload).await?;

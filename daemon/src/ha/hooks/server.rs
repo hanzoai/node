@@ -1,44 +1,210 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Loopback HTTP surface for one hook: bearer-authenticated, JSON, bounded.
+//! Local HA engine hook surface: native binary ZAP over Unix domain sockets
+//! (`zap+unix:///run/hanzo/{pg,kv}-ha-hook.sock`), with legacy loopback HTTP
+//! (`http://127.0.0.1:<port>`) retained for zero-downtime migration.
+//! Both transports enforce bearer-token authentication, bounded bodies, and
+//! local-only access (UID peer credentials on Unix sockets; loopback on TCP).
 
 use super::pg::{parse_replication_slots, FollowTemplate, PgSessions};
 use super::{Api, Call, Fence, Hook, HookError, KvBackend, PgBackend};
+use crate::ha::zap::{
+    read_frame_async_bounded, write_frame_async, ZapFrame, MSG_HOOK_REQ, MSG_HOOK_RESP,
+};
+use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 const MAX_BODY: usize = 8 * 1024;
+const MAX_TOKEN_BYTES: usize = 4 * 1024;
+/// Maximum payload bytes on a `zap+unix://` hook request frame (op + token + body).
+pub const MAX_HOOK_ZAP_PAYLOAD: usize = 1 + 2 + MAX_TOKEN_BYTES + 4 + MAX_BODY;
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default `zap+unix://` endpoints for PG and KV HA hooks (zero TCP ports).
+#[allow(dead_code)]
+pub const DEFAULT_PG_HOOK_URL: &str = "zap+unix:///run/hanzo/pg-ha-hook.sock";
+#[allow(dead_code)]
+pub const DEFAULT_KV_HOOK_URL: &str = "zap+unix:///run/hanzo/kv-ha-hook.sock";
+
+/// Binary ZAP operation code carried inside `MSG_HOOK_REQ`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HookOp {
+    Position = 1,
+    Promote = 2,
+    Demote = 3,
+    Keepalive = 4,
+}
+
+impl HookOp {
+    pub fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Position),
+            2 => Some(Self::Promote),
+            3 => Some(Self::Demote),
+            4 => Some(Self::Keepalive),
+            _ => None,
+        }
+    }
+
+    pub fn from_method_path(method: &str, path: &str) -> Option<Self> {
+        match (method, path) {
+            ("GET", "/position") => Some(Self::Position),
+            ("POST", "/promote") => Some(Self::Promote),
+            ("POST", "/demote") => Some(Self::Demote),
+            ("POST", "/keepalive") => Some(Self::Keepalive),
+            _ => None,
+        }
+    }
+
+    pub fn method_path(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Position => ("GET", "/position"),
+            Self::Promote => ("POST", "/promote"),
+            Self::Demote => ("POST", "/demote"),
+            Self::Keepalive => ("POST", "/keepalive"),
+        }
+    }
+}
+
+/// Encode a `MSG_HOOK_REQ` ZAP1 payload:
+/// `[op: u8][token_len: u16 LE][token bytes][body_len: u32 LE][body bytes]`.
+pub fn encode_hook_zap_request(op: HookOp, token: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    let tok = token.trim().as_bytes();
+    if tok.len() > MAX_TOKEN_BYTES {
+        return Err("hook token too large".into());
+    }
+    if body.len() > MAX_BODY {
+        return Err("hook body too large".into());
+    }
+    let mut out = Vec::with_capacity(1 + 2 + tok.len() + 4 + body.len());
+    out.push(op as u8);
+    out.extend_from_slice(&(tok.len() as u16).to_le_bytes());
+    out.extend_from_slice(tok);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Decode a `MSG_HOOK_REQ` ZAP1 payload into `(op, token, body)`.
+pub fn decode_hook_zap_request(payload: &[u8]) -> Result<(HookOp, &str, &[u8]), &'static str> {
+    if payload.len() < 1 + 2 + 4 {
+        return Err("truncated hook request");
+    }
+    let op = HookOp::from_byte(payload[0]).ok_or("unknown hook op")?;
+    let tok_len = u16::from_le_bytes([payload[1], payload[2]]) as usize;
+    if tok_len > MAX_TOKEN_BYTES || payload.len() < 3 + tok_len + 4 {
+        return Err("invalid hook token length");
+    }
+    let tok = std::str::from_utf8(&payload[3..3 + tok_len]).map_err(|_| "non-utf8 hook token")?;
+    let body_len_off = 3 + tok_len;
+    let body_len = u32::from_le_bytes([
+        payload[body_len_off],
+        payload[body_len_off + 1],
+        payload[body_len_off + 2],
+        payload[body_len_off + 3],
+    ]) as usize;
+    let body_off = body_len_off + 4;
+    if body_len > MAX_BODY || payload.len() != body_off + body_len {
+        return Err("invalid hook body length");
+    }
+    Ok((op, tok, &payload[body_off..]))
+}
+
+/// Bind target for one HA hook server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookBind {
+    /// Native binary ZAP over a local Unix domain socket (`zap+unix:///...`).
+    #[cfg(unix)]
+    ZapUnix(PathBuf),
+    /// Legacy loopback HTTP (`http://127.0.0.1:<port>`).
+    Http(SocketAddr),
+}
+
+impl fmt::Display for HookBind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(unix)]
+            Self::ZapUnix(p) => write!(f, "zap+unix://{}", p.display()),
+            Self::Http(a) => write!(f, "http://{a}"),
+        }
+    }
+}
+
+impl From<SocketAddr> for HookBind {
+    fn from(a: SocketAddr) -> Self {
+        Self::Http(a)
+    }
+}
+
+/// Validate and extract the filesystem path from a `zap+unix:///abs/path` URL.
+pub(crate) fn parse_zap_unix_path(url: &str) -> Result<PathBuf, String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("zap+unix://")
+        .ok_or_else(|| format!("hook url {url:?} must start with zap+unix://"))?;
+    if !rest.starts_with('/') || rest.len() <= 1 || rest.ends_with('/') {
+        return Err(format!("hook url {url:?} must name an absolute socket file path"));
+    }
+    if rest.chars().any(|c| c.is_whitespace() || c == '?' || c == '#') {
+        return Err(format!("hook url {url:?} must not contain whitespace, query, or fragment"));
+    }
+    let path = PathBuf::from(rest);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("hook url {url:?} must not contain '..'"));
+    }
+    Ok(path)
+}
 
 #[derive(Debug, Clone)]
 pub struct HookConfig {
     pub service: &'static str,
-    pub bind: SocketAddr,
+    pub bind: HookBind,
     pub token_file: PathBuf,
     pub node: String,
     pub fence_file: PathBuf,
 }
 
 impl HookConfig {
-    /// `HANZO_HA_<SVC>_HOOK_URL` names the loopback address the hook binds
-    /// (`http://127.0.0.1:9732`); a hook is declared only when it is set.
+    /// `HANZO_HA_<SVC>_HOOK_URL` names the local endpoint the hook binds
+    /// (`zap+unix:///run/hanzo/pg-ha-hook.sock` or legacy `http://127.0.0.1:9731`);
+    /// a hook is declared only when it is set.
     pub fn from_env(service: &'static str, get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
         let svc = service.to_uppercase();
         let Some(url) = get(&format!("HANZO_HA_{svc}_HOOK_URL")).filter(|v| !v.trim().is_empty()) else {
             return Ok(None);
         };
-        let hostport = url.trim().trim_start_matches("http://").trim_end_matches('/');
-        let bind: SocketAddr = hostport.parse().map_err(|e| format!("HANZO_HA_{svc}_HOOK_URL: {e}"))?;
-        if !bind.ip().is_loopback() {
-            return Err(format!("HANZO_HA_{svc}_HOOK_URL must be loopback, not {bind}"));
-        }
+        let raw = url.trim();
+        let bind = if raw.starts_with("zap+unix://") {
+            let path = parse_zap_unix_path(raw)
+                .map_err(|e| format!("HANZO_HA_{svc}_HOOK_URL: {e}"))?;
+            #[cfg(unix)]
+            {
+                HookBind::ZapUnix(path)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                return Err(format!("HANZO_HA_{svc}_HOOK_URL: zap+unix:// hooks require Unix"));
+            }
+        } else {
+            let hostport = raw.trim_start_matches("http://").trim_end_matches('/');
+            let sa: SocketAddr = hostport.parse().map_err(|e| format!("HANZO_HA_{svc}_HOOK_URL: {e}"))?;
+            if !sa.ip().is_loopback() {
+                return Err(format!("HANZO_HA_{svc}_HOOK_URL must be loopback, not {sa}"));
+            }
+            HookBind::Http(sa)
+        };
         let need = |k: String| get(&k).filter(|v| !v.trim().is_empty()).ok_or(format!("{k} is required"));
         Ok(Some(HookConfig {
             service,
@@ -125,11 +291,14 @@ impl Drop for HookRuntime {
     }
 }
 
-/// Handle to a running loopback HA hook server + its dead-man watchdog.
-/// Dropping or calling [`Self::shutdown`] cleanly terminates both tasks.
+/// Handle to a running local HA hook server + its dead-man watchdog.
+/// Dropping or calling [`Self::shutdown`] cleanly terminates both tasks and removes
+/// any owned Unix domain socket.
 pub struct HookHandle {
     service: &'static str,
-    addr: SocketAddr,
+    endpoint: HookBind,
+    #[cfg(unix)]
+    unix_cleanup: Option<(PathBuf, u64)>,
     stop: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     rt: HookRuntime,
@@ -142,8 +311,38 @@ impl HookHandle {
     }
 
     #[allow(dead_code)]
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn endpoint(&self) -> &HookBind {
+        &self.endpoint
+    }
+
+    #[allow(dead_code)]
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match &self.endpoint {
+            HookBind::Http(a) => Some(*a),
+            #[cfg(unix)]
+            HookBind::ZapUnix(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn socket_path(&self) -> Option<&Path> {
+        match &self.endpoint {
+            #[cfg(unix)]
+            HookBind::ZapUnix(p) => Some(p.as_path()),
+            HookBind::Http(_) => None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn cleanup_unix_socket(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if let Some((path, inode)) = self.unix_cleanup.take() {
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.ino() == inode && m.file_type().is_socket())
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     pub async fn shutdown(mut self) {
@@ -151,6 +350,8 @@ impl HookHandle {
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
+        #[cfg(unix)]
+        self.cleanup_unix_socket();
         self.rt.shutdown().await;
     }
 }
@@ -158,14 +359,65 @@ impl HookHandle {
 impl Drop for HookHandle {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+        #[cfg(unix)]
+        self.cleanup_unix_socket();
     }
+}
+
+/// Bind a private `0600` Unix domain socket, safely replacing only a dead stale socket
+/// owned by the current UID (never unlinking live sockets or arbitrary files).
+#[cfg(unix)]
+async fn bind_zap_unix(path: &Path) -> std::io::Result<(UnixListener, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if !m.file_type().is_socket() || m.uid() != owner {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to replace non-socket or foreign path {}", path.display()),
+            ));
+        }
+        match UnixStream::connect(path).await {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(path)?;
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("hook socket {} is already active", path.display()),
+                ));
+            }
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let inode = std::fs::symlink_metadata(path)?.ino();
+    Ok((listener, inode))
 }
 
 /// Serve until the listener fails. The hook starts fenced when its record says another node writes.
 pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
     api.init().await.map_err(|e| std::io::Error::other(e.message().to_string()))?;
-    let l = TcpListener::bind(cfg.bind).await?;
-    serve_on(l, cfg, api).await
+    match &cfg.bind {
+        #[cfg(unix)]
+        HookBind::ZapUnix(path) => {
+            let (l, _inode) = bind_zap_unix(path).await?;
+            serve_on_unix(l, cfg, api).await
+        }
+        HookBind::Http(addr) => {
+            let l = TcpListener::bind(*addr).await?;
+            serve_on(l, cfg, api).await
+        }
+    }
 }
 
 /// Declare and start every hook the environment names (`HANZO_HA_{KV,PG}_HOOK_URL`).
@@ -189,44 +441,90 @@ pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<
             }
         };
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
-        let bind_addr = cfg.bind;
+        let bind_target = cfg.bind.clone();
         let (stop, rx) = watch::channel(false);
         let task = hook_rt.0.as_ref().expect("hook runtime").spawn(async move {
-            let l = match TcpListener::bind(bind_addr).await {
-                Ok(l) => l,
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("{svc} hook bind {bind_addr}: {e}")));
-                    return Ok(());
+            match bind_target {
+                #[cfg(unix)]
+                HookBind::ZapUnix(path) => {
+                    let (l, inode) = match bind_zap_unix(&path).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("{svc} hook bind zap+unix://{}: {e}", path.display())));
+                            return Ok(());
+                        }
+                    };
+                    let initialized = match api.init().await {
+                        Ok(()) => true,
+                        Err(HookError::Engine(m)) => {
+                            eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
+                            false
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&path);
+                            let _ = init_tx.send(Err(format!("{svc} hook init: {}", e.message())));
+                            return Ok(());
+                        }
+                    };
+                    let endpoint = HookBind::ZapUnix(path.clone());
+                    eprintln!("hanzod ha hook: serving {svc} on {endpoint}");
+                    if init_tx.send(Ok((endpoint, Some((path, inode))))).is_err() {
+                        return Ok(());
+                    }
+                    serve_unix_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))).await
                 }
-            };
-            let addr = match l.local_addr() {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("{svc} hook addr: {e}")));
-                    return Ok(());
+                HookBind::Http(bind_addr) => {
+                    let l = match TcpListener::bind(bind_addr).await {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("{svc} hook bind {bind_addr}: {e}")));
+                            return Ok(());
+                        }
+                    };
+                    let addr = match l.local_addr() {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("{svc} hook addr: {e}")));
+                            return Ok(());
+                        }
+                    };
+                    let initialized = match api.init().await {
+                        Ok(()) => true,
+                        Err(HookError::Engine(m)) => {
+                            eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
+                            false
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("{svc} hook init: {}", e.message())));
+                            return Ok(());
+                        }
+                    };
+                    let endpoint = HookBind::Http(addr);
+                    eprintln!("hanzod ha hook: serving {svc} on {endpoint}");
+                    if init_tx.send(Ok((endpoint, None))).is_err() {
+                        return Ok(());
+                    }
+                    serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))).await
                 }
-            };
-            let initialized = match api.init().await {
-                Ok(()) => true,
-                Err(HookError::Engine(m)) => {
-                    eprintln!("hanzod ha hook: {svc} deferred init (waiting for local engine): {m}");
-                    false
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("{svc} hook init: {}", e.message())));
-                    return Ok(());
-                }
-            };
-            eprintln!("hanzod ha hook: serving {svc} on {addr}");
-            if init_tx.send(Ok(addr)).is_err() {
-                return Ok(());
             }
-            serve_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(initialized))).await
         });
-        let addr = init_rx
+        #[cfg(unix)]
+        let (endpoint, unix_cleanup) = init_rx
             .await
             .map_err(|_| format!("{svc} hook runtime exited during startup"))??;
-        out.push(HookHandle { service: svc, addr, stop, task: Some(task), rt: hook_rt });
+        #[cfg(not(unix))]
+        let (endpoint, _unix_cleanup): (HookBind, Option<(PathBuf, u64)>) = init_rx
+            .await
+            .map_err(|_| format!("{svc} hook runtime exited during startup"))??;
+        out.push(HookHandle {
+            service: svc,
+            endpoint,
+            #[cfg(unix)]
+            unix_cleanup,
+            stop,
+            task: Some(task),
+            rt: hook_rt,
+        });
     }
     Ok(out)
 }
@@ -236,6 +534,16 @@ pub(crate) async fn serve_on(l: TcpListener, cfg: HookConfig, api: Arc<dyn Api>)
     serve_until(l, cfg, api, rx).await
 }
 
+#[cfg(unix)]
+pub(crate) async fn serve_on_unix(
+    l: UnixListener,
+    cfg: HookConfig,
+    api: Arc<dyn Api>,
+) -> std::io::Result<()> {
+    let (_tx, rx) = watch::channel(false);
+    serve_unix_until_with_init(l, cfg, api, rx, Arc::new(AtomicBool::new(true))).await
+}
+
 pub(crate) async fn serve_until(
     l: TcpListener,
     cfg: HookConfig,
@@ -243,6 +551,121 @@ pub(crate) async fn serve_until(
     stop: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     serve_until_with_init(l, cfg, api, stop, Arc::new(AtomicBool::new(true))).await
+}
+
+fn spawn_watchdog(
+    api: Arc<dyn Api>,
+    initialized: Arc<AtomicBool>,
+    svc: &'static str,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    if !initialized.load(Ordering::Acquire) {
+                        if api.init().await.is_ok() {
+                            initialized.store(true, Ordering::Release);
+                            eprintln!("hanzod ha hook: {svc} initialized after engine became reachable");
+                        }
+                    } else {
+                        let _ = api.watchdog().await;
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+async fn serve_unix_until_with_init(
+    l: UnixListener,
+    cfg: HookConfig,
+    api: Arc<dyn Api>,
+    mut stop: watch::Receiver<bool>,
+    initialized: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let cfg = Arc::new(cfg);
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    let wd_task = spawn_watchdog(api.clone(), initialized.clone(), cfg.service, stop.clone());
+    let res = loop {
+        if *stop.borrow() {
+            break Ok(());
+        }
+        tokio::select! {
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break Ok(());
+                }
+            }
+            accepted = l.accept() => {
+                let (s, _peer) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                };
+                if !s.peer_cred().is_ok_and(|cred| cred.uid() == owner) {
+                    continue;
+                }
+                let (api, cfg, init_flag) = (api.clone(), cfg.clone(), initialized.clone());
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        IO_TIMEOUT,
+                        handle_zap_unix(s, &cfg, api.as_ref(), &init_flag),
+                    )
+                    .await;
+                });
+            }
+        }
+    };
+    wd_task.abort();
+    let _ = wd_task.await;
+    res
+}
+
+#[cfg(unix)]
+async fn handle_zap_unix(
+    s: UnixStream,
+    cfg: &HookConfig,
+    api: &dyn Api,
+    initialized: &AtomicBool,
+) -> std::io::Result<()> {
+    let (mut r, mut w) = s.into_split();
+    while let Some((frame, _)) = read_frame_async_bounded(&mut r, MAX_HOOK_ZAP_PAYLOAD).await? {
+        let (status, payload) = if frame.msg_type != MSG_HOOK_REQ {
+            (400, err("unexpected ZAP message type"))
+        } else {
+            match decode_hook_zap_request(&frame.payload) {
+                Err(m) => (400, err(m)),
+                Ok((op, token, body)) => {
+                    if !authorized_token(&cfg.token_file, token).await {
+                        (401, err("unauthorized"))
+                    } else {
+                        let (method, path) = op.method_path();
+                        route(method, path, body, cfg, api, initialized).await
+                    }
+                }
+            }
+        };
+        let resp = ZapFrame {
+            msg_type: MSG_HOOK_RESP,
+            flags: status,
+            req_id: frame.req_id,
+            payload,
+        };
+        write_frame_async(&mut w, &resp).await?;
+        w.flush().await?;
+    }
+    Ok(())
 }
 
 async fn serve_until_with_init(
@@ -255,35 +678,7 @@ async fn serve_until_with_init(
     let cfg = Arc::new(cfg);
     // The dead-man switch: an engine whose keepalives stopped fences itself.
     // Also completes deferred init once a k3s-hosted engine comes online after boot.
-    let wd = api.clone();
-    let wd_init = initialized.clone();
-    let wd_svc = cfg.service;
-    let mut wd_stop = stop.clone();
-    let wd_task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            if *wd_stop.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = wd_stop.changed() => {
-                    if *wd_stop.borrow() {
-                        break;
-                    }
-                }
-                _ = tick.tick() => {
-                    if !wd_init.load(Ordering::Acquire) {
-                        if wd.init().await.is_ok() {
-                            wd_init.store(true, Ordering::Release);
-                            eprintln!("hanzod ha hook: {wd_svc} initialized after engine became reachable");
-                        }
-                    } else {
-                        let _ = wd.watchdog().await;
-                    }
-                }
-            }
-        }
-    });
+    let wd_task = spawn_watchdog(api.clone(), initialized.clone(), cfg.service, stop.clone());
     let res = loop {
         if *stop.borrow() {
             break Ok(());
@@ -370,6 +765,10 @@ fn err(m: &str) -> Vec<u8> {
 
 async fn authorized(token_file: &PathBuf, header: &str) -> bool {
     let Some(given) = header.strip_prefix("Bearer ") else { return false };
+    authorized_token(token_file, given).await
+}
+
+async fn authorized_token(token_file: &PathBuf, given: &str) -> bool {
     let Ok(want) = tokio::fs::read_to_string(token_file).await else { return false };
     let (a, b) = (given.trim().as_bytes(), want.trim().as_bytes());
     !b.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
@@ -451,7 +850,7 @@ mod tests {
         let (kv, _st) = kvt::fake(false, 99).await;
         let cfg = HookConfig {
             service: "kv",
-            bind: "127.0.0.1:0".parse().unwrap(),
+            bind: HookBind::Http("127.0.0.1:0".parse().unwrap()),
             token_file: d.path().join("tok"),
             node: "evo".into(),
             fence_file: d.path().join("fence"),
@@ -488,7 +887,7 @@ mod tests {
             };
             let cfg = HookConfig {
                 service: "pg",
-                bind: "127.0.0.1:0".parse().unwrap(),
+                bind: HookBind::Http("127.0.0.1:0".parse().unwrap()),
                 token_file: "/t".into(),
                 node: "evo".into(),
                 fence_file: "/f".into(),
@@ -518,7 +917,38 @@ mod tests {
             ("HANZO_HA_NODE_ID", "evo"),
             ("HANZO_HA_KV_FENCE_FILE", "/var/f"),
         ]);
-        assert_eq!(HookConfig::from_env("kv", &ok).unwrap().unwrap().bind.port(), 9732);
+        assert_eq!(
+            HookConfig::from_env("kv", &ok).unwrap().unwrap().bind,
+            HookBind::Http("127.0.0.1:9732".parse().unwrap())
+        );
+
+        #[cfg(unix)]
+        {
+            let zap_ok = env(&[
+                ("HANZO_HA_PG_HOOK_URL", "zap+unix:///run/hanzo/pg-ha-hook.sock"),
+                ("HANZO_HA_PG_HOOK_TOKEN_FILE", "/run/t"),
+                ("HANZO_HA_NODE_ID", "dgx"),
+                ("HANZO_HA_PG_FENCE_FILE", "/var/f"),
+            ]);
+            assert_eq!(
+                HookConfig::from_env("pg", &zap_ok).unwrap().unwrap().bind,
+                HookBind::ZapUnix(PathBuf::from("/run/hanzo/pg-ha-hook.sock"))
+            );
+            let zap_rel = env(&[
+                ("HANZO_HA_PG_HOOK_URL", "zap+unix://relative.sock"),
+                ("HANZO_HA_PG_HOOK_TOKEN_FILE", "/run/t"),
+                ("HANZO_HA_NODE_ID", "dgx"),
+                ("HANZO_HA_PG_FENCE_FILE", "/var/f"),
+            ]);
+            assert!(HookConfig::from_env("pg", &zap_rel).is_err());
+            let zap_traversal = env(&[
+                ("HANZO_HA_PG_HOOK_URL", "zap+unix:///run/hanzo/../etc/passwd"),
+                ("HANZO_HA_PG_HOOK_TOKEN_FILE", "/run/t"),
+                ("HANZO_HA_NODE_ID", "dgx"),
+                ("HANZO_HA_PG_FENCE_FILE", "/var/f"),
+            ]);
+            assert!(HookConfig::from_env("pg", &zap_traversal).is_err());
+        }
     }
 
     #[tokio::test]
@@ -553,7 +983,7 @@ mod tests {
         assert_eq!(handles.len(), 1);
         let h = handles.remove(0);
         assert_eq!(h.service(), "kv");
-        let addr = h.addr();
+        let addr = h.addr().unwrap();
         assert!(addr.ip().is_loopback() && addr.port() > 0);
         // Init fenced the primary KV on startup.
         assert_eq!(st.lock().unwrap().min_replicas, 99);
@@ -603,7 +1033,7 @@ mod tests {
         assert_eq!(handles.len(), 1);
         let h = handles.remove(0);
         // Hook is listening and fails closed (502) while the engine is unreachable.
-        let (code, _) = http(h.addr(), "GET", "/position", Some("hook-tok"), "").await;
+        let (code, _) = http(h.addr().unwrap(), "GET", "/position", Some("hook-tok"), "").await;
         assert_eq!(code, 502);
         h.shutdown().await;
     }
@@ -691,12 +1121,140 @@ mod tests {
 
         let mut handles = spawn_from_env(&get).await.unwrap();
         let h = handles.remove(0);
-        let (code, pos) = http(h.addr(), "GET", "/position", Some("hook-tok"), "").await;
+        let (code, pos) = http(h.addr().unwrap(), "GET", "/position", Some("hook-tok"), "").await;
         assert_eq!(code, 200);
         assert_eq!(pos["position"].as_u64(), Some(77));
         let auths = seen_auth.lock().unwrap().clone();
         assert!(!auths.is_empty());
         assert_eq!(auths[0], vec!["AUTH", "ha", "ha-hook-pass"]);
         h.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zap_unix_surface_authenticates_serves_all_ops_and_cleans_up_without_tcp() {
+        let d = tempfile::tempdir().unwrap();
+        let tok = d.path().join("tok");
+        let fence = d.path().join("fence");
+        let sock = d.path().join("run").join("kv-ha-hook.sock");
+        std::fs::write(&tok, "zap-s3cret\n").unwrap();
+        let (kv_addr, st) = kvt::fake(false, 314).await;
+        let url = format!("zap+unix://{}", sock.display());
+        let tok_s = tok.to_string_lossy().into_owned();
+        let fence_s = fence.to_string_lossy().into_owned();
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
+            "HANZO_HA_NODE_ID" => Some("dgx".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
+            "HANZO_HA_KV_ADDR" => Some(kv_addr.clone()),
+            _ => None,
+        };
+
+        let mut handles = spawn_from_env(&get).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let h = handles.remove(0);
+        assert_eq!(h.service(), "kv");
+        assert!(h.addr().is_none(), "zap+unix hook must open no TCP port");
+        assert_eq!(h.socket_path(), Some(sock.as_path()));
+        assert!(sock.exists());
+
+        // Raw ZAP1 roundtrip helper over Unix socket.
+        async fn zap_call(
+            sock: &Path,
+            op: HookOp,
+            token: &str,
+            body: &str,
+        ) -> (u16, serde_json::Value) {
+            let mut s = UnixStream::connect(sock).await.unwrap();
+            let payload = encode_hook_zap_request(op, token, body.as_bytes()).unwrap();
+            write_frame_async(
+                &mut s,
+                &ZapFrame { msg_type: MSG_HOOK_REQ, flags: 0, req_id: 7, payload },
+            )
+            .await
+            .unwrap();
+            s.flush().await.unwrap();
+            let (resp, _) = read_frame_async_bounded(&mut s, MAX_HOOK_ZAP_PAYLOAD)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.msg_type, MSG_HOOK_RESP);
+            assert_eq!(resp.req_id, 7);
+            let json = serde_json::from_slice(&resp.payload).unwrap_or_default();
+            (resp.flags, json)
+        }
+
+        // Auth checks (missing / wrong token -> 401).
+        assert_eq!(zap_call(&sock, HookOp::Position, "", "").await.0, 401);
+        assert_eq!(zap_call(&sock, HookOp::Position, "wrong!", "").await.0, 401);
+
+        // Full promoter::Hook client roundtrip over zap+unix://!
+        let client = crate::ha::promoter::Hook {
+            base: format!("zap+unix://{}", sock.display()),
+            token_file: tok.clone(),
+        };
+        let pos = client.position().await.unwrap();
+        assert_eq!(pos.role, "replica");
+        assert_eq!(pos.position, 314);
+        assert!(pos.ready);
+
+        // Promote -> primary at epoch 5, idempotent, keepalive, stale 409 rejected.
+        client.promote("kv", 5, "dgx", "/hanzo/ha/kv/master").await.unwrap();
+        client.promote("kv", 5, "dgx", "/hanzo/ha/kv/master").await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+        client
+            .keepalive("kv", 5, "dgx", "/hanzo/ha/kv/master", Duration::from_secs(15))
+            .await
+            .unwrap();
+        let stale = client.promote("kv", 4, "dgx", "/hanzo/ha/kv/master").await;
+        assert_eq!(stale, Err(crate::ha::promoter::HookError::Stale));
+
+        // Demote at epoch 6 -> fenced.
+        client.demote("kv", 6, "evo", "/hanzo/ha/kv/master", None).await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+
+        // Clean shutdown removes the Unix socket file.
+        h.shutdown().await;
+        assert!(!sock.exists(), "socket file should be cleaned up on shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zap_unix_replaces_stale_socket_and_rejects_non_socket() {
+        let d = tempfile::tempdir().unwrap();
+        let tok = d.path().join("tok");
+        let fence = d.path().join("fence");
+        let stale_sock = d.path().join("pg-ha-hook.sock");
+        std::fs::write(&tok, "t\n").unwrap();
+
+        // Create and drop a dead Unix listener so the stale socket inode remains.
+        {
+            let _dead = UnixListener::bind(&stale_sock).unwrap();
+        }
+        assert!(stale_sock.exists());
+
+        let (kv_addr, _st) = kvt::fake(false, 10).await;
+        let url = format!("zap+unix://{}", stale_sock.display());
+        let tok_s = tok.to_string_lossy().into_owned();
+        let fence_s = fence.to_string_lossy().into_owned();
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
+            "HANZO_HA_NODE_ID" => Some("dgx".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
+            "HANZO_HA_KV_ADDR" => Some(kv_addr.clone()),
+            _ => None,
+        };
+        let mut handles = spawn_from_env(&get).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        handles.remove(0).shutdown().await;
+
+        // Regular file at socket path must NEVER be unlinked.
+        let regular = d.path().join("not-a-socket");
+        std::fs::write(&regular, "keep-me").unwrap();
+        let err = bind_zap_unix(&regular).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep-me");
     }
 }

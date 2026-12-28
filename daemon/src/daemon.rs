@@ -151,6 +151,12 @@ fn render_metrics(table: &Table) -> Response {
             if up { 1 } else { 0 }
         ));
     }
+    body.push_str("# HELP hanzod_http_accept_errors_total Connections not accepted.\n");
+    body.push_str("# TYPE hanzod_http_accept_errors_total counter\n");
+    body.push_str(&format!(
+        "hanzod_http_accept_errors_total {}\n",
+        crate::http::ACCEPT_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+    ));
     Response {
         status: 200,
         headers: vec![(

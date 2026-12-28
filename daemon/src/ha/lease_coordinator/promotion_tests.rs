@@ -430,6 +430,22 @@ fn hook_configuration_is_paired_loopback_and_needs_three_members() {
     );
     let cfg = LeaseCoordinatorConfig::from_lookup("a", &members, env(good)).unwrap().unwrap();
     assert!(cfg.promotion.hooks.contains_key("pg"));
+    let good_zap: &'static [(&'static str, &'static str)] = Box::leak(
+        [
+            base,
+            &[
+                ("HANZO_HA_PG_HOOK_URL", "zap+unix:///run/hanzo/pg-ha-hook.sock"),
+                ("HANZO_HA_PG_HOOK_TOKEN_FILE", "/t"),
+            ],
+        ]
+        .concat()
+        .into_boxed_slice(),
+    );
+    let cfg_zap = LeaseCoordinatorConfig::from_lookup("a", &members, env(good_zap)).unwrap().unwrap();
+    assert_eq!(
+        cfg_zap.promotion.hooks["pg"].base,
+        "zap+unix:///run/hanzo/pg-ha-hook.sock"
+    );
     assert!(LeaseCoordinatorConfig::from_lookup("a", &members[..2], env(good)).is_err());
     let lone: &'static [(&'static str, &'static str)] =
         Box::leak([base, &[("HANZO_HA_PG_HOOK_URL", "http://127.0.0.1:9731")]].concat().into_boxed_slice());
@@ -512,13 +528,13 @@ struct PgNode {
 }
 
 async fn pg_node(id: &str, dir: &std::path::Path, recovery: bool, lsn: u64) -> PgNode {
-    use crate::ha::hooks::{fixture, Api, Fence, Hook as Engine, HookConfig, PgBackend};
+    use crate::ha::hooks::{fixture, Api, Fence, Hook as Engine, HookBind, HookConfig, PgBackend};
     let pg = fixture::fake(recovery, lsn);
     let token = dir.join(format!("token-{id}"));
     std::fs::write(&token, "t\n").unwrap();
     let hook = HookConfig {
         service: "pg",
-        bind: "127.0.0.1:0".parse().unwrap(),
+        bind: HookBind::Http("127.0.0.1:0".parse().unwrap()),
         token_file: token.clone(),
         node: id.into(),
         fence_file: dir.join(format!("fence-{id}")),

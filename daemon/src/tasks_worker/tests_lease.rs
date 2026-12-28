@@ -6,6 +6,7 @@
 use super::delivery::ClaimedActivity;
 use super::lease::{self, judge, Beat, Lease, Stop};
 use super::tests::{build_test_worker, MockTasksServer, GPU, P3};
+use crate::proc::process_alive;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -178,7 +179,7 @@ fn assert_all_dead(pids: &std::path::Path) {
     assert_eq!(pids.lines().count(), 2);
     for pid in pids.lines() {
         let pid: i32 = pid.trim().parse().unwrap();
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "{pid} survived the job");
+        assert!(!process_alive(pid as u32), "{pid} survived the job");
     }
 }
 
@@ -198,7 +199,9 @@ async fn run_one(srv: &MockTasksServer, dir: &std::path::Path) -> Duration {
 async fn a_refused_heartbeat_stops_the_command_and_fails_the_job() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let pids = queue_stubborn_job(&srv, dir.path(), 8, "sleep 60");
+    let shell = dir.path().join("shell");
+    let then = format!("echo $$ > '{}'; sleep 60", shell.display());
+    let pids = queue_stubborn_job(&srv, dir.path(), 8, &then);
     let refusal = r#"{"error":"no worker holds that job","code":409}"#;
     *srv.heartbeat_script.lock().unwrap() = vec![(409, refusal.into())];
 
@@ -207,6 +210,17 @@ async fn a_refused_heartbeat_stops_the_command_and_fails_the_job() {
     // One beat, then the grace for the child that ignores SIGTERM.
     assert!(took < 20 * SECOND, "{took:?}");
     assert_all_dead(&pids);
+    // Hanzod's own child is waited for, not merely dead.
+    let shell: i32 = std::fs::read_to_string(&shell)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    until(5 * SECOND, "the shell to be reaped", || {
+        // SAFETY: signal 0 delivers nothing.
+        unsafe { libc::kill(shell, 0) != 0 }
+    })
+    .await;
     assert_eq!(srv.heartbeats.load(Ordering::SeqCst), 1);
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 1);
@@ -501,7 +515,7 @@ async fn memory_stays_reserved_while_an_escaped_process_lives() {
     let completes = srv.completes.load(Ordering::SeqCst);
     let causes = srv.failure_causes.lock().unwrap().clone();
     // End it before judging, so a failed assertion leaves nothing behind.
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    let alive = process_alive(pid as u32);
     unsafe { libc::kill(pid, libc::SIGKILL) };
 
     assert!(alive, "the process did not escape the run");
@@ -509,4 +523,55 @@ async fn memory_stays_reserved_while_an_escaped_process_lives() {
     assert_eq!(completes, 0);
     assert!(causes[0].contains("still running"), "{causes:?}");
     until(20 * SECOND, "the release", || reserved() == 0).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn memory_is_released_once_only_zombies_remain() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
+    let shell = dir.path().join("shell");
+    let parent = dir.path().join("parent");
+    // A child exits in the job's group under a parent that never waits, and the parent
+    // leaves: no descriptor, environment or group of the job is left to it.
+    let command = format!(
+        "echo $$ > '{}'; env -i perl -MPOSIX -e 'POSIX::close($_) for 3..1023; \
+         exit 0 unless fork; POSIX::setsid(); sleep 60' >/dev/null 2>&1 & echo $! > '{}'; sleep 1",
+        shell.display(),
+        parent.display()
+    );
+    srv.queued.lock().unwrap().push((
+        P3.into(),
+        json!({
+            "execution": { "workflowId": "zombie", "runId": "r-zombie" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": P3,
+            "input": { "command": command, "memory_gb": 1 }
+        }),
+    ));
+
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+
+    let read = |p: &std::path::Path| -> i32 {
+        std::fs::read_to_string(p).unwrap().trim().parse().unwrap()
+    };
+    let (group, parent) = (read(&shell), read(&parent));
+    // SAFETY: signal 0 delivers nothing.
+    let zombie = unsafe { libc::kill(-group, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    let ledger = std::fs::read_to_string(&worker.ledger_path).unwrap_or_default();
+    // SAFETY: the process this test's job started.
+    unsafe { libc::kill(parent, libc::SIGKILL) };
+
+    assert!(zombie, "the job's group held no zombie to judge");
+    let ledger: Value = serde_json::from_str(&ledger).unwrap();
+    assert_eq!(ledger["leases"].as_array().map(Vec::len), Some(0), "held");
+    assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
 }

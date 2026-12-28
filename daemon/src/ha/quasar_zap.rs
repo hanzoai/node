@@ -2152,7 +2152,7 @@ struct ConnIoLimits {
 /// closed and notifies both the read loop and writer task so the zombie socket is
 /// evicted cleanly instead of growing unboundedly in RAM.
 #[derive(Clone)]
-struct OutboundSender {
+pub(crate) struct OutboundSender {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     queued_bytes: Arc<AtomicUsize>,
     queued_frames: Arc<AtomicUsize>,
@@ -2201,7 +2201,7 @@ impl OutboundSender {
         )
     }
 
-    fn send(&self, frame: Vec<u8>) -> bool {
+    pub(crate) fn send(&self, frame: Vec<u8>) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -2439,7 +2439,7 @@ async fn read_le_frame_into<R: AsyncRead + Unpin>(
 }
 
 #[cfg(test)]
-async fn read_le_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn read_le_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut payload = Vec::new();
     if read_le_frame_into(r, &mut payload).await? {
         Ok(Some(payload))
@@ -2448,7 +2448,7 @@ async fn read_le_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec
     }
 }
 
-async fn write_le_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_le_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
     let len = frame.len() as u32;
     let len_bytes = len.to_le_bytes();
     if 4 + frame.len() <= ZAP_WRITE_CHUNK_SIZE {
@@ -2643,6 +2643,7 @@ async fn serve_connection<R, W>(
     let conn_dead_notify = Arc::new(Notify::new());
     let writer_abort = Arc::new(AtomicBool::new(false));
     let writer_abort_notify = Arc::new(Notify::new());
+    let kv_state = Arc::new(crate::ha::quasar_zap_kv::KvConnState::new());
 
     // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
     //    replies, and 0x3C watch pushes multiplex on ONE TCP/TLS stream with zero HOL blocking,
@@ -3238,6 +3239,24 @@ async fn serve_connection<R, W>(
                     break ReadExit::Abort;
                 }
             }
+            crate::ha::quasar_zap_kv::ZAP_OP_KV_GET
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_RANGE
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_CREATE
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_UPDATE_CAS
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_DELETE
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_COMPACT
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_WATCH
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_WATCH_CANCEL
+            | crate::ha::quasar_zap_kv::ZAP_OP_KV_STATUS => {
+                crate::ha::quasar_zap_kv::dispatch_kv_frame(
+                    op,
+                    corr_id,
+                    payload.to_vec(),
+                    Arc::clone(adapter.backend()),
+                    out_tx.clone(),
+                    Arc::clone(&kv_state),
+                );
+            }
             _ => {
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
                     ok: false,
@@ -3256,9 +3275,10 @@ async fn serve_connection<R, W>(
         }
     };
 
-    // 4. Deterministic teardown: unregister from `watch_subs` BEFORE dropping `out_tx` and
-    //    awaiting `writer_task`, so `watch_subs` can never pin `out_tx` open and turn the
-    //    connection into a zombie ESTAB socket with frozen Recv-Q.
+    // 4. Deterministic teardown: unregister from `watch_subs` and cancel all KV watches
+    //    BEFORE dropping `out_tx` and awaiting `writer_task`, so no watch task can pin
+    //    `out_tx` open and turn the connection into a zombie ESTAB socket with frozen Recv-Q.
+    kv_state.cancel_all();
     watch_subs.lock().unwrap().remove(&conn_id);
     drop(reader);
     drop(work_tx);

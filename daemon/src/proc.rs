@@ -7,6 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 
+#[cfg(unix)]
+mod live;
+#[cfg(unix)]
+pub use live::{process_alive, process_group_alive};
+#[allow(dead_code)]
+mod nofile;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use nofile::raise_open_files;
 mod teardown;
 pub use teardown::{collect_descendant_pids, spawn_process_group_teardown, RunProcesses};
 
@@ -217,10 +226,12 @@ pub fn bg_std_cmd(program: impl AsRef<OsStr>) -> std::process::Command {
         use std::os::unix::process::CommandExt as _;
         #[cfg(target_os = "linux")]
         let parent_pid = unsafe { libc::getpid() };
-        // Safety: async-signal-safe syscalls only (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // Safety: async-signal-safe syscalls only (`setpgid`, `getrlimit`, `setrlimit`,
+        // `prctl`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(move || {
                 let _ = libc::setpgid(0, 0);
+                nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -248,10 +259,12 @@ pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     {
         #[cfg(target_os = "linux")]
         let parent_pid = unsafe { libc::getpid() };
-        // Safety: async-signal-safe syscalls only (`setpgid`, `prctl`, `getppid`, `_exit`).
+        // Safety: async-signal-safe syscalls only (`setpgid`, `getrlimit`, `setrlimit`,
+        // `prctl`, `getppid`, `_exit`).
         unsafe {
             cmd.pre_exec(move || {
                 let _ = libc::setpgid(0, 0);
+                nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -343,20 +356,6 @@ pub fn free_port() -> io::Result<u16> {
 /// Default grace period between `SIGTERM` and `SIGKILL` during process-group teardown.
 pub const PGID_TERM_GRACE: Duration = Duration::from_secs(3);
 
-/// Returns `true` if any process in Unix process group `pgid` still exists.
-#[cfg(unix)]
-pub fn process_group_alive(pgid: u32) -> bool {
-    if pgid == 0 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
-    if rc == 0 {
-        true
-    } else {
-        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
 #[cfg(unix)]
 fn signal_group_and_descendants(pgid: u32, extra_pids: &[u32], sig: libc::c_int) {
     let my_pgid = unsafe { libc::getpgrp() };
@@ -386,13 +385,7 @@ fn any_target_alive(pgid: u32, extra_pids: &[u32]) -> bool {
     if process_group_alive(pgid) {
         return true;
     }
-    extra_pids.iter().any(|&pid| {
-        if pid == 0 {
-            return false;
-        }
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    })
+    extra_pids.iter().any(|&pid| process_alive(pid))
 }
 
 /// Cleanly tears down a child and its entire Unix process group (`-pgid`, plus any
@@ -585,34 +578,6 @@ pub(crate) fn read_request(stream: &mut std::net::TcpStream) -> String {
         }
     }
     String::from_utf8_lossy(&buf).to_string()
-}
-
-/// Raises this process's soft open-file limit to the hard one, or to the most the
-/// kernel accepts when the hard one is unlimited. Children inherit it. launchd starts
-/// a job at 256.
-pub fn raise_open_files() {
-    #[cfg(unix)]
-    // SAFETY: getrlimit and setrlimit on a local value.
-    unsafe {
-        let mut limit: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
-            return;
-        }
-        // macOS refuses a soft limit above its per-process ceiling.
-        for want in [limit.rlim_max, 65536, 10240] {
-            let want = want.min(limit.rlim_max);
-            if want <= limit.rlim_cur {
-                return;
-            }
-            let next = libc::rlimit {
-                rlim_cur: want,
-                rlim_max: limit.rlim_max,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &next) == 0 {
-                return;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

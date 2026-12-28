@@ -285,23 +285,13 @@ async fn hanzod_run_timeout_kills_entire_process_group_leaving_zero_surviving_ch
         .unwrap();
 
     // Verify ZERO surviving child processes after timeout teardown.
-    assert_ne!(
-        unsafe { libc::kill(bg_pid, 0) },
-        0,
+    assert!(
+        !crate::proc::process_alive(bg_pid as u32),
         "background child {bg_pid} must not survive hanzod.run timeout"
     );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
-    assert_ne!(
-        unsafe { libc::kill(trap_pid, 0) },
-        0,
+    assert!(
+        !crate::proc::process_alive(trap_pid as u32),
         "SIGTERM-trapping child {trap_pid} must not survive hanzod.run timeout"
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
     );
 }
 
@@ -664,9 +654,8 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         .trim()
         .parse()
         .unwrap();
-    assert_ne!(
-        unsafe { libc::kill(orphan_pid, 0) },
-        0,
+    assert!(
+        !crate::proc::process_alive(orphan_pid as u32),
         "writer orphan child {orphan_pid} must be dead after -pgid timeout teardown"
     );
 
