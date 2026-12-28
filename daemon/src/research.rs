@@ -21,6 +21,7 @@ use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 pub use checkout::Checkout;
+pub use runner::{LiveOutput, LIVE};
 use replay::{request_digest, sweep_stale, Reserved};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -686,11 +687,7 @@ impl Research {
                 record.ended_at = Some(ended_str);
 
                 // Always content-address the scrubbed execution transcript as a report artifact.
-                let mut log_text = scrub_secrets(&String::from_utf8_lossy(&stdout));
-                if !stderr.is_empty() {
-                    log_text.push_str("\n--- stderr ---\n");
-                    log_text.push_str(&scrub_secrets(&String::from_utf8_lossy(&stderr)));
-                }
+                let mut log_text = transcript(&stdout, &stderr);
                 if log_text.is_empty() {
                     log_text.push_str(&format!("exit_code={code}\n"));
                 }

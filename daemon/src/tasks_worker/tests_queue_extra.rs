@@ -356,7 +356,8 @@ async fn a_job_cloud_vouches_for_as_the_owners_runs_and_every_report_carries_its
 
 #[test]
 fn a_heartbeat_carries_the_claimant_and_the_lease() {
-    let beat = claim::heartbeat_body("dgx-hanzod", "held-1");
+    let beat = claim::heartbeat_body("dgx-hanzod", "held-1", "so far");
+    assert_eq!(beat["details"]["output_tail"], "so far");
     assert_eq!(beat["identity"], "dgx-hanzod");
     assert_eq!(beat["leaseToken"], "held-1");
 }

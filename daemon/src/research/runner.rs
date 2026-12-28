@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 use super::policy::{scrub_secrets, MAX_CAPTURE_BYTES};
-use super::types::{sha256_hex, ArtifactDigest};
+use super::types::{output_tail, sha256_hex, ArtifactDigest};
 use crate::proc;
 use serde_json::Value;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -255,8 +256,9 @@ pub(super) async fn run_command_bounded(
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
     let mut guard = GroupGuard { pid, armed: true };
-    let so_task = tokio::spawn(read_capped(child.stdout.take()));
-    let se_task = tokio::spawn(read_capped(child.stderr.take()));
+    let live = LIVE.try_with(Clone::clone).unwrap_or_default();
+    let so_task = tokio::spawn(read_capped(child.stdout.take(), live.clone(), 0));
+    let se_task = tokio::spawn(read_capped(child.stderr.take(), live, 1));
     let (so_abort, se_abort) = (so_task.abort_handle(), se_task.abort_handle());
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_secs);
@@ -333,9 +335,53 @@ impl Drop for GroupGuard {
 
 const CANCEL_GRACE_SECS: u64 = 5;
 
+/// What a running command has written so far, for whoever reports on it.
+#[derive(Clone, Default)]
+pub struct LiveOutput(Arc<Mutex<[Vec<u8>; 2]>>);
+
+/// Kept per stream: well past the tail that is reported, so what is redacted is
+/// read whole.
+const LIVE_KEEP_BYTES: usize = 64 * 1024;
+
+tokio::task_local! {
+    /// Set around a run by a caller that reports its output while it runs.
+    pub static LIVE: LiveOutput;
+}
+
+impl LiveOutput {
+    fn push(&self, stream: usize, bytes: &[u8]) {
+        let mut streams = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = &mut streams[stream];
+        kept.extend_from_slice(bytes);
+        if kept.len() > 2 * LIVE_KEEP_BYTES {
+            kept.drain(..kept.len() - LIVE_KEEP_BYTES);
+        }
+    }
+
+    /// The `output_tail` the run would report if it ended now.
+    pub fn tail(&self) -> String {
+        let streams = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        output_tail(&transcript(&streams[0], &streams[1])).to_string()
+    }
+}
+
+/// A run's redacted transcript: stdout, then stderr.
+pub(super) fn transcript(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = scrub_secrets(&String::from_utf8_lossy(stdout));
+    if !stderr.is_empty() {
+        text.push_str("\n--- stderr ---\n");
+        text.push_str(&scrub_secrets(&String::from_utf8_lossy(stderr)));
+    }
+    text
+}
+
 /// Reads a pipe to its end, keeping the last `MAX_CAPTURE_BYTES` and discarding
 /// what came before so a chatty job cannot grow this process.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    live: LiveOutput,
+    stream: usize,
+) -> Vec<u8> {
     let Some(mut r) = pipe else { return Vec::new() };
     let mut kept = Vec::new();
     let mut buf = [0u8; 16 * 1024];
@@ -343,6 +389,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8
         match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                live.push(stream, &buf[..n]);
                 kept.extend_from_slice(&buf[..n]);
                 if kept.len() > 2 * MAX_CAPTURE_BYTES {
                     kept.drain(..kept.len() - MAX_CAPTURE_BYTES);
@@ -431,4 +478,28 @@ pub(super) fn explicit_job_result(stdout: &[u8]) -> Option<Value> {
     }
     let result: Value = serde_json::from_str(&scrub_secrets(raw)).ok()?;
     result.is_object().then_some(result)
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_running_commands_output_can_be_read_before_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = LiveOutput::default();
+        let run = LIVE.scope(
+            live.clone(),
+            run_command_bounded(dir.path(), "echo early; sleep 30", None, 20, &[]),
+        );
+        let seen = async {
+            while !live.tail().contains("early") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = seen => {}
+            out = run => panic!("ended first: {out:?}"),
+        }
+    }
 }

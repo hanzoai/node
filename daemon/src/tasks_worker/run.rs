@@ -10,6 +10,7 @@ use super::delivery::{
     TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
 };
 use super::{TasksWorker, ENGINE_API, JOB_HEARTBEAT_SECS};
+use crate::research::{LiveOutput, LIVE};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,7 +23,9 @@ impl TasksWorker {
         let hb_stop = Arc::new(AtomicBool::new(false));
         let canceled = Arc::new(Notify::new());
         let paused = Arc::new(Notify::new());
+        let live = LiveOutput::default();
         let hb_handle = {
+            let live = live.clone();
             let canceled = Arc::clone(&canceled);
             let paused = Arc::clone(&paused);
             let me = Arc::clone(self);
@@ -47,6 +50,7 @@ impl TasksWorker {
                         break;
                     };
                     let mut active_cred = current;
+                    let said = live.tail();
                     let mut beat = {
                         let api_c = api.clone();
                         let ns_c = ns.clone();
@@ -55,6 +59,7 @@ impl TasksWorker {
                         let wf_c = wf.clone();
                         let run_c = run.clone();
                         let lease_c = lease.clone();
+                        let said_c = said.clone();
                         tokio::task::spawn_blocking(move || {
                             http_json_post(
                                 &api_c,
@@ -62,7 +67,7 @@ impl TasksWorker {
                                 &format!(
                                     "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
                                 ),
-                                &heartbeat_body(&wid_c, &lease_c),
+                                &heartbeat_body(&wid_c, &lease_c, &said_c),
                             )
                         })
                         .await
@@ -79,6 +84,7 @@ impl TasksWorker {
                                     let wf_c = wf.clone();
                                     let run_c = run.clone();
                                     let lease_c = lease.clone();
+                                    let said_c = said.clone();
                                     beat = tokio::task::spawn_blocking(move || {
                                         http_json_post(
                                             &api_c,
@@ -86,7 +92,7 @@ impl TasksWorker {
                                             &format!(
                                                 "{ENGINE_API}/namespaces/{ns_c}/activities/{wf_c}/{run_c}/heartbeat"
                                             ),
-                                            &heartbeat_body(&wid_c, &lease_c),
+                                            &heartbeat_body(&wid_c, &lease_c, &said_c),
                                         )
                                     })
                                     .await;
@@ -109,7 +115,7 @@ impl TasksWorker {
 
         let mut paused_by_operator = false;
         let outcome = tokio::select! {
-            r = self.execute_claimed(
+            r = LIVE.scope(live, self.execute_claimed(
                 &job.act.r#type.name,
                 &job.wf_id,
                 &job.run_id,
@@ -123,7 +129,7 @@ impl TasksWorker {
                 job.by_grant,
                 job.target_gpu_index,
                 job.shared_engine_url.as_deref(),
-            ) => r,
+            )) => r,
             _ = paused.notified() => {
                 paused_by_operator = true;
                 Err("paused".to_string())

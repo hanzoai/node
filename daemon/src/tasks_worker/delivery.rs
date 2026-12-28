@@ -348,13 +348,14 @@ pub(crate) fn safe_id(v: &str) -> bool {
 pub(super) const TERMINAL_DELIVERY_ATTEMPTS: usize = 4;
 pub(super) const TERMINAL_DELIVERY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
-/// A running job's heartbeat: the claimant and the lease the claim holds, which cloud checks.
-pub(super) fn heartbeat_body(wid: &str, lease: &str) -> Value {
-    json!({
-        "identity": wid,
-        "leaseToken": lease,
-        "details": { "worker": wid, "ts": rfc3339_now() },
-    })
+/// A running job's heartbeat: the claimant and the lease the claim holds, which cloud
+/// checks, and the end of what the job has written.
+pub(super) fn heartbeat_body(wid: &str, lease: &str, output_tail: &str) -> Value {
+    let mut details = json!({ "worker": wid, "ts": rfc3339_now() });
+    if !output_tail.is_empty() {
+        details["output_tail"] = json!(output_tail);
+    }
+    json!({ "identity": wid, "leaseToken": lease, "details": details })
 }
 
 /// What a job's end is reported with: the verb's path, its body, why a bridged workflow is

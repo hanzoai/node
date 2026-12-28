@@ -172,7 +172,8 @@ job wakes the loop. Only a GPU job takes the GPU lock file. The worker's own res
 A run's result carries `exit_code` and `output_tail` (the last 16 KiB of the transcript), and
 `execution.log` with the input's `artifact_paths` is filed under its sha256 at `POST
 /v1/research/artifacts`; what did not upload is listed in `upload_errors`. A failed job is one line of
-`cause`, so the exit code and the tail are in it. An input with `repo` (`<org>/<name>`) and `ref` (a full
+`cause`, so the exit code and the tail are in it. While a job runs, each job heartbeat's
+`details.output_tail` is the same tail so far. An input with `repo` (`<org>/<name>`) and `ref` (a full
 commit id) runs in a fresh checkout of that commit, fetched from the Factory with the claim's IAM token.
 The fleet heartbeat reports `memoryFree` in bytes.
 
