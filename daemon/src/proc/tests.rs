@@ -400,7 +400,9 @@ async fn a_zombie_is_not_a_live_process_group_pipe_or_mark() {
     assert!(exists(pid as i32), "the zombie is there to be judged");
     assert!(!process_alive(pid));
     assert!(!process_group_alive(pid));
-    assert_eq!(run.left(), None);
+    // Asked as the daemon asks: a command another test has forked and not yet exec'd holds
+    // a copy of every descriptor for that moment. The zombie itself stays unwaited.
+    assert_eq!(run.settle().await, None);
     child.wait().await.unwrap();
 }
 

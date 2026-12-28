@@ -33,7 +33,7 @@ struct State {
     teardowns: Mutex<Vec<JoinHandle<()>>>,
     groups: Mutex<Vec<u32>>,
     #[cfg(unix)]
-    pipes: Mutex<Vec<std::io::PipeReader>>,
+    pipes: Mutex<Vec<std::fs::File>>,
     /// A run was cut short where its processes cannot be ended or seen.
     blind: AtomicBool,
 }
@@ -95,12 +95,12 @@ impl RunProcesses {
     #[cfg(unix)]
     fn tether(&self, cmd: &mut Command) -> std::io::Result<()> {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let (reader, writer) = std::io::pipe()?;
+        let (reader, writer) = pipe()?;
         // Numbered clear of what a script redirects by hand.
-        // SAFETY: plain fcntl calls on descriptors this function owns.
+        // SAFETY: a plain fcntl on a descriptor this function owns.
         let writer = unsafe {
             let fd = libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 100);
-            if fd < 0 || libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) < 0 {
+            if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             OwnedFd::from_raw_fd(fd)
@@ -169,6 +169,48 @@ impl RunProcesses {
             pause = (pause * 2).min(Duration::from_millis(500));
         }
     }
+}
+
+/// A pipe neither end of which a command spawned meanwhile can carry off: its reader does
+/// not block. A writer that reached an unrelated, long-lived process would read as a job
+/// still running for as long as that process lived.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    let (reader, writer) = std::io::pipe()?;
+    // SAFETY: a plain fcntl on a descriptor this function owns.
+    if unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((OwnedFd::from(reader).into(), OwnedFd::from(writer).into()))
+}
+
+/// macOS has no `pipe2`: `pipe` marks its ends close-on-exec a call later, and a spawn on
+/// another thread in between keeps them. `open` marks at once, so this is a FIFO, unlinked
+/// as soon as both ends are open.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "hanzod-run-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` is a C string.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The reader first: it opens without a writer only when it does not block.
+    let ends = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .and_then(|reader| Ok((reader, std::fs::File::options().write(true).open(&path)?)));
+    let _ = std::fs::remove_file(&path);
+    ends
 }
 
 /// A process carrying `mark` in its environment, where `/proc` shows environments.
