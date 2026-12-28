@@ -4,6 +4,7 @@
 //! Live placement hints for Science. Check the engine again on claim. An
 //! inventory hint never qualifies a run or replaces per-sample receipts.
 
+use super::delivery::Ability;
 use super::{canonical_arch, is_device_id, TasksWorker, WorkerConfig};
 use serde_json::{json, Value};
 
@@ -85,6 +86,30 @@ impl TasksWorker {
         }
         measured(&raw)?;
         Some(raw)
+    }
+
+    /// The bounds of what this machine takes, whatever runs on it at the moment. Nothing
+    /// it would take is left out: a job that only reads the model loaded here needs no
+    /// memory of its own, so with a model loaded the machine's memory is the one bound.
+    pub(super) fn ability(&self, cfg: &WorkerConfig) -> Ability {
+        let total = self.effective().memory_bytes >> 30;
+        let memory_gb = if total == 0 || self.engine.port().is_some() {
+            total
+        } else {
+            total
+                .saturating_sub(cfg.min_free_memory_gb)
+                .min(cfg.max_job_memory_gb.unwrap_or(u64::MAX))
+                .max(1)
+        };
+        let backends = if self.gpu_withheld() {
+            vec!["CPU".to_string()]
+        } else {
+            self.hw.backends.clone()
+        };
+        Ability {
+            backends,
+            memory_gb,
+        }
     }
 
     pub(super) async fn placement(&self, cfg: &WorkerConfig) -> Value {

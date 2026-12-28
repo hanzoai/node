@@ -27,6 +27,8 @@ mod stream;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_ability;
+#[cfg(test)]
 mod tests_authz;
 #[cfg(test)]
 mod tests_authz_extra;

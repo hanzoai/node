@@ -675,25 +675,7 @@ pub async fn bind() -> io::Result<tokio::net::UnixListener> {
 /// refusing if another live server already answers on `path` and removing stale files.
 #[cfg(unix)]
 pub async fn bind_at(path: &Path) -> io::Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    if tokio::net::UnixStream::connect(path).await.is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            format!("another hanzod is already serving {}", path.display()),
-        ));
-    }
-    let _ = std::fs::remove_file(path);
-    let old = unsafe { libc::umask(0o177) };
-    let res = tokio::net::UnixListener::bind(path);
-    unsafe { libc::umask(old) };
-    let listener = res?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    crate::socket::bind_private(path).await
 }
 
 /// Accepts local same-UID Unix socket clients and serves push-driven binary ZAP frames.

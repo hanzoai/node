@@ -106,28 +106,59 @@ pub(crate) fn acquire_lock(lock_path: &Path) -> io::Result<SocketLock> {
     Ok(SocketLock { file })
 }
 
+/// Makes the folder of `path` one that only this user can enter, or says why it is not.
+#[cfg(unix)]
+fn private_folder(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let refuse = |why: String| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} cannot hold a private socket: {why}", dir.display()),
+        )
+    };
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::metadata(dir)?;
+    // A folder like /tmp is shared on purpose. It is refused, not closed to everyone else.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o1000 != 0 {
+        return Err(refuse("it is not this user's own folder".into()));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| refuse(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Bind a Unix socket that only this user can reach, refusing if another process answers
+/// on it. The folder is private before the socket exists, so the socket is never open to
+/// others, not even before its own mode is set. The umask stays out of it: it belongs to
+/// the whole process, and a folder another thread makes meanwhile would lose its x bit.
+#[cfg(unix)]
+pub(crate) async fn bind_private(path: &Path) -> io::Result<Listener> {
+    private_folder(path)?;
+    if Stream::connect(path).await.is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("another hanzod is already serving {}", path.display()),
+        ));
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = Listener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 /// Bind a Unix socket at `path`, acquiring the sibling `hanzod.lock` exclusive
 /// non-blocking `flock` BEFORE checking or removing the socket path.
 #[cfg(unix)]
 pub(crate) async fn bind_at(path: &Path) -> io::Result<BoundListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok();
-    }
+    private_folder(path)?;
     let lock = acquire_lock(&lock_path_for(path))?;
-    if Stream::connect(path).await.is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "another hanzod is already serving this socket",
-        ));
-    }
-    let _ = std::fs::remove_file(path);
-    // No window in which the socket exists with looser permissions.
-    let old = unsafe { libc::umask(0o177) };
-    let l = Listener::bind(path);
-    unsafe { libc::umask(old) };
-    let listener = l?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = bind_private(path).await?;
     Ok(BoundListener {
         listener,
         _lock: Some(lock),
@@ -329,5 +360,87 @@ mod tests {
             .await
             .expect("rebind succeeds cleanly after first listener drops");
         assert!(sock_path.exists());
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[tokio::test]
+    async fn a_socket_and_its_folder_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("run");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.join("s");
+        let _l = bind_private(&sock).await.unwrap();
+        assert_eq!((mode(&dir), mode(&sock)), (0o700, 0o600));
+    }
+
+    #[tokio::test]
+    async fn a_shared_folder_is_refused_and_left_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let err = bind_private(&dir.join("s")).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(mode(&dir), 0o1777);
+        assert!(!dir.join("s").exists());
+    }
+
+    /// Threads make folders while others bind. Every folder has the mode it would have
+    /// had without them, during the binds and after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn binding_leaves_the_folders_of_other_threads_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |name: String| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            mode(&dir)
+        };
+        let usual = make("usual".into());
+        let done = Arc::new(AtomicBool::new(false));
+        let makers: Vec<_> = (0..2)
+            .map(|m| {
+                let (root, done) = (tmp.path().to_path_buf(), done.clone());
+                std::thread::spawn(move || {
+                    let mut odd = Vec::new();
+                    for i in 0.. {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let dir = root.join(format!("made-{m}-{i}"));
+                        std::fs::create_dir(&dir).unwrap();
+                        let got = mode(&dir);
+                        if got != usual {
+                            odd.push(format!("{got:o}"));
+                        }
+                        std::fs::remove_dir(&dir).ok();
+                    }
+                    odd
+                })
+            })
+            .collect();
+        let binders: Vec<_> = (0..4)
+            .map(|b| {
+                let dir = tmp.path().join(format!("b{b}"));
+                tokio::spawn(async move {
+                    for i in 0..250 {
+                        drop(bind_private(&dir.join(i.to_string())).await.unwrap());
+                    }
+                })
+            })
+            .collect();
+        for b in binders {
+            b.await.unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for m in makers {
+            let odd = m.join().unwrap();
+            assert!(odd.is_empty(), "folders with a mode of {odd:?}, not {usual:o}");
+        }
+        assert_eq!(make("after".into()), usual);
     }
 }

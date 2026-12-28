@@ -46,19 +46,15 @@ use crate::si_at_home_zap;
 use serde::Deserialize;
 use std::io;
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::Mutex;
 use std::time::Duration;
 #[cfg(any(unix, windows))]
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::oneshot;
@@ -107,6 +103,7 @@ Options:
                                  (default: 0xb5A54Dd0488906Ea8214822d2110d29bB3a348Ac)
   --zap-socket <path>            Pure binary ZAP Unix socket path
                                  (default: <data-dir>/hanzod.zap.sock)
+                                 Its folder must be this user's own; it becomes 0700
   --status                       Print auto-tuned profile, settlement metadata, and exit 0
   --evo-status                   Print 3-tier uniform subspace & EvoEpochRegistry status and exit 0
   --chain-status                 Print verified Mainnet 36963 contract pins & ABI selectors and exit 0
@@ -117,9 +114,6 @@ Options:
                                  calldata + target address for Pure-PQ 0x50 / Safe execution and exit 0
   --print-qr                     Print hanzo://si-at-home/bind?... pairing URI and exit 0
   -h, --help                     Print this help message and exit 0";
-
-#[cfg(unix)]
-static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Hardware profile hint accepted by `--profile` / JSON `profile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1625,7 +1619,7 @@ async fn step_guard_and_supervisor(
 #[cfg(unix)]
 async fn run_daemon(cfg: SiAtHomeCliConfig) -> Result<(), String> {
     let (svc, node_id) = init_service(&cfg)?;
-    let listener = bind_zap_socket(&cfg.zap_socket)
+    let listener = crate::socket::bind_private(&cfg.zap_socket)
         .await
         .map_err(|e| format!("failed to bind ZAP socket {}: {e}", cfg.zap_socket.display()))?;
 
@@ -1793,33 +1787,6 @@ pub async fn serve_zap_named_pipe(
     }
 }
 
-/// Bind the pure-binary ZAP Unix domain socket with mode `0600` (no permissive race window),
-/// refusing if another live daemon already answers on the socket.
-#[cfg(unix)]
-pub async fn bind_zap_socket(path: &Path) -> io::Result<UnixListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    if UnixStream::connect(path).await.is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            format!("another hanzod si-at-home is already serving {}", path.display()),
-        ));
-    }
-    let _ = std::fs::remove_file(path);
-
-    let listener = {
-        let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: `umask` is serialized by `UMASK_LOCK` and restored immediately after `bind`.
-        let old = unsafe { libc::umask(0o077) };
-        let res = UnixListener::bind(path);
-        unsafe { libc::umask(old) };
-        res?
-    };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
 /// Serve pure binary ZAP v2 frames (`0x50..=0x5B`, 4-byte BE length prefix) on `listener`
 /// until `shutdown` fires, then remove `socket_path`. Zero JSON or HTTP is accepted on this wire.
 #[cfg(unix)]
@@ -1884,6 +1851,10 @@ mod tests {
         decode_frame, read_stream_frame, write_stream_frame, SiStatusRequest, SiStatusResponse,
         STATUS_OK, ZAP_OP_SI_STATUS_RESP,
     };
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
 
     const VALID_EVM_WALLET: &str = "0x1111111111111111111111111111111111111111";
 
@@ -2244,7 +2215,7 @@ mod tests {
         .unwrap();
 
         let (svc, node_id) = init_service(&cfg).unwrap();
-        let listener = bind_zap_socket(&sock_path).await.unwrap();
+        let listener = crate::socket::bind_private(&sock_path).await.unwrap();
 
         // Socket must be created with strict 0600 permissions.
         let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;

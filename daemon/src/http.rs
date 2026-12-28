@@ -16,13 +16,15 @@ use tokio::net::{TcpListener, TcpStream};
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 32 << 20;
 
-const TRUSTED_HANZO_DOMAINS: &[&str] = &[
-    "hanzo.app",
-    "hanzo.dev",
-    "hanzo.bot",
-    "hanzo.team",
-    "hanzo.ide",
-    "hanzo.ai",
+/// Our own pages, by their whole origin. A name below one of these is not ours
+/// to vouch for, and neither is another port.
+const PAGES: &[&str] = &[
+    "https://hanzo.app",
+    "https://hanzo.dev",
+    "https://hanzo.bot",
+    "https://hanzo.team",
+    "https://hanzo.ide",
+    "https://hanzo.ai",
 ];
 
 pub async fn serve(l: TcpListener, d: Arc<Daemon>) {
@@ -111,19 +113,8 @@ pub fn loopback_host(h: &str) -> bool {
     strip_optional_port(h).is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
 }
 
-fn is_trusted_hanzo_host(h: &str) -> bool {
-    let Some(host) = strip_optional_port(h) else {
-        return false;
-    };
-    let low = host.to_ascii_lowercase();
-    TRUSTED_HANZO_DOMAINS
-        .iter()
-        .any(|d| low == *d || low.ends_with(&format!(".{d}")))
-}
-
 /// An origin that is a local page, one of the desktop/IDE webviews (`tauri://localhost`,
-/// `vscode-webview://*`), or a trusted Hanzo surface (`hanzo.app`, `hanzo.dev`,
-/// `hanzo.bot`, `hanzo.team`, `hanzo.ide`, `hanzo.ai`).
+/// `vscode-webview://*`), or one of our own `PAGES`.
 pub fn local_origin(o: &str) -> bool {
     if o.is_empty() || o.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         return false;
@@ -136,7 +127,7 @@ pub fn local_origin(o: &str) -> bool {
     }
     if let Some(rest) = o.strip_prefix("https://") {
         return strip_optional_port(rest).is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "tauri.localhost"))
-            || is_trusted_hanzo_host(rest);
+            || PAGES.contains(&o);
     }
     if let Some(rest) = o.strip_prefix("http://") {
         return strip_optional_port(rest).is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]" | "tauri.localhost"));
@@ -569,14 +560,22 @@ mod tests {
         assert!(local_origin("http://tauri.localhost"));
         assert!(local_origin("vscode-webview://1a2b3c4d5e"));
 
-        // Trusted Hanzo surfaces.
-        assert!(local_origin("https://hanzo.app"));
-        assert!(local_origin("https://hanzo.dev"));
-        assert!(local_origin("https://hanzo.bot"));
-        assert!(local_origin("https://hanzo.team"));
-        assert!(local_origin("https://hanzo.ide"));
-        assert!(local_origin("https://chat.hanzo.app"));
-        assert!(local_origin("https://cloud.hanzo.dev"));
+        // Our own pages, by their exact origin.
+        for page in PAGES {
+            assert!(local_origin(page), "{page}");
+            let host = page.strip_prefix("https://").unwrap();
+            for other in [
+                format!("https://a.{host}"),
+                format!("https://a.b.{host}"),
+                format!("https://{host}:8443"),
+                format!("https://{host}."),
+                format!("https://{host}/"),
+                format!("https://a@{host}"),
+                format!("http://{host}"),
+            ] {
+                assert!(!local_origin(&other), "{other}");
+            }
+        }
 
         // Untrusted / spoofed origins must be refused.
         assert!(!local_origin("https://evil.example"));
@@ -585,6 +584,38 @@ mod tests {
         assert!(!local_origin("https://hanzo.app.evil.example"));
         assert!(!local_origin("http://hanzo.app"));
         assert!(!local_origin("vscode-webview://"));
+    }
+
+    /// Desktop control through the real listener: no origin and no bearer opens
+    /// it there, and a page that is not ours is told nothing.
+    #[tokio::test]
+    async fn desktop_control_is_not_served_over_http() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(serve(l, Arc::new(crate::daemon::tests::test_daemon())));
+        let ask = |method: &'static str, target: &'static str, extra: String| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let raw = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n{extra}\r\n{{}}");
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        for (method, target) in [
+            ("GET", "/v1/computer"),
+            ("GET", "/v1/computer/screenshot"),
+            ("POST", "/v1/computer"),
+            ("POST", "/v1/computer/click"),
+        ] {
+            for origin in ["", "Origin: https://hanzo.app\r\n", "Origin: tauri://localhost\r\n"] {
+                let got = ask(method, target, origin.into()).await;
+                assert!(got.starts_with("HTTP/1.1 401 "), "{method} {target} {origin}: {got}");
+            }
+            let got = ask(method, target, "Origin: https://a.hanzo.app\r\n".into()).await;
+            assert!(got.starts_with("HTTP/1.1 403 "), "{method} {target}: {got}");
+            assert!(!got.contains("a.hanzo.app"), "{got}");
+        }
+        srv.abort();
     }
 
     #[test]
@@ -1136,6 +1167,18 @@ echo "ok"
                 )
                 .await;
                 assert_eq!(st_forbidden, 403, "HTTP GET {tok_path} must be 403 socket-only");
+            }
+        }
+        // Desktop control stays on the socket whoever asks over HTTP.
+        if let Some(active) = me::effective_identity() {
+            let good_jwt = oidc.sign(&active.owner, &active.name);
+            for target in ["/v1/computer", "/v1/computer/screenshot"] {
+                let (st, _) = http_send(
+                    addr,
+                    &format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {good_jwt}\r\n\r\n"),
+                )
+                .await;
+                assert_eq!(st, 403, "HTTP GET {target} must be 403 socket-only");
             }
         }
         for iam_http in ["/v1/iam", "/v1/iam/list"] {

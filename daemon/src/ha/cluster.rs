@@ -43,7 +43,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -403,6 +403,14 @@ struct CallFail {
     err: io::Error,
 }
 
+/// The answer to a request, and how far the attempts before the answered one
+/// got. The answer says nothing about those: a peer that refuses the second may
+/// have acted on the first, or may still be at it.
+struct Answer {
+    frame: ZapFrame,
+    earlier: Fate,
+}
+
 /// A pooled connection is reused only if the peer has not closed it since the
 /// last exchange: an idle connection holds no bytes, so a read that would block
 /// means it is still open. Writing a request into a dead connection is the one
@@ -705,6 +713,7 @@ impl ZapTransport {
     ) -> io::Result<ZapFrame> {
         self.exchange(addr, msg_type, payload, timeout, 2)
             .await
+            .map(|a| a.frame)
             .map_err(|f| f.err)
     }
 
@@ -717,7 +726,9 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<ZapFrame, CallFail> {
-        self.exchange(addr, msg_type, payload, timeout, 1).await
+        self.exchange(addr, msg_type, payload, timeout, 1)
+            .await
+            .map(|a| a.frame)
     }
 
     async fn exchange(
@@ -727,7 +738,7 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
         attempts: usize,
-    ) -> Result<ZapFrame, CallFail> {
+    ) -> Result<Answer, CallFail> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CallFail {
                 fate: Fate::NotSent,
@@ -754,6 +765,7 @@ impl ZapTransport {
             _ => timeout,
         };
         for attempt in 0..attempts {
+            let earlier = fate;
             let pooled = if attempt == 0 { self.take_pooled(addr) } else { None };
             let mut pc = match pooled {
                 Some(c) => c,
@@ -827,7 +839,7 @@ impl ZapTransport {
                         continue;
                     }
                     self.put_pooled(addr, pc);
-                    return Ok(resp);
+                    return Ok(Answer { frame: resp, earlier });
                 }
                 Ok(Ok(None)) => {
                     last_err = Some(io::Error::new(
@@ -1219,6 +1231,12 @@ impl QuasarBackend {
                 b_hb.heartbeat_loop().await;
             });
             backend.bg_tasks.lock().unwrap().push(h);
+        } else {
+            let h = tokio::spawn(Self::room_loop(
+                Arc::downgrade(&backend),
+                backend.cfg.heartbeat_interval,
+            ));
+            backend.bg_tasks.lock().unwrap().push(h);
         }
 
         Ok(backend)
@@ -1329,20 +1347,23 @@ impl QuasarBackend {
     /// must hold every entry this member acknowledged, and a mebibyte must fit
     /// on the disk. A write that was in flight may have reached some peers, so
     /// the next write catches up before it claims a term. A member whose disk
-    /// is broken stays down.
+    /// is broken stays down. This is the only way back: the store refuses every
+    /// write until then. As with a promise, the lock goes along to the disk.
     async fn recover(self: &Arc<Self>) {
         if self.halted.load(Ordering::Acquire) {
             return;
         }
-        let _promise = self.promise_mu.lock().await;
+        let held = Arc::clone(&self.promise_mu).lock_owned().await;
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let store = Arc::clone(&self.store);
         let dir = self.cfg.data_dir.clone();
         let outcome = tokio::task::spawn_blocking(move || {
-            store.recover()?;
-            hardstate::room(&dir)
+            (store.recover().and_then(|()| hardstate::room(&dir)), held)
         })
         .await;
-        match outcome {
+        match outcome.map(|(done, _held)| done) {
             Ok(Ok(())) => {
                 self.stalled.store(false, Ordering::Release);
                 self.state.write().unwrap().writer_synced_term = 0;
@@ -1961,6 +1982,21 @@ impl QuasarBackend {
         }
     }
 
+    /// A member alone sends no heartbeats. This is what it needs of that loop,
+    /// for as long as somebody holds the member.
+    async fn room_loop(member: Weak<Self>, every: Duration) {
+        loop {
+            tokio::time::sleep(every.max(Duration::from_millis(50))).await;
+            let Some(me) = member.upgrade() else { return };
+            if me.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if me.out_of_room() {
+                me.recover().await;
+            }
+        }
+    }
+
     async fn heartbeat_loop(self: Arc<Self>) {
         self.probe_peers().await;
         let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
@@ -2562,6 +2598,16 @@ impl QuasarBackend {
         self.store.commit_records_async(records).await
     }
 
+    /// Commits a batch here that another member holds already. It can end up in
+    /// the log of the next writer whatever becomes of it here, so a batch that
+    /// is refused, or that the disk does not take, is an unknown outcome and
+    /// never one that was applied nowhere.
+    async fn commit_replicated(&self, prev_rev: i64, records: Vec<WalRecord>) -> Result<(), BackendError> {
+        self.commit_own(prev_rev, records)
+            .await
+            .map_err(|e| BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")))
+    }
+
     async fn replicate_batch_to_quorum(
         self: &Arc<Self>,
         term: u64,
@@ -2592,12 +2638,7 @@ impl QuasarBackend {
             .replicate_cft_records(term, prev_rev, prev_term, records.clone())
             .await
         {
-            // A quorum holds the records. Whatever happens to the local commit,
-            // they will be in the next leader's log.
-            Ok(()) => self.commit_own(prev_rev, records).await.map_err(|e| match e {
-                BackendError::NoLeader => e,
-                e => BackendError::OutcomeUnknown(format!("local commit after quorum: {e}")),
-            }),
+            Ok(()) => self.commit_replicated(prev_rev, records).await,
             Err(e) => Err(e),
         };
         if written.is_err() {
@@ -2716,7 +2757,7 @@ impl QuasarBackend {
         .map_err(|e| BackendError::Internal(format!("quasar-bft admit cert join: {e}")))?
         .map_err(BackendError::from)?;
 
-        self.commit_own(prev_rev, records.clone()).await?;
+        self.commit_replicated(prev_rev, records.clone()).await?;
 
         // Replicate certified commit to peers and require >= quorum_count - 1 durable peer acks.
         let commit_payload = encode_bft_commit_req(&BftCommitReq {
@@ -2890,15 +2931,15 @@ impl QuasarBackend {
             term,
             prev_rev,
             prev_term,
-            records: records.clone(),
+            records,
         };
-        let resp = match self
+        let (resp, earlier) = match self
             .transport
             .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&req), timeout, 2)
             .await
         {
-            Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
-                Ok(r) => r,
+            Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => match decode_append_resp(&a.frame.payload) {
+                Ok(r) => (r, a.earlier),
                 Err(_) => {
                     self.mark_peer_failed(&peer.id);
                     return PeerReply::Unknown;
@@ -2917,6 +2958,30 @@ impl QuasarBackend {
             }
         };
         self.clear_peer_failed(&peer.id);
+        // A peer that asks for a sync because its own write failed cannot say
+        // what of the records is on its disk.
+        let applied = earlier == Fate::Unknown || (resp.need_sync && !resp.err_msg.is_empty());
+        let reply = self.settle_append(peer, req, resp, timeout).await;
+        if !applied || reply == PeerReply::Accepted {
+            return reply;
+        }
+        // The records may be there already, whatever became of them this time.
+        if let PeerReply::Stale(t) = reply {
+            self.learn_locked(&mut self.state.write().unwrap(), t);
+        }
+        PeerReply::Unknown
+    }
+
+    /// Goes by a peer's answer to `req`: a peer that lags is brought up to date
+    /// and gets the records again. The result speaks for the answered append and
+    /// for what is sent from here on, not for an earlier attempt.
+    async fn settle_append(
+        &self,
+        peer: &PeerInfo,
+        req: AppendReq,
+        resp: AppendResp,
+        timeout: Duration,
+    ) -> PeerReply {
         if resp.stale_term {
             return PeerReply::Stale(resp.term);
         }
@@ -2955,10 +3020,10 @@ impl QuasarBackend {
             req
         } else {
             let mut batch = sync_payload.entries;
-            batch.extend(records);
+            batch.extend(req.records);
             AppendReq {
-                writer_id: self.cfg.node_id.clone(),
-                term,
+                writer_id: req.writer_id,
+                term: req.term,
                 prev_rev: resp.revision,
                 prev_term: 0,
                 records: batch,
@@ -2969,7 +3034,7 @@ impl QuasarBackend {
             .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&retry_req), timeout, 1)
             .await
         {
-            Ok(f) if f.msg_type == MSG_APPEND_RESP => match decode_append_resp(&f.payload) {
+            Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => match decode_append_resp(&a.frame.payload) {
                 Ok(rr) if rr.stale_term => PeerReply::Stale(rr.term),
                 Ok(rr) if rr.ok => PeerReply::Accepted,
                 Ok(rr) if rr.need_sync => PeerReply::Unknown,
@@ -3088,6 +3153,12 @@ impl QuasarBackend {
             self.probe_peers().await;
         }
         Err(BackendError::NoLeader)
+    }
+
+    /// The keys this member's child listings have looked at.
+    #[cfg(test)]
+    pub(crate) fn steps(&self) -> u64 {
+        self.store.steps.load(Ordering::Relaxed)
     }
 
     async fn ensure_revision(&self, min_rev: i64) -> Result<(), BackendError> {
@@ -4655,6 +4726,24 @@ impl StorageBackend for Arc<QuasarBackend> {
                 Ok((rev, kvs))
             }
         }
+    }
+
+    async fn children(
+        &self,
+        prefix: &str,
+        revision: i64,
+        keys_only: bool,
+    ) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        if revision == 0 {
+            self.ensure_linearizable_read().await?;
+        } else {
+            self.ensure_revision(revision).await?;
+        }
+        let store = Arc::clone(&self.store);
+        let prefix = prefix.to_string();
+        tokio::task::spawn_blocking(move || store.children(&prefix, revision, keys_only))
+            .await
+            .map_err(|e| BackendError::Internal(format!("quasar children join: {e}")))?
     }
 
     async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
