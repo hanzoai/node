@@ -1212,49 +1212,6 @@ impl Engine {
             );
             cmd.env("HANZO_OPT_PROFILE", &active_profile);
         }
-        #[cfg(unix)]
-        {
-            // Raise RLIMIT_NOFILE up to 65536 (capped at rl.rlim_max) so sharded safetensors mmap +
-            // 4-worker MADV_WILLNEED prefetch never hits macOS's 256 fd limit under LaunchAgent/GUI.
-            // SAFETY: async-signal-safe syscalls only (`getrlimit`, `setrlimit`).
-            unsafe {
-                cmd.pre_exec(|| {
-                    let mut rl = libc::rlimit {
-                        rlim_cur: 0,
-                        rlim_max: 0,
-                    };
-                    if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
-                        let target: libc::rlim_t = 65536;
-                        let desired = if rl.rlim_max == libc::RLIM_INFINITY {
-                            target
-                        } else {
-                            target.min(rl.rlim_max)
-                        };
-                        if rl.rlim_cur < desired {
-                            let updated = libc::rlimit {
-                                rlim_cur: desired,
-                                rlim_max: rl.rlim_max,
-                            };
-                            if libc::setrlimit(libc::RLIMIT_NOFILE, &updated) != 0 {
-                                let fallback = if rl.rlim_max == libc::RLIM_INFINITY {
-                                    10240
-                                } else {
-                                    (10240 as libc::rlim_t).min(rl.rlim_max)
-                                };
-                                if rl.rlim_cur < fallback {
-                                    let fb = libc::rlimit {
-                                        rlim_cur: fallback,
-                                        rlim_max: rl.rlim_max,
-                                    };
-                                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &fb);
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                });
-            }
-        }
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -4005,59 +3962,13 @@ fn wired_limit_bytes(total: u64) -> u64 {
 }
 
 fn system_used_available(total: u64) -> (u64, u64) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = proc::bg_std_cmd("/usr/bin/vm_stat").output() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let page_size: u64 = text
-                .lines()
-                .next()
-                .and_then(|l| {
-                    l.split("page size of ")
-                        .nth(1)?
-                        .split(' ')
-                        .next()?
-                        .parse()
-                        .ok()
-                })
-                .unwrap_or(16384);
-            let pages = |label: &str| -> u64 {
-                text.lines()
-                    .find_map(|l| {
-                        l.strip_prefix(label)?
-                            .trim()
-                            .trim_end_matches('.')
-                            .parse::<u64>()
-                            .ok()
-                    })
-                    .unwrap_or(0)
-            };
-            let free =
-                pages("Pages free:") + pages("Pages speculative:") + pages("Pages inactive:");
-            let avail = (free * page_size).min(total);
-            return (total.saturating_sub(avail), avail);
-        }
-        (0, total)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let avail = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|l| {
-                    l.strip_prefix("MemAvailable:")?
-                        .trim()
-                        .strip_suffix("kB")?
-                        .trim()
-                        .parse::<u64>()
-                        .ok()
-                })
-            })
-            .map(|kb| kb * 1024)
-            .unwrap_or(0)
-            .min(total);
-        (total.saturating_sub(avail), avail)
-    }
+    let available = crate::memory_admission::PhysicalMemory::read_host()
+        .map(|m| m.available_bytes as u64);
+    // Unknown reads as all of it on macOS, as none of it elsewhere.
+    let available = available
+        .unwrap_or(if cfg!(target_os = "macos") { total } else { 0 })
+        .min(total);
+    (total.saturating_sub(available), available)
 }
 
 fn process_rss_bytes(pid: u32) -> u64 {

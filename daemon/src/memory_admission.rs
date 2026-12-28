@@ -87,6 +87,28 @@ impl PhysicalMemory {
         }
     }
 
+    /// Bytes macOS can give out without swapping: free pages, the file cache wherever
+    /// it sits (active or not) and purgeable pages. `vm_stat` keeps speculative pages
+    /// out of "free" and inside "File-backed".
+    #[cfg(any(target_os = "macos", test))]
+    pub fn parse_vm_stat(text: &str) -> usize {
+        let page_size = text
+            .lines()
+            .next()
+            .and_then(|l| l.split("page size of ").nth(1))
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(16384);
+        let pages = |label: &str| -> usize {
+            text.lines()
+                .find_map(|l| l.strip_prefix(label)?.strip_prefix(':'))
+                .and_then(|n| n.trim().trim_end_matches('.').parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        (pages("Pages free") + pages("File-backed pages") + pages("Pages purgeable"))
+            .saturating_mul(page_size)
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub fn parse_linux_meminfo(content: &str) -> io::Result<Self> {
         let mut mem_total_kb: Option<u64> = None;
@@ -134,27 +156,7 @@ impl PhysicalMemory {
 
         let vm_out = crate::proc::bg_std_cmd("vm_stat").output()?;
         let text = String::from_utf8_lossy(&vm_out.stdout);
-        let page_size = text
-            .lines()
-            .next()
-            .and_then(|l| l.split("page size of ").nth(1))
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(16384);
-
-        let parse_pages = |prefix: &str| -> usize {
-            text.lines()
-                .find(|l| l.starts_with(prefix))
-                .and_then(|l| l.split(':').nth(1))
-                .map(|s| s.trim().trim_end_matches('.'))
-                .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(0)
-        };
-        let free_pages = parse_pages("Pages free")
-            + parse_pages("Pages inactive")
-            + parse_pages("Pages speculative")
-            + parse_pages("Pages purgeable");
-        let available_bytes = free_pages.saturating_mul(page_size).min(total_bytes);
+        let available_bytes = Self::parse_vm_stat(&text).min(total_bytes);
 
         let swap_out = crate::proc::bg_std_cmd("sysctl")
             .args(["-n", "vm.swapusage"])

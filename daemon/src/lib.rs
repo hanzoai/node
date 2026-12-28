@@ -125,6 +125,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
     if RUNNING.load(Ordering::SeqCst) {
         return 0;
     }
+    proc::raise_open_files();
 
     let dir_str = if !data_dir.is_null() {
         match unsafe { CStr::from_ptr(data_dir) }.to_str() {

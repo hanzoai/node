@@ -285,3 +285,22 @@ fn a_refused_reservation_names_the_file_in_the_way() {
 
     assert!(reserve_job_at(ledger, "system-vm:k3s-node", 1, 0, None).is_ok());
 }
+
+#[test]
+fn a_macs_active_file_cache_is_available_memory() {
+    // Captured on a 128 GiB Mac that refused work with 92% of its memory free.
+    let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    23474.
+Pages active:                                3826634.
+Pages inactive:                              3831910.
+Pages speculative:                               244.
+Pages wired down:                             390057.
+Pages purgeable:                                4106.
+File-backed pages:                           6764952.
+Anonymous pages:                              893836.
+";
+    assert_eq!(
+        PhysicalMemory::parse_vm_stat(text),
+        (23474 + 6764952 + 4106) * 16384
+    );
+}

@@ -654,5 +654,33 @@ pub(crate) fn read_request(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
+/// Raises this process's soft open-file limit to the hard one, or to the most the
+/// kernel accepts when the hard one is unlimited. Children inherit it. launchd starts
+/// a job at 256.
+pub fn raise_open_files() {
+    #[cfg(unix)]
+    // SAFETY: getrlimit and setrlimit on a local value.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        // macOS refuses a soft limit above its per-process ceiling.
+        for want in [limit.rlim_max, 65536, 10240] {
+            let want = want.min(limit.rlim_max);
+            if want <= limit.rlim_cur {
+                return;
+            }
+            let next = libc::rlimit {
+                rlim_cur: want,
+                rlim_max: limit.rlim_max,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &next) == 0 {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

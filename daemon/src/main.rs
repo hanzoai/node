@@ -131,6 +131,7 @@ fn main() -> ExitCode {
     // both `aws_lc_rs` (ML-KEM-1024 Pure-PQ) and `ring` features, so rustls
     // 0.23 panics without an explicit default provider.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    proc::raise_open_files();
 
     let active_brand = brand::current();
 

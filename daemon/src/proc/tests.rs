@@ -360,3 +360,16 @@ async fn terminate_process_group_kills_background_child_and_sigterm_trapper() {
         "sigterm-trapping child {trap_pid} survived"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn the_open_file_limit_is_raised_past_launchds() {
+    let read = || unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit
+    };
+    raise_open_files();
+    let limit = read();
+    assert!(limit.rlim_cur >= limit.rlim_max.min(10240), "{}", limit.rlim_cur);
+}
