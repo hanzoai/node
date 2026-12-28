@@ -36,7 +36,7 @@ hanzo-identity = { git = "https://github.com/hanzoai/cli", rev = "ad261f22320f29
 hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a" }
 # Native desktop control for /v1/computer. The computer tool is already public in
 # hanzo-mcp; hanzod reuses that exact backend and adds policy and audit around it.
-hanzo-mcp = { git = "https://github.com/hanzoai/mcp.git", rev = "5ac75825bbdbce909f89abc3793d981ca0535b5d", default-features = false }
+hanzo-mcp = { git = "https://github.com/hanzoai/mcp.git", rev = "eed774fbbc2b3ab7e53a1a42067c671e512e9136", default-features = false }
 # tree-sitter-rust accepts `>=0.20`; pin the runtime to the version hanzo-mcp's AST
 # code is written against so one grammar cannot select a newer incompatible tree-sitter.
 tree-sitter = "=0.20.10"

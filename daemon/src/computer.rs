@@ -9,56 +9,24 @@
 //!   POST /v1/computer/{action}  {…}         any action, path wins over the body
 //!
 //! The screen and input implementation is the canonical `ComputerTool` from
-//! `hanzo-mcp`; nothing here reimplements capture or events. What hanzod adds
+//! `hanzo-mcp`, and so are its two action lists (`READS`, `ACTS`); nothing here
+//! reimplements capture or events. What hanzod adds
 //! is local policy: reads are open, acts need approval evidence on every call,
 //! and every request is recorded in `audit.jsonl` beside the daemon state.
 
 use crate::paths;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
-use hanzo_mcp::{tools::ComputerToolArgs, ComputerTool};
+use hanzo_mcp::{
+    tools::{ComputerToolArgs, ACTS, READS},
+    ComputerTool,
+};
 use serde_json::{json, Map, Value};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
-
-/// Read actions change nothing on the machine.
-pub const READ_ACTIONS: &[&str] = &[
-    "info",
-    "get_screens",
-    "screen_size",
-    "position",
-    "list_windows",
-    "get_active_window",
-    "screenshot",
-    "screenshot_region",
-];
-
-/// Act actions move the mouse, type, focus windows, or change tool settings.
-pub const ACT_ACTIONS: &[&str] = &[
-    "click",
-    "double_click",
-    "right_click",
-    "middle_click",
-    "move",
-    "move_relative",
-    "drag",
-    "drag_relative",
-    "scroll",
-    "type",
-    "write",
-    "press",
-    "key_down",
-    "key_up",
-    "hotkey",
-    "focus_window",
-    "batch",
-    "sleep",
-    "set_pause",
-    "set_failsafe",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -77,9 +45,9 @@ pub fn classify(action: &str) -> Option<Kind> {
         .flat_map(char::to_lowercase)
         .collect();
     let name = flat.as_str();
-    if READ_ACTIONS.iter().any(|a| a.replace('_', "") == name) {
+    if READS.iter().any(|a| a.replace('_', "") == name) {
         Some(Kind::Read)
-    } else if ACT_ACTIONS.iter().any(|a| a.replace('_', "") == name) {
+    } else if ACTS.iter().any(|a| a.replace('_', "") == name) {
         Some(Kind::Act)
     } else {
         None
@@ -246,8 +214,8 @@ impl Subsystem for Computer {
                     200,
                     &json!({
                         "name": "computer",
-                        "read": READ_ACTIONS,
-                        "act": ACT_ACTIONS,
+                        "read": READS,
+                        "act": ACTS,
                         "approval": "X-Hanzo-Approve: true, or {\"approval\": true} in the body",
                         "audit": "audit.jsonl beside the daemon state dir",
                         "backend": "hanzo-mcp ComputerTool"
@@ -366,7 +334,7 @@ fn query(target: &str) -> Vec<(String, Value)> {
             let value = match k.as_str() {
                 "region" => Value::Array(v.split(',').filter_map(|n| n.trim().parse::<i32>().ok()).map(Value::from).collect()),
                 "keys" => Value::Array(v.split(',').map(|s| Value::String(s.to_string())).collect()),
-                "x" | "y" | "dx" | "dy" | "end_x" | "end_y" | "amount" | "width" | "height" => {
+                "have" | "step" | "goal" | "x" | "y" | "dx" | "dy" | "end_x" | "end_y" | "amount" | "width" | "height" => {
                     v.parse::<i32>().map(Value::from).unwrap_or(Value::String(v))
                 }
                 "duration" | "interval" | "value" => v.parse::<f64>().map(Value::from).unwrap_or(Value::String(v)),
@@ -393,10 +361,10 @@ mod tests {
 
     #[test]
     fn every_documented_action_is_classified() {
-        for a in READ_ACTIONS {
+        for a in READS {
             assert_eq!(classify(a), Some(Kind::Read), "{a}");
         }
-        for a in ACT_ACTIONS {
+        for a in ACTS {
             assert_eq!(classify(a), Some(Kind::Act), "{a}");
         }
         for a in ["doubleclick", "GET-ACTIVE-WINDOW", "key up", "screenshotRegion"] {
