@@ -96,7 +96,6 @@ pub(super) async fn run_process_bounded(
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
-            guard.armed = false;
             #[cfg(unix)]
             if let Some(pgid) = pid {
                 if proc::process_group_alive(pgid) {
@@ -108,6 +107,7 @@ pub(super) async fn run_process_bounded(
                     .await;
                 }
             }
+            guard.armed = false;
             let (so, so_trunc) = so_task.await.unwrap_or_else(|_| (Vec::new(), false));
             let (se, se_trunc) = se_task.await.unwrap_or_else(|_| (Vec::new(), false));
             Ok(BoundedProcessOutput {
@@ -126,8 +126,8 @@ pub(super) async fn run_process_bounded(
             Err(ProcessRunError::Spawn(e))
         }
         Err(_) => {
-            guard.armed = false;
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            guard.armed = false;
             so_task.abort();
             se_task.abort();
             Err(ProcessRunError::Timeout)
@@ -263,7 +263,6 @@ pub(super) async fn run_command_bounded(
     let wait_res = tokio::time::timeout_at(deadline, child.wait()).await;
     match wait_res {
         Ok(Ok(status)) => {
-            guard.armed = false;
             // The shell exited; cleanly tear down any stray background processes left
             // in its process group before collecting pipes so they cannot linger or hold
             // stdout/stderr open past completion.
@@ -278,6 +277,7 @@ pub(super) async fn run_command_bounded(
                     .await;
                 }
             }
+            guard.armed = false;
             let pipes = tokio::time::timeout_at(deadline, async {
                 let so = so_task.await.unwrap_or_default();
                 let se = se_task.await.unwrap_or_default();
@@ -296,15 +296,15 @@ pub(super) async fn run_command_bounded(
             }
         }
         Ok(Err(e)) => {
-            guard.armed = false;
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            guard.armed = false;
             so_abort.abort();
             se_abort.abort();
             Err(format!("spawn failed: {e}"))
         }
         Err(_) => {
-            guard.armed = false;
             proc::terminate_process_group(&mut child, pid, proc::PGID_TERM_GRACE).await;
+            guard.armed = false;
             so_abort.abort();
             se_abort.abort();
             Err(format!(
