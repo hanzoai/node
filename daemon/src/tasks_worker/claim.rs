@@ -67,7 +67,7 @@ pub(super) struct Admitted {
     pub(super) slice_limit: Option<Duration>,
     pub(super) shared_engine_url: Option<String>,
     pub(super) _gpu_lock: Option<GpuLock>,
-    pub(super) reservation: Option<crate::memory_admission::JobReservation>,
+    pub(super) reservation: Option<super::idle::Reservation>,
     pub(super) _shared_reader: Option<SharedReaderGuard>,
     pub(super) _exclusive_writer: Option<ExclusiveWriterGuard>,
     pub(super) suspended_engine: Option<SuspendedEngineGuard>,
@@ -323,6 +323,29 @@ impl TasksWorker {
             &act.lease_token,
         );
 
+        let bench = super::idle::managed(&act.r#type.name, &wf_id, &run_id, &act.input);
+        if bench
+            && (!super::idle::valid_claim(&act, &namespace, linked.as_deref())
+                || self.idle_bench_config().is_none()
+                || !self.bench_memory_fits(&act)
+                || self.bench_in_use()
+                || keeper.has_stopped()
+                || keeper.lease().expired())
+        {
+            self.release_or_let_expire(
+                &cfg.cloud_api,
+                &namespace,
+                token,
+                &cfg.worker_id,
+                &wf_id,
+                &run_id,
+                &act.lease_token,
+                "bench_admission_unavailable",
+                30,
+            )
+            .await;
+            return Ok(None);
+        }
         let eval = act.r#type.name == super::eval::TYPE;
         let gpu = needs_gpu(&act.input);
         let subprocess_gpu = gpu && is_subprocess_gpu_activity(&act.r#type.name);
@@ -396,7 +419,7 @@ impl TasksWorker {
             return Ok(None);
         }
 
-        let reclaimable_for_check = if resident_subprocess_gpu && !shared_reader {
+        let reclaimable_for_check = if resident_subprocess_gpu && !shared_reader && !bench {
             self.idle_resident_reclaimable_bytes()
         } else {
             0
@@ -472,7 +495,11 @@ impl TasksWorker {
             now,
         )
         .or_else(|| {
-            if act.r#type.name == super::eval::TYPE {
+            // The isolated VM cannot inherit host admission or the checkpoint.
+            // Preserve its isolation and defer work needing host authorization.
+            if bench && (!cfg.owner_runs || !(by_owner || by_org_member || by_grant)) {
+                Some("bench_host_unavailable")
+            } else if act.r#type.name == super::eval::TYPE {
                 super::eval::refusal(&act.task_queue, (self.device)().as_deref())
             } else {
                 None
@@ -691,7 +718,8 @@ impl TasksWorker {
             };
             gpu_lock = lock;
 
-            if resident_subprocess_gpu {
+            // Qualification never drains or suspends a resident serving process.
+            if resident_subprocess_gpu && !bench {
                 let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
                 let keep_gb = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };
                 let exclusive_requested = act
@@ -741,7 +769,12 @@ impl TasksWorker {
         // resident weights are never double-charged across concurrent readers).
         let reservation = if reserved && !shared_reader {
             let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
-            let keep = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };
+            let floor = if bench && cfg.min_free_memory_gb == 0 {
+                crate::memory_admission::default_os_safety_floor_gib(self.hw.memory_bytes as usize)
+            } else {
+                cfg.min_free_memory_gb
+            };
+            let keep = floor.saturating_add(if p1 { 0 } else { cfg.p1_reserve_gb });
             match crate::memory_admission::reserve_job_at(
                 self.ledger_path.clone(),
                 &wf_id,
@@ -773,6 +806,44 @@ impl TasksWorker {
             None
         };
 
+        // The final reading belongs to this exact claim. Never reuse a heartbeat,
+        // a cached probe, an observation from another job, or caller metadata.
+        let idle = if bench {
+            let observed = if reservation.is_some()
+                && exclusive_writer_guard.is_some()
+                && slot.is_some()
+                && gpu_lock.is_some()
+                && !keeper.has_stopped()
+                && !keeper.lease().expired()
+            {
+                self.bench_observation(&act, &namespace).await
+            } else {
+                None
+            };
+            if observed.is_none() || keeper.has_stopped() || keeper.lease().expired() {
+                drop(reservation);
+                drop(gpu_lock);
+                drop(exclusive_writer_guard);
+                drop(slot);
+                self.release_or_let_expire(
+                    &cfg.cloud_api,
+                    &namespace,
+                    token,
+                    &cfg.worker_id,
+                    &wf_id,
+                    &run_id,
+                    &act.lease_token,
+                    "bench_idle_unconfirmed",
+                    15,
+                )
+                .await;
+                return Ok(None);
+            }
+            observed
+        } else {
+            None
+        };
+        let reservation = reservation.map(|job| super::idle::Reservation { job, idle });
         let mut slice_limit = None;
         if let Some(roster) = roster {
             let idle = cfg.probe_gpu_util

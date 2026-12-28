@@ -205,6 +205,9 @@ pub(super) async fn run_command_bounded_with_spawn(
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
+        for key in crate::tasks_worker::IDLE_ENV {
+            vm_cmd.env_remove(key);
+        }
         // hanzo-vm boots disposable guests with run, not exec. Keep the
         // command as one argument and create the working directory in-guest.
         vm_cmd
@@ -263,6 +266,10 @@ pub(super) async fn run_command_bounded_with_spawn(
     cmd.current_dir(workspace)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // Only a verified worker admission may add an idle observation to this child.
+    for key in crate::tasks_worker::IDLE_ENV {
+        cmd.env_remove(key);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

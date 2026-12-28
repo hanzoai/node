@@ -23,10 +23,11 @@ struct HeartbeatTelemetry {
     active_res: usize,
     gpu_util: Option<f64>,
     placement: Value,
+    research: Option<(String, bool)>,
 }
 
 fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
-    json!({
+    let mut body = json!({
         "details": {
             "task_claim_mode": task_claims::mode(t.queue_only),
             "gpus": t.gpus_count,
@@ -46,7 +47,12 @@ fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
             "gpuUtil": t.gpu_util,
             "placement": t.placement,
         }
-    })
+    });
+    if let Some((digest, ready)) = &t.research {
+        body["details"]["research_device_sha256"] = json!(digest);
+        body["details"]["research_bench_idle"] = json!(ready);
+    }
+    body
 }
 
 impl TasksWorker {
@@ -73,6 +79,7 @@ impl TasksWorker {
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
 
+        let research = self.bench_presence(is_busy || gpu_busy, gpu_util);
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let auth = format!("Bearer {tok}");
             for ns in [FLEET_NS, JOBS_NS] {
@@ -112,6 +119,7 @@ impl TasksWorker {
                 active_res,
                 gpu_util,
                 placement,
+                research,
             });
             http_json_post(
                 &api,
@@ -160,6 +168,7 @@ impl TasksWorker {
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
 
+        let research = self.bench_presence(is_busy || gpu_busy, gpu_util);
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
             let ts = rfc3339_now();
             let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
@@ -174,6 +183,7 @@ impl TasksWorker {
                 active_res,
                 gpu_util,
                 placement,
+                research,
             });
             http_json_post(
                 &api,
@@ -358,6 +368,33 @@ mod telemetry_tests {
     use super::*;
 
     #[test]
+    fn fleet_idle_measurement_preserves_an_explicit_zero_and_false() {
+        let digest = "a1".repeat(32);
+        for ready in [false, true] {
+            let body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
+                queue_only: false,
+                gpus_count: 1,
+                ts: rfc3339_now(),
+                is_busy: false,
+                busy_reason: None,
+                gpu_busy: false,
+                gpu_busy_reason: None,
+                active_dev: 0,
+                active_res: 0,
+                gpu_util: Some(0.0),
+                placement: Value::Null,
+                research: Some((digest.clone(), ready)),
+            });
+            let details = &body["details"];
+            assert_eq!(details["research_device_sha256"], digest);
+            assert_eq!(details["research_bench_idle"], ready);
+            assert_eq!(details["gpu_util"].as_f64(), Some(0.0));
+            assert_eq!(details["gpu_busy"], false);
+            assert!(details.get("device_id").is_none());
+        }
+    }
+
+    #[test]
     fn fleet_mode_preserves_gpu_telemetry_without_acknowledging_a_job() {
         for (queue_only, mode) in [(false, "embedded"), (true, "unsupported_queue_only")] {
             let body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
@@ -372,6 +409,7 @@ mod telemetry_tests {
                 active_res: 1,
                 gpu_util: Some(81.5),
                 placement: Value::Null,
+                research: None,
             });
             let details = &body["details"];
             assert_eq!(details["task_claim_mode"], mode);
@@ -389,6 +427,8 @@ mod telemetry_tests {
                 assert_eq!(details[a], details[b]);
             }
             assert!(details.get("task_claims").is_none());
+            assert!(details.get("research_device_sha256").is_none());
+            assert!(details.get("research_bench_idle").is_none());
         }
     }
 }

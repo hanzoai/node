@@ -32,7 +32,7 @@ impl TasksWorker {
         by_grant: bool,
         target_gpu_index: Option<usize>,
         shared_engine_url: Option<&str>,
-        reservation: Option<&crate::memory_admission::JobReservation>,
+        reservation: Option<&super::idle::Reservation>,
     ) -> Result<Value, String> {
         if is_queue_job {
             if !matches!(act_type, "hanzod.run" | "echo") {
@@ -190,7 +190,21 @@ impl TasksWorker {
                 if let Some(url) = shared_engine_url {
                     env.push(("HANZO_ENGINE_URL".to_string(), url.to_string()));
                 }
-                let on_spawn: Option<Arc<dyn Fn(u32) + Send + Sync>> = reservation.map(|res| {
+                if super::idle::managed(act_type, wf_id, execution_id, input) {
+                    let held = reservation
+                        .filter(|r| r.job.model_id() == format!("job:{wf_id}"))
+                        .and_then(|r| r.idle.as_ref())
+                        .ok_or("missing managed bench admission")?;
+                    if self.bench_in_use()
+                        || self.idle_bench_config().is_none()
+                        || self.linked_device_id().as_deref() != input["placement_device"].as_str()
+                    {
+                        return Err("managed bench placement changed".into());
+                    }
+                    held.export(&mut env);
+                }
+                let on_spawn: Option<Arc<dyn Fn(u32) + Send + Sync>> = reservation.map(|guard| {
+                    let res = &guard.job;
                     env.push((
                         crate::memory_admission::ADMISSION_LEASE_ID_ENV.to_string(),
                         res.model_id().to_string(),

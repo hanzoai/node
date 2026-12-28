@@ -41,6 +41,8 @@ pub(super) struct ClaimedActivity {
     pub(super) task_queue: String,
     #[serde(default)]
     pub(super) attempt: u32,
+    #[serde(rename = "maximumAttempts", default)]
+    pub(super) maximum_attempts: u32,
     /// The lease this claim holds; every report on the job carries it back.
     #[serde(rename = "leaseToken", default)]
     pub(super) lease_token: String,

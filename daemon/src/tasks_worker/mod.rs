@@ -22,6 +22,8 @@ pub(crate) mod gpu_lease;
 mod gpu_lease_tests;
 mod hardware;
 mod heartbeat;
+mod idle;
+pub(crate) use idle::IDLE_ENV;
 mod lease;
 mod placement;
 mod run;
@@ -72,8 +74,8 @@ use config::{load_worker_config, WorkerLiveState};
 #[cfg(test)]
 use config::{load_worker_config_at, persist_worker_config_at};
 pub(crate) use delivery::safe_id;
-pub(crate) use lease::parse_duration;
 pub(crate) use hardware::companion_hanzo_link_running;
+pub(crate) use lease::parse_duration;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -501,6 +503,9 @@ impl TasksWorker {
             "fn.run".to_string(),
             eval::TYPE.to_string(),
         ];
+        if self.idle_bench_config().is_some() {
+            caps.push("research.bench.idle".to_string());
+        }
         if self.engine.port().is_some() {
             caps.push("engine.serve".to_string());
             if let Some(m) = self.engine.active_model_id() {
