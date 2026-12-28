@@ -276,6 +276,8 @@ impl Daemon {
             || path.starts_with("/v1/apps/")
             || path == "/v1/mcp"
             || path.starts_with("/v1/mcp/");
+        // Stateless, permissionless, DB-free Safe Client Gateway plugin (`/v1/safe/*`).
+        let local_safe = path == "/v1/safe" || path.starts_with("/v1/safe/");
         let local_probe = req.method == "GET"
             && matches!(
                 path.as_str(),
@@ -331,7 +333,9 @@ impl Daemon {
             );
         let sandbox_route = path == "/v1/sandbox" || path.starts_with("/v1/sandbox/");
         let mut token: Option<Principal> = None;
-        let who = if local_apps {
+        let who = if local_safe {
+            String::new()
+        } else if local_apps {
             me::effective_identity().map(|id| me::label(&id)).unwrap_or_default()
         } else if sandbox_route {
             match req.bearer() {

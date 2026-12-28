@@ -2,6 +2,9 @@
 //! - `/v1/platform` (`/v1/platform/health`, `/v1/platform/capabilities`)
 //! - `/v1/node` (`/v1/node`, `/v1/node/health`, `/v1/node/capabilities`, `/v1/node/inventory`, `/v1/node/capacity`, `/v1/node/worker`, `/v1/node/worker/grants`, `/v1/node/upstream`, `/v1/node/tee`, `/v1/node/share-policy`)
 //! - `/v1/iam` (`/v1/iam`, `/v1/iam/me`, `/v1/iam/list`, `/v1/iam/token`)
+//! - `/v1/safe` (`/v1/safe/health`, `/v1/safe/chains`, `/v1/safe/chains/:chain_id/...`)
+
+pub use crate::safe_plugin::SafePlugin;
 
 use crate::me;
 use crate::table::{Fut, Reply, Subsystem, Table};
@@ -604,7 +607,8 @@ impl Subsystem for Hanzod {
                         "reconcile",
                         "cluster",
                         "cloud",
-                        "chain"
+                        "chain",
+                        "safe"
                     ],
                     "capabilities": {
                         "dev": crate::dev_native::HARNESS_NAME,
