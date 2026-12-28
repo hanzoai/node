@@ -67,7 +67,7 @@ use crate::zap::{Request, Response};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -335,6 +335,16 @@ impl HaConfig {
                 .filter(|s| !s.is_empty())
         };
 
+        // A store is a member of a fleet, so a daemon opens one only where it was given a
+        // setting for it: an `ha` section or any variable of the store's own.
+        let configured = json_cfg.as_object().is_some_and(|o| !o.is_empty())
+            || env.iter().any(|(k, v)| {
+                !v.trim().is_empty()
+                    && ["HANZO_HA_", "HANZO_KEEPER_", "HANZO_QUASAR_"]
+                        .iter()
+                        .any(|p| k.starts_with(p))
+            });
+
         let disabled = if let Some(v) = str_opt(&["HANZO_HA_ENABLED"], "enabled") {
             matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no")
         } else {
@@ -344,7 +354,8 @@ impl HaConfig {
                     json_cfg
                         .get("disabled")
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
+                        .or_else(|| json_cfg.get("enabled").and_then(|v| v.as_bool()).map(|on| !on))
+                        .unwrap_or(!configured)
                 })
         };
 
@@ -1061,10 +1072,6 @@ impl Ha {
         .is_ok_and(|res| res.is_ok())
     }
 
-    fn probe_addr_open_sync(addr: SocketAddr) -> bool {
-        TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
-    }
-
     pub fn is_native_running(&self) -> bool {
         self.running_flag.load(Ordering::Acquire)
     }
@@ -1090,8 +1097,13 @@ impl Ha {
 
         let no_grpc = self.cfg.adapter == "zap-only" || self.cfg.adapter == "native";
         if !no_grpc && Self::probe_addr_open(self.cfg.probe_addr()).await {
-            *self.mode.lock().unwrap() = "external".into();
-            return Ok(true);
+            let msg = format!(
+                "{} is held by another process; the store on it is not this daemon's",
+                self.cfg.probe_addr()
+            );
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+            *self.mode.lock().unwrap() = "error".into();
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, msg));
         }
 
         *self.mode.lock().unwrap() = "starting".into();
@@ -1506,15 +1518,12 @@ impl Ha {
 
     pub fn status(&self) -> Value {
         let native = self.is_native_running();
-        let open = native || (self.cfg.adapter != "zap-only" && Self::probe_addr_open_sync(self.cfg.probe_addr()));
         let mode = if self.cfg.config_error.is_some() {
             "error".to_string()
         } else if self.cfg.disabled {
             "disabled".to_string()
         } else if native {
             "native-rust".to_string()
-        } else if open {
-            "external".to_string()
         } else {
             self.mode.lock().unwrap().clone()
         };
@@ -1528,7 +1537,7 @@ impl Ha {
 
         json!({
             "ok": true,
-            "running": open,
+            "running": native,
             "mode": mode,
             "backend": self.cfg.backend.as_str(),
             "storage_engine": if bstat.storage_engine.is_empty() {
@@ -2916,6 +2925,34 @@ mod tests {
     ];
 
     #[test]
+    fn a_daemon_with_no_store_setting_opens_no_store() {
+        let bare = HashMap::from([("HOME".to_string(), "/h".to_string())]);
+        assert!(HaConfig::from_sources(&Value::Null, &bare).disabled);
+        assert!(HaConfig::from_sources(&json!({ "ha": {} }), &bare).disabled);
+        assert!(HaConfig::from_sources(&json!({ "ha": { "enabled": false } }), &bare).disabled);
+        assert!(!HaConfig::from_sources(&json!({ "ha": { "node_id": "a" } }), &bare).disabled);
+        let peers = env_of(&[("HANZO_HA_PEERS", "a@192.0.2.1:2380")]);
+        assert!(!HaConfig::from_sources(&Value::Null, &peers).disabled);
+        assert!(!HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV)).disabled);
+    }
+
+    #[cfg(feature = "k3s-etcd-compat")]
+    #[tokio::test]
+    async fn a_port_another_process_holds_is_refused_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = HaConfig::from_sources(&json!({ "ha": { "enabled": true } }), &HashMap::new());
+        cfg.listen_addr = held.local_addr().unwrap().to_string();
+        cfg.data_dir = dir.path().join("ha");
+        let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
+        assert_eq!(ha.ensure_running().await.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        let st = ha.status();
+        assert_eq!(st["running"], false);
+        assert_eq!(st["mode"], "error");
+        assert!(!dir.path().join("ha").exists());
+    }
+
+    #[test]
     fn live_unit_canonical_env_parses_unchanged() {
         let cfg = HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV));
         assert_eq!(cfg.config_error, None);
@@ -3219,7 +3256,7 @@ mod tests {
         let metrics_addr = l2.local_addr().unwrap().to_string();
         drop(l2);
 
-        let mut cfg = HaConfig::from_sources(&Value::Null, &HashMap::new());
+        let mut cfg = HaConfig::from_sources(&json!({ "ha": { "enabled": true } }), &HashMap::new());
         cfg.node_id = "lease-node".into();
         cfg.listen_addr = grpc_addr;
         cfg.metrics_addr = metrics_addr;
@@ -3915,7 +3952,7 @@ mod tests {
         let err = ha.ensure_running().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(!ha.is_native_running());
-        assert!(TcpStream::connect_timeout(
+        assert!(std::net::TcpStream::connect_timeout(
             &format!("127.0.0.1:{port}").parse().unwrap(),
             Duration::from_millis(200)
         )

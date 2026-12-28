@@ -563,7 +563,12 @@ async fn ha_serve_only() -> std::io::Result<()> {
             )
         })?;
     let ha_sub = ha::Ha::new(ledger);
-    let _ = ha_sub.ensure_running().await?;
+    if !ha_sub.ensure_running().await? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hanzod ha: no store is configured (set `ha` in hanzod.json or HANZO_HA_ENABLED=1)",
+        ));
+    }
     let _sup = ha_sub.spawn_supervisor();
     #[cfg(unix)]
     {
