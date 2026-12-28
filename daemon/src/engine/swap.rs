@@ -142,10 +142,10 @@ impl Drop for Lease<'_> {
 
 /// The plan a start follows: what runs, from which binary and config.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Plan {
+pub(super) struct Plan {
     bin: Option<PathBuf>,
     config_file: Option<PathBuf>,
-    hint: Option<String>,
+    pub(super) hint: Option<String>,
 }
 
 /// What a swap asks for.
@@ -499,7 +499,7 @@ impl Engine {
     }
 
     /// The plan the engine is configured to run.
-    fn plan(&self) -> Plan {
+    pub(super) fn plan(&self) -> Plan {
         let cfg = self.engine_config();
         let path = |k: &str| {
             cfg.get(k)
@@ -575,7 +575,7 @@ impl Engine {
     }
 
     /// Stage `plan` over the configuration for the starts that follow, until it is dropped.
-    fn stage(&self, plan: &Plan, admit: Duration) {
+    pub(super) fn stage(&self, plan: &Plan, admit: Duration) {
         let mut over = serde_json::Map::new();
         if let Some(b) = &plan.bin {
             over.insert("bin".into(), json!(b));

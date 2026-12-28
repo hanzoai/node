@@ -233,12 +233,25 @@ fn served_model_matches_hint(served: &[String], hint: &str) -> Option<String> {
 }
 
 /// Why an engine did not start. A refusal for want of memory is `OutOfMemory`: that one can pass.
+/// A line of an engine's own that names an error.
+fn is_error(line: &str) -> bool {
+    line.contains("rror")
+}
+
 fn not_started(why: String) -> io::Error {
     if why.contains(crate::memory_admission::DENIED) {
         io::Error::new(io::ErrorKind::OutOfMemory, why)
     } else {
         io::Error::other(why)
     }
+}
+
+/// A start that worked, kept so it can be done again.
+#[derive(Clone)]
+struct Ran {
+    plan: swap::Plan,
+    bin: Option<PathBuf>,
+    spec: Option<ModelLaunchSpec>,
 }
 
 /// What `hanzo-engine` is asked to launch.
@@ -438,6 +451,8 @@ pub struct Engine {
     pulls: Arc<local_models::PullManager>,
     /// The organisation's loaded model, for when none is loaded here.
     pub(crate) org: crate::org::Org,
+    /// What the engine that last came up was started with.
+    ran: StdMutex<Option<Ran>>,
     /// True while explicitly unloaded for maintenance/upgrade so the autostart supervisor
     /// keeps `:36900` offline without requiring operators to stop `hanzod` (Quasar/SQL/IAM/S3).
     maintenance_paused: AtomicBool,
@@ -523,6 +538,7 @@ impl Engine {
             pulls,
             org: crate::org::Org::default(),
             maintenance_paused: AtomicBool::new(false),
+            ran: StdMutex::new(None),
             epoch: AtomicU64::new(0),
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -937,8 +953,11 @@ impl Engine {
         startup_timeout: Duration,
     ) -> io::Result<u16> {
         let port = self
-            .launch_admitted(model_hint, bin_override, spec_override, startup_timeout)
+            .launch_admitted(model_hint, bin_override.clone(), spec_override.clone(), startup_timeout)
             .await?;
+        let mut plan = self.plan();
+        plan.hint = model_hint.map(str::to_owned).or(plan.hint);
+        *self.ran.lock().unwrap() = Some(Ran { plan, bin: bin_override, spec: spec_override });
         if let Err(why) = self.read_identity(port).await {
             self.logs.push("WARN", format!("hanzo-engine identity not read at load: {}", why.reason()));
         }
@@ -1186,19 +1205,25 @@ impl Engine {
                 }
             });
         }
-        // The refusal of an engine that will not load for want of memory, if that is how it ends.
+        // Why an engine that ends before it is ready says it did: its refusal for want of
+        // memory, else the last error it wrote.
         let refusal = child.stderr.take().map(|stderr| {
             let logs = self.logs.clone();
             tokio::spawn(async move {
                 let mut refusal = None;
+                let mut error = None;
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Some(at) = line.find(crate::memory_admission::DENIED) {
                         refusal = Some(line[at..].to_string());
+                    } else if !line.trim().is_empty()
+                        && (line.contains("rror") || !error.as_deref().is_some_and(is_error))
+                    {
+                        error = Some(line.trim().to_string());
                     }
                     logs.push("ENGINE", line);
                 }
-                refusal
+                refusal.or(error)
             })
         });
 
@@ -1225,12 +1250,15 @@ impl Engine {
             }
             {
                 let mut slot = self.child.lock().await;
-                if let Some(c) = slot.as_mut() {
-                    if let Ok(Some(status)) = c.try_wait() {
-                        *slot = None;
-                        early_exit = Some(status.code());
-                        break;
-                    }
+                let Some(c) = slot.as_mut() else {
+                    // Whoever asked first whether it lives has reaped it.
+                    early_exit = Some(*self.last_exit_code.lock().unwrap());
+                    break;
+                };
+                if let Ok(Some(status)) = c.try_wait() {
+                    *slot = None;
+                    early_exit = Some(status.code());
+                    break;
                 }
             }
             if let Some(models) = probe_generation_ready(port, spec.is_llm(), probe_generation).await {
@@ -1703,6 +1731,7 @@ impl Engine {
             .or_else(|| self.launch_hint.lock().unwrap().clone())
             .or_else(|| self.active_model_id());
         let _shut = self.drain_default().await?;
+        let was = self.port().and_then(|_| self.ran.lock().unwrap().clone());
         self.unload_locked(false).await;
         self.maintenance_paused.store(false, Ordering::Release);
         *self.cached_engine_version.lock().unwrap() = None;
@@ -1713,17 +1742,47 @@ impl Engine {
                 self.reload_count() + 1
             ),
         );
-        let port = self
+        let started = self
             .start_model_locked(
                 prev_model.as_deref(),
                 bin_override,
                 spec_override,
                 startup_timeout,
             )
-            .await?;
+            .await;
+        let port = match (started, was) {
+            (Ok(port), _) => port,
+            // Cancelled by an operator, or nothing ran before: nothing to bring back.
+            (Err(e), was) => {
+                return Err(match was {
+                    Some(was) if e.kind() != io::ErrorKind::Interrupted => {
+                        self.bring_back(was, e, startup_timeout).await
+                    }
+                    _ => e,
+                })
+            }
+        };
         // Counted only when the new engine is generation-ready.
         self.reload_count.fetch_add(1, Ordering::Relaxed);
         Ok(port)
+    }
+
+    /// Starts what ran before a reload that failed, and says both in the reload's error.
+    async fn bring_back(&self, was: Ran, why: io::Error, startup_timeout: Duration) -> io::Error {
+        self.logs.push(
+            "ERROR",
+            format!("engine reload failed ({why}); starting the previous one"),
+        );
+        self.stage(&was.plan, Duration::from_secs(30));
+        let back = self
+            .start_model_locked(was.plan.hint.as_deref(), was.bin, was.spec, startup_timeout)
+            .await;
+        *self.staged.lock().unwrap() = None;
+        let after = match back {
+            Ok(_) => "the previous engine runs again".to_string(),
+            Err(e) => format!("the previous engine did not come back: {e}"),
+        };
+        io::Error::new(why.kind(), format!("{why}; {after}"))
     }
 
     /// How long a start may take to become generation-ready (`engine.start_timeout_secs`, 240s).
@@ -5211,6 +5270,52 @@ http.server.HTTPServer((host, port), H).serve_forever()
         }
         assert!(is_local_inference_path("/v1/engine/status"));
         assert!(is_local_inference_path("/v1/chat/completions"));
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_fails_brings_the_previous_engine_back() {
+        let r = rig("ok", json!({}));
+        let e = engine(&r);
+        e.start_model(Some(&model(&r))).await.unwrap();
+        let shim = r._tmp.path().join("bin").join("hanzo-engine");
+        let broken = shim.with_file_name("hanzo-engine-broken");
+        std::fs::copy(&shim, &broken).unwrap();
+        let cfg = paths::data().join("hanzod.json");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, text.replace(&shim.display().to_string(), &broken.display().to_string()))
+            .unwrap();
+
+        let why = e.reload_model(None).await.unwrap_err().to_string();
+        assert!(why.contains("the previous engine runs again"), "{why}");
+        assert_eq!(e.port(), Some(r.port));
+        assert_eq!(e.reload_count(), 0);
+        e.unload().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_someone_else_reaps_ends_the_start_with_its_last_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("fake-dying-engine");
+        write_test_script(&bin, "#!/bin/sh\necho 'Error: the drafter is missing' >&2\nsleep 1\nexit 1\n");
+        let spec = dummy_launch_spec(tmp.path());
+        let eng = Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}"))));
+        let asking = eng.clone();
+        let asker = tokio::spawn(async move {
+            loop {
+                asking.refresh_liveness().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let start = Instant::now();
+        let why = eng
+            .reload_model_with(None, Some(bin), Some(spec), Duration::from_secs(60))
+            .await
+            .unwrap_err()
+            .to_string();
+        asker.abort();
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        assert!(why.contains("the drafter is missing"), "{why}");
     }
 
     #[tokio::test]
