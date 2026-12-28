@@ -9,55 +9,67 @@ use super::delivery::{
     heartbeat_body, http_json_post, post_terminal_with_retry, safe_id, terminal_report,
     TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
 };
-use super::lease::{self, Beat, Stop};
-use super::{TasksWorker, ENGINE_API};
-use crate::proc::Teardowns;
+use super::lease::{self, Beat, Keeper, Lease, Stop};
+use super::{TasksWorker, WorkerConfig, ENGINE_API};
+use crate::proc::RunProcesses;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How often a job's leftover processes are looked for again.
+const HELD_CHECK: Duration = Duration::from_secs(5);
 
 impl TasksWorker {
+    /// Starts keeping the lease of a job just claimed. `job` is its path under
+    /// `namespaces/`.
+    pub(super) fn keep_lease(
+        self: &Arc<Self>,
+        lease: Lease,
+        claimed: &str,
+        cfg: &WorkerConfig,
+        job: &str,
+        lease_token: &str,
+    ) -> Keeper {
+        let me = Arc::clone(self);
+        let claimed = claimed.to_owned();
+        let api = cfg.cloud_api.clone();
+        let path = format!("{ENGINE_API}/namespaces/{job}/heartbeat");
+        let wid = cfg.worker_id.clone();
+        let lease_token = lease_token.to_owned();
+        Keeper::start(lease, move || {
+            Arc::clone(&me).heartbeat_job(
+                claimed.clone(),
+                api.clone(),
+                path.clone(),
+                heartbeat_body(&wid, &lease_token),
+            )
+        })
+    }
+
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
         let token = job.token.clone();
-        let lease = job.lease.clone();
-        let beat = {
-            let me = Arc::clone(self);
-            let claimed = token.clone();
-            let api = job.cfg.cloud_api.clone();
-            let path = format!(
-                "{ENGINE_API}/namespaces/{}/activities/{}/{}/heartbeat",
-                job.namespace, job.wf_id, job.run_id
-            );
-            let wid = job.cfg.worker_id.clone();
-            let lease_token = job.act.lease_token.clone();
-            move || {
-                Arc::clone(&me).heartbeat_job(
-                    claimed.clone(),
-                    api.clone(),
-                    path.clone(),
-                    heartbeat_body(&wid, &lease_token),
-                )
-            }
-        };
-        let mut keeper = tokio::spawn(lease::keep(lease.clone(), beat));
+        let mut keeper = job.keeper;
+        let lease = keeper.lease().clone();
 
-        // A run dropped below leaves its processes to be torn down; `teardowns` holds that
-        // until they are gone, so nothing the job held is released under them.
-        let teardowns = Teardowns::default();
+        // `processes` follows what the run starts, so nothing the job held is released
+        // while any of it may still be running.
+        let processes = RunProcesses::new();
         let mut stop = None;
-        let run = if lease.expired() {
+        let run = if keeper.has_stopped() {
+            stop = Some(keeper.stopped().await);
+            Err(String::new())
+        } else if lease.expired() {
             stop = Some(Stop::Lost(lease.lost("it ran out before the job started")));
             Err(String::new())
         } else {
             tokio::select! {
                 biased;
-                ended = &mut keeper => {
-                    stop = Some(ended.unwrap_or_else(|e| {
-                        Stop::Lost(lease.lost(&format!("the heartbeat task failed: {e}")))
-                    }));
+                ended = keeper.stopped() => {
+                    stop = Some(ended);
                     Err(String::new())
                 }
-                r = teardowns.scope(self.execute_claimed(
+                r = processes.scope(self.execute_claimed(
                     &job.act.r#type.name,
                     &job.wf_id,
                     &job.run_id,
@@ -81,7 +93,35 @@ impl TasksWorker {
         if stop.is_none() && lease.expired() {
             stop = Some(Stop::Lost(lease.lost("no heartbeat was accepted in time")));
         }
-        teardowns.wait().await;
+
+        let left = processes.settle().await;
+        if let Some(why) = &left {
+            eprintln!(
+                "hanzod tasks_worker: {}/{}: {why}; keeping its memory reservation and GPU lease",
+                job.wf_id, job.run_id
+            );
+            let held = (
+                job.reservation.take(),
+                job.suspended_engine.take(),
+                job._gpu_lock.take(),
+                job._exclusive_writer.take(),
+                job._shared_reader.take(),
+                job._slot.take(),
+            );
+            let processes = processes.clone();
+            tokio::spawn(async move {
+                while processes.left().is_some() {
+                    tokio::time::sleep(HELD_CHECK).await;
+                }
+                let (reservation, suspended, _lock, _writer, _reader, _slot) = held;
+                drop(reservation);
+                if let Some(suspended) = suspended {
+                    if let Err(e) = suspended.restore().await {
+                        eprintln!("hanzod tasks_worker: failed to restore resident engine: {e}");
+                    }
+                }
+            });
+        }
 
         // Release the job's memory reservation BEFORE reloading the suspended resident
         // engine so memory_admission sees the freed RAM immediately, while keeping the
@@ -96,20 +136,20 @@ impl TasksWorker {
         // Decided last, so the lease is kept while the engine is restored: a stop that
         // arrived meanwhile, or a lease that ran out, still denies the run its result.
         if stop.is_none() {
-            if keeper.is_finished() {
-                stop = Some((&mut keeper).await.unwrap_or_else(|e| {
-                    Stop::Lost(lease.lost(&format!("the heartbeat task failed: {e}")))
-                }));
+            if keeper.has_stopped() {
+                stop = Some(keeper.stopped().await);
             } else if lease.expired() {
                 stop = Some(Stop::Lost(lease.lost("no heartbeat was accepted in time")));
             }
         }
-        keeper.abort();
+        drop(keeper);
         let lost = matches!(stop, Some(Stop::Lost(_)));
         if let Some(Stop::Lost(cause)) = &stop {
             eprintln!("hanzod tasks_worker: {}/{}: {cause}", job.wf_id, job.run_id);
         }
         let paused_by_operator = stop == Some(Stop::Paused);
+        // Processes left behind are a failure too, unless the job already has a worse one.
+        let run = left.map_or(run, Err);
         let outcome = lease::verdict(stop.as_ref(), run);
 
         if paused_by_operator {

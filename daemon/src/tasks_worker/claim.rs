@@ -29,13 +29,13 @@ use super::{
 };
 #[path = "attempt.rs"]
 pub(super) mod attempt;
-use super::lease::Lease;
+use super::lease::{Keeper, Lease};
 #[path = "slices.rs"]
 mod slices;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 
 const ENGINE_SUSPEND_DRAIN: Duration = Duration::from_secs(5);
@@ -52,8 +52,8 @@ fn is_subprocess_gpu_activity(act_type: &str) -> bool {
 /// lease, suspended resident-engine handle, GPU lock, and ledger memory reservation.
 pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
-    /// Counted from the claim; heartbeats keep it.
-    pub(super) lease: Lease,
+    /// Keeps the lease, from the claim on.
+    pub(super) keeper: Keeper,
     pub(super) namespace: String,
     pub(super) target_gpu_index: Option<usize>,
     pub(super) cfg: WorkerConfig,
@@ -216,6 +216,7 @@ impl TasksWorker {
                 let ns_name = ns.to_string();
                 let q_name = q.clone();
                 let can = can.clone();
+                let sent = (tokio::time::Instant::now(), SystemTime::now());
                 let got = tokio::task::spawn_blocking(move || {
                     claim_one(
                         &api,
@@ -233,7 +234,7 @@ impl TasksWorker {
                 match got {
                     ClaimOutcome::Claimed(act) => {
                         self.forbidden_queues.lock().unwrap().remove(&fkey);
-                        let lease = Lease::claimed(&act);
+                        let lease = Lease::claimed(&act, sent);
                         claimed = Some((ns.to_string(), act, lease));
                         break 'poll_namespaces;
                     }
@@ -312,6 +313,15 @@ impl TasksWorker {
         if !safe_id(&wf_id) || !safe_id(&run_id) {
             return Ok(None);
         }
+        // Beats from here, so a slow admission cannot lose a job before it starts. Every
+        // return below drops the keeper, which ends it.
+        let keeper = self.keep_lease(
+            lease,
+            token,
+            &cfg,
+            &format!("{namespace}/activities/{wf_id}/{run_id}"),
+            &act.lease_token,
+        );
 
         let eval = act.r#type.name == super::eval::TYPE;
         let gpu = needs_gpu(&act.input);
@@ -807,7 +817,7 @@ impl TasksWorker {
         }
         Ok(Some(Admitted {
             act,
-            lease,
+            keeper,
             namespace,
             target_gpu_index,
             cfg,

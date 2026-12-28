@@ -77,6 +77,7 @@ pub(super) async fn run_process_bounded(
         }
     };
     let pid = child.id();
+    proc::RunProcesses::spawned(pid);
     let mut guard = GroupGuard { pid, armed: true };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -236,6 +237,7 @@ pub(super) async fn run_command_bounded(
         cmd.env(k, v);
     }
     crate::capacity::confine(&mut cmd);
+    proc::RunProcesses::adopt(&mut cmd);
     // A job is the first thing the kernel should kill under memory pressure, never
     // the served model or a validator: oom_score_adj 1000.
     #[cfg(target_os = "linux")]
@@ -254,6 +256,7 @@ pub(super) async fn run_command_bounded(
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
+    proc::RunProcesses::spawned(pid);
     let mut guard = GroupGuard { pid, armed: true };
     let so_task = tokio::spawn(read_capped(child.stdout.take()));
     let se_task = tokio::spawn(read_capped(child.stderr.take()));

@@ -1,39 +1,187 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Teardown of the process group of a run that was dropped before it finished.
+//! The processes a run starts: tearing its group down when it is dropped, and telling
+//! whether any of them may still be running afterwards.
+//!
+//! A run's command is looked for three ways: its process group; a pipe it inherits, which
+//! stays open while any descendant holds it, one in a session of its own included; and, where
+//! `/proc` shows environments, a mark in its environment, for one that closed the pipe.
+//! A descendant that both closes every descriptor and clears its environment is not seen.
+//!
+//! Windows kills only the direct child and can look for nothing, so a run cut short there
+//! is taken to be still running for as long as this process lives. A job object would end
+//! the tree; it is not written because this tree is not compiled for Windows.
 
 #[cfg(unix)]
-use super::{any_target_alive, signal_group_and_descendants};
+use super::{any_target_alive, process_group_alive, signal_group_and_descendants};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::process::Command;
 
-/// The teardowns started by runs that were dropped inside [`Teardowns::scope`], so whoever
-/// dropped them can wait for the processes to be gone before releasing what they held.
-#[derive(Clone, Default)]
-pub struct Teardowns(Arc<Mutex<Vec<JoinHandle<()>>>>);
+/// The environment variable that marks a run's processes.
+const MARK: &str = "HANZO_RUN";
+/// How long a process just killed may take to be gone before it counts as left.
+const SETTLE: Duration = Duration::from_secs(2);
 
-tokio::task_local! {
-    static TEARDOWNS: Teardowns;
+#[derive(Default)]
+struct State {
+    mark: String,
+    teardowns: Mutex<Vec<JoinHandle<()>>>,
+    groups: Mutex<Vec<u32>>,
+    #[cfg(unix)]
+    pipes: Mutex<Vec<std::io::PipeReader>>,
+    /// A run was cut short where its processes cannot be ended or seen.
+    blind: AtomicBool,
 }
 
-impl Teardowns {
-    pub fn scope<F: Future>(&self, run: F) -> impl Future<Output = F::Output> {
-        TEARDOWNS.scope(self.clone(), run)
+/// What one run started. Everything spawned inside [`RunProcesses::scope`] through
+/// [`RunProcesses::adopt`] is followed.
+#[derive(Clone, Default)]
+pub struct RunProcesses(Arc<State>);
+
+tokio::task_local! {
+    static RUN: RunProcesses;
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl RunProcesses {
+    pub fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self(Arc::new(State {
+            mark: format!("{}-{}-{n}", std::process::id(), now.as_nanos()),
+            ..State::default()
+        }))
     }
 
-    /// Returns when every teardown started so far has finished.
-    pub async fn wait(&self) {
-        let started = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = tokio::task::spawn_blocking(move || {
-            for teardown in started {
-                let _ = teardown.join();
-            }
-        })
-        .await;
+    pub fn scope<F: Future>(&self, run: F) -> impl Future<Output = F::Output> {
+        RUN.scope(self.clone(), run)
     }
+
+    /// Marks a command about to be spawned as the current run's. Drop the command once
+    /// the run is over: it holds this process's end of the pipe.
+    pub fn adopt(cmd: &mut Command) {
+        let _ = RUN.try_with(|run| {
+            cmd.env(MARK, &run.0.mark);
+            #[cfg(unix)]
+            if let Err(e) = run.tether(cmd) {
+                eprintln!("hanzod: cannot follow a job's processes by pipe: {e}");
+            }
+        });
+    }
+
+    /// The process group a command of the current run was spawned as.
+    pub fn spawned(pid: Option<u32>) {
+        let _ = RUN.try_with(|run| lock(&run.0.groups).extend(pid));
+    }
+
+    /// Records, on a system that cannot end a process tree, that a run was cut short.
+    pub fn cut_short() {
+        if !cfg!(unix) {
+            let _ = RUN.try_with(|run| run.0.blind.store(true, Ordering::Relaxed));
+        }
+    }
+
+    #[cfg(unix)]
+    fn tether(&self, cmd: &mut Command) -> std::io::Result<()> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let (reader, writer) = std::io::pipe()?;
+        // Numbered clear of what a script redirects by hand.
+        // SAFETY: plain fcntl calls on descriptors this function owns.
+        let writer = unsafe {
+            let fd = libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 100);
+            if fd < 0 || libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            OwnedFd::from_raw_fd(fd)
+        };
+        // SAFETY: fcntl is async-signal-safe; `writer` lives as long as the command.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        lock(&self.0.pipes).push(reader);
+        Ok(())
+    }
+
+    /// Why the run may still have a process, if it may.
+    pub fn left(&self) -> Option<String> {
+        if self.0.blind.load(Ordering::Relaxed) {
+            return Some("its processes cannot be ended or seen on this system".into());
+        }
+        #[cfg(unix)]
+        {
+            if lock(&self.0.groups).iter().any(|&g| process_group_alive(g)) {
+                return Some("its process group is still alive".into());
+            }
+            let held = lock(&self.0.pipes).iter_mut().any(|pipe| {
+                use std::io::Read;
+                let mut buf = [0u8; 64];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => return false,
+                        Ok(_) => {}
+                        Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+                    }
+                }
+            });
+            if held {
+                return Some("a process it started is still running".into());
+            }
+        }
+        marked(&self.0.mark).map(|pid| format!("process {pid} it started is still running"))
+    }
+
+    /// Waits for every teardown started so far, then says what is left of the run.
+    pub async fn settle(&self) -> Option<String> {
+        let started = std::mem::take(&mut *lock(&self.0.teardowns));
+        if !started.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for teardown in started {
+                    let _ = teardown.join();
+                }
+            })
+            .await;
+        }
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        // Backed off: a look can read the environment of every process on the host.
+        let mut pause = Duration::from_millis(25);
+        loop {
+            let left = self.left();
+            if left.is_none() || tokio::time::Instant::now() >= deadline {
+                return left;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(500));
+        }
+    }
+}
+
+/// A process carrying `mark` in its environment, where `/proc` shows environments.
+fn marked(mark: &str) -> Option<u32> {
+    let wanted = format!("{MARK}={mark}");
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            std::fs::read(format!("/proc/{pid}/environ"))
+                .is_ok_and(|env| env.split(|&b| b == 0).any(|v| v == wanted.as_bytes()))
+        })
 }
 
 /// On Linux, walks `/proc` to collect every descendant PID of `root_pid` (breadth-first)
@@ -106,9 +254,9 @@ pub fn spawn_process_group_teardown(pgid: u32, extra_pids: Vec<u32>, grace: Dura
                 }
             }
         });
-        let _ =
-            TEARDOWNS.try_with(|t| t.0.lock().unwrap_or_else(|e| e.into_inner()).push(teardown));
+        let _ = RUN.try_with(|run| lock(&run.0.teardowns).push(teardown));
     }
     #[cfg(not(unix))]
     let _ = (pgid, extra_pids, grace);
+    RunProcesses::cut_short();
 }

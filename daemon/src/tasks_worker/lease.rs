@@ -6,7 +6,8 @@
 //! worker times the lease itself: it counts only heartbeats that were accepted, from the
 //! moment each was sent, and stops one heartbeat interval before the lease can end. That
 //! interval is what stopping the command takes (`SIGTERM`, grace, `SIGKILL`) with room to
-//! spare.
+//! spare. The wall clock is read beside the monotonic one, which stands still while a
+//! machine sleeps.
 
 use super::config::parse_rfc3339_utc_secs;
 use super::delivery::ClaimedActivity;
@@ -14,7 +15,8 @@ use super::{rfc3339_now, CLAIM_LEASE_SECS, HEARTBEAT_LEASE_SECS, JOB_HEARTBEAT_S
 use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
 /// What one heartbeat came to.
@@ -39,9 +41,13 @@ pub(super) enum Stop {
 
 struct State {
     accepted: Instant,
-    /// The wall-clock time of `accepted`, for the report.
+    /// The same moment on the wall clock.
+    accepted_wall: SystemTime,
+    /// And as the report writes it.
     accepted_at: String,
     granted: Duration,
+    /// What an accepted heartbeat grants this job.
+    beat: Duration,
 }
 
 /// Shared by the task that keeps the lease and the one that runs the job.
@@ -49,19 +55,27 @@ struct State {
 pub(super) struct Lease(Arc<Mutex<State>>);
 
 impl Lease {
-    pub(super) fn new(granted: Duration) -> Self {
+    /// A lease of `granted`, asked for at `sent`.
+    pub(super) fn new(sent: (Instant, SystemTime), granted: Duration, beat: Duration) -> Self {
         Self(Arc::new(Mutex::new(State {
-            accepted: Instant::now(),
+            accepted: sent.0,
+            accepted_wall: sent.1,
             accepted_at: rfc3339_now(),
             granted,
+            beat,
         })))
     }
 
-    /// The claim is the first accepted heartbeat.
-    pub(super) fn claimed(act: &ClaimedActivity) -> Self {
+    /// The claim is the first accepted heartbeat, timed from before it was sent: the
+    /// control plane granted it no earlier than that.
+    pub(super) fn claimed(act: &ClaimedActivity, sent: (Instant, SystemTime)) -> Self {
+        let own = parse_duration(&act.heartbeat_timeout);
         Self::new(
+            sent,
             granted(&act.lease_expiry, &act.last_heartbeat)
+                .or(own)
                 .unwrap_or(Duration::from_secs(CLAIM_LEASE_SECS)),
+            own.unwrap_or(Duration::from_secs(HEARTBEAT_LEASE_SECS)),
         )
     }
 
@@ -74,20 +88,33 @@ impl Lease {
         (self.state().granted / 4).min(Duration::from_secs(JOB_HEARTBEAT_SECS))
     }
 
+    /// How long after an accepted heartbeat the job may still run.
+    fn limit(&self) -> Duration {
+        let margin = self.interval();
+        self.state().granted - margin
+    }
+
     /// From here on the lease may be somebody else's.
     fn deadline(&self) -> Instant {
-        let margin = self.interval();
+        let limit = self.limit();
+        self.state().accepted + limit
+    }
+
+    /// Since the last accepted heartbeat, by whichever clock has seen more time.
+    fn age(&self) -> Duration {
         let state = self.state();
-        state.accepted + (state.granted - margin)
+        let wall = state.accepted_wall.elapsed().unwrap_or_default();
+        state.accepted.elapsed().max(wall)
     }
 
     pub(super) fn expired(&self) -> bool {
-        Instant::now() >= self.deadline()
+        self.age() >= self.limit()
     }
 
-    fn accept(&self, sent: Instant, granted: Option<Duration>) {
+    fn accept(&self, sent: (Instant, SystemTime), granted: Option<Duration>) {
         let mut state = self.state();
-        state.accepted = sent;
+        state.accepted = sent.0;
+        state.accepted_wall = sent.1;
         state.accepted_at = rfc3339_now();
         state.granted = granted.unwrap_or(state.granted);
     }
@@ -96,17 +123,54 @@ impl Lease {
     /// longer lease down to what a heartbeat grants.
     fn doubt(&self) {
         let mut state = self.state();
-        state.granted = state.granted.min(Duration::from_secs(HEARTBEAT_LEASE_SECS));
+        state.granted = state.granted.min(state.beat);
     }
 
     /// The cause a job is failed with once its lease is gone.
     pub(super) fn lost(&self, why: &str) -> String {
-        let state = self.state();
+        let age = self.age().as_secs();
         format!(
-            "lease lost: {why}; last heartbeat accepted at {} ({}s before the job was stopped)",
-            state.accepted_at,
-            state.accepted.elapsed().as_secs()
+            "lease lost: {why}; last heartbeat accepted at {} ({age}s before the job was stopped)",
+            self.state().accepted_at,
         )
+    }
+}
+
+/// The task that keeps one job's lease, ended when this is dropped, however the job ends.
+pub(super) struct Keeper {
+    lease: Lease,
+    task: JoinHandle<Stop>,
+}
+
+impl Keeper {
+    pub(super) fn start<F, Fut>(lease: Lease, beat: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Beat> + Send + 'static,
+    {
+        let task = tokio::spawn(keep(lease.clone(), beat));
+        Self { lease, task }
+    }
+
+    pub(super) fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    /// Why the job has to stop; to be awaited once.
+    pub(super) async fn stopped(&mut self) -> Stop {
+        (&mut self.task).await.unwrap_or_else(|e| {
+            Stop::Lost(self.lease.lost(&format!("the heartbeat task failed: {e}")))
+        })
+    }
+
+    pub(super) fn has_stopped(&self) -> bool {
+        self.task.is_finished()
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -117,7 +181,7 @@ where
     Fut: Future<Output = Beat>,
 {
     const SILENT: &str = "no heartbeat was accepted in time";
-    let mut tried = Instant::now();
+    let mut tried = lease.state().accepted;
     loop {
         let deadline = lease.deadline();
         sleep_until((tried + lease.interval()).min(deadline)).await;
@@ -125,8 +189,9 @@ where
             return Stop::Lost(lease.lost(SILENT));
         }
         tried = Instant::now();
+        let sent = (tried, SystemTime::now());
         match timeout_at(lease.deadline(), beat()).await {
-            Ok(Beat::Accepted(granted)) => lease.accept(tried, granted),
+            Ok(Beat::Accepted(granted)) => lease.accept(sent, granted),
             Ok(Beat::Paused) => return Stop::Paused,
             Ok(Beat::Terminal) => return Stop::Canceled,
             Ok(Beat::Refused(answer)) => {
@@ -152,6 +217,32 @@ pub(super) fn verdict(stop: Option<&Stop>, run: Result<Value, String>) -> Result
     }
 }
 
+/// A duration as the engine reads one (`45s`, `20m`, `1h30m`, `1.5h`).
+pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
+    let mut rest = text.trim();
+    let mut secs = 0.0;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        let value: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let unit = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        secs += value
+            * match &rest[..unit] {
+                "h" => 3600.0,
+                "m" => 60.0,
+                "s" => 1.0,
+                "ms" => 0.001,
+                _ => return None,
+            };
+        rest = &rest[unit..];
+    }
+    Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|d| !d.is_zero())
+}
+
 /// The length of a lease from the two times the engine stamps on an activity.
 fn granted(expiry: &str, heartbeat: &str) -> Option<Duration> {
     let secs = parse_rfc3339_utc_secs(expiry)?.checked_sub(parse_rfc3339_utc_secs(heartbeat)?)?;
@@ -161,6 +252,7 @@ fn granted(expiry: &str, heartbeat: &str) -> Option<Duration> {
 /// Reads the answer to a heartbeat (`http_json_post`'s result). An accepted one is the
 /// activity. A refusal is 403, 404 or 409 carrying the control plane's own envelope,
 /// `{"error": .., "code": <status>}`; a proxy's page under the same status is not one.
+/// The gate answers a paused job like a lost lease, so a paused job is stopped: the safe reading.
 pub(super) fn judge(answer: Result<Value, String>) -> Beat {
     let error = match answer {
         Ok(activity) if activity.is_object() => {

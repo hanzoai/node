@@ -3,21 +3,32 @@
 
 //! A worker whose lease may have run out does not go on working or commit a result.
 
+use super::delivery::ClaimedActivity;
 use super::lease::{self, judge, Beat, Lease, Stop};
-use super::tests::{build_test_worker, MockTasksServer, GPU};
+use super::tests::{build_test_worker, MockTasksServer, GPU, P3};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
 
 const SECOND: Duration = Duration::from_secs(1);
+
+fn now() -> (Instant, SystemTime) {
+    (Instant::now(), SystemTime::now())
+}
+
+/// A lease with the control plane's usual heartbeat grant.
+fn leased(granted: u64) -> Lease {
+    Lease::new(now(), Duration::from_secs(granted), 60 * SECOND)
+}
 
 /// Runs `keep` over scripted beats (the last repeats): how it ended, after how many
 /// seconds, and after how many beats.
 async fn kept(granted: u64, script: Vec<fn() -> Beat>) -> (Stop, u64, usize) {
     let start = Instant::now();
     let mut beats = 0;
-    let stop = lease::keep(Lease::new(Duration::from_secs(granted)), || {
+    let stop = lease::keep(leased(granted), || {
         let next = script[beats.min(script.len() - 1)]();
         beats += 1;
         std::future::ready(next)
@@ -67,7 +78,7 @@ async fn one_failed_heartbeat_does_not_end_the_job() {
 #[tokio::test(start_paused = true)]
 async fn a_hanging_heartbeat_does_not_hold_up_the_limit() {
     let start = Instant::now();
-    let stop = lease::keep(Lease::new(60 * SECOND), std::future::pending::<Beat>).await;
+    let stop = lease::keep(leased(60), std::future::pending::<Beat>).await;
     assert!(lost(&stop, "no heartbeat was accepted"), "{stop:?}");
     assert_eq!(start.elapsed().as_secs(), 45);
 }
@@ -132,13 +143,14 @@ fn the_control_planes_answers() {
     assert!(matches!(judge(Ok(accepted)), Beat::Accepted(Some(d)) if d == 60 * SECOND));
 }
 
-/// Queues a job under a 4s lease (a beat a second, stopped after 3s of silence) whose
+/// Queues a job under a `lease` of seconds (four beats to it, stopped a beat early) whose
 /// command leaves a background child and one that ignores `SIGTERM`, and returns their
 /// pid file.
 #[cfg(unix)]
 fn queue_stubborn_job(
     srv: &MockTasksServer,
     dir: &std::path::Path,
+    lease: u64,
     then: &str,
 ) -> std::path::PathBuf {
     let pids = dir.join("pids");
@@ -152,7 +164,7 @@ fn queue_stubborn_job(
             "execution": { "workflowId": "leased", "runId": "r-leased" },
             "type": { "name": "hanzod.run" },
             "taskQueue": GPU,
-            "leaseExpiry": "2026-01-01T00:00:04Z",
+            "leaseExpiry": format!("2026-01-01T00:00:{lease:02}Z"),
             "lastHeartbeatTime": "2026-01-01T00:00:00Z",
             "input": { "command": command }
         }),
@@ -186,14 +198,14 @@ async fn run_one(srv: &MockTasksServer, dir: &std::path::Path) -> Duration {
 async fn a_refused_heartbeat_stops_the_command_and_fails_the_job() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let pids = queue_stubborn_job(&srv, dir.path(), "sleep 60");
+    let pids = queue_stubborn_job(&srv, dir.path(), 8, "sleep 60");
     let refusal = r#"{"error":"no worker holds that job","code":409}"#;
     *srv.heartbeat_script.lock().unwrap() = vec![(409, refusal.into())];
 
     let took = run_one(&srv, dir.path()).await;
 
     // One beat, then the grace for the child that ignores SIGTERM.
-    assert!(took < 12 * SECOND, "{took:?}");
+    assert!(took < 20 * SECOND, "{took:?}");
     assert_all_dead(&pids);
     assert_eq!(srv.heartbeats.load(Ordering::SeqCst), 1);
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
@@ -214,13 +226,13 @@ async fn a_refused_heartbeat_stops_the_command_and_fails_the_job() {
 async fn an_unreachable_control_plane_stops_the_command_at_the_limit() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let pids = queue_stubborn_job(&srv, dir.path(), "sleep 60");
+    let pids = queue_stubborn_job(&srv, dir.path(), 8, "sleep 60");
     *srv.heartbeat_script.lock().unwrap() = vec![(503, String::new())];
 
     let took = run_one(&srv, dir.path()).await;
 
-    assert!(took >= 3 * SECOND, "stopped before the limit: {took:?}");
-    assert!(took < 14 * SECOND, "{took:?}");
+    assert!(took >= 6 * SECOND, "stopped before the limit: {took:?}");
+    assert!(took < 25 * SECOND, "{took:?}");
     assert_all_dead(&pids);
     assert!(srv.heartbeats.load(Ordering::SeqCst) >= 2, "kept trying");
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
@@ -236,13 +248,15 @@ async fn an_unreachable_control_plane_stops_the_command_at_the_limit() {
 async fn a_command_outlives_one_failed_heartbeat() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let pids = queue_stubborn_job(&srv, dir.path(), "sleep 5");
+    // Beats at 4s (failed) and 8s (accepted) against a limit of 12s: 4s to spare, and the
+    // command runs on past it.
+    let pids = queue_stubborn_job(&srv, dir.path(), 16, "sleep 14");
     *srv.heartbeat_script.lock().unwrap() =
         vec![(503, String::new()), (200, r#"{"ok":true}"#.into())];
 
     let took = run_one(&srv, dir.path()).await;
 
-    assert!(took >= 5 * SECOND, "{took:?}");
+    assert!(took >= 14 * SECOND, "{took:?}");
     assert_all_dead(&pids);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
@@ -285,7 +299,7 @@ async fn a_command_that_exits_zero_after_the_lease_is_lost_has_not_succeeded() {
             "trap 'echo HANZO_RESULT:{{}}; touch \"{}\"; exit 0' TERM; sleep 60 & wait",
             exited.display()
         );
-        let pids = queue_stubborn_job(&srv, dir.path(), &then);
+        let pids = queue_stubborn_job(&srv, dir.path(), 8, &then);
         *srv.heartbeat_script.lock().unwrap() = vec![(status, refusal.into())];
 
         run_one(&srv, dir.path()).await;
@@ -310,7 +324,7 @@ async fn a_command_that_exits_zero_after_the_lease_is_lost_has_not_succeeded() {
 async fn a_paused_job_stops_without_a_report() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
-    let pids = queue_stubborn_job(&srv, dir.path(), "sleep 60");
+    let pids = queue_stubborn_job(&srv, dir.path(), 8, "sleep 60");
     let paused = r#"{"error":"activity conflict: paused","code":409}"#;
     *srv.heartbeat_script.lock().unwrap() = vec![(409, paused.into())];
 
@@ -319,4 +333,180 @@ async fn a_paused_job_stops_without_a_report() {
     assert_all_dead(&pids);
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
     assert_eq!(srv.fails.load(Ordering::SeqCst), 0);
+}
+
+fn claim(fields: Value) -> ClaimedActivity {
+    let mut act = json!({
+        "execution": { "workflowId": "w", "runId": "r" },
+        "type": { "name": "hanzod.run" },
+    });
+    act.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    serde_json::from_value(act).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lease_a_job_asked_for_is_the_silence_it_survives() {
+    // Unanswered beats cut a claim down to what a heartbeat grants: this job's own 20m.
+    let act = claim(json!({ "heartbeatTimeout": "20m" }));
+    let start = Instant::now();
+    let lease = Lease::claimed(&act, now());
+    let stop = lease::keep(lease, || std::future::ready(failed())).await;
+    assert!(lost(&stop, "no heartbeat was accepted"), "{stop:?}");
+    assert_eq!(start.elapsed().as_secs(), 20 * 60 - 15);
+}
+
+#[test]
+fn durations_are_read_as_the_engine_reads_them() {
+    for (text, secs) in [("45s", 45), ("20m", 1200), ("1h30m", 5400), ("1.5h", 5400)] {
+        assert_eq!(lease::parse_duration(text), Some(secs * SECOND), "{text}");
+    }
+    for text in ["", "0s", "20", "m", "-1m", "2d"] {
+        assert_eq!(lease::parse_duration(text), None, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_machine_that_slept_through_its_lease_has_lost_it() {
+    // The monotonic clock stood still; the wall clock did not.
+    let slept = (Instant::now(), SystemTime::now() - 100 * SECOND);
+    let lease = Lease::new(slept, 60 * SECOND, 60 * SECOND);
+    assert!(lease.expired());
+    assert!(!leased(60).expired());
+}
+
+/// Waits until `done`, for at most `limit`.
+async fn until(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_claim_is_timed_from_when_it_was_asked_for() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    queue_stubborn_job(&srv, dir.path(), 4, &format!("touch '{}'", ran.display()));
+    // A 4s lease allows 3s; the answer takes longer than that to arrive.
+    srv.claim_delay_ms.store(3_500, Ordering::SeqCst);
+    *srv.heartbeat_script.lock().unwrap() = vec![(503, String::new())];
+
+    run_one(&srv, dir.path()).await;
+
+    assert!(!ran.exists(), "a job whose lease had run out was started");
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+    let causes = srv.failure_causes.lock().unwrap();
+    assert!(causes[0].starts_with("lease lost: "), "{causes:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dropped_run_leaves_no_heartbeat_behind() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    queue_stubborn_job(&srv, dir.path(), 4, "sleep 30");
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    let run = tokio::spawn(async move {
+        let _ = worker.poll_and_execute_once("test-jwt-token", 0).await;
+    });
+    let beats = || srv.heartbeats.load(Ordering::SeqCst);
+    until(10 * SECOND, "a heartbeat", || beats() > 0).await;
+
+    run.abort();
+    let _ = run.await;
+    // Let a beat already on its way land.
+    tokio::time::sleep(SECOND).await;
+    let after = beats();
+    tokio::time::sleep(3 * SECOND).await;
+    assert_eq!(beats(), after);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_admission_is_heartbeated() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    queue_stubborn_job(&srv, dir.path(), 4, "true");
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    // Admission waits for whoever holds the GPU.
+    let writer = worker
+        .gpu_lease
+        .acquire_exclusive(SECOND)
+        .await
+        .expect("the GPU is free");
+    let admitting = Arc::clone(&worker);
+    let run = tokio::spawn(async move {
+        admitting
+            .poll_and_execute_once("test-jwt-token", 0)
+            .await
+            .unwrap()
+    });
+    until(4 * SECOND, "beats during admission", || {
+        srv.heartbeats.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
+    drop(writer);
+    assert!(run.await.unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn memory_stays_reserved_while_an_escaped_process_lives() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    worker.queue_only();
+    worker.cfg.lock().unwrap().min_free_memory_gb = 0;
+    let pid_file = dir.path().join("escaped");
+    // A session of its own, out of reach of the group's signals, with its output closed.
+    let command = format!(
+        "perl -MPOSIX -e 'POSIX::setsid(); sleep 60' >/dev/null 2>&1 & echo $! > '{}'; sleep 1",
+        pid_file.display()
+    );
+    srv.queued.lock().unwrap().push((
+        P3.into(),
+        json!({
+            "execution": { "workflowId": "escapes", "runId": "r-escapes" },
+            "type": { "name": "hanzod.run" },
+            "taskQueue": P3,
+            "input": { "command": command, "memory_gb": 1 }
+        }),
+    ));
+    let reserved = || {
+        let ledger = std::fs::read_to_string(&worker.ledger_path).unwrap_or_default();
+        serde_json::from_str::<Value>(&ledger)
+            .ok()
+            .and_then(|l| l["leases"].as_array().map(Vec::len))
+            .unwrap_or(0)
+    };
+
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let held = reserved();
+    let completes = srv.completes.load(Ordering::SeqCst);
+    let causes = srv.failure_causes.lock().unwrap().clone();
+    // End it before judging, so a failed assertion leaves nothing behind.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+
+    assert!(alive, "the process did not escape the run");
+    assert_eq!(held, 1, "released while the process lived");
+    assert_eq!(completes, 0);
+    assert!(causes[0].contains("still running"), "{causes:?}");
+    until(20 * SECOND, "the release", || reserved() == 0).await;
 }

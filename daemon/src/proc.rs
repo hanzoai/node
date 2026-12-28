@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::process::Child;
 
 mod teardown;
-pub use teardown::{collect_descendant_pids, spawn_process_group_teardown, Teardowns};
+pub use teardown::{collect_descendant_pids, spawn_process_group_teardown, RunProcesses};
 
 /// Process-wide single-flight lock preventing overlapping `nvidia-smi` spawns
 /// across all `hanzod` subsystems (`tasks_worker`, `engine_spec`, `tee`, `hardware`).
@@ -414,6 +414,7 @@ pub async fn terminate_process_group(child: &mut Child, pgid: Option<u32>, grace
     {
         let _ = (pgid, grace);
         let _ = child.kill().await;
+        RunProcesses::cut_short();
     }
 
     let deadline = tokio::time::Instant::now() + grace;

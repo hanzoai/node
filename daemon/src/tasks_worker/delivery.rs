@@ -49,6 +49,9 @@ pub(super) struct ClaimedActivity {
     pub(super) lease_expiry: String,
     #[serde(rename = "lastHeartbeatTime", default)]
     pub(super) last_heartbeat: String,
+    /// The lease the job's sender asked for, which every accepted heartbeat grants again.
+    #[serde(rename = "heartbeatTimeout", default)]
+    pub(super) heartbeat_timeout: String,
     /// Set by cloud's gate on the claim, never by a client: who sent the job.
     #[serde(default)]
     pub(super) vouched: Option<Vouched>,
