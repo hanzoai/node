@@ -3,14 +3,14 @@
 
 //! Activity claim wire types, capacity mismatch checks, and terminal delivery retries.
 
-use super::{rfc3339_now, ENGINE_API, JOBS_NS, LEGACY_JOBS_NS};
+use super::{rfc3339_now, ENGINE_API, JOBS_NS};
 use crate::capacity::Capacity;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 /// Returns true when an SSE `data:` payload belongs to a job-worker namespace
-/// (`gpu` or `gpu-jobs`), or carries no namespace field (fail-open). Filtering out
+/// (`gpu`), or carries no namespace field (fail-open). Filtering out
 /// unrelated namespaces (`fleet`, `default`, etc.) stops every machine in the fleet
 /// from firing a multi-queue `/activities/claim` storm on heartbeats and cron ticks.
 #[allow(dead_code)]
@@ -26,7 +26,7 @@ pub(super) fn sse_data_matches_job_namespace(raw: &str) -> bool {
         .and_then(Value::as_str)
         .or_else(|| val.get("ns").and_then(Value::as_str));
     match ns {
-        Some(n) if !n.is_empty() => n == JOBS_NS || n == LEGACY_JOBS_NS,
+        Some(n) if !n.is_empty() => n == JOBS_NS,
         _ => true,
     }
 }

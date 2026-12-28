@@ -97,6 +97,9 @@ pub struct NodeEventSnapshot {
     /// The agents this hanzod is running.
     #[serde(default)]
     pub agents: Vec<crate::dev_native::Agent>,
+    /// Why this computer is not linked; absent while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlinked: Option<String>,
     #[serde(skip)]
     pub binary_peers: Vec<(String, String, String, String)>,
     #[serde(skip)]
@@ -131,6 +134,7 @@ impl NodeEventSnapshot {
             && self.active_model == other.active_model
             && self.ci_labels == other.ci_labels
             && self.agents == other.agents
+            && self.unlinked == other.unlinked
             && self.binary_peers == other.binary_peers
             && self.binary_active_models == other.binary_active_models
             && stable_card(&self.self_card) == stable_card(&other.self_card)
@@ -606,6 +610,7 @@ fn collect_snapshot(
         ci_labels,
         // Told by their runner through `follow`, not measured.
         agents: Vec::new(),
+        unlinked: crate::sync::unlinked(),
         binary_peers,
         binary_active_models,
     }

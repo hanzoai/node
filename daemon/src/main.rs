@@ -77,6 +77,7 @@ mod queue;
 mod reconcile;
 mod research;
 mod routes;
+mod rekey;
 mod runtimes;
 mod safe_plugin;
 mod sandbox_vm;
@@ -630,6 +631,12 @@ async fn run() -> std::io::Result<()> {
     let events_bus =
         events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
     tokio::spawn(events_bus.clone().follow(agents));
+    let (bus, mut link) = (events_bus.clone(), sync::link_changes());
+    tokio::spawn(async move {
+        while link.changed().await.is_ok() {
+            bus.notify();
+        }
+    });
     let d = Arc::new(daemon::Daemon {
         table: table.clone(),
         verifier: Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json"))),

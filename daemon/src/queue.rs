@@ -4,7 +4,7 @@
 //! `hanzod queue` and `hanzod admit`: the one way to put GPU work on the fleet.
 //!
 //! A job is an activity on the `gpu` namespace of the cloud workflow engine.
-//! Jobs ride the `queue:<device id>`, `queue:any`, and `gpu:<gpu id>` names, claimed highest
+//! Jobs ride the `queue:<device id>` and `gpu:<gpu id>` names, claimed highest
 //! priority first (P1-P4), FIFO within a priority (see
 //! `tasks_worker::claim_queues`), natively by `hanzod`'s unified embedded worker
 //! (and optionally by a standalone `hanzod worker` in `queue_only` mode). A
@@ -33,7 +33,7 @@ fn api() -> String {
     api_for_host(&host)
 }
 const USAGE: &str = "usage:
-  hanzod queue submit [--name N] [--target DEVICE_ID|GPU_ID] [--class p1|p2|p3|p4] [--attempts N]
+  hanzod queue submit [--name N] --target DEVICE_ID|GPU_ID [--class p1|p2|p3|p4] [--attempts N]
         [--backend NVFP4|CUDA|ROCM|METAL|VULKAN|CPU] [--cpus N] [--memory-gb N] [--disk-gb N]
         [--timeout SECS] [--model PATH] [--out DIR]
         [--candidate ID] [--study ID] [--benchmark NAME] [--hypothesis ID] -- COMMAND...
@@ -130,7 +130,7 @@ pub fn build(args: &[String], stamp: u64) -> Result<Submission, String> {
         input["gpu_index"] = json!(gpu_idx);
         format!("gpu:{gpu_id}")
     } else if target.is_empty() {
-        format!("queue:any{tier}")
+        return Err("name the computer: --target <device id> or --gpu <gpu id>".to_string());
     } else {
         format!("queue:{target}{tier}")
     };
@@ -566,7 +566,14 @@ mod tests {
         assert_eq!(s.input["max_compute_seconds"], 900);
         assert_eq!(s.input["command"], "./check.sh");
         let q = build(
-            &["--".into(), "echo".into(), "a b".into(), "it's".into()],
+            &[
+                "--target".into(),
+                DGX.into(),
+                "--".into(),
+                "echo".into(),
+                "a b".into(),
+                "it's".into(),
+            ],
             1,
         )
         .unwrap();
@@ -601,17 +608,16 @@ mod tests {
 
     #[test]
     fn cpu_job_declares_its_cpus() {
-        let s = build(&a("--backend cpu --cpus 8 --memory-gb 16 -- make -j8"), 1).unwrap();
+        let s = build(&a(&format!("--target {DGX} --backend cpu --cpus 8 --memory-gb 16 -- make -j8")), 1).unwrap();
         assert_eq!(s.input["required_backend"], "CPU");
         assert_eq!(s.input["cpus"], 8);
         assert!(build(&a("--cpus many -- x"), 1).is_err());
     }
 
     #[test]
-    fn untargeted_job_goes_to_the_shared_pool() {
-        let s = build(&a("--class p4 -- echo hi"), 1).unwrap();
-        assert_eq!(s.queue, "queue:any.p4");
-        assert!(s.input.get("target_machine").is_none());
+    fn a_job_names_its_computer() {
+        let why = build(&a("--class p4 -- echo hi"), 1).err().unwrap();
+        assert!(why.contains("--target"), "{why}");
     }
 
     #[test]
@@ -651,7 +657,7 @@ mod tests {
         assert_eq!(s.input["benchmark"], "arc-agi-2");
         assert_eq!(s.input["hypothesis_id"], "hyp-9");
 
-        let plain = build(&a("--memory-gb 8 -- ./plain.sh"), 100).unwrap();
+        let plain = build(&a(&format!("--target {DGX} --memory-gb 8 -- ./plain.sh")), 100).unwrap();
         assert!(plain.input.get("candidate_id").is_none());
         assert!(plain.input.get("study_id").is_none());
         assert!(plain.input.get("benchmark").is_none());

@@ -141,10 +141,6 @@ pub struct WorkerConfig {
     pub zap_pq_endpoint: Option<String>,
     pub worker_id: String,
     pub when_idle_only: bool,
-    /// Take only work addressed to this machine. Off, the worker also polls
-    /// `queue:any` and the shared `gpu-jobs` lane, where anyone in the org may leave
-    /// work. On unless `tasks_worker.targeted_only` is false.
-    pub targeted_only: bool,
     pub max_gpu_util_pct: f64,
     pub probe_gpu_util: bool,
     /// Largest `memory_gb` a job may declare on this device. A job above it is
@@ -154,7 +150,7 @@ pub struct WorkerConfig {
     /// Available physical memory that must remain after a job takes its share.
     pub min_free_memory_gb: u64,
     /// Queue-only worker: claims just the `queue:` families, never the legacy
-    /// `gpu:`/`hanzod:`/`gpu-jobs` queues the embedded worker drains.
+    /// `gpu:`/`hanzod:` queues the embedded worker drains.
     #[serde(default)]
     pub queue_only: bool,
     /// Priority tiers this device serves, in claim order. Empty means all three.
@@ -218,11 +214,6 @@ pub struct WorkerConfig {
     /// `tasks_worker.trusted_grants` in `hanzod.json`.
     #[serde(default)]
     pub trusted_grants: Vec<TrustedGrant>,
-    /// Rolling fleet migration compatibility: claim from canonical `"gpu"` first,
-    /// falling back to legacy `"gpu-jobs"` only when enabled (default `true` for
-    /// one transition release; zero env vars needed).
-    #[serde(default = "default_true")]
-    pub compat_legacy_gpu_jobs: bool,
 }
 
 impl WorkerConfig {
@@ -258,7 +249,6 @@ pub struct WorkerConfigPatch {
     pub zap_pq_endpoint: Option<Option<String>>,
     pub worker_id: Option<String>,
     pub when_idle_only: Option<bool>,
-    pub targeted_only: Option<bool>,
     pub accept_org_members: Option<bool>,
     pub accept_others: Option<bool>,
     #[serde(alias = "org")]
@@ -273,7 +263,6 @@ pub struct WorkerConfigPatch {
     pub p1_reserve_gb: Option<u64>,
     pub max_shared_readers_per_model: Option<usize>,
     pub force_busy_reason: Option<Option<String>>,
-    pub compat_legacy_gpu_jobs: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -378,7 +367,6 @@ pub(super) fn load_worker_config_at(
         .get("when_idle_only")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let targeted_only = targeted_by_default(&tw);
     let max_gpu_util_pct = tw
         .get("max_gpu_util_pct")
         .and_then(Value::as_f64)
@@ -398,7 +386,6 @@ pub(super) fn load_worker_config_at(
         zap_pq_endpoint,
         worker_id,
         when_idle_only,
-        targeted_only,
         max_gpu_util_pct,
         probe_gpu_util: true,
         max_job_memory_gb: tw.get("max_job_memory_gb").and_then(Value::as_u64),
@@ -450,10 +437,6 @@ pub(super) fn load_worker_config_at(
             }),
         trusted_submitters: parse_trusted_submitters(&tw),
         trusted_grants: parse_trusted_grants(&tw),
-        compat_legacy_gpu_jobs: tw
-            .get("compat_legacy_gpu_jobs")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
     }
 }
 
@@ -504,15 +487,6 @@ pub(crate) fn parse_trusted_grants(tw: &Value) -> Vec<TrustedGrant> {
         .unwrap_or_default()
 }
 
-/// Whether the machine takes only work addressed to it: unless the file says
-/// otherwise it does, so a new machine does not poll the lane every member of the org
-/// can leave work on.
-pub(crate) fn targeted_by_default(tw: &Value) -> bool {
-    tw.get("targeted_only")
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
-}
-
 /// Whether the machine runs cloud-vouched jobs from members of the same org:
 /// on by default, opt-out via `tasks_worker.accept_org_members: false`.
 pub(crate) fn accepts_org_members(tw: &Value) -> bool {
@@ -544,7 +518,6 @@ pub(super) fn persist_worker_config_at(
         ("zap_pq_endpoint", json!(cfg.zap_pq_endpoint)),
         ("worker_id", json!(cfg.worker_id)),
         ("when_idle_only", json!(cfg.when_idle_only)),
-        ("targeted_only", json!(cfg.targeted_only)),
         ("accept_org_members", json!(cfg.accept_org_members)),
         ("accept_others", json!(cfg.accept_others)),
         ("worker_org", json!(cfg.worker_org)),
@@ -558,7 +531,6 @@ pub(super) fn persist_worker_config_at(
             "max_shared_readers_per_model",
             json!(cfg.max_shared_readers_per_model),
         ),
-        ("compat_legacy_gpu_jobs", json!(cfg.compat_legacy_gpu_jobs)),
     ];
     // A queue-only worker fills in a floor of its own, which nobody set.
     if !cfg.queue_only {

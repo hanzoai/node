@@ -92,6 +92,8 @@ rustls-pki-types = { version = "1", features = ["std"] }
 # Pure-Rust FIPS 204 ML-DSA-65 signing & verification for QuasarCert validator quorums.
 ml-dsa = "0.1"
 subtle = "2"
+# File system events: a replaced machine key links the host again.
+notify = "7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust D-Bus StatusNotifierItem (zero C/GTK deps) for the native hanzod system tray icon.

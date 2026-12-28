@@ -168,6 +168,17 @@ impl ksni::Tray for HanzoTray {
             .into(),
         ];
 
+        if let Some(why) = &self.snapshot.unlinked {
+            items.push(
+                StandardItem {
+                    label: format!("Not linked: {why}"),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
         if let Some(emb) = crate::chain::active_embedded() {
             items.push(
                 StandardItem {

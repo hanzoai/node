@@ -4,9 +4,8 @@
 //! Outbound `hanzoai/tasks` linked-machine worker embedded inside `hanzod`.
 //!
 //! Registers machine presence in `/v1/workflow/namespaces/fleet/activities` and
-//! claims queued work from `/v1/workflow/namespaces/gpu/activities/claim`
-//! (with rolling transition fallback to `gpu-jobs` when `compat_legacy_gpu_jobs`
-//! is enabled) reactively via outbound SSE (`/v1/workflow/events`) and
+//! claims work queued for this computer's device id from
+//! `/v1/workflow/namespaces/gpu/activities/claim` reactively via outbound SSE (`/v1/workflow/events`) and
 //! in-process `Notify` busy-to-idle transitions — with zero fragile polling timers.
 
 mod admin;
@@ -61,7 +60,7 @@ use crate::team::Team;
 pub(crate) use config::normalize_trusted_grants;
 pub(crate) use config::{
     accepts_org_members, accepts_others, normalize_trusted_submitters, parse_rfc3339_utc_secs,
-    parse_trusted_submitters, targeted_by_default,
+    parse_trusted_submitters,
 };
 use config::{load_worker_config, WorkerLiveState};
 #[cfg(test)]
@@ -80,7 +79,6 @@ pub(super) const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 pub(super) const ENGINE_API: &str = "/v1/workflow";
 pub(super) const FLEET_NS: &str = "fleet";
 pub(super) const JOBS_NS: &str = "gpu";
-pub(super) const LEGACY_JOBS_NS: &str = "gpu-jobs";
 const HEARTBEAT_SECS: u64 = 30;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
 pub(super) const CLAIM_LEASE_SECS: u64 = 180;
@@ -530,60 +528,28 @@ impl TasksWorker {
         self.claim_queues_for((self.device)().as_deref())
     }
 
+    /// The queues a machine claims: the ones naming its own device id, in the one
+    /// `gpu` namespace. An unlinked machine claims none.
     pub(super) fn claim_queues_for(&self, device: Option<&str>) -> Vec<String> {
-        self.claim_queues_for_namespace(device, JOBS_NS)
-    }
-
-    pub(super) fn claim_queues_for_namespace(
-        &self,
-        device: Option<&str>,
-        namespace: &str,
-    ) -> Vec<String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let device = device.filter(|id| is_device_id(id));
+        let Some(id) = device.filter(|id| is_device_id(id)) else {
+            return Vec::new();
+        };
+        let serves = |tier: &str| cfg.tiers.is_empty() || cfg.tiers.iter().any(|t| t == tier);
 
-        let mut queue_bases = Vec::with_capacity(2);
-        if let Some(id) = device {
-            queue_bases.push(format!("queue:{id}"));
-        }
-        if cfg.queue_only || !cfg.targeted_only {
-            queue_bases.push("queue:any".to_string());
-        }
-
-        let mut q = Vec::new();
-        for tier in ["p1", "p2", "p3", "p4"] {
-            if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == tier) {
-                continue;
-            }
-            for b in &queue_bases {
-                q.push(format!("{b}.{tier}"));
-            }
-        }
-
+        let mut q: Vec<String> = ["p1", "p2", "p3", "p4"]
+            .into_iter()
+            .filter(|tier| serves(tier))
+            .map(|tier| format!("queue:{id}.{tier}"))
+            .collect();
         if cfg.queue_only {
             return q;
         }
 
-        let mut embedded_bases = Vec::with_capacity(4);
-        if let Some(id) = device {
-            embedded_bases.push(format!("gpu:{id}"));
-            embedded_bases.push(format!("hanzod:{id}"));
-        }
-        if !cfg.targeted_only {
-            embedded_bases.push(namespace.to_string());
-        }
-
-        for tier in ["high", "", "low"] {
-            let name = if tier.is_empty() { "normal" } else { tier };
-            if !cfg.tiers.is_empty() && !cfg.tiers.iter().any(|t| t == name) {
-                continue;
-            }
-            for b in &embedded_bases {
-                q.push(if tier.is_empty() {
-                    b.clone()
-                } else {
-                    format!("{b}.{tier}")
-                });
+        for (name, suffix) in [("high", ".high"), ("normal", ""), ("low", ".low")] {
+            if serves(name) {
+                q.push(format!("gpu:{id}{suffix}"));
+                q.push(format!("hanzod:{id}{suffix}"));
             }
         }
         q

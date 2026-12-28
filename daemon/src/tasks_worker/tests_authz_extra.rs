@@ -131,7 +131,6 @@ fn build_named_test_worker(
         zap_pq_endpoint: None,
         worker_id: worker_id.into(),
         when_idle_only: false,
-        targeted_only: true,
         max_gpu_util_pct: 75.0,
         probe_gpu_util: false,
         max_job_memory_gb: None,
@@ -150,7 +149,6 @@ fn build_named_test_worker(
         worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
-        compat_legacy_gpu_jobs: true,
     };
     TasksWorker::for_test(
         cfg,

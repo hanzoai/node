@@ -4,7 +4,7 @@
 //! Fleet registration, heartbeat, and schedule-workflow bridging for `TasksWorker`.
 
 use super::delivery::http_json_post;
-use super::{rfc3339_now, TasksWorker, ENGINE_API, FLEET_NS, JOBS_NS, LEGACY_JOBS_NS};
+use super::{rfc3339_now, TasksWorker, ENGINE_API, FLEET_NS, JOBS_NS};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -226,129 +226,111 @@ impl TasksWorker {
     }
 
     /// Pre-v1.54 schedule workflow bridge: converts `RUNNING` schedule workflows in
-    /// `gpu` (and legacy `gpu-jobs` while `compat_legacy_gpu_jobs` is active) into
-    /// idempotent pull-claimed standalone activities and closes the parent workflow
-    /// once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
+    /// `gpu` into idempotent pull-claimed standalone activities and closes the parent
+    /// workflow once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
     pub(super) async fn bridge_running_schedule_workflows(&self, token: &str) {
         let cfg = self.cfg.lock().unwrap().clone();
         let linked = (self.device)();
-        let namespaces: Vec<(&'static str, Vec<String>)> = if cfg.compat_legacy_gpu_jobs {
-            vec![
-                (
-                    JOBS_NS,
-                    self.claim_queues_for_namespace(linked.as_deref(), JOBS_NS),
-                ),
-                (
-                    LEGACY_JOBS_NS,
-                    self.claim_queues_for_namespace(linked.as_deref(), LEGACY_JOBS_NS),
-                ),
-            ]
-        } else {
-            vec![(
-                JOBS_NS,
-                self.claim_queues_for_namespace(linked.as_deref(), JOBS_NS),
-            )]
-        };
+        let ns = JOBS_NS;
+        let queues = self.claim_queues_for(linked.as_deref());
         let api = cfg.cloud_api.clone();
         let tok = token.to_string();
 
         let _ = tokio::task::spawn_blocking(move || {
             let auth = format!("Bearer {tok}");
-            for (ns, queues) in namespaces {
-                let list_url = format!(
-                    "{api}{ENGINE_API}/namespaces/{ns}/workflows?query=ExecutionStatus%3D%27Running%27"
+            let list_url = format!(
+                "{api}{ENGINE_API}/namespaces/{ns}/workflows?query=ExecutionStatus%3D%27Running%27"
+            );
+            let Ok(resp) = crate::zap_client::shared_http_agent()
+                .get(&list_url)
+                .timeout(Duration::from_secs(8))
+                .set("Authorization", &auth)
+                .call()
+            else {
+                return;
+            };
+            let Ok(body) = serde_json::from_reader::<_, Value>(resp.into_reader()) else {
+                return;
+            };
+            let Some(execs) = body.get("executions").and_then(Value::as_array) else {
+                return;
+            };
+            for wf in execs {
+                let tq = wf.get("taskQueue").and_then(Value::as_str).unwrap_or("");
+                if !queues.iter().any(|q| q == tq) {
+                    continue;
+                }
+                let wf_type = wf
+                    .get("type")
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mapped_act = match wf_type {
+                    "research.bench" | "research.tick" | "hanzod.run" | "gen.run"
+                    | "coding.run" | "bot.run" | "team.task" | "fn.run" => wf_type,
+                    "ResearchCampaignTickWorkflow" => "research.tick",
+                    "FleetDispatchWorkflow" => "hanzod.run",
+                    _ => continue,
+                };
+                let wf_id = wf
+                    .get("execution")
+                    .and_then(|e| e.get("workflowId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let run_id = wf
+                    .get("execution")
+                    .and_then(|e| e.get("runId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if wf_id.is_empty() || run_id.is_empty() {
+                    continue;
+                }
+                let hist_url = format!(
+                    "{api}{ENGINE_API}/namespaces/{ns}/workflows/{wf_id}/history?runId={run_id}&pageSize=5"
                 );
-                let Ok(resp) = crate::zap_client::shared_http_agent()
-                    .get(&list_url)
-                    .timeout(Duration::from_secs(8))
+                let mut wf_input = wf.get("input").cloned().unwrap_or_else(|| json!({}));
+                if let Ok(hresp) = crate::zap_client::shared_http_agent()
+                    .get(&hist_url)
+                    .timeout(Duration::from_secs(6))
                     .set("Authorization", &auth)
                     .call()
-                else {
-                    continue;
-                };
-                let Ok(body) = serde_json::from_reader::<_, Value>(resp.into_reader()) else {
-                    continue;
-                };
-                let Some(execs) = body.get("executions").and_then(Value::as_array) else {
-                    continue;
-                };
-                for wf in execs {
-                    let tq = wf.get("taskQueue").and_then(Value::as_str).unwrap_or("");
-                    if !queues.iter().any(|q| q == tq) {
-                        continue;
-                    }
-                    let wf_type = wf
-                        .get("type")
-                        .and_then(|t| t.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let mapped_act = match wf_type {
-                        "research.bench" | "research.tick" | "hanzod.run" | "gen.run"
-                        | "coding.run" | "bot.run" | "team.task" | "fn.run" => wf_type,
-                        "ResearchCampaignTickWorkflow" => "research.tick",
-                        "FleetDispatchWorkflow" => "hanzod.run",
-                        _ => continue,
-                    };
-                    let wf_id = wf
-                        .get("execution")
-                        .and_then(|e| e.get("workflowId"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let run_id = wf
-                        .get("execution")
-                        .and_then(|e| e.get("runId"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if wf_id.is_empty() || run_id.is_empty() {
-                        continue;
-                    }
-                    let hist_url = format!(
-                        "{api}{ENGINE_API}/namespaces/{ns}/workflows/{wf_id}/history?runId={run_id}&pageSize=5"
-                    );
-                    let mut wf_input = wf.get("input").cloned().unwrap_or_else(|| json!({}));
-                    if let Ok(hresp) = crate::zap_client::shared_http_agent()
-                        .get(&hist_url)
-                        .timeout(Duration::from_secs(6))
-                        .set("Authorization", &auth)
-                        .call()
-                    {
-                        if let Ok(hval) = serde_json::from_reader::<_, Value>(hresp.into_reader()) {
-                            if let Some(ev0) = hval
-                                .get("events")
-                                .and_then(Value::as_array)
-                                .and_then(|a| a.first())
+                {
+                    if let Ok(hval) = serde_json::from_reader::<_, Value>(hresp.into_reader()) {
+                        if let Some(ev0) = hval
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                        {
+                            if let Some(inp) =
+                                ev0.get("attributes").and_then(|at| at.get("input"))
                             {
-                                if let Some(inp) =
-                                    ev0.get("attributes").and_then(|at| at.get("input"))
-                                {
-                                    if !inp.is_null() {
-                                        wf_input = inp.clone();
-                                    }
+                                if !inp.is_null() {
+                                    wf_input = inp.clone();
                                 }
                             }
                         }
                     }
-                    if !wf_input.is_object() {
-                        wf_input = json!({ "payload": wf_input });
-                    }
-                    wf_input["_bridge_wf_id"] = json!(wf_id);
-                    wf_input["_bridge_run_id"] = json!(run_id);
-
-                    let act_body = json!({
-                        "activityId": wf_id,
-                        "activityType": { "name": mapped_act },
-                        "taskQueue": tq,
-                        "heartbeatTimeout": "180s",
-                        "input": wf_input,
-                        "requestId": run_id,
-                    });
-                    let _ = http_json_post(
-                        &api,
-                        &auth,
-                        &format!("{ENGINE_API}/namespaces/{ns}/activities"),
-                        &act_body,
-                    );
                 }
+                if !wf_input.is_object() {
+                    wf_input = json!({ "payload": wf_input });
+                }
+                wf_input["_bridge_wf_id"] = json!(wf_id);
+                wf_input["_bridge_run_id"] = json!(run_id);
+
+                let act_body = json!({
+                    "activityId": wf_id,
+                    "activityType": { "name": mapped_act },
+                    "taskQueue": tq,
+                    "heartbeatTimeout": "180s",
+                    "input": wf_input,
+                    "requestId": run_id,
+                });
+                let _ = http_json_post(
+                    &api,
+                    &auth,
+                    &format!("{ENGINE_API}/namespaces/{ns}/activities"),
+                    &act_body,
+                );
             }
         })
         .await;

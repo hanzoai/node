@@ -205,7 +205,7 @@ async fn shared_zap_client_multiplexes_tasks_and_network_on_single_connection() 
                     wake.u8(ZAP_WIRE_V1);
                     wake.u8(1);
                     wake.str("hanzo");
-                    wake.str("gpu-jobs");
+                    wake.str("gpu");
                     wake.str("wf-99");
                     write_ws_bin(&mut sock, &router_response(200, promise, &wake.finish())).await;
                 }
@@ -240,7 +240,7 @@ async fn shared_zap_client_multiplexes_tasks_and_network_on_single_connection() 
     let mut wake_rx = client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
     let mut task_rx = client.subscribe_opcode(METHOD_NET_TASK_PUSH);
 
-    let wf_body = encode_wf_attach_bin("dgx-1", &["gpu-jobs".to_string()], true);
+    let wf_body = encode_wf_attach_bin("dgx-1", &["gpu".to_string()], true);
     let (wf_st, _) = client
         .call_ack(METHOD_WF_ATTACH, &wf_body, Duration::from_secs(3))
         .await

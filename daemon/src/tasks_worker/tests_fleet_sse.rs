@@ -258,7 +258,7 @@ fn fleet_owner_same_org_admin_and_cross_org_rejection_matrix() {
     assert_eq!(
         foreign_refusal_with_role(
             "hanzod.run",
-            "gpu-jobs",
+            GPU,
             &job,
             false,
             Some("sub-owner"),
@@ -282,7 +282,7 @@ fn fleet_owner_same_org_admin_and_cross_org_rejection_matrix() {
         assert_eq!(
             foreign_refusal_with_role(
                 "research.bench",
-                "gpu-jobs",
+                GPU,
                 &job,
                 false,
                 Some("2d4d67ab-30f1-474e-b81f-f60461852259"),
@@ -313,7 +313,7 @@ fn fleet_owner_same_org_admin_and_cross_org_rejection_matrix() {
         assert_eq!(
             foreign_refusal_with_role(
                 "research.bench",
-                "gpu-jobs",
+                GPU,
                 &job,
                 false,
                 sender,
@@ -337,7 +337,7 @@ fn fleet_owner_same_org_admin_and_cross_org_rejection_matrix() {
     assert_eq!(
         foreign_refusal_with_role(
             "research.bench",
-            "gpu-jobs",
+            GPU,
             &job,
             false,
             Some("sub-regular-member"),
@@ -395,11 +395,11 @@ async fn fleet_app_admin_hanzo_grid_jwt_admits_org_admin_and_rejects_cross_org_e
 
     let make_job = |id: &str, vouched: Value| {
         (
-            "gpu-jobs".to_string(),
+            GPU.to_string(),
             json!({
                 "execution": { "workflowId": id, "runId": format!("r-{id}") },
                 "type": { "name": "hanzod.run" },
-                "taskQueue": "gpu-jobs",
+                "taskQueue": GPU,
                 "input": { "command": "true", "sync_cloud": false },
                 "vouched": vouched,
             }),

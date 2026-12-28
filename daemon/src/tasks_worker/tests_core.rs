@@ -19,11 +19,7 @@ async fn a_worker_never_claims_another_machines_queue() {
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     let other = worker.claim_queues_for(Some(OTHER_DEVICE));
     let own = worker.claim_queues();
-    assert!(other.iter().all(|n| !own.contains(n)
-        || n.starts_with("queue:any.")
-        || n.starts_with("gpu:any")
-        || n == "gpu"
-        || n.starts_with("gpu.")));
+    assert!(other.iter().all(|n| !own.contains(n)));
     assert!(!own.iter().any(|n| n.contains(OTHER_DEVICE)));
     srv.queued.lock().unwrap().push((
         format!("queue:{OTHER_DEVICE}.p3"),
@@ -121,7 +117,7 @@ async fn embedded_worker_claims_the_gpu_queue_of_its_device_id() {
 }
 
 #[tokio::test]
-async fn a_linked_host_never_claims_under_its_name_and_an_unlinked_one_still_does() {
+async fn a_host_claims_under_its_device_id_and_not_at_all_without_one() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (mut worker, _, _) = build_test_worker(dir.path(), &srv.addr);
@@ -130,12 +126,12 @@ async fn a_linked_host_never_claims_under_its_name_and_an_unlinked_one_still_doe
         json!({
             "execution": { "workflowId": "shared", "runId": "r-shared" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu-jobs",
+            "taskQueue": GPU,
             "input": {},
             "vouched": { "submitter": "sub-test-owner" }
         })
     };
-    srv.queued.lock().unwrap().push(("gpu-jobs".into(), job()));
+    srv.queued.lock().unwrap().push((GPU.into(), job()));
 
     // Linked, but the id the key on disk answers is no registry id: nothing is claimed, and
     // the name is not offered in its place.
@@ -151,7 +147,7 @@ async fn a_linked_host_never_claims_under_its_name_and_an_unlinked_one_still_doe
     );
     assert!(srv.polled_queues.lock().unwrap().is_empty());
 
-    // Linked with a registry id: every claim, on the shared lane too, carries it.
+    // Linked with a registry id: every claim carries it.
     Arc::get_mut(&mut worker).unwrap().device = || Some(DEVICE.to_string());
     assert!(worker
         .poll_and_execute_once("test-jwt-token", 0)
@@ -165,19 +161,18 @@ async fn a_linked_host_never_claims_under_its_name_and_an_unlinked_one_still_doe
         );
     }
 
-    // Not linked: it has only its name, and the shared lanes.
+    // Not linked: nothing is claimed, and the status says why.
     srv.claimants.lock().unwrap().clear();
-    srv.queued.lock().unwrap().push(("gpu-jobs".into(), job()));
+    srv.queued.lock().unwrap().push((GPU.into(), job()));
     Arc::get_mut(&mut worker).unwrap().device = || None;
-    assert!(worker
+    assert!(!worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
         .unwrap());
-    let claimants = srv.claimants.lock().unwrap();
-    assert!(
-        !claimants.is_empty() && claimants.iter().all(|c| c == "lab"),
-        "{claimants:?}"
-    );
+    assert!(srv.claimants.lock().unwrap().is_empty());
+    let status = worker.status_json();
+    assert_eq!(status["linked"], false);
+    assert!(status["reason"].is_string(), "{status}");
 }
 
 #[tokio::test]

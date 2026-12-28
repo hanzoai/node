@@ -58,6 +58,8 @@ macro_rules! device {
 /// The id the registry issued the host the tests stand on.
 pub(super) const DEVICE: &str = device!();
 pub(super) const GPU: &str = concat!("gpu:", device!());
+/// The device's second queue spelling, which the test grants leave out.
+pub(super) const HOST: &str = concat!("hanzod:", device!());
 pub(super) const GPU_HIGH: &str = concat!("gpu:", device!(), ".high");
 pub(super) const P1: &str = concat!("queue:", device!(), ".p1");
 pub(super) const P_ALL: &str = concat!("queue:", device!(), ".*");
@@ -70,8 +72,6 @@ pub(super) const OTHER_DEVICE: &str = "dev_fedcba9876543210fedcba9876543210";
 pub(super) struct MockTasksServer {
     pub(super) addr: String,
     pub(super) queued: Arc<Mutex<Vec<(String, Value)>>>,
-    /// Activities queued strictly on the legacy `gpu-jobs` namespace (for rolling migration tests).
-    pub(super) legacy_queued: Arc<Mutex<Vec<(String, Value)>>>,
     /// Optional per-queue HTTP status overrides for `/activities/claim`: `(queue_or_star, status, body)`.
     pub(super) claim_status_overrides: Arc<Mutex<Vec<(String, u16, String)>>>,
     /// Ordered list of `taskQueue` names polled via `/activities/claim`.
@@ -100,7 +100,6 @@ impl MockTasksServer {
         listener.set_nonblocking(true).unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let queued: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
-        let legacy_queued: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let claim_status_overrides: Arc<Mutex<Vec<(String, u16, String)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let polled_queues: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -119,7 +118,6 @@ impl MockTasksServer {
         let stop = Arc::new(AtomicBool::new(false));
 
         let q_c = Arc::clone(&queued);
-        let lq_c = Arc::clone(&legacy_queued);
         let cso_c = Arc::clone(&claim_status_overrides);
         let pq_c = Arc::clone(&polled_queues);
         let pc_c = Arc::clone(&polled_claims);
@@ -236,22 +234,11 @@ impl MockTasksServer {
                     if let Some((code, body)) = override_resp {
                         (code, body)
                     } else {
-                        let popped = if ns == LEGACY_JOBS_NS {
-                            let mut lq = lq_c.lock().unwrap();
-                            if let Some(pos) = lq.iter().position(|(tq, _)| tq == want_q) {
-                                Some(lq.remove(pos).1)
-                            } else {
-                                drop(lq);
-                                let mut q = q_c.lock().unwrap();
-                                q.iter()
-                                    .position(|(tq, _)| tq == want_q)
-                                    .map(|pos| q.remove(pos).1)
-                            }
-                        } else {
-                            let mut q = q_c.lock().unwrap();
-                            q.iter()
-                                .position(|(tq, _)| tq == want_q)
-                                .map(|pos| q.remove(pos).1)
+                        let popped = {
+                        let mut q = q_c.lock().unwrap();
+                        q.iter()
+                            .position(|(tq, _)| tq == want_q)
+                            .map(|pos| q.remove(pos).1)
                         };
                         if let Some(mut act) = popped {
                             // What cloud's gate adds to a claim: the lease, and who sent the
@@ -343,7 +330,6 @@ impl MockTasksServer {
         Self {
             addr,
             queued,
-            legacy_queued,
             claim_status_overrides,
             polled_queues,
             polled_claims,
@@ -430,7 +416,6 @@ pub(super) fn build_test_worker(
         zap_pq_endpoint: None,
         worker_id: "dgx-hanzod".into(),
         when_idle_only: true,
-        targeted_only: false,
         max_gpu_util_pct: 75.0,
         probe_gpu_util: false,
         max_job_memory_gb: None,
@@ -451,7 +436,6 @@ pub(super) fn build_test_worker(
         worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
-        compat_legacy_gpu_jobs: true,
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -644,22 +628,15 @@ async fn claim_order_is_ordered_p1_to_p4_then_high_normal_low() {
         worker.claim_queues(),
         vec![
             own("p1"),
-            "queue:any.p1".into(),
             own("p2"),
-            "queue:any.p2".into(),
             own("p3"),
-            "queue:any.p3".into(),
             own("p4"),
-            "queue:any.p4".into(),
             gpu(".high"),
             host(".high"),
-            "gpu.high".into(),
             gpu(""),
             host(""),
-            "gpu".into(),
             gpu(".low"),
             host(".low"),
-            "gpu.low".into(),
         ]
     );
 }
@@ -670,21 +647,19 @@ async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
 
-    for ns in [JOBS_NS, LEGACY_JOBS_NS] {
-        let queues = worker.claim_queues_for_namespace(Some(DEVICE), ns);
-        assert!(
-            !queues
-                .iter()
-                .any(|q| q == "gpu:any" || q.starts_with("gpu:any.")),
-            "forbidden gpu:any* must never be polled in {ns}: {queues:?}"
-        );
-        assert!(
-            !queues
-                .iter()
-                .any(|q| q.contains("-gpu0") || q.contains("-gpu1")),
-            "forbidden gpu:dev_*-gpuN* must never be polled in {ns}: {queues:?}"
-        );
-    }
+    let queues = worker.claim_queues_for(Some(DEVICE));
+    assert!(
+        !queues
+            .iter()
+            .any(|q| q == "gpu:any" || q.starts_with("gpu:any.")),
+        "forbidden gpu:any* must never be polled: {queues:?}"
+    );
+    assert!(
+        !queues
+            .iter()
+            .any(|q| q.contains("-gpu0") || q.contains("-gpu1")),
+        "forbidden gpu:dev_*-gpuN* must never be polled: {queues:?}"
+    );
 
     // Permanent suppression when Cloud returns HTTP 403 for an invalid queue name.
     srv.claim_status_overrides.lock().unwrap().push((
@@ -829,29 +804,10 @@ async fn a_machines_name_is_no_queue() {
 }
 
 #[tokio::test]
-async fn a_host_that_is_not_linked_serves_only_the_shared_lanes() {
+async fn a_host_that_is_not_linked_claims_nothing() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
-    let q = worker.claim_queues_for(None);
-    assert!(
-        q.iter().all(|n| n.starts_with("queue:any.")
-            || n.starts_with("gpu:any")
-            || n == "gpu"
-            || n.starts_with("gpu.")),
-        "{q:?}"
-    );
-    assert_eq!(
-        &q[..4],
-        &[
-            "queue:any.p1",
-            "queue:any.p2",
-            "queue:any.p3",
-            "queue:any.p4"
-        ]
-    );
-    // Targeted-only and unlinked: nothing to take.
-    worker.cfg.lock().unwrap().targeted_only = true;
     assert!(worker.claim_queues_for(None).is_empty());
     // Anything that is not a registry id is not put in a queue name.
     for bad in [
@@ -879,9 +835,6 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
         "gpu:any",
         "gpu:any.high",
         "gpu:any.low",
-        "gpu-jobs",
-        "gpu-jobs.high",
-        "gpu-jobs.low",
         "queue:any.p1",
         "queue:any.p4",
     ] {
@@ -889,7 +842,6 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
             "gpu*",
             "gpu:*",
             "gpu-*",
-            "gpu-jobs*",
             "queue:*",
             "queue:a*",
             "queue:any.*",
@@ -904,7 +856,6 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
     // A grant on a shared lane names it.
     assert!(queue_matches_pattern("gpu", "gpu"));
     assert!(queue_matches_pattern("gpu:any", "gpu:any"));
-    assert!(queue_matches_pattern("gpu-jobs", "gpu-jobs"));
     assert!(queue_matches_pattern("queue:any.p2", "queue:any.p2"));
     // The machine's own queues stay reachable by a wildcard that names its id.
     assert!(queue_matches_pattern(
@@ -930,7 +881,7 @@ fn a_wildcard_grant_never_reaches_a_shared_lane() {
         created_at: None,
     }];
     let job = json!({"command": "nvidia-smi", "memory_gb": 16});
-    for lane in ["gpu-jobs", "gpu-jobs.high"] {
+    for lane in ["gpu", "gpu.high"] {
         assert_eq!(
             foreign_refusal(
                 "hanzod.run",

@@ -205,11 +205,11 @@ async fn a_job_its_owner_did_not_send_is_released_unrun_unless_the_owner_opted_i
     worker.cfg.lock().unwrap().accept_others = false;
     let job = |id: &str, ty: &str, input: Value, vouched: Value| {
         (
-            "gpu-jobs".to_string(),
+            GPU.to_string(),
             json!({
                 "execution": { "workflowId": id, "runId": format!("r-{id}") },
                 "type": { "name": ty },
-                "taskQueue": "gpu-jobs",
+                "taskQueue": GPU,
                 "input": input,
                 "vouched": vouched,
             }),
@@ -311,11 +311,11 @@ async fn a_job_cloud_vouches_for_as_the_owners_runs_and_every_report_carries_its
     worker.cfg.lock().unwrap().accept_others = false;
     let job = |id: &str, ty: &str, input: Value| {
         (
-            "gpu-jobs".to_string(),
+            GPU.to_string(),
             json!({
                 "execution": { "workflowId": id, "runId": format!("r-{id}") },
                 "type": { "name": ty },
-                "taskQueue": "gpu-jobs",
+                "taskQueue": GPU,
                 "input": input,
                 "leaseToken": format!("held-{id}"),
                 "vouched": {"submitter": "sub-test-owner"},
@@ -368,11 +368,11 @@ async fn echo_runs_anywhere_with_no_opt_in() {
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.cfg.lock().unwrap().accept_others = false;
     srv.queued.lock().unwrap().push((
-        "gpu-jobs".into(),
+        GPU.into(),
         json!({
             "execution": { "workflowId": "ping", "runId": "r-ping" },
             "type": { "name": "echo" },
-            "taskQueue": "gpu-jobs",
+            "taskQueue": GPU,
             "input": {},
             "vouched": { "submitter": "sub-denis" }
         }),

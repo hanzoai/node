@@ -41,7 +41,7 @@ fn url_helpers_derive_quic_and_ws_endpoints() {
 fn binary_zap_codecs_roundtrip_without_json() {
     let attach = encode_wf_attach_bin(
         "isis-hanzod",
-        &["gpu:dev_isis".into(), "gpu-jobs".into()],
+        &["gpu:dev_isis".into(), "gpu".into()],
         true,
     );
     assert_eq!(attach[0], ZAP_WIRE_V1);
@@ -51,13 +51,13 @@ fn binary_zap_codecs_roundtrip_without_json() {
     let mut wake = BinWriter::with_capacity(48);
     wake.u8(ZAP_WIRE_V1);
     wake.u8(1);
-    wake.str("gpu-jobs");
+    wake.str("gpu");
     wake.str("gpu:dev_isis");
     wake.str("wf-zen8-v7");
     let (reason, ns, q, wf) = decode_wf_wake_push_bin(&wake.finish()).unwrap();
     assert_eq!(
         (reason, ns.as_str(), q.as_str(), wf.as_str()),
-        (1, "gpu-jobs", "gpu:dev_isis", "wf-zen8-v7")
+        (1, "gpu", "gpu:dev_isis", "wf-zen8-v7")
     );
 
     let state = encode_net_state_bin("dev_1", true, true, true, 1_700_000_000_000_000_000);

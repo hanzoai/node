@@ -54,11 +54,36 @@ const MODELS_WITHIN: Duration = Duration::from_secs(3);
 /// whether this host is on `/v1/devices`, the status the cloud answered and why
 /// not when it is not. Kept apart from [`SyncCore`] so the task worker, which
 /// registers this host on the fleet, can say why the device row is missing.
-static DEVICE_LINK: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+static DEVICE_LINK: std::sync::LazyLock<tokio::sync::watch::Sender<Option<Value>>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(None));
 
 /// What [`DEVICE_LINK`] holds now, if a link has been tried since start.
 pub fn device_link_summary() -> Option<Value> {
-    DEVICE_LINK.lock().ok().and_then(|g| g.clone())
+    DEVICE_LINK.borrow().clone()
+}
+
+/// Told every time a link-and-beat is recorded.
+pub fn link_changes() -> tokio::sync::watch::Receiver<Option<Value>> {
+    DEVICE_LINK.subscribe()
+}
+
+/// Why this computer is not linked, in words a person reads; `None` while it is.
+pub fn unlinked() -> Option<String> {
+    why_unlinked(device_link_summary())
+}
+
+fn why_unlinked(link: Option<Value>) -> Option<String> {
+    let Some(link) = link else {
+        return Some("this computer has not linked yet".to_string());
+    };
+    if link["revoked"] == true {
+        return Some(revoked_error());
+    }
+    if link["linked"] == true {
+        return None;
+    }
+    let why = link["error"].as_str().unwrap_or("this computer is not linked");
+    Some(why.to_string())
 }
 
 /// The summary the fleet sees of one link-and-beat: never a token or a body,
@@ -69,6 +94,7 @@ fn link_summary(st: &ComputeHeartbeatState) -> Value {
         e.chars().take(160).collect::<String>()
     });
     json!({
+        "linked": st.machine_id.is_some(),
         "registered": st.registered,
         "status": st.last_status_code,
         "revoked": st.revoked,
@@ -368,9 +394,13 @@ pub struct ComputeHeartbeatState {
     pub hardware: Option<HardwareInventory>,
     pub mesh_peers: usize,
     /// The cloud answered 410: this host's key was revoked and cannot link again.
-    /// Final: the daemon stops linking and beating until a new key replaces it.
+    /// The daemon stops linking and beating until a new key replaces it, then
+    /// links again by itself.
     #[serde(default)]
     pub revoked: bool,
+    /// The fingerprint of the revoked key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_key: Option<String>,
 }
 
 /// Runtime state exposed at `GET /v1/sync`.
@@ -729,14 +759,34 @@ impl SyncCore {
         }))
     }
 
+    /// Whether the revoked key has been replaced; if so the revocation is over.
+    fn rekeyed(&self) -> bool {
+        let now = self.key.as_deref().and_then(crate::machine::fingerprint_at);
+        let mut st = self.state.lock().unwrap();
+        let replaced = st.compute.revoked && now.is_some() && now != st.compute.revoked_key;
+        if replaced {
+            st.compute.revoked = false;
+            st.compute.revoked_key = None;
+            st.compute.last_error = None;
+        }
+        replaced
+    }
+
+    /// Waits until the revoked key is replaced.
+    async fn new_key(&self) -> Result<(), String> {
+        let key = self.key.as_deref().ok_or("no config directory for the machine key")?;
+        let old = self.state.lock().unwrap().compute.revoked_key.clone();
+        crate::rekey::replaced(key, old.as_deref().unwrap_or_default()).await
+    }
+
     /// Keep this host live on the cloud: link it unless an id is held for the key
     /// on disk (linking is idempotent on the owner and the key) and send one signed heartbeat to
     /// `/v1/devices/{id}/heartbeat` reporting the engine as a `local_ai` provider
-    /// with the models `GET /v1/ai/models` lists. After a 410 it does neither: the
-    /// key was revoked, and only a new key links again.
+    /// with the models `GET /v1/ai/models` lists. After a 410 it does neither until
+    /// the revoked key is replaced.
     /// The local hardware inventory still rides in the answer for `GET /v1/sync`.
     pub async fn heartbeat(self: &Arc<Self>) -> Result<Value, String> {
-        if self.revoked() {
+        if self.revoked() && !self.rekeyed() {
             return Err(revoked_error());
         }
         let provider =
@@ -761,6 +811,7 @@ impl SyncCore {
         let post = |u: &str, b: &Value, t: Option<&str>| post_heartbeat(u, b, t);
         let prev = self.state.lock().unwrap().compute.linked();
         let gone = std::cell::Cell::new(false);
+        let used = std::cell::RefCell::new(None);
         let outcome: Result<(u16, Value, Linked), (Option<u16>, String)> = (|| {
             let token = token.as_deref().ok_or((
                 None,
@@ -772,6 +823,7 @@ impl SyncCore {
                 .ok_or((None, "no config directory for the machine key".to_string()))?;
             let kp = crate::machine::load_or_create_keypair(path).map_err(|e| (None, e))?;
             let key = crate::machine::fingerprint(&kp);
+            *used.borrow_mut() = Some(key.clone());
             let beat = |id: &str| {
                 let gpus = crate::machine::gpu_descriptors(&hw, Some(id));
                 crate::machine::beat(
@@ -835,9 +887,8 @@ impl SyncCore {
             st.compute.machine_id = next.as_ref().map(|l| l.id.clone());
             st.compute.machine_key = next.as_ref().map(|l| l.key.clone());
             let r = Self::record(&mut st.compute, &api, payload, outcome);
-            if let Ok(mut g) = DEVICE_LINK.lock() {
-                *g = Some(link_summary(&st.compute));
-            }
+            st.compute.revoked_key = used.take().filter(|_| st.compute.revoked);
+            DEVICE_LINK.send_replace(Some(link_summary(&st.compute)));
             r
         };
         self.keep(next.as_ref());
@@ -966,7 +1017,11 @@ impl SyncCore {
                     let beaten = core_hb.heartbeat().await.is_ok();
                     if core_hb.revoked() {
                         eprintln!("hanzod sync: {}", revoked_error());
-                        break;
+                        if let Err(e) = core_hb.new_key().await {
+                            eprintln!("hanzod sync: watching for a new key: {e}");
+                            break;
+                        }
+                        continue;
                     }
                     // Only a cloud whose link route is missing backs off; a beat's
                     // 404 was linked and beaten again inside the heartbeat.
@@ -1500,7 +1555,7 @@ fn revoked_error() -> String {
     let key = crate::machine::key_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "the machine key".to_string());
-    format!("the cloud revoked this host's device key; it stops linking and beating until {key} is replaced")
+    format!("the cloud revoked this computer's device key; it takes no work until {key} is replaced (`hanzo link` does that), then links again by itself")
 }
 
 fn is_unsupported_heartbeat_status(status: u16) -> bool {
@@ -1911,6 +1966,40 @@ mod tests {
         assert!(st.compute.last_heartbeat_unix.is_none());
         assert!(st.compute.last_status_code.is_none());
         assert!(st.compute.machine_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_host_links_again_once_its_key_is_replaced() {
+        let (core, dir) = test_core();
+        let key = dir.path().join("source-key.ed25519");
+        let beat = |replies: Vec<(u16, &'static str)>| {
+            let (api, sent) = cloud(replies);
+            core.config.lock().unwrap().cloud_api = api;
+            let out = core.beat_with(Some("tok".into()), &[]);
+            (out, sent.join().unwrap())
+        };
+        let (out, _) = beat(vec![(410, r#"{"error":"this key was revoked: link with a new key"}"#)]);
+        assert!(out.is_err());
+        assert!(core.revoked() && !core.rekeyed());
+        let why = why_unlinked(Some(link_summary(&core.state.lock().unwrap().compute)));
+        assert!(why.unwrap().contains("revoked"));
+
+        std::fs::remove_file(&key).unwrap();
+        assert!(!core.rekeyed(), "no key is not a new key");
+        crate::machine::load_or_create_keypair(&key).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), core.new_key())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(core.rekeyed() && !core.revoked());
+
+        let (out, sent) = beat(vec![(201, r#"{"id":"dev_b"}"#), (200, "{}"), (201, "{}")]);
+        out.unwrap();
+        assert!(sent[1].starts_with("POST /v1/devices/dev_b/heartbeat "), "{sent:?}");
+        // The id the task worker claims under.
+        let claims = crate::machine::advertised(&core.settings, &key).unwrap();
+        assert_eq!(claims.id, "dev_b");
+        assert_eq!(why_unlinked(Some(link_summary(&core.state.lock().unwrap().compute))), None);
     }
 
     #[cfg(unix)]

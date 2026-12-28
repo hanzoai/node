@@ -105,7 +105,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
         assert_eq!(
             foreign_refusal(
                 ty,
-                "gpu-jobs",
+                GPU,
                 &gpu_job,
                 false,
                 Some("sub-alice"),
@@ -119,12 +119,12 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
                 now
             ),
             None,
-            "same-org member should be accepted on gpu-jobs for {ty}"
+            "same-org member should be accepted on this device for {ty}"
         );
         assert_eq!(
             foreign_refusal(
                 ty,
-                "queue:any.p3",
+                P3,
                 &gpu_job,
                 true,
                 Some("sub-alice"),
@@ -146,7 +146,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "research.bench",
-            "gpu-jobs",
+            GPU,
             &gpu_job,
             false,
             Some("sub-eve"),
@@ -164,7 +164,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "hanzod.run",
-            "queue:any.p3",
+            P3,
             &gpu_job,
             true,
             Some("sub-eve"),
@@ -182,7 +182,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "research.bench",
-            "gpu-jobs",
+            GPU,
             &gpu_job,
             false,
             Some("sub-alice"),
@@ -200,7 +200,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "research.bench",
-            "gpu-jobs",
+            GPU,
             &json!({"command": "id", "_submitter": "sub-zach", "org": "hanzo"}),
             false,
             None,
@@ -218,7 +218,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "research.bench",
-            "gpu-jobs",
+            GPU,
             &gpu_job,
             false,
             Some("sub-alice"),
@@ -236,7 +236,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "research.bench",
-            "gpu-jobs",
+            GPU,
             &gpu_job,
             false,
             Some("sub-alice"),
@@ -255,7 +255,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     // Explicit kill-switch revocation stays enforced even for a same-org member.
     let revoked = vec![TrustedGrant {
         sub: "sub-alice".into(),
-        queues: vec!["gpu-jobs".into()],
+        queues: vec![GPU.into()],
         act_types: vec!["hanzod.run".into()],
         expires_at: None,
         revoked: true,
@@ -266,7 +266,7 @@ fn org_member_submitted_and_foreign_refusal_enforce_vouched_org_boundaries() {
     assert_eq!(
         foreign_refusal(
             "hanzod.run",
-            "gpu-jobs",
+            GPU,
             &gpu_job,
             false,
             Some("sub-alice"),
@@ -294,11 +294,11 @@ async fn same_org_members_run_on_org_queue_while_cross_org_unvouched_and_opt_out
 
     let make_job = |id: &str, ty: &str, input: Value, vouched: Value| {
         (
-            "gpu-jobs".to_string(),
+            GPU.to_string(),
             json!({
                 "execution": { "workflowId": id, "runId": id },
                 "type": { "name": ty },
-                "taskQueue": "gpu-jobs",
+                "taskQueue": GPU,
                 "input": input,
                 "vouched": vouched,
             }),
@@ -542,7 +542,6 @@ fn build_multi_gpu_test_worker(
         zap_pq_endpoint: None,
         worker_id: "multi-gpu".into(),
         when_idle_only: true,
-        targeted_only: false,
         max_gpu_util_pct: 75.0,
         probe_gpu_util: false,
         max_job_memory_gb: None,
@@ -561,7 +560,6 @@ fn build_multi_gpu_test_worker(
         worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
-        compat_legacy_gpu_jobs: true,
     };
     let worker = TasksWorker::for_test(
         cfg,
@@ -580,107 +578,44 @@ fn build_multi_gpu_test_worker(
 }
 
 #[tokio::test]
-async fn canonical_gpu_namespace_is_default_with_rolling_gpu_jobs_fallback() {
-    assert_eq!(JOBS_NS, "gpu");
-    assert_eq!(LEGACY_JOBS_NS, "gpu-jobs");
-
+async fn jobs_are_claimed_from_the_gpu_namespace_for_this_device_only() {
     let srv = MockTasksServer::start();
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
 
     assert_eq!(worker.registration_payload("dgx", &[])["jobQueue"], "gpu");
     assert_eq!(worker.status_json()["namespace"], "gpu");
-    assert_eq!(worker.status_json()["compat_legacy_gpu_jobs"], true);
 
-    // 1. When jobs exist in BOTH canonical `gpu` and legacy `gpu-jobs`, canonical `gpu` wins first.
-    srv.legacy_queued.lock().unwrap().push((
-        "gpu-jobs".into(),
-        json!({
-            "execution": { "workflowId": "legacy-job-1", "runId": "r-leg-1" },
-            "type": { "name": "echo" },
-            "taskQueue": "gpu-jobs",
-            "input": { "origin": "legacy" }
-        }),
-    ));
-    srv.queued.lock().unwrap().push((
-        "gpu".into(),
-        json!({
-            "execution": { "workflowId": "canonical-job-1", "runId": "r-can-1" },
-            "type": { "name": "echo" },
-            "taskQueue": "gpu",
-            "input": { "origin": "canonical" }
-        }),
-    ));
-
+    // A job on the bare lane is nobody's here; the one for this device runs.
+    for (queue, id) in [("gpu", "bare"), (GPU, "own")] {
+        srv.queued.lock().unwrap().push((
+            queue.into(),
+            json!({
+                "execution": { "workflowId": id, "runId": "r" },
+                "type": { "name": "echo" },
+                "taskQueue": queue,
+                "input": {}
+            }),
+        ));
+    }
     assert!(worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
         .unwrap());
-    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
-    {
-        let reports = srv.reports.lock().unwrap();
-        assert!(
-            reports[0].0.contains(
-                "/v1/workflow/namespaces/gpu/activities/canonical-job-1/r-can-1/complete"
-            ),
-            "canonical job must complete on canonical gpu namespace: {:?}",
-            reports[0].0
-        );
-    }
-
-    // 2. Next poll: canonical `gpu` is empty, so compat_legacy_gpu_jobs=true falls back to `gpu-jobs`
-    //    and reports completion back to `/v1/workflow/namespaces/gpu-jobs/...`.
-    assert!(worker
-        .poll_and_execute_once("test-jwt-token", 0)
-        .await
-        .unwrap());
-    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
-    {
-        let reports = srv.reports.lock().unwrap();
-        assert!(
-            reports[1].0.contains(
-                "/v1/workflow/namespaces/gpu-jobs/activities/legacy-job-1/r-leg-1/complete"
-            ),
-            "legacy job must complete on legacy gpu-jobs namespace: {:?}",
-            reports[1].0
-        );
-    }
-
-    // 3. Disabling compat_legacy_gpu_jobs stops polling `gpu-jobs` completely.
-    worker
-        .apply_patch(
-            WorkerConfigPatch {
-                compat_legacy_gpu_jobs: Some(false),
-                ..Default::default()
-            },
-            false,
-        )
-        .unwrap();
-    assert_eq!(worker.status_json()["compat_legacy_gpu_jobs"], false);
-    srv.polled_claims.lock().unwrap().clear();
-    srv.legacy_queued.lock().unwrap().push((
-        "gpu-jobs".into(),
-        json!({
-            "execution": { "workflowId": "legacy-ignored", "runId": "r-ign" },
-            "type": { "name": "echo" },
-            "taskQueue": "gpu-jobs",
-            "input": {}
-        }),
-    ));
     assert!(!worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
         .unwrap());
-    assert_eq!(srv.completes.load(Ordering::SeqCst), 2);
-    assert!(
-        srv.polled_claims
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(ns, _)| ns == "gpu"),
-        "must never poll legacy gpu-jobs when compat_legacy_gpu_jobs is false: {:?}",
-        srv.polled_claims.lock().unwrap()
-    );
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+    assert!(srv.reports.lock().unwrap()[0]
+        .0
+        .contains("/v1/workflow/namespaces/gpu/activities/own/r/complete"));
+    assert!(srv
+        .polled_claims
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(ns, _)| ns == "gpu"));
 }
 
 #[test]
@@ -711,15 +646,7 @@ fn multi_gpu_queue_matching_and_per_gpu_grant_scoping() {
         "forbidden gpu:any must not be polled (Cloud 403): {queues:?}"
     );
     assert!(queues.contains(&dev_q), "missing {dev_q} in {queues:?}");
-    assert!(
-        queues.contains(&"gpu".to_string()),
-        "missing gpu in {queues:?}"
-    );
-
-    // Device-level queue drains ahead of shared `gpu`.
-    let pos_dev = queues.iter().position(|q| q == &dev_q).unwrap();
-    let pos_shared = queues.iter().position(|q| q == "gpu").unwrap();
-    assert!(pos_dev < pos_shared);
+    assert!(!queues.contains(&"gpu".to_string()), "bare lane in {queues:?}");
 
     // Target GPU resolution across per-GPU, device-level, shared, input, and error paths.
     assert_eq!(

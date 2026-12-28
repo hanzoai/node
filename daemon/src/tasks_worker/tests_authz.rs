@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 use super::tests::{
-    build_test_worker, MockTasksServer, DEVICE, GPU, GPU_HIGH, OTHER_DEVICE, P1, P2, P3, P4, P_ALL,
+    build_test_worker, MockTasksServer, DEVICE, GPU, GPU_HIGH, HOST, OTHER_DEVICE, P1, P2, P3, P4, P_ALL,
 };
 #[allow(unused_imports)]
 use super::*;
@@ -126,7 +126,6 @@ fn trusted_grants_scope_queue_act_type_expiry_and_revocation() {
         "gpu:dgx.high",
         "queue:evo.p1",
         "queue:any.p1",
-        "gpu-jobs",
     ] {
         assert_eq!(
             foreign_refusal(
@@ -508,12 +507,12 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
     assert_eq!(run.sandbox, "workspace");
     assert_ne!(run.workspace, "/tmp/must-be-ignored-for-grantee");
 
-    // 3. Out-of-scope queue (gpu-jobs), out-of-scope act_type (coding.run), and unvouched spoof are refused.
+    // 3. Out-of-scope queue (hanzod:<id>), out-of-scope act_type (coding.run), and unvouched spoof are refused.
     {
         let mut q = srv.queued.lock().unwrap();
         q.push(make_job(
             "wrong-queue",
-            "gpu-jobs",
+            HOST,
             "hanzod.run",
             json!({"command": "true"}),
             json!({"submitter": sub_a}),
@@ -548,7 +547,7 @@ async fn trusted_grants_end_to_end_scoped_gpu_execution_and_live_revocation() {
             .iter()
             .map(|(_, b)| b["reason"].as_str().unwrap_or(""))
             .collect();
-        // the gpu lane is polled before gpu-jobs, so wrong-act & unvouched-spoof are claimed before wrong-queue.
+        // gpu:<id> is polled before hanzod:<id>, so wrong-act & unvouched-spoof are claimed before wrong-queue.
         assert_eq!(
             reasons,
             vec![

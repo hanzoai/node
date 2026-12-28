@@ -463,7 +463,6 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         zap_pq_endpoint: None,
         worker_id: "dgx-hanzod".into(),
         when_idle_only: true,
-        targeted_only: false,
         max_gpu_util_pct: 75.0,
         probe_gpu_util: false,
         max_job_memory_gb: None,
@@ -482,7 +481,6 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         worker_org: None,
         trusted_submitters: vec![],
         trusted_grants: vec![],
-        compat_legacy_gpu_jobs: true,
     };
     let worker = TasksWorker::for_test(
         cfg,

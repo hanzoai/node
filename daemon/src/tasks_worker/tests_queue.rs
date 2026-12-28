@@ -77,11 +77,10 @@ async fn queue_only_worker_serves_only_ordered_queue_tiers_while_embedded_includ
     let q = queue.claim_queues();
     assert!(q.iter().all(|n| n.starts_with("queue:")), "{q:?}");
     assert_eq!(q.first().unwrap(), P1);
-    assert_eq!(q.last().unwrap(), "queue:any.p4");
+    assert_eq!(q.last().unwrap(), P4);
     assert!(
-        !q.iter().any(|n| n.starts_with("gpu:")
-            || n.starts_with("hanzod:")
-            || n.starts_with("gpu-jobs")),
+        !q.iter()
+            .any(|n| n.starts_with("gpu:") || n.starts_with("hanzod:")),
         "queue_only must never claim legacy queues: {q:?}"
     );
     // Unified 1-device-1-hanzod embedded worker claims all P1-P4 `queue:*` tiers first,
@@ -100,20 +99,6 @@ async fn a_device_serves_only_its_configured_tiers() {
     let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
     w.queue_only();
     w.cfg.lock().unwrap().tiers = vec!["p4".into()];
-    assert_eq!(w.claim_queues(), vec![P4, "queue:any.p4"]);
-}
-
-#[tokio::test]
-async fn targeted_worker_takes_its_own_id_queue_without_the_general_queue() {
-    let srv = MockTasksServer::start();
-    let dir = tempfile::tempdir().unwrap();
-    let (w, _, _) = build_test_worker(dir.path(), &srv.addr);
-    {
-        let mut cfg = w.cfg.lock().unwrap();
-        cfg.worker_id = "lab".into();
-        cfg.targeted_only = true;
-        cfg.tiers = vec!["p4".into()];
-    }
     assert_eq!(w.claim_queues(), vec![P4]);
 }
 
@@ -513,10 +498,7 @@ fn only_the_owner_cloud_vouches_for_runs_on_the_host() {
 }
 
 #[test]
-fn a_machine_takes_only_its_own_work_unless_told_otherwise() {
-    assert!(targeted_by_default(&json!({})));
-    assert!(targeted_by_default(&json!({"enabled": true})));
-    assert!(!targeted_by_default(&json!({"targeted_only": false})));
+fn a_machine_accepts_its_org_unless_told_otherwise() {
     assert!(accepts_org_members(&json!({})));
     assert!(accepts_org_members(&json!({"accept_org_members": true})));
     assert!(!accepts_org_members(&json!({"accept_org_members": false})));

@@ -627,7 +627,6 @@ fn only_a_machines_own_pinned_lane_may_carry_an_eval_job() {
     for no in [
         "gpu",
         "gpu:any",
-        "gpu-jobs",
         "gpu:dev_bbb",
         "gpu:dgx",
         "queue:dgx.p4",

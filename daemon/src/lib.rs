@@ -59,6 +59,7 @@ mod queue;
 mod reconcile;
 mod research;
 mod routes;
+mod rekey;
 mod runtimes;
 pub mod safe_plugin;
 mod sandbox_vm;

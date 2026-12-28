@@ -32,14 +32,12 @@ fn execution_sandbox(input: &Value, queued: bool) -> Option<String> {
 }
 
 /// The lanes every machine of an owner serves: `queue:any.p1..p4`, `gpu:any`,
-/// `gpu`, and legacy `gpu-jobs` (each with optional `.high` / `.low`).
+/// `gpu` (each with optional `.high` / `.low`).
 fn is_shared_lane(queue: &str) -> bool {
     queue == "gpu"
         || queue.starts_with("gpu.")
         || queue == "gpu:any"
         || queue.starts_with("gpu:any.")
-        || queue == "gpu-jobs"
-        || queue.starts_with("gpu-jobs.")
         || queue.starts_with("queue:any.")
 }
 
@@ -136,8 +134,8 @@ pub(super) fn gpu_visibility_env(
 
 /// Matches a claimed `task_queue` against a scoped grant queue pattern.
 /// Supports exact match (e.g. `"gpu:dev_<id>"`) or suffix wildcard with a non-empty prefix
-/// (e.g. `"queue:dev_<id>.*"`). A wildcard never reaches a shared lane (`gpu*` is not
-/// `gpu-jobs`): a grant on one names it exactly. Empty patterns, bare `"*"`, or empty
+/// (e.g. `"queue:dev_<id>.*"`). A wildcard never reaches a shared lane: a grant on
+/// one names it exactly. Empty patterns, bare `"*"`, or empty
 /// queue names fail closed.
 pub(super) fn queue_matches_pattern(pattern: &str, queue: &str) -> bool {
     let pat = pattern.trim();

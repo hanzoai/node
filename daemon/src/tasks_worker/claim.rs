@@ -25,7 +25,7 @@ use super::gpu_lease::{
     self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard, SuspendedEngineGuard,
 };
 use super::{
-    is_device_id, GpuLock, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, JOBS_NS, LEGACY_JOBS_NS,
+    is_device_id, GpuLock, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, JOBS_NS,
 };
 #[path = "attempt.rs"]
 pub(super) mod attempt;
@@ -172,14 +172,9 @@ impl TasksWorker {
             );
             return Ok(None);
         }
-        let namespaces: &[&str] = if cfg.compat_legacy_gpu_jobs {
-            &[JOBS_NS, LEGACY_JOBS_NS]
-        } else {
-            &[JOBS_NS]
-        };
         let claimant = linked.clone().unwrap_or_else(|| cfg.worker_id.clone());
         let can = self.ability(&cfg);
-        let mut claimed: Option<(String, ClaimedActivity)> = None;
+        let mut claimed: Option<ClaimedActivity> = None;
         let gpu_queue = format!("gpu:{claimant}");
         let mut idle_queue = None;
         let mut attempted_polls = 0usize;
@@ -188,95 +183,94 @@ impl TasksWorker {
 
         const FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(3600);
         const PERMANENT_FORBIDDEN: u32 = u32::MAX;
-        'poll_namespaces: for &ns in namespaces {
-            let queues = self.claim_queues_for_namespace(linked.as_deref(), ns);
-            for (idx, q) in queues.iter().enumerate() {
-                let fkey = format!("{ns}/{q}");
-                {
-                    let fq = self.forbidden_queues.lock().unwrap();
-                    if let Some(&(count, since)) = fq.get(&fkey) {
-                        if count == PERMANENT_FORBIDDEN
-                            || (count >= 2 && since.elapsed() < FORBIDDEN_COOLDOWN)
-                        {
-                            continue;
-                        }
+        let ns = JOBS_NS;
+        let queues = self.claim_queues_for(linked.as_deref());
+        for (idx, q) in queues.iter().enumerate() {
+            let fkey = format!("{ns}/{q}");
+            {
+                let fq = self.forbidden_queues.lock().unwrap();
+                if let Some(&(count, since)) = fq.get(&fkey) {
+                    if count == PERMANENT_FORBIDDEN
+                        || (count >= 2 && since.elapsed() < FORBIDDEN_COOLDOWN)
+                    {
+                        continue;
                     }
                 }
-                let wait = if ns == JOBS_NS && idx + 1 == queues.len() {
-                    long_poll_wait_secs
-                } else {
-                    0
-                };
-                let api = cfg.cloud_api.clone();
-                let tok = token.to_string();
-                let wid = claimant.clone();
-                let ns_name = ns.to_string();
-                let q_name = q.clone();
-                let can = can.clone();
-                let got = tokio::task::spawn_blocking(move || {
-                    claim_one(
-                        &api,
-                        &tok,
-                        &ns_name,
-                        &q_name,
-                        &wid,
-                        CLAIM_LEASE_SECS,
-                        wait,
-                        &can,
-                    )
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-                match got {
-                    ClaimOutcome::Claimed(act) => {
-                        self.forbidden_queues.lock().unwrap().remove(&fkey);
-                        claimed = Some((ns.to_string(), act));
-                        break 'poll_namespaces;
+            }
+            let wait = if idx + 1 == queues.len() {
+                long_poll_wait_secs
+            } else {
+                0
+            };
+            let api = cfg.cloud_api.clone();
+            let tok = token.to_string();
+            let wid = claimant.clone();
+            let ns_name = ns.to_string();
+            let q_name = q.clone();
+            let can = can.clone();
+            let got = tokio::task::spawn_blocking(move || {
+                claim_one(
+                    &api,
+                    &tok,
+                    &ns_name,
+                    &q_name,
+                    &wid,
+                    CLAIM_LEASE_SECS,
+                    wait,
+                    &can,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            match got {
+                ClaimOutcome::Claimed(act) => {
+                    self.forbidden_queues.lock().unwrap().remove(&fkey);
+                    claimed = Some(act);
+                    break;
+                }
+                ClaimOutcome::Empty => {
+                    attempted_polls += 1;
+                    self.forbidden_queues.lock().unwrap().remove(&fkey);
+                    if q == &gpu_queue {
+                        idle_queue = Some((q.clone(), std::time::Instant::now()));
                     }
-                    ClaimOutcome::Empty => {
-                        attempted_polls += 1;
-                        self.forbidden_queues.lock().unwrap().remove(&fkey);
-                        if ns == JOBS_NS && q == &gpu_queue {
-                            idle_queue = Some((q.clone(), std::time::Instant::now()));
-                        }
-                    }
-                    ClaimOutcome::Missing => continue,
-                    ClaimOutcome::Forbidden(detail) => {
-                        attempted_polls += 1;
-                        forbidden_count += 1;
-                        let lower = detail.to_ascii_lowercase();
-                        let permanent = lower.contains("not a queue name")
-                            || lower.contains("by its device id");
-                        let prev = {
-                            let mut fq = self.forbidden_queues.lock().unwrap();
-                            let entry = fq.entry(fkey).or_insert((0, std::time::Instant::now()));
-                            let prev = entry.0;
-                            entry.0 = if permanent {
-                                PERMANENT_FORBIDDEN
-                            } else {
-                                entry.0.saturating_add(1).min(PERMANENT_FORBIDDEN - 1)
-                            };
-                            entry.1 = std::time::Instant::now();
-                            prev
+                }
+                ClaimOutcome::Missing => continue,
+                ClaimOutcome::Forbidden(detail) => {
+                    attempted_polls += 1;
+                    forbidden_count += 1;
+                    let lower = detail.to_ascii_lowercase();
+                    let permanent = lower.contains("not a queue name")
+                        || lower.contains("by its device id");
+                    let prev = {
+                        let mut fq = self.forbidden_queues.lock().unwrap();
+                        let entry = fq.entry(fkey).or_insert((0, std::time::Instant::now()));
+                        let prev = entry.0;
+                        entry.0 = if permanent {
+                            PERMANENT_FORBIDDEN
+                        } else {
+                            entry.0.saturating_add(1).min(PERMANENT_FORBIDDEN - 1)
                         };
-                        if prev == 0 {
-                            if permanent {
-                                eprintln!(
-                                    "hanzod tasks_worker: permanently suppressing forbidden queue {q} in namespace {ns}: {detail}"
-                                );
-                            } else {
-                                eprintln!(
-                                    "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
-                                );
-                            }
+                        entry.1 = std::time::Instant::now();
+                        prev
+                    };
+                    if prev == 0 {
+                        if permanent {
+                            eprintln!(
+                                "hanzod tasks_worker: permanently suppressing forbidden queue {q} in namespace {ns}: {detail}"
+                            );
+                        } else {
+                            eprintln!(
+                                "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
+                            );
                         }
-                        last_forbidden = Some(detail);
                     }
+                    last_forbidden = Some(detail);
                 }
             }
         }
 
-        let Some((namespace, mut act)) = claimed else {
+        let Some(mut act) = claimed else {
             let mut state = self.state.lock().unwrap();
             if attempted_polls > 0 && forbidden_count == attempted_polls {
                 state.last_error = last_forbidden;

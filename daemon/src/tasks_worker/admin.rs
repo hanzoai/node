@@ -14,6 +14,14 @@ use super::{
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
+/// Why the worker takes no work: without a linked device id it claims nothing.
+fn why(device: &Option<String>, last_error: &Option<String>) -> Option<String> {
+    match device {
+        None => crate::sync::unlinked().or_else(|| Some("this computer is not linked".to_string())),
+        Some(_) => last_error.clone(),
+    }
+}
+
 impl TasksWorker {
     pub fn status_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
@@ -23,6 +31,7 @@ impl TasksWorker {
             "port": self.engine.port(),
             "active_model": self.engine.active_model_id(),
         });
+        let device = (self.device)();
         let metrics = json!({
             "polls": self.metrics.polls.load(Ordering::Relaxed),
             "busy_skips": self.metrics.busy_skips.load(Ordering::Relaxed),
@@ -36,14 +45,14 @@ impl TasksWorker {
         let mut out = json!({
             "ok": true,
             "enabled": cfg.enabled,
-            "linked": st.linked,
+            "linked": st.linked && device.is_some(),
+            "reason": why(&device, &st.last_error),
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
             "hostname": self.hw.hostname,
             "cloud_api": cfg.cloud_api,
             "namespace": JOBS_NS,
-            "compat_legacy_gpu_jobs": cfg.compat_legacy_gpu_jobs,
-            "device": (self.device)(),
+            "device": device,
             "queues": self.claim_queues(),
             "capabilities": self.capabilities(),
             "os": self.hw.os,
@@ -58,7 +67,6 @@ impl TasksWorker {
             "busy_reason": st.busy_reason,
             "gpu_util_pct": st.gpu_util_pct,
             "when_idle_only": cfg.when_idle_only,
-            "targeted_only": cfg.targeted_only,
             "accept_org_members": cfg.accept_org_members,
             "accept_others": cfg.accept_others,
             "trusted_submitters": cfg.trusted_submitters,
@@ -96,12 +104,14 @@ impl TasksWorker {
     pub fn summary_json(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
         let st = self.state.lock().unwrap().clone();
+        let device = (self.device)();
         json!({
             "enabled": cfg.enabled,
-            "linked": st.linked,
+            "linked": st.linked && device.is_some(),
+            "reason": why(&device, &st.last_error),
             "sse_connected": st.sse_connected,
             "worker_id": cfg.worker_id,
-            "device": (self.device)(),
+            "device": device,
             "queues": self.claim_queues(),
             "busy": st.busy,
             "busy_reason": st.busy_reason,
@@ -142,9 +152,6 @@ impl TasksWorker {
             if let Some(idle) = patch.when_idle_only {
                 cfg.when_idle_only = idle;
             }
-            if let Some(targeted) = patch.targeted_only {
-                cfg.targeted_only = targeted;
-            }
             if let Some(org_members) = patch.accept_org_members {
                 cfg.accept_org_members = org_members;
             }
@@ -182,9 +189,6 @@ impl TasksWorker {
             }
             if let Some(force) = patch.force_busy_reason {
                 cfg.force_busy_reason = force;
-            }
-            if let Some(compat) = patch.compat_legacy_gpu_jobs {
-                cfg.compat_legacy_gpu_jobs = compat;
             }
             if persist {
                 persist_worker_config(&cfg)?;
