@@ -358,9 +358,11 @@ impl TasksWorker {
         let uses_resident_gpu =
             self.hw.gpus.len() <= 1 || target_gpu_index.map_or(true, |idx| idx == 0);
         let resident_subprocess_gpu = subprocess_gpu && uses_resident_gpu;
+        // Memory is checked and reserved for every queued job and every GPU command.
+        let sized = reserved || resident_subprocess_gpu;
 
         // Classify GPU job: shared reader against the already-loaded resident model vs
-        // exclusive writer (which may unload an idle resident engine).
+        // exclusive writer.
         let gpu_mode = if resident_subprocess_gpu {
             let need_id = act.input.get("checkpoint_sha256").is_some()
                 || act
@@ -394,7 +396,7 @@ impl TasksWorker {
         }
 
         if let Some((reason, delay)) =
-            self.post_claim_mismatch(&act.input, reserved, shared_reader)
+            self.post_claim_mismatch(&act.input, sized, shared_reader)
         {
             self.release_or_let_expire(
                 &cfg.cloud_api,
@@ -685,7 +687,7 @@ impl TasksWorker {
 
         // Reserve declared memory in the shared ledger (skipped for shared readers so
         // resident weights are never double-charged across concurrent readers).
-        let reservation = if reserved && !shared_reader {
+        let reservation = if sized && !shared_reader {
             let p1 = act.input.get("class").and_then(Value::as_str) == Some("p1");
             let keep = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };
             match crate::memory_admission::reserve_job_at(
