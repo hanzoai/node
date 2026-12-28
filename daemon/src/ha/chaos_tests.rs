@@ -194,6 +194,7 @@ impl Cluster {
             rpc_timeout: Duration::ZERO,
             sync_writes: true,
             bft: None,
+            peer_tls: None,
         };
         timing(&mut cfg);
         cfg

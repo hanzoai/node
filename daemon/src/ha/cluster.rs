@@ -13,6 +13,10 @@ use crate::ha::quasar_bft::{
     compute_records_digest, decode_quorum_cert, encode_quorum_cert, BftError, QuasarBftConfig,
     QuasarBftEngine, MIN_BFT_COMMITTEE,
 };
+use crate::ha::quasar_zap::{
+    build_pure_pq_client_connector, build_pure_pq_server_acceptor, verify_negotiated_client_tls,
+    verify_negotiated_server_tls, QuasarZapTlsConfig,
+};
 use crate::ha::store::{
     records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, LogCheck, MvccStore,
 };
@@ -42,11 +46,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -128,6 +135,24 @@ impl Membership {
     }
 }
 
+/// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87/44`) settings
+/// for the `:2380` Quasar consensus peer mesh. When enabled, BOTH inbound
+/// `:2380` listeners and outbound peer dials enforce Pure-PQ mTLS 1.3 with
+/// mandatory peer client certificates and zero plaintext fallback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuasarPeerTlsConfig {
+    pub tls: QuasarZapTlsConfig,
+    /// Optional SNI override for outbound peer mTLS handshakes; when `None`,
+    /// the dialed peer's host/IP is used.
+    pub server_name: Option<String>,
+}
+
+impl QuasarPeerTlsConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.tls.is_enabled()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QuasarConfig {
     pub data_dir: PathBuf,
@@ -144,6 +169,10 @@ pub struct QuasarConfig {
     /// When `Some`, enforces `MIN_BFT_COMMITTEE = 4`, BLS `QuorumCert::verify_weighted`,
     /// `PersistMode::SyncAll` before signing, and `PersistMode::SyncData` before commit ack.
     pub bft: Option<QuasarBftConfig>,
+    /// Optional fail-closed Pure-PQ mTLS 1.3 transport configuration for `:2380`
+    /// peer RPCs. When `Some(cfg)` with `cfg.is_enabled()`, plaintext peer traffic
+    /// and non-PQ / unauthenticated handshakes are refused fail-closed.
+    pub peer_tls: Option<QuasarPeerTlsConfig>,
 }
 
 impl QuasarConfig {
@@ -329,6 +358,42 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         }
     }
 
+    let tls_enabled = params
+        .get("tls")
+        .filter(|s| !s.is_empty())
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let tls_cert = params
+        .get("tls-cert")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let tls_key = params
+        .get("tls-key")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let tls_ca = params
+        .get("tls-ca")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let tls_server_name = params
+        .get("tls-server-name")
+        .filter(|s| !s.is_empty())
+        .cloned();
+    let peer_tls = if tls_enabled || tls_cert.is_some() || tls_key.is_some() || tls_ca.is_some() {
+        Some(QuasarPeerTlsConfig {
+            tls: QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: true,
+                cert_path: tls_cert,
+                key_path: tls_key,
+                ca_path: tls_ca,
+                ..Default::default()
+            },
+            server_name: tls_server_name,
+        })
+    } else {
+        None
+    };
+
     Ok(QuasarConfig {
         data_dir,
         node_id,
@@ -341,6 +406,7 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         rpc_timeout,
         sync_writes,
         bft: None,
+        peer_tls,
     })
 }
 
@@ -383,8 +449,62 @@ async fn bind_reuseaddr_listener(listen_addr: &str) -> io::Result<TcpListener> {
     sock.listen(1024)
 }
 
+enum PeerStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl PeerStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            PeerStream::Plain(s) => s,
+            PeerStream::Tls(s) => s.get_ref().0,
+        }
+    }
+}
+
+impl AsyncRead for PeerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            PeerStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            PeerStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            PeerStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            PeerStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            PeerStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            PeerStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            PeerStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            PeerStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
 struct PooledConn {
-    stream: BufReader<TcpStream>,
+    stream: BufReader<PeerStream>,
     write_buf: Vec<u8>,
     last_used: Instant,
 }
@@ -421,7 +541,7 @@ fn pooled_conn_is_live(pc: &PooledConn) -> bool {
     }
     let mut probe = [0u8; 1];
     matches!(
-        pc.stream.get_ref().try_read(&mut probe),
+        pc.stream.get_ref().tcp_ref().try_read(&mut probe),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock
     )
 }
@@ -434,6 +554,9 @@ struct ZapTransport {
     bound_addr: StdMutex<Option<SocketAddr>>,
     accept_task: StdMutex<Option<JoinHandle<()>>>,
     allowed_sources: StdMutex<Option<(Instant, HashSet<IpAddr>)>>,
+    tls_acceptor: Option<(TlsAcceptor, QuasarZapTlsConfig)>,
+    tls_connector: Option<TlsConnector>,
+    tls_server_name: Option<String>,
 }
 
 /// Extracts the host from `host:port`, `[v6]:port`, `scheme://host:port`, or a
@@ -499,8 +622,41 @@ async fn resolve_peer_source_ips(
 }
 
 impl ZapTransport {
+    #[cfg(test)]
     fn new(rpc_timeout: Duration) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_peer_tls(rpc_timeout, None).expect("plaintext transport")
+    }
+
+    fn with_peer_tls(
+        rpc_timeout: Duration,
+        peer_tls: Option<&QuasarPeerTlsConfig>,
+    ) -> Result<Arc<Self>, String> {
+        let (tls_acceptor, tls_connector, tls_server_name) = match peer_tls {
+            Some(pt) if pt.is_enabled() => {
+                let mut tls = pt.tls.clone();
+                // Mutual authentication is mandatory on `:2380` whenever peer TLS is enabled.
+                tls.enabled = true;
+                tls.require_client_cert = true;
+                if tls.cert_pem.is_none() && tls.cert_path.is_none() {
+                    return Err("quasar peer Pure-PQ mTLS requires a certificate".into());
+                }
+                if tls.key_pem.is_none() && tls.key_path.is_none() {
+                    return Err("quasar peer Pure-PQ mTLS requires a private key".into());
+                }
+                if tls.ca_pem.is_none() && tls.ca_path.is_none() {
+                    return Err("quasar peer Pure-PQ mTLS requires a CA bundle".into());
+                }
+                let acceptor = build_pure_pq_server_acceptor(&tls)?;
+                let connector = build_pure_pq_client_connector(&tls)?;
+                (
+                    Some((acceptor, tls)),
+                    Some(connector),
+                    pt.server_name.clone(),
+                )
+            }
+            _ => (None, None, None),
+        };
+        Ok(Arc::new(Self {
             rpc_timeout,
             pools: StdMutex::new(HashMap::new()),
             req_seq: AtomicU32::new(1),
@@ -508,7 +664,14 @@ impl ZapTransport {
             bound_addr: StdMutex::new(None),
             accept_task: StdMutex::new(None),
             allowed_sources: StdMutex::new(None),
-        })
+            tls_acceptor,
+            tls_connector,
+            tls_server_name,
+        }))
+    }
+
+    fn tls_enabled(&self) -> bool {
+        self.tls_acceptor.is_some() && self.tls_connector.is_some()
     }
 
     async fn allowed_peer_sources(&self, backend: &QuasarBackend) -> HashSet<IpAddr> {
@@ -585,6 +748,42 @@ impl ZapTransport {
             );
             return;
         }
+        if let Some((ref acceptor, ref tcfg)) = self.tls_acceptor {
+            let tls_stream = match tokio::time::timeout(self.rpc_timeout, acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "quasar[{}]: refused peer connection from {} (Pure-PQ mTLS handshake failed): {e}",
+                        backend.cfg.node_id, peer_ip
+                    );
+                    return;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "quasar[{}]: refused peer connection from {} (Pure-PQ mTLS handshake timed out)",
+                        backend.cfg.node_id, peer_ip
+                    );
+                    return;
+                }
+            };
+            if let Err(why) = verify_negotiated_server_tls(tls_stream.get_ref().1, tcfg) {
+                eprintln!(
+                    "quasar[{}]: refused peer connection from {} ({why})",
+                    backend.cfg.node_id, peer_ip
+                );
+                return;
+            }
+            self.serve_frame_loop(tls_stream, backend).await;
+        } else {
+            self.serve_frame_loop(stream, backend).await;
+        }
+    }
+
+    async fn serve_frame_loop<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+        backend: Arc<QuasarBackend>,
+    ) {
         let mut br = BufReader::with_capacity(16 * 1024, stream);
         let mut write_buf = Vec::new();
         loop {
@@ -684,21 +883,64 @@ impl ZapTransport {
     }
 
     async fn dial(&self, addr: &str, timeout: Duration) -> io::Result<PooledConn> {
-        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => {
-                configure_low_latency_tcp(&s);
-                Ok(PooledConn {
-                    stream: BufReader::with_capacity(16 * 1024, s),
-                    write_buf: Vec::new(),
-                    last_used: Instant::now(),
-                })
+        let deadline = tokio::time::Instant::now() + timeout;
+        let s = match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("quasar dial {addr} timed out"),
+                ))
             }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("quasar dial {addr} timed out"),
-            )),
-        }
+        };
+        configure_low_latency_tcp(&s);
+        let peer_stream = if let Some(ref connector) = self.tls_connector {
+            let sni_host = self
+                .tls_server_name
+                .clone()
+                .or_else(|| peer_addr_host(addr))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("quasar peer TLS: cannot derive SNI for {addr:?}"),
+                    )
+                })?;
+            let server_name =
+                rustls_pki_types::ServerName::try_from(sni_host.clone()).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("quasar peer TLS: invalid SNI {sni_host:?}: {e}"),
+                    )
+                })?;
+            let tls = match tokio::time::timeout_at(deadline, connector.connect(server_name, s))
+                .await
+            {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("quasar peer Pure-PQ mTLS handshake to {addr} failed: {e}"),
+                    ))
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("quasar peer Pure-PQ mTLS handshake to {addr} timed out"),
+                    ))
+                }
+            };
+            verify_negotiated_client_tls(tls.get_ref().1)
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+            PeerStream::Tls(Box::new(tls))
+        } else {
+            PeerStream::Plain(s)
+        };
+        Ok(PooledConn {
+            stream: BufReader::with_capacity(16 * 1024, peer_stream),
+            write_buf: Vec::new(),
+            last_used: Instant::now(),
+        })
     }
 
     /// Request/response exchange that may be repeated: heartbeats, appends,
@@ -1152,7 +1394,8 @@ impl QuasarBackend {
             },
         );
 
-        let transport = ZapTransport::new(cfg.rpc_timeout);
+        let transport = ZapTransport::with_peer_tls(cfg.rpc_timeout, cfg.peer_tls.as_ref())
+            .map_err(BackendError::Internal)?;
         let listen_addr = cfg.listen_addr.clone();
 
         // A certified batch is voted once at its height: a different batch
@@ -1287,6 +1530,10 @@ impl QuasarBackend {
 
     pub fn bound_peer_addr(&self) -> Option<SocketAddr> {
         *self.transport.bound_addr.lock().unwrap()
+    }
+
+    pub fn peer_tls_enabled(&self) -> bool {
+        self.transport.tls_enabled()
     }
 
     /// True while this member's own storage has failed: its log, or the file

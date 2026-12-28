@@ -2413,6 +2413,7 @@ mod tests {
                 local_secret_key: kps[i].secret_key,
                 validators: validators.clone(),
             }),
+            peer_tls: None,
         };
 
         let mut backends = Vec::new();

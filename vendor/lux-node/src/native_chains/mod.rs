@@ -19,6 +19,7 @@
 
 pub mod achain;
 pub mod bchain;
+mod bchain_bridge_rpc;
 pub mod fchain;
 pub mod mchain;
 pub mod zchain;

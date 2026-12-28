@@ -4923,6 +4923,7 @@ mod tests {
                 rpc_timeout: Duration::from_secs(2),
                 sync_writes: false,
                 bft: None,
+                peer_tls: None,
             })
             .await
             .unwrap(),

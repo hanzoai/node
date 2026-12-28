@@ -91,6 +91,7 @@ fn make_bft_cluster_configs(
                 local_secret_key: kps[i].secret_key,
                 validators: validators.clone(),
             }),
+            peer_tls: None,
         })
         .collect()
 }
@@ -164,6 +165,7 @@ async fn min_bft_committee_four_enforced_and_under_four_fails_closed() {
             rpc_timeout: Duration::from_secs(1),
             sync_writes: false,
             bft: Some(cfg),
+            peer_tls: None,
         };
         assert!(
             QuasarBackend::open(qcfg).await.is_err(),

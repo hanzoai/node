@@ -38,6 +38,7 @@
 //! ```
 
 pub mod block;
+pub mod dex;
 pub mod fee;
 pub mod gas;
 pub mod genesis;

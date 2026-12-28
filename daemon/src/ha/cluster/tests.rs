@@ -119,6 +119,7 @@ fn cfg(dir: &Path, id: &str) -> QuasarConfig {
         rpc_timeout: Duration::from_secs(2),
         sync_writes: true,
         bft: None,
+        peer_tls: None,
     }
 }
 
@@ -2260,4 +2261,203 @@ async fn loopback_peer_listener_serves_read_index_over_tcp() {
     assert_eq!(resp.req_id, 4242);
 
     b.stop().await;
+}
+
+#[tokio::test]
+async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext_and_classical() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("peer2380");
+
+    // 1. Classical P-256 cert/key is rejected fail-closed at QuasarBackend::open.
+    let p256 = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let bad_dir = tempfile::tempdir().unwrap();
+    let mut bad_cfg = cfg(bad_dir.path(), "n0");
+    bad_cfg.peers = vec![peer("n0", "127.0.0.1:1")];
+    bad_cfg.quorum = 1;
+    bad_cfg.peer_tls = Some(QuasarPeerTlsConfig {
+        tls: crate::ha::quasar_zap::QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(p256.cert.pem()),
+            key_pem: Some(p256.key_pair.serialize_pem()),
+            ca_pem: Some(p256.cert.pem()),
+            ..Default::default()
+        },
+        server_name: Some("localhost".into()),
+    });
+    let err = QuasarBackend::open(bad_cfg)
+        .await
+        .err()
+        .expect("classical P-256 key must be rejected fail-closed");
+    assert!(
+        err.to_string().contains("ML-DSA"),
+        "expected ML-DSA rejection, got: {err}"
+    );
+
+    // 2. 3-node Quasar cluster communicating strictly over Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65`).
+    let listeners: Vec<std::net::TcpListener> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: Vec<String> = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().to_string())
+        .collect();
+    drop(listeners);
+
+    let peers = vec![
+        peer("n0", &addrs[0]),
+        peer("n1", &addrs[1]),
+        peer("n2", &addrs[2]),
+    ];
+    let peer_tls = QuasarPeerTlsConfig {
+        tls: crate::ha::quasar_zap::QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        },
+        server_name: Some("localhost".into()),
+    };
+
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = Vec::new();
+    for i in 0..3 {
+        let mut c = cfg(dirs[i].path(), &peers[i].id);
+        c.listen_addr = addrs[i].clone();
+        c.advertise_addr = addrs[i].clone();
+        c.peers = peers.clone();
+        c.quorum = 2;
+        c.heartbeat_interval = Duration::from_millis(80);
+        c.lease_timeout = Duration::from_millis(600);
+        c.rpc_timeout = Duration::from_secs(3);
+        c.peer_tls = Some(peer_tls.clone());
+        let b = QuasarBackend::open(c).await.expect("open Pure-PQ mTLS node");
+        assert!(b.peer_tls_enabled());
+        nodes.push(b);
+    }
+
+    // Wait for writer election over encrypted Pure-PQ mTLS peer heartbeats.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut writer_idx = None;
+    while Instant::now() < deadline {
+        for (i, n) in nodes.iter().enumerate() {
+            let st = n.status();
+            if st.has_quorum && st.writer_id == peers[i].id {
+                writer_idx = Some(i);
+                break;
+            }
+        }
+        if writer_idx.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let widx = writer_idx.expect("Pure-PQ mTLS 3-node cluster must elect a writer");
+
+    // Replicate a write through encrypted Pure-PQ mTLS `:2380` peer RPCs.
+    let rev = nodes[widx]
+        .create("/pq/peer/key", b"quantum-safe-2380".to_vec(), 0)
+        .await
+        .expect("replicated create over Pure-PQ mTLS");
+    assert!(rev > 0);
+    for n in &nodes {
+        let (_, kv) = n.get("/pq/peer/key", 0, false).await.unwrap();
+        assert_eq!(kv.expect("replicated kv").value, b"quantum-safe-2380");
+    }
+
+    let target_addr = nodes[0].bound_peer_addr().unwrap();
+
+    // 3. Plaintext TCP client MUST be rejected fail-closed.
+    let mut plain = TcpStream::connect(target_addr).await.unwrap();
+    let _ = write_frame_async(
+        &mut plain,
+        &ZapFrame {
+            msg_type: MSG_READ_INDEX_REQ,
+            flags: 0,
+            req_id: 99,
+            payload: Vec::new(),
+        },
+    )
+    .await;
+    let plain_resp = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut plain)).await;
+    assert!(
+        !matches!(plain_resp, Ok(Ok(Some(_)))),
+        "plaintext TCP frame must NEVER receive a ZAP response when peer Pure-PQ mTLS is enabled"
+    );
+
+    // 4. Classical P-256/X25519 TLS client MUST be rejected fail-closed.
+    use rustls_pki_types::pem::PemObject;
+    let mut classical_roots = rustls::RootCertStore::empty();
+    for c in rustls_pki_types::CertificateDer::pem_slice_iter(pki.ca_cert_pem.as_bytes()) {
+        classical_roots.add(c.unwrap()).unwrap();
+    }
+    let classical_provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
+    let classical_cfg = rustls::ClientConfig::builder_with_provider(classical_provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(classical_roots)
+        .with_no_client_auth();
+    let tcp_classical = TcpStream::connect(target_addr).await.unwrap();
+    let sni = rustls_pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+    assert!(
+        tokio_rustls::TlsConnector::from(Arc::new(classical_cfg))
+            .connect(sni.clone(), tcp_classical)
+            .await
+            .is_err(),
+        "classical SECP256R1 TLS client must fail handshake against Pure-PQ mTLS :2380"
+    );
+
+    // 5. Unauthenticated Pure-PQ TLS client (no client cert) MUST be rejected fail-closed.
+    let unauth_connector = crate::ha::quasar_zap::build_pure_pq_client_connector(
+        &crate::ha::quasar_zap::QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: false,
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tcp_unauth = TcpStream::connect(target_addr).await.unwrap();
+    let unauth_res = unauth_connector.connect(sni, tcp_unauth).await;
+    if let Ok(mut tls_unauth) = unauth_res {
+        // TLS 1.3 delivers client-cert alert post-handshake on first read/write.
+        let _ = write_frame_async(
+            &mut tls_unauth,
+            &ZapFrame {
+                msg_type: MSG_READ_INDEX_REQ,
+                flags: 0,
+                req_id: 100,
+                payload: Vec::new(),
+            },
+        )
+        .await;
+        let resp = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut tls_unauth))
+            .await;
+        assert!(
+            !matches!(resp, Ok(Ok(Some(_)))),
+            "unauthenticated Pure-PQ client without client cert must be rejected"
+        );
+    }
+
+    for n in nodes {
+        n.stop().await;
+    }
+}
+
+#[test]
+fn parse_quasar_dsn_supports_peer_tls_params() {
+    let dsn = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&tls=true&tls-cert=/etc/ha/cert.pem&tls-key=/etc/ha/key.pem&tls-ca=/etc/ha/ca.pem&tls-server-name=quasar.hanzo.internal";
+    let c = parse_quasar_dsn(dsn).expect("parse dsn with peer tls");
+    let pt = c.peer_tls.expect("peer_tls present");
+    assert!(pt.is_enabled());
+    assert!(pt.tls.require_client_cert);
+    assert_eq!(pt.tls.cert_path, Some(PathBuf::from("/etc/ha/cert.pem")));
+    assert_eq!(pt.tls.key_path, Some(PathBuf::from("/etc/ha/key.pem")));
+    assert_eq!(pt.tls.ca_path, Some(PathBuf::from("/etc/ha/ca.pem")));
+    assert_eq!(pt.server_name.as_deref(), Some("quasar.hanzo.internal"));
 }

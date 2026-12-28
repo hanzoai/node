@@ -199,6 +199,7 @@ impl Env {
                     .chain(precompile::LATTICE)
                     .any(|m| &m.address == a)
                     && *a != poai::ADDRESS
+                    && !crate::dex::is_dex_address(a)
             })
             .collect()
     }
@@ -1420,16 +1421,16 @@ mod tests {
     #[test]
     fn a_call_to_an_active_precompile_this_crate_does_not_run_is_refused() {
         let (mut world, _parent, env, _) = chain();
-        let dex = precompile::ALWAYS_ON[0].address;
+        let unrun = WARP;
         let at = |t: u64| Env {
             poai: None,
             activations: vec![Activation {
-                address: dex,
+                address: unrun,
                 at: t,
             }],
             ..env.clone()
         };
-        let tx = calling(0, &env, dex, Bytes::new());
+        let tx = calling(0, &env, unrun, Bytes::new());
         let refused = apply(&mut world.clone(), &at(env.timestamp), 0, &tx, who());
         assert!(
             matches!(&refused, Err(Invalid::Unrun(why)) if why.contains("does not run")),
@@ -1964,11 +1965,11 @@ mod tests {
     #[test]
     fn every_kind_of_call_to_an_active_unrun_precompile_refuses_the_block() {
         let (world, parent, env, _) = chain();
-        let dex = precompile::ALWAYS_ON[0].address;
+        let unrun = address!("0x0000000000000000000000000000000000009993");
         let on = Env {
             poai: None,
             activations: vec![Activation {
-                address: dex,
+                address: unrun,
                 at: env.timestamp,
             }],
             ..env.clone()
@@ -1977,25 +1978,25 @@ mod tests {
             (
                 "CALL",
                 &[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x99, 0x5a, 0xf1, 0x50, 0x00,
+                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x93, 0x5a, 0xf1, 0x50, 0x00,
                 ],
             ),
             (
                 "CALLCODE",
                 &[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x99, 0x5a, 0xf2, 0x50, 0x00,
+                    0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x93, 0x5a, 0xf2, 0x50, 0x00,
                 ],
             ),
             (
                 "DELEGATECALL",
                 &[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x99, 0x5a, 0xf4, 0x50, 0x00,
+                    0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x93, 0x5a, 0xf4, 0x50, 0x00,
                 ],
             ),
             (
                 "STATICCALL",
                 &[
-                    0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x99, 0x5a, 0xfa, 0x50, 0x00,
+                    0x5f, 0x5f, 0x5f, 0x5f, 0x61, 0x99, 0x93, 0x5a, 0xfa, 0x50, 0x00,
                 ],
             ),
         ];
@@ -2015,7 +2016,7 @@ mod tests {
             &mut w,
             &parent,
             &on,
-            vec![(calling(0, &on, dex, Bytes::new()), who())],
+            vec![(calling(0, &on, unrun, Bytes::new()), who())],
         );
         assert!(plain.is_err(), "a plain transaction to it");
     }

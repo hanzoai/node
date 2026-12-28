@@ -147,6 +147,113 @@ With no command, runs the daemon.
   install       install the service
   uninstall     remove the service";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    ExecChain,
+    RunDaemon,
+    Help,
+    Version,
+    SubcommandHelp(&'static str),
+    Unknown(String),
+    UnknownSubcommandArg { cmd: &'static str, arg: String },
+    Chain(Vec<String>),
+    Queue(Vec<String>),
+    Worker,
+    Admit(Vec<String>),
+    SiAtHome(Vec<String>),
+    Harden(Vec<String>),
+    Posture(Vec<String>),
+    TapUp(Vec<String>),
+    HaPreflight(Option<String>),
+    HaServe,
+    Install(Vec<String>),
+    Uninstall(Vec<String>),
+    Status,
+}
+
+const WORKER_USAGE: &str = "\
+usage: hanzod worker
+
+Serve queue jobs only (requires HANZO_DATA_DIR set to a dedicated directory).";
+
+const HA_SERVE_USAGE: &str = "\
+usage: hanzod ha-serve
+
+Run the HA state store only (Quasar consensus + configured adapters).";
+
+const HA_PREFLIGHT_USAGE: &str = "\
+usage: hanzod ha-preflight [unit-file]
+
+Check the HA state store settings a restart would load.";
+
+const STATUS_USAGE: &str = "\
+usage: hanzod status
+
+Print what the running daemon reports of itself.";
+
+fn is_help_flag(s: &str) -> bool {
+    matches!(s, "--help" | "-h" | "help")
+}
+
+fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
+    if chain_mode {
+        return CliAction::ExecChain;
+    }
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return CliAction::RunDaemon;
+    };
+    let rest = &args[1..];
+    match cmd {
+        "--help" | "-h" | "help" => CliAction::Help,
+        "--version" | "-V" | "version" => CliAction::Version,
+        "chain" => CliAction::Chain(rest.to_vec()),
+        "queue" => CliAction::Queue(rest.to_vec()),
+        "worker" => match rest.first().map(String::as_str) {
+            None => CliAction::Worker,
+            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(WORKER_USAGE),
+            Some(a) => CliAction::UnknownSubcommandArg {
+                cmd: "worker",
+                arg: a.to_string(),
+            },
+        },
+        "admit" => CliAction::Admit(rest.to_vec()),
+        "si-at-home" => CliAction::SiAtHome(rest.to_vec()),
+        "harden" => CliAction::Harden(rest.to_vec()),
+        "posture" => CliAction::Posture(rest.to_vec()),
+        "tap-up" => CliAction::TapUp(rest.to_vec()),
+        "ha-preflight" => match rest {
+            [] => CliAction::HaPreflight(None),
+            [a] if is_help_flag(a) => CliAction::SubcommandHelp(HA_PREFLIGHT_USAGE),
+            [path] => CliAction::HaPreflight(Some(path.clone())),
+            [_, extra, ..] => CliAction::UnknownSubcommandArg {
+                cmd: "ha-preflight",
+                arg: extra.clone(),
+            },
+        },
+        "ha-serve" => match rest.first().map(String::as_str) {
+            None => CliAction::HaServe,
+            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(HA_SERVE_USAGE),
+            Some(a) => CliAction::UnknownSubcommandArg {
+                cmd: "ha-serve",
+                arg: a.to_string(),
+            },
+        },
+        "install" => CliAction::Install(rest.to_vec()),
+        "uninstall" => CliAction::Uninstall(rest.to_vec()),
+        "status" => match rest.first().map(String::as_str) {
+            None => CliAction::Status,
+            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(STATUS_USAGE),
+            Some(a) => CliAction::UnknownSubcommandArg {
+                cmd: "status",
+                arg: a.to_string(),
+            },
+        },
+        // A second daemon would take the ports of the one this host runs, so only
+        // a bare `hanzod` starts it.
+        other => CliAction::Unknown(other.to_string()),
+    }
+}
+
 fn main() -> ExitCode {
     // Install aws-lc-rs as the process-level rustls CryptoProvider before any
     // Tokio task or HTTP/WebTransport client initializes TLS; daemon enables
@@ -155,31 +262,23 @@ fn main() -> ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let active_brand = brand::current();
-
-    let arg1 = std::env::args().nth(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let chain_mode = std::env::var("HANZOD_MODE").as_deref() == Ok("chain");
+    let action = parse_cli_args(&args, chain_mode);
+
     // Every long-running mode, before it opens a listener or a peer.
     #[cfg(unix)]
-    if chain_mode || matches!(arg1.as_deref(), None | Some("worker" | "ha-serve")) {
+    if matches!(
+        action,
+        CliAction::ExecChain | CliAction::RunDaemon | CliAction::Worker | CliAction::HaServe
+    ) {
         proc::raise_open_files();
     }
 
-    // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
-    if chain_mode {
-        return hanzo_chain::run_brand_id(active_brand.id());
-    }
-
-    match arg1.as_deref() {
-        // These two take no arguments: asked for help, they print it and start nothing.
-        Some("worker" | "ha-serve")
-            if std::env::args()
-                .skip(2)
-                .any(|a| matches!(a.as_str(), "--help" | "-h" | "help")) =>
-        {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Some("--version") | Some("-V") | Some("version") => {
+    match action {
+        // Self-exec chain mode invoked by Steward (preserves clean argv for `lux-node`).
+        CliAction::ExecChain => return hanzo_chain::run_brand_id(active_brand.id()),
+        CliAction::Version => {
             println!(
                 "{} {} (brand={} dev={} harness={}/{} chain=embedded engine={})",
                 active_brand.daemon_name(),
@@ -196,7 +295,23 @@ fn main() -> ExitCode {
             );
             return ExitCode::SUCCESS;
         }
-        Some("chain") => {
+        CliAction::Help => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        CliAction::SubcommandHelp(text) => {
+            println!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        CliAction::Unknown(other) => {
+            eprintln!("hanzod: no command {other:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        CliAction::UnknownSubcommandArg { cmd, arg } => {
+            eprintln!("hanzod {cmd}: unexpected argument {arg:?}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        CliAction::Chain(rest) => {
             // Re-exec self with HANZOD_MODE=chain and stripped "chain" subcommand
             // so `lux_node::run` parses standard validator flags cleanly.
             let exe = match std::env::current_exe() {
@@ -206,7 +321,6 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let rest: Vec<String> = std::env::args().skip(2).collect();
             let status = proc::bg_std_cmd(exe)
                 .env("HANZOD_MODE", "chain")
                 .args(rest)
@@ -219,11 +333,10 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Some("queue") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::Queue(rest) => {
             return ExitCode::from(queue::run(&rest) as u8);
         }
-        Some("worker") => {
+        CliAction::Worker => {
             // Queue-only worker: claims `queue:` jobs and nothing else. No listener,
             // no engine supervisors, no chain; give it its own HANZO_DATA_DIR.
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -244,29 +357,24 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Some("admit") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::Admit(rest) => {
             return ExitCode::from(queue::admit(&rest) as u8);
         }
-        Some("si-at-home") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::SiAtHome(rest) => {
             return ExitCode::from(si_at_home_cli::run(&rest) as u8);
         }
-        Some("harden") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::Harden(rest) => {
             return ExitCode::from(hardening::run_harden(&rest) as u8);
         }
-        Some("posture") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::Posture(rest) => {
             return ExitCode::from(hardening::run_posture(&rest) as u8);
         }
-        Some("tap-up") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::TapUp(rest) => {
             return ExitCode::from(hardening::run_tap_up(&rest) as u8);
         }
-        Some("ha-preflight") => {
+        CliAction::HaPreflight(unit_path) => {
             // Read-only: evaluates the HA settings a restart would load.
-            let (root, env) = match std::env::args().nth(2) {
+            let (root, env) = match unit_path {
                 Some(path) => match std::fs::read_to_string(&path) {
                     Ok(text) => (serde_json::Value::Null, ha::HaConfig::unit_env(&text)),
                     Err(e) => {
@@ -300,7 +408,7 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             };
         }
-        Some("ha-serve") => {
+        CliAction::HaServe => {
             // Standalone HA-only runner: Quasar consensus + etcd/kine + LP-0400 Keeper TCP.
             // No engine supervisors, mesh, tray, or chain; ideal for dedicated voters and shadow runs.
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -321,15 +429,13 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Some("install") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::Install(rest) => {
             return ExitCode::from(service::run_install(&rest) as u8);
         }
-        Some("uninstall") => {
-            let rest: Vec<String> = std::env::args().skip(2).collect();
+        CliAction::Uninstall(rest) => {
             return ExitCode::from(service::run_uninstall(&rest) as u8);
         }
-        Some("status") => {
+        CliAction::Status => {
             let addr = paths::resolve_http_addr(&config());
             match ureq::get(&format!("http://{addr}/v1/node"))
                 .timeout(std::time::Duration::from_secs(2))
@@ -345,17 +451,7 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
-        Some("--help") | Some("-h") | Some("help") => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        // A second daemon would take the ports of the one this host runs, so only
-        // a bare `hanzod` starts it.
-        Some(other) => {
-            eprintln!("hanzod: no command {other:?}\n{USAGE}");
-            return ExitCode::from(2);
-        }
-        None => {}
+        CliAction::RunDaemon => {}
     }
 
     proc::detach_standalone_console();
@@ -810,4 +906,76 @@ async fn run() -> std::io::Result<()> {
     }
     let _ = std::fs::remove_file(pidfile);
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn bare_invocation_runs_daemon_and_chain_mode_overrides() {
+        assert_eq!(parse_cli_args(&s(&[]), false), CliAction::RunDaemon);
+        assert_eq!(parse_cli_args(&s(&["--help"]), true), CliAction::ExecChain);
+    }
+
+    #[test]
+    fn help_and_version_flags_never_start_daemon() {
+        for flag in ["--help", "-h", "help"] {
+            assert_eq!(parse_cli_args(&s(&[flag]), false), CliAction::Help);
+        }
+        for flag in ["--version", "-V", "version"] {
+            assert_eq!(parse_cli_args(&s(&[flag]), false), CliAction::Version);
+        }
+    }
+
+    #[test]
+    fn unknown_flags_and_commands_are_rejected() {
+        for bad in ["--no-such-flag", "-x", "devices", "--port=2379"] {
+            assert_eq!(
+                parse_cli_args(&s(&[bad]), false),
+                CliAction::Unknown(bad.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn resident_subcommands_handle_help_and_refuse_unknown_flags() {
+        for (cmd, expected_help) in [
+            ("ha-serve", HA_SERVE_USAGE),
+            ("worker", WORKER_USAGE),
+            ("status", STATUS_USAGE),
+            ("ha-preflight", HA_PREFLIGHT_USAGE),
+        ] {
+            for flag in ["--help", "-h", "help"] {
+                assert_eq!(
+                    parse_cli_args(&s(&[cmd, flag]), false),
+                    CliAction::SubcommandHelp(expected_help)
+                );
+            }
+        }
+        for cmd in ["ha-serve", "worker", "status"] {
+            assert_eq!(
+                parse_cli_args(&s(&[cmd, "--bogus"]), false),
+                CliAction::UnknownSubcommandArg {
+                    cmd,
+                    arg: "--bogus".to_string(),
+                }
+            );
+        }
+        assert_eq!(
+            parse_cli_args(&s(&["ha-preflight", "/etc/unit.conf"]), false),
+            CliAction::HaPreflight(Some("/etc/unit.conf".to_string()))
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["ha-preflight", "/etc/unit.conf", "--extra"]), false),
+            CliAction::UnknownSubcommandArg {
+                cmd: "ha-preflight",
+                arg: "--extra".to_string(),
+            }
+        );
+    }
 }
