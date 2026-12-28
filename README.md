@@ -49,7 +49,7 @@ validator votes with, and a 96-byte proof it holds that key.
 
 ```
 for n in 0 1 2 3 4; do
-  hanzod --network devnet --data n$n --committee committee.txt \
+  hanzod chain --network devnet --data n$n --committee committee.txt \
     --peers 127.0.0.1:19631,127.0.0.1:19633,127.0.0.1:19635,127.0.0.1:19637,127.0.0.1:19639 \
     --rpc 127.0.0.1:$((19630 + 2*n)) --mesh 127.0.0.1:$((19631 + 2*n)) &
 done
