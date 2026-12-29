@@ -29,6 +29,8 @@ const MAX_TOKEN_BYTES: usize = 4 * 1024;
 /// Maximum payload bytes on a `zap+unix://` hook request frame (op + token + body).
 pub const MAX_HOOK_ZAP_PAYLOAD: usize = 1 + 2 + MAX_TOKEN_BYTES + 4 + MAX_BODY;
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an orderly stop tries to fence a held engine: past two renew steps.
+const RETIRE_BUDGET: Duration = Duration::from_secs(12);
 
 /// Default `zap+unix://` endpoints for PG and KV HA hooks (zero TCP ports).
 #[allow(dead_code)]
@@ -318,6 +320,7 @@ pub struct HookHandle {
     #[cfg(unix)]
     unix_cleanup: Option<(PathBuf, u64)>,
     stop: watch::Sender<bool>,
+    api: Arc<dyn Api>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     rt: HookRuntime,
 }
@@ -363,7 +366,25 @@ impl HookHandle {
         }
     }
 
+    /// Fences the engine if this node holds the lease, then stops serving. The
+    /// hook and its dead-man switch keep running until the fence is confirmed
+    /// or [`RETIRE_BUDGET`] is spent, so a coordinator still stepping finds it
+    /// cannot renew and holds elections.
     pub async fn shutdown(mut self) {
+        let api = Arc::clone(&self.api);
+        let fenced = tokio::time::timeout(RETIRE_BUDGET, async {
+            while let Err(e) = api.retire().await {
+                eprintln!("hanzod ha hook: {} not fenced on stop: {}", self.service, e.message());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await;
+        if fenced.is_err() {
+            eprintln!(
+                "hanzod ha hook: {} STOPPING WITH AN ENGINE THAT WAS NOT CONFIRMED FENCED; stop it before another member writes",
+                self.service
+            );
+        }
         let _ = self.stop.send(true);
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -461,7 +482,9 @@ pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
         let bind_target = cfg.bind.clone();
         let (stop, rx) = watch::channel(false);
+        let served = Arc::clone(&api);
         let task = hook_rt.0.as_ref().expect("hook runtime").spawn(async move {
+            let api = served;
             match bind_target {
                 #[cfg(unix)]
                 HookBind::ZapUnix(path) => {
@@ -540,6 +563,7 @@ pub async fn spawn_from_env(get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<
             #[cfg(unix)]
             unix_cleanup,
             stop,
+            api,
             task: Some(task),
             rt: hook_rt,
         });
@@ -1020,7 +1044,13 @@ mod tests {
         }
 
         // Clean shutdown closes the listener.
+        // An orderly stop fences the engine this node holds the lease for.
+        let call = r#"{"service":"kv","epoch":3,"holder":"node-a","key":"/hanzo/ha/kv/master","ttl_ms":30000}"#;
+        let (code, _) = http(addr, "POST", "/promote", Some("hook-tok"), call).await;
+        assert_eq!(code, 200);
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
         h.shutdown().await;
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
         assert!(TcpStream::connect(addr).await.is_err());
     }
 

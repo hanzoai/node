@@ -190,11 +190,13 @@ pub struct Hook<B: Backend> {
     seen: AtomicU64,
     /// The engine is writable only until this instant; `None` means fenced.
     until: std::sync::Mutex<Option<Instant>>,
+    /// hanzod is stopping: nothing opens the engine again.
+    retired: AtomicBool,
 }
 
 impl<B: Backend> Hook<B> {
     pub fn new(node: impl Into<String>, fence: Fence, backend: B) -> Self {
-        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), seen: AtomicU64::new(0), until: std::sync::Mutex::new(None) }
+        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), seen: AtomicU64::new(0), until: std::sync::Mutex::new(None), retired: AtomicBool::new(false) }
     }
 
     /// Start fenced. A hook that has just started knows no lease; the engine is
@@ -232,6 +234,27 @@ impl<B: Backend> Hook<B> {
         Ok(true)
     }
 
+    /// Called on an orderly stop, after which nothing is left to fence this
+    /// engine: fenced now if this node holds the lease. On failure the dead-man
+    /// switch stays armed and the call may be repeated.
+    pub async fn retire(&self) -> Result<(), HookError> {
+        self.retired.store(true, Ordering::SeqCst);
+        let _g = self.gate.lock().await;
+        if self.read_fence()?.holder != self.node {
+            return Ok(());
+        }
+        self.backend.fence_writes().await?;
+        *self.until.lock().unwrap() = None;
+        Ok(())
+    }
+
+    fn refuse_if_retired(&self) -> Result<(), HookError> {
+        if self.retired.load(Ordering::SeqCst) {
+            return Err(HookError::Engine("hanzod is stopping; the engine stays fenced".into()));
+        }
+        Ok(())
+    }
+
     /// Renew the writer's lease on the engine. Only the holder of the current
     /// epoch may; a lapsed engine reopens here, and any other epoch needs a promote.
     pub async fn keepalive(&self, call: &Call) -> Result<Position, HookError> {
@@ -248,6 +271,15 @@ impl<B: Backend> Hook<B> {
             )));
         }
         let was_open = self.until.lock().unwrap().is_some();
+        // A stopping hook that has fenced answers the holder without reopening:
+        // the caller learns the engine is safe. One that could not is an error.
+        if self.retired.load(Ordering::SeqCst) {
+            if was_open {
+                self.refuse_if_retired()?;
+            }
+            drop(_g);
+            return self.position().await;
+        }
         if !was_open {
             if Instant::now() >= deadline {
                 return Err(HookError::Engine("the keepalive's ttl lapsed before the engine could be opened".into()));
@@ -369,6 +401,7 @@ impl<B: Backend> Hook<B> {
         if call.holder != self.node {
             return Err(HookError::Stale(format!("this node is {}, not {}", self.node, call.holder)));
         }
+        self.refuse_if_retired()?;
         if rec.reseed_above.is_some() {
             let (reading, backup) = self.backend.role_position_and_backup().await?;
             if !evaluate_reseeded(&rec, reading.role, reading.timeline, backup) {
@@ -468,6 +501,7 @@ pub trait Api: Send + Sync {
     fn promote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
     fn keepalive<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
     fn watchdog(&self) -> BoxFut<'_, Result<bool, HookError>>;
+    fn retire(&self) -> BoxFut<'_, Result<(), HookError>>;
 }
 
 impl<B: Backend> Api for Hook<B> {
@@ -488,6 +522,9 @@ impl<B: Backend> Api for Hook<B> {
     }
     fn watchdog(&self) -> BoxFut<'_, Result<bool, HookError>> {
         Box::pin(Hook::watchdog(self))
+    }
+    fn retire(&self) -> BoxFut<'_, Result<(), HookError>> {
+        Box::pin(Hook::retire(self))
     }
 }
 
@@ -607,6 +644,23 @@ mod tests {
         kept.unwrap();
         assert!(h.watchdog().await.unwrap(), "already lapsed when it was applied");
         assert_eq!(st.lock().unwrap().min_replicas, 99);
+    }
+
+    #[tokio::test]
+    async fn a_retired_holder_is_fenced_and_not_reopened() {
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        h.promote(&call(7, "evo")).await.unwrap();
+        h.retire().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+        h.keepalive(&call(7, "evo")).await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99, "answered, not reopened");
+        assert_eq!(h.promote(&call(8, "evo")).await.unwrap_err().status(), 502);
+        // A node that does not hold the lease is left as it is.
+        let (h, st, _d) = kv_hook("van", false, 100).await;
+        h.demote(&call(7, "evo")).await.unwrap();
+        st.lock().unwrap().min_replicas = 1;
+        h.retire().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
     }
 
     #[tokio::test]
