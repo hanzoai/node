@@ -168,3 +168,16 @@ async fn a_follower_whose_position_cannot_be_read_is_still_demoted() {
     let b = t.b.eng.lock().unwrap().clone();
     assert!(!b.primary && b.demotes == vec![5], "{b:?}");
 }
+
+#[tokio::test]
+async fn a_position_published_before_the_lease_lapsed_does_not_count() {
+    let (t, t0) = trio((100, 100, 150)).await;
+    // b publishes 100, then its hook fails; a dies. b's engine may have taken
+    // every commit a made until its lease ended.
+    t.b.elector.reconcile(&t.store, t0 + s(6)).await;
+    t.b.eng.lock().unwrap().position_down = true;
+    let d = t.c.elector.reconcile(&t.store, t0 + s(35)).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    assert!(d.detail.contains("need majority quorum 2"), "{d:?}");
+    assert!(t.c.eng.lock().unwrap().promotes.is_empty());
+}

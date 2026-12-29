@@ -1154,7 +1154,8 @@ impl Elector {
         if let Some(why) = self.unfenced_elsewhere(backend).await {
             return Some(why);
         }
-        let records = match self.read_positions(backend, now, policy.lease_ttl).await {
+        let lapsed = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+        let records = match self.read_positions(backend, now, lapsed, policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return Some(e.to_string()),
         };
@@ -1204,11 +1205,14 @@ impl Elector {
         }
     }
 
-    /// Every member's last published position and whether it is fresh.
+    /// Every member's last published position and whether it is fresh: inside
+    /// the lease ttl, and published after `lapsed`, when the old writer's lease
+    /// ended. One published before may predate its last commits.
     async fn read_positions(
         &self,
         backend: &Arc<dyn StorageBackend>,
         now: SystemTime,
+        lapsed: SystemTime,
         lease_ttl: Duration,
     ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
         let prefix = positions_prefix(self.service.key);
@@ -1218,6 +1222,7 @@ impl Elector {
             .filter_map(|kv| serde_json::from_slice::<PositionRecord>(&kv.value).ok())
             .map(|r| {
                 let fresh = parse_rfc3339_utc(&r.updated_at)
+                    .filter(|t| *t > lapsed)
                     .and_then(|t| now.duration_since(t).ok().or(Some(Duration::ZERO)))
                     .is_some_and(|age| age <= lease_ttl);
                 (r, fresh)
@@ -1254,7 +1259,7 @@ impl Elector {
         if let Some(why) = self.unfenced_elsewhere(backend).await {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
-        let records = match self.read_positions(backend, now, policy.lease_ttl).await {
+        let records = match self.read_positions(backend, now, expires, policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
