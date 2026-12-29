@@ -1,0 +1,185 @@
+// Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause-Eco
+
+//! Immutable launch interlock, never an assertion about an external VM's health.
+
+use std::ffi::OsStr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Owner {
+    Local,
+    External,
+    Invalid,
+}
+
+impl Owner {
+    pub(super) fn from_env() -> Self {
+        Self::parse(
+            std::env::var_os("HANZO_K3S_VM_OWNER").as_deref(),
+            std::env::var_os("HANZO_K3S_VM").as_deref(),
+            std::env::var_os("HANZO_K3S_VM_ENABLED").as_deref(),
+        )
+    }
+
+    fn parse(mode: Option<&OsStr>, direct: Option<&OsStr>, alias: Option<&OsStr>) -> Self {
+        match mode {
+            None => Self::Local,
+            Some(owner)
+                if owner == "external"
+                    && direct == Some(OsStr::new("0"))
+                    && alias.is_none_or(|v| v == "0") =>
+            {
+                Self::External
+            }
+            Some(_) => Self::Invalid,
+        }
+    }
+
+    pub(super) fn hold(self) -> Option<&'static str> {
+        match self {
+            Self::Local => None,
+            Self::External => Some("external K3s VM owner; local lifecycle control disabled"),
+            Self::Invalid => Some("invalid HANZO_K3S_VM_OWNER or conflicting direct VM settings; local lifecycle control disabled"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_absent_owner_allows_local_control() {
+        let off = Some(OsStr::new("0"));
+        let on = Some(OsStr::new("1"));
+        let external = Some(OsStr::new("external"));
+        assert_eq!(Owner::parse(None, on, None), Owner::Local);
+        assert_eq!(Owner::parse(None, None, None), Owner::Local);
+        assert_eq!(Owner::parse(external, off, None), Owner::External);
+        assert_eq!(Owner::parse(external, off, off), Owner::External);
+        for (mode, direct, alias) in [
+            (external, None, None),
+            (external, on, None),
+            (external, off, on),
+            (Some(OsStr::new("")), off, None),
+            (Some(OsStr::new("external ")), off, None),
+            (Some(OsStr::new("auto")), off, None),
+        ] {
+            assert_eq!(Owner::parse(mode, direct, alias), Owner::Invalid);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                Owner::parse(Some(OsStr::from_bytes(&[255])), off, None),
+                Owner::Invalid
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+impl super::ClusterCore {
+    pub(crate) fn held_fixture(
+        root: &std::path::Path,
+        ledger: std::sync::Arc<crate::ledger::Ledger>,
+        upstream: crate::cloud::Upstream,
+        invalid: bool,
+    ) -> std::sync::Arc<Self> {
+        use super::{Env, SystemVm, VmNode};
+        use crate::system_vm::{SystemVmConfig, SystemVmHost};
+        use std::sync::Arc;
+        let mut env = Env::machine(root.join("kubeconfig"));
+        env.root = root.join("node");
+        env.run = Arc::new(|_| panic!("unexpected manager call"));
+        env.load = Arc::new(|| panic!("unexpected vm-node reconciliation"));
+        let vm = VmNode::new(ledger.clone(), env);
+        let direct = SystemVm::with_host(
+            ledger.clone(),
+            SystemVmConfig {
+                enabled: true,
+                boot_cmd: Some("fixture".into()),
+                ..Default::default()
+            },
+            SystemVmHost {
+                home: root.join("system"),
+                vmm: Arc::new(|| panic!("unexpected VM lookup")),
+                reserve: Arc::new(|_, _| panic!("unexpected memory admission")),
+                check_ownership: true,
+            },
+        );
+        let mut core = Self::with_vms(ledger, upstream, direct, vm);
+        Arc::get_mut(&mut core).unwrap().owner = if invalid {
+            Owner::Invalid
+        } else {
+            Owner::External
+        };
+        core
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn external_owner_blocks_launch_adoption_restart_and_stop_on_both_aliases() {
+    use super::*;
+    for invalid in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let upstream: Upstream = Arc::new(StdMutex::new(Some("127.0.0.1:1".parse().unwrap())));
+        let core = ClusterCore::held_fixture(
+            tmp.path(),
+            Arc::new(Ledger::open(tmp.path().join("ledger"))),
+            upstream.clone(),
+            invalid,
+        );
+        tokio::join!(core.autostart_if_enabled(), core.boot_vm_node());
+        assert!(!core.is_ready());
+        let status = core.status().await;
+        assert_eq!(status["state"], "unverified");
+        assert_eq!(status["capabilities"]["system_vm"], false);
+        assert_eq!(
+            status["driver"],
+            if invalid { "invalid" } else { "external" }
+        );
+        for prefix in ["/v1/cluster", "/v1/k3s"] {
+            for action in ["up", "down"] {
+                let post = |body| Request {
+                    method: "POST".into(),
+                    target: format!("{prefix}/{action}"),
+                    headers: vec![],
+                    body,
+                };
+                for body in [
+                    "",
+                    r#"{"mode":"auto"}"#,
+                    r#"{"mode":"vm-k3s"}"#,
+                    r#"{"mode":"vm-node"}"#,
+                    r#"{"mode":"vm-node","restart":true}"#,
+                    r#"{"mode":"native-k3s"}"#,
+                    r#"{"mode":"cloud-host"}"#,
+                    r#"{"mode":"tasksd","restart":true}"#,
+                ] {
+                    let reply = core
+                        .handle(
+                            prefix,
+                            "fixture",
+                            &Standing::Socket,
+                            post(body.as_bytes().to_vec()),
+                        )
+                        .await;
+                    assert_eq!(reply.status, 409, "{prefix}/{action} {body}");
+                }
+            }
+            ClusterSub {
+                core: core.clone(),
+                prefix,
+                name: "cluster",
+            }
+            .stop()
+            .await;
+        }
+        assert_eq!(core.down("lifecycle").await.status, 409);
+        assert!(!core.system_vm.is_active());
+        assert!(upstream.lock().unwrap().is_some());
+        assert!(!tmp.path().join("system").exists());
+    }
+}
