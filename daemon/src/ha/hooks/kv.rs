@@ -401,6 +401,8 @@ pub(crate) mod tests {
         pub infos: u32,
         /// A `SET` of this key never answers.
         pub stalls: Option<&'static str>,
+        /// `infos` when the engine was last told to refuse every write.
+        pub infos_at_fence: Option<u32>,
         /// Replicas attached to this primary.
         pub replicas: u64,
         /// `min-replicas-max-lag` when it is not the engine's default of 10.
@@ -436,6 +438,9 @@ pub(crate) mod tests {
                         let reply: String = { let mut s = st.lock().unwrap(); match (up(0).as_str(), up(1).as_str()) {
                             ("CONFIG", "SET") => {
                                 s.min_replicas = a[3].parse().unwrap();
+                                if a[3] == REFUSE_ALL {
+                                    s.infos_at_fence = Some(s.infos);
+                                }
                                 "+OK\r\n".into()
                             }
                             ("CONFIG", "GET") => {

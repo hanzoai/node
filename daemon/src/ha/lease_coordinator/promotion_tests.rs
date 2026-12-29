@@ -535,8 +535,10 @@ fn hook_configuration_is_paired_loopback_and_needs_three_members() {
     assert!(LeaseCoordinatorConfig::from_lookup("a", &members, env(remote)).is_err());
 }
 
-#[tokio::test]
-async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive() {
+/// One step of a holder whose engine is a primary at the lease epoch that its
+/// probe does not accept: before the keepalive, and after it too unless
+/// `reopens`. `demote_fails` refuses the fence that follows.
+async fn restarted_primary(reopens: bool, demote_fails: bool) -> (Decision, Eng, bool) {
     let dir = tempfile::tempdir().unwrap();
     let qdir = tempfile::tempdir().unwrap();
     let store = single(qdir.path()).await;
@@ -552,6 +554,7 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
         fenced_epoch: 5,
         promoted_epoch: 5,
         ready: true,
+        demote_502_unfenced: demote_fails,
         ..Default::default()
     }));
     let base = serve(Arc::clone(&eng)).await;
@@ -574,7 +577,7 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
     let verify: Verifier = Arc::new(move || {
         let e = cell.lock().unwrap();
         // Fenced until keepalive has reopened it (keepalives non-empty).
-        let v = if e.primary && !e.keepalives.is_empty() {
+        let v = if reopens && e.primary && !e.keepalives.is_empty() {
             Verdict::Primary
         } else {
             Verdict::NotPrimary
@@ -592,9 +595,29 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
     let elector = Elector::with_verifier(&cfg, service, verify);
 
     let d = elector.reconcile(&store, t0 + s(1)).await;
+    let record = format!("{}a", crate::ha::promoter::unfenced_prefix(CANONICAL_PG_WRITER_KEY));
+    let held = store.get(&record, 0, false).await.unwrap().1.is_some();
+    let eng = eng.lock().unwrap().clone();
+    (d, eng, held)
+}
+
+#[tokio::test]
+async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive() {
+    let (d, eng, _) = restarted_primary(true, false).await;
     assert!(d.authorized, "active holder should reopen via keepalive: {d:?}");
     assert!(matches!(d.outcome, Outcome::Held | Outcome::Renewed), "{d:?}");
-    assert!(!eng.lock().unwrap().keepalives.is_empty(), "keepalive must have been called");
+    assert!(!eng.keepalives.is_empty(), "keepalive must have been called");
+}
+
+#[tokio::test]
+async fn a_reopened_primary_its_probe_still_refuses_is_fenced_or_recorded() {
+    let (d, eng, held) = restarted_primary(false, false).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(!eng.keepalives.is_empty(), "it was reopened");
+    assert_eq!((eng.primary, eng.demotes.clone(), held), (false, vec![5], false), "and fenced again");
+    let (d, eng, held) = restarted_primary(false, true).await;
+    assert!(!d.authorized && !eng.keepalives.is_empty(), "{d:?}");
+    assert!(eng.primary && held, "not fenced, so no one else is elected");
 }
 
 /// A node whose engine is a real hook over a fake Postgres, so the position it
@@ -634,8 +657,9 @@ pub(super) async fn pg_node_naming(pg: crate::ha::hooks::fixture::Fake, id: &str
     let cfg = lease_config(id, Hook { base, token_file: token });
     let cell = pg.clone();
     let verify: Verifier = Arc::new(move || {
-        let p = cell.0.lock().unwrap();
+        let mut p = cell.0.lock().unwrap();
         let writable = !p.recovery && p.live.get("default_transaction_read_only").map(String::as_str) == Some("off");
+        p.down |= p.lost_once_open && writable;
         let v = match (p.down || p.probe_down, writable) {
             (true, _) => Verdict::Unreachable,
             (false, true) => Verdict::Primary,

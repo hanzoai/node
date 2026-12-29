@@ -3,8 +3,10 @@
 
 //! What happens when one server fails or stops, and when two steps meet.
 
-use super::promotion_tests::{kv_node, lease_of, pg_node, pg_node_naming, pg_node_on, s, seed_lease, trio, watch, Node, PgNode, Trio};
+use super::promotion_tests::{kv_node, lease_config, lease_of, pg_node, pg_node_naming, pg_node_on, pg_service, s, seed_lease, trio, watch, Node, PgNode, Trio};
 use super::*;
+use crate::ha::promoter::Hook;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use crate::ha::backend::{BatchOp, KeyValue};
 use crate::ha::promoter::unfenced_prefix;
@@ -139,11 +141,27 @@ async fn floored() -> (Trio, SystemTime) {
     (t, t0)
 }
 
-/// Steps `live` every five seconds until one of `writers` is writable.
+/// Whether an engine hanzod has lost can still acknowledge a write: it is a
+/// primary, and either it needs no replica or one still follows it.
+fn acknowledges(a: &Node, others: [&Node; 2]) -> bool {
+    let a = a.eng.lock().unwrap();
+    let follows = |n: &Node| {
+        let e = n.eng.lock().unwrap();
+        let to = e.demote_follows.iter().flatten().last();
+        !e.primary && !e.detached && to.is_none_or(|t| t.starts_with("192.0.2.1:"))
+    };
+    a.unreachable && a.primary && (!a.floor || others.into_iter().any(follows))
+}
+
+/// Steps `live` every five seconds until one of `writers` is writable. No write
+/// of another may be acknowledged beside one of a lost `a`.
 async fn writes_within(t: &Trio, live: &[&Node], writers: &[&Node], t0: SystemTime, from: u64) -> Option<u64> {
     for at in (from..from + BOUND).step_by(5) {
         for n in live {
             n.elector.reconcile(&t.store, t0 + s(at)).await;
+            // After every step: not for a moment are there two.
+            let other_writes = [&t.b, &t.c].iter().any(|n| n.eng.lock().unwrap().writable());
+            assert!(!(other_writes && acknowledges(&t.a, [&t.b, &t.c])), "two writers at +{at}s");
         }
         if writers.iter().any(|n| n.eng.lock().unwrap().writable()) {
             return Some(at);
@@ -184,6 +202,7 @@ async fn a_record_its_writer_stopped_renewing_for_a_lease_halts_the_election() {
 async fn a_crashed_engine_fails_over_once_the_others_have_detached() {
     let (t, t0) = floored().await;
     t.a.eng.lock().unwrap().unreachable = true;
+    assert!(acknowledges(&t.a, [&t.b, &t.c]), "hanzod lost it; its followers have not");
     let at = writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b], t0, 6).await;
     assert!(at.is_some_and(|at| at <= BOUND), "{at:?}");
     assert_eq!(lease_of(&t.store).await.node, "b");
@@ -361,8 +380,11 @@ async fn an_orderly_stop_and_start_of_20_s_keeps_the_writer() {
 
 #[tokio::test]
 async fn an_orderly_stop_of_90_s_fails_over_within_the_bound() {
-    let (t, t0, _dir) = pg_trio().await;
+    let (t, t0, dir) = pg_trio().await;
     t.a.api.retire().await.unwrap();
+    // The step under way when the stop came finds the hook retired: it may not reopen.
+    let d = t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+    assert!(!d.authorized && !writable(&t.a), "{d:?}");
     let mut at = 6;
     while at <= BOUND + 6 && !writable(&t.b) {
         t.b.elector.reconcile(&t.store, t0 + s(at)).await;
@@ -371,6 +393,15 @@ async fn an_orderly_stop_of_90_s_fails_over_within_the_bound() {
     }
     assert!(writable(&t.b) && !writable(&t.a) && !writable(&t.c), "at +{at}s");
     assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_none(), "a fenced engine leaves no record");
+    // a starts again after 90 s: it meets b's lease and stays fenced.
+    let a = pg_node_on(t.a.pg.clone(), "a", dir.path()).await;
+    a.api.init().await.unwrap();
+    for at in [96, 101] {
+        t.b.elector.reconcile(&t.store, t0 + s(at)).await;
+        let d = a.elector.reconcile(&t.store, t0 + s(at)).await;
+        assert!(!d.authorized && !writable(&a), "{d:?}");
+    }
+    assert_eq!(lease_of(&t.store).await.node, "b");
 }
 
 #[tokio::test]
@@ -401,11 +432,17 @@ async fn three_servers_restarted_in_the_order_van_evo_dgx_end_with_the_primary_o
 #[tokio::test]
 async fn a_crashed_pg_engine_fails_over_through_the_real_hooks() {
     let (t, t0, _dir) = pg_trio().await;
+    for n in [&t.b, &t.c] {
+        n.elector.reconcile(&t.store, t0 + s(3)).await;
+    }
+    // hanzod loses a; the engine runs on and its standbys stay connected.
     t.a.pg.0.lock().unwrap().down = true;
+    assert!(pg_acknowledges(&t));
     let mut at = 6;
     while at <= BOUND && !writable(&t.b) {
         for n in [&t.a, &t.b, &t.c] {
             n.elector.reconcile(&t.store, t0 + s(at)).await;
+            assert!(!(writable(&t.b) && pg_acknowledges(&t)), "two writers at +{at}s");
         }
         at += 5;
     }
@@ -444,6 +481,19 @@ pub(super) struct PgTrio {
     pub(super) a: PgNode,
     pub(super) b: PgNode,
     pub(super) c: PgNode,
+}
+
+/// Whether a's engine, whatever hanzod can reach of it, still acknowledges a
+/// write: an open primary that needs no standby, or has one following it.
+fn pg_acknowledges(t: &PgTrio) -> bool {
+    let a = t.a.pg.0.lock().unwrap();
+    let follows = |n: &PgNode| {
+        let p = n.pg.0.lock().unwrap();
+        p.recovery && p.live["primary_conninfo"].contains("192.0.2.1'")
+    };
+    !a.recovery
+        && a.live["default_transaction_read_only"] == "off"
+        && (a.live["synchronous_standby_names"].is_empty() || follows(&t.b) || follows(&t.c))
 }
 
 pub(super) fn writable(n: &PgNode) -> bool {
@@ -509,21 +559,26 @@ async fn a_detached_standby_is_pointed_at_the_holder_again() {
 #[tokio::test]
 async fn an_engine_reopened_after_a_confirmed_fence_is_recorded_again() {
     let (t, t0, _dir) = pg_trio().await;
+    for n in [&t.b, &t.c] {
+        n.elector.reconcile(&t.store, t0 + s(3)).await;
+    }
     t.a.pg.0.lock().unwrap().probe_down = true;
     let d = t.a.elector.reconcile(&t.store, t0 + s(6)).await;
     assert_eq!(d.outcome, Outcome::Withheld, "{d:?}");
     assert!(!writable(&t.a), "the fence is confirmed");
-    t.a.pg.0.lock().unwrap().probe_down = false;
+    // The next step reopens it; then neither the probe nor the demote gets an answer.
+    {
+        let mut a = t.a.pg.0.lock().unwrap();
+        (a.probe_down, a.lost_once_open) = (false, true);
+    }
     let d = t.a.elector.reconcile(&t.store, t0 + s(11)).await;
-    assert!(d.authorized && writable(&t.a), "reopened: {d:?}");
-    // Now neither the probe nor the demote gets an answer.
-    t.a.pg.0.lock().unwrap().down = true;
+    assert!(!d.authorized && pg_acknowledges(&t), "reopened and lost: {d:?}");
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
     for at in (16..=BOUND + 16).step_by(5) {
         for n in [&t.a, &t.b, &t.c] {
             n.elector.reconcile(&t.store, t0 + s(at)).await;
         }
     }
-    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
     assert!(!writable(&t.b) && !writable(&t.c));
     assert_eq!(lease_of(&t.store).await.node, "a");
 }
@@ -572,4 +627,70 @@ async fn a_lease_that_could_not_be_given_back_is_not_renewed() {
     let lease = lease_of(&t.store).await;
     assert_eq!(lease.node, "a", "given back on the next step");
     assert!(lease.is_expired(late + s(1)));
+}
+
+#[tokio::test]
+async fn retiring_the_hooks_halts_the_coordinator_before_they_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let store = super::tests::single(qdir.path()).await;
+    let token = dir.path().join("token");
+    std::fs::write(&token, "t\n").unwrap();
+    let (addr, kv) = crate::ha::hooks::fixture::kv(true, 100).await;
+    let env: HashMap<&str, String> = [
+        ("HANZO_HA_KV_HOOK_URL", "http://127.0.0.1:0".to_string()),
+        ("HANZO_HA_KV_HOOK_TOKEN_FILE", token.display().to_string()),
+        ("HANZO_HA_NODE_ID", "a".to_string()),
+        ("HANZO_HA_KV_FENCE_FILE", dir.path().join("fence").display().to_string()),
+        ("HANZO_HA_KV_ADDR", addr),
+    ]
+    .into();
+    let hooks = crate::ha::hooks::spawn_from_env(&|k| env.get(k).cloned()).await.unwrap();
+    let base = format!("http://{}", hooks[0].addr().expect("loopback"));
+    let mut cfg = lease_config("a", Hook { base: base.clone(), token_file: token.clone() });
+    cfg.promotion.hooks.insert("kv".into(), Hook { base, token_file: token });
+    let service = ServiceLease { name: "kv", key: CANONICAL_KV_MASTER_KEY, default_port: 6380, ..pg_service("a") };
+    // Each probe is slow, so that the stop lands inside a step.
+    let probing = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::clone(&probing);
+    let verify: Verifier = Arc::new(move || {
+        let entered = Arc::clone(&entered);
+        Box::pin(async move {
+            entered.notify_one();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Verdict::Primary
+        })
+    });
+    let elector = Elector::with_verifier(&cfg, service, verify);
+    let mut policy = elector.current_policy();
+    policy.renew_interval_ms = 50;
+    elector.apply_policy(&policy);
+    let t0 = SystemTime::now();
+    let lease = HaWriterLease {
+        key: CANONICAL_KV_MASTER_KEY.into(),
+        node: "a".into(),
+        addr: "192.0.2.1:5432".into(),
+        ip: String::new(),
+        epoch: 5,
+        ttl_seconds: 30,
+        updated_at: system_time_to_rfc3339(t0),
+        expires_at: system_time_to_rfc3339(t0 + s(30)),
+    };
+    store.create(CANONICAL_KV_MASTER_KEY, serde_json::to_vec(&lease).unwrap(), 0).await.unwrap();
+    let ha = crate::ha::Ha::new(Arc::new(crate::ledger::Ledger::open(dir.path().join("ledger.db"))));
+    let running = LeaseCoordinatorHandle::run(vec![Arc::new(elector)], Arc::clone(&store), &tokio::runtime::Handle::current());
+    *ha.coord_ref.lock().unwrap() = Some(Arc::new(running));
+    // The first step opens the engine; the stop comes during the second.
+    probing.notified().await;
+    probing.notified().await;
+    assert_eq!(kv.lock().unwrap().min_replicas, 1);
+    ha.retire_hooks(hooks).await;
+    // Had the hooks closed first, the step under way would have found its hook
+    // gone and recorded a fenced engine as one that was not confirmed fenced.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let record = format!("{}a", unfenced_prefix(CANONICAL_KV_MASTER_KEY));
+    assert!(store.get(&record, 0, false).await.unwrap().1.is_none(), "a step ran against closed hooks");
+    let kv = kv.lock().unwrap();
+    assert_eq!(kv.min_replicas, 99);
+    assert_eq!(Some(kv.infos), kv.infos_at_fence, "a step ran after the hook fenced");
 }
