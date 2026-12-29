@@ -2842,3 +2842,61 @@ async fn forward_admission_releases_after_a_lost_reply_without_retrying() {
     );
     b.stop().await;
 }
+
+#[tokio::test]
+async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_pull() {
+    for ok in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n2").await;
+        end_loops(&b);
+        assert!(append(&b, "n0", 3, vec![]).await.ok);
+        let held = b.pull_mu.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+            assert_eq!(frame.msg_type, MSG_FORWARD_WRITE_REQ);
+            assert_eq!(decode_forward_write_req(&frame.payload).unwrap().revision, 1);
+            frame.msg_type = MSG_FORWARD_WRITE_RESP;
+            frame.payload = encode_forward_write_resp(&ForwardWriteResp {
+                rev: 2,
+                ok,
+                ..Default::default()
+            });
+            write_frame_async(&mut socket, &frame).await.unwrap();
+        });
+        let req = ForwardWriteReq {
+            op: WRITE_OP_UPDATE,
+            key: "/lease".into(),
+            value: Some(b"new".to_vec()),
+            revision: 1,
+            lease: 0,
+        };
+        let seq = b.transport.req_seq.load(Ordering::Relaxed);
+        let permit = b.forward_slots.try_acquire().unwrap();
+        let pending = b.hand_to_writer(&addr, req, permit, Duration::from_secs(1));
+        tokio::pin!(pending);
+        // The permit returns only once call_once has its answer. Keep the pull
+        // gate occupied across both pushes, including the incomplete prefix.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while b.forward_slots.available_permits() != MAX_FORWARD_WRITES {
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        peer.await.unwrap();
+        let first = entry(&b, 3, "/a", "one");
+        assert!(append(&b, "n0", 3, vec![first]).await.ok);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let second = entry(&b, 3, "/b", "two");
+        assert!(append(&b, "n0", 3, vec![second]).await.ok);
+        let reply = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await.expect("settled CAS waited behind an unrelated pull").unwrap().unwrap();
+        assert_eq!((reply.rev, reply.ok), (2, ok));
+        assert_eq!(b.transport.req_seq.load(Ordering::Relaxed), seq.wrapping_add(1));
+        assert!(b.pull_mu.try_lock().is_err());
+        drop(held);
+        b.stop().await;
+    }
+}

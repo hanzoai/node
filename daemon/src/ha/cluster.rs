@@ -2557,10 +2557,19 @@ impl QuasarBackend {
             .then_some((writer, term))
     }
 
-    // Only a read with a quorum-established target may finish while another
-    // pull is in flight. Race the mutex acquisition, never a started RPC,
-    // snapshot install or commit. Writer recovery still serializes all pulls.
     async fn catch_up_read(&self, peer_addr: &str, target: i64) -> Result<(), BackendError> {
+        self.catch_up_confirmed(peer_addr, target, "read").await
+    }
+
+    // Only a quorum read or an answered writer handoff supplies a confirmed
+    // target. Race the mutex acquisition, never a started RPC, snapshot
+    // install or commit. Writer recovery still serializes all pulls.
+    async fn catch_up_confirmed(
+        &self,
+        peer_addr: &str,
+        target: i64,
+        source: &'static str,
+    ) -> Result<(), BackendError> {
         if self.bft.is_some() || peer_addr.is_empty() {
             self.catch_up_from(peer_addr, target, false).await?;
         } else if let Ok(guard) = self.pull_mu.try_lock() {
@@ -2584,9 +2593,9 @@ impl QuasarBackend {
             };
             if start.elapsed() >= Duration::from_secs(1) {
                 crate::proc::rate_limited_eprintln(
-                    "quasar.read.pull_wait",
+                    &format!("quasar.{source}.pull_wait"),
                     &format!(
-                        "quasar read pull_wait_ms={} target={} applied={} acquired={}",
+                        "quasar {source} pull_wait_ms={} target={} applied={} acquired={}",
                         start.elapsed().as_millis(), target, self.store.current_revision(), guard.is_some()
                     ),
                 );
@@ -3634,7 +3643,10 @@ impl QuasarBackend {
             return Ok(None);
         }
         if resp.err_code == ERR_CODE_NONE && resp.rev > self.store.current_revision() {
-            let _ = self.catch_up_from(writer_addr, resp.rev, false).await;
+            // A push may apply the entire acknowledged revision while a slow
+            // unrelated snapshot owns pull_mu. Catch-up remains best effort:
+            // only the original writer reply determines the CAS result.
+            let _ = self.catch_up_confirmed(writer_addr, resp.rev, "forward").await;
         }
         Ok(Some(resp))
     }

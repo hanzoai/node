@@ -825,6 +825,9 @@ impl Decision {
                 lease => {
                     self.authorized = false;
                     self.outcome = if lease.as_ref().and_then(HaWriterLease::expiry).is_some() {
+                        if self.detail.is_empty() {
+                            self.detail = "last observed lease expired; current holder unconfirmed".into();
+                        }
                         Outcome::Expired
                     } else {
                         Outcome::InvalidGrant
@@ -2603,7 +2606,11 @@ mod tests {
         assert!(step.authorized);
         step.authorized = false;
         step.outcome = Outcome::Follower;
-        assert_eq!(step.clone().status_at(expiry).outcome, Outcome::Expired);
+        let follower = step.clone().status_at(expiry);
+        assert_eq!(follower.outcome, Outcome::Expired);
+        assert!(!follower.authorized);
+        assert!(follower.detail.contains("last observed lease expired"));
+        assert!(step.detail.is_empty());
         step.outcome = Outcome::Withheld;
         assert_eq!(step.clone().status_at(expiry).outcome, Outcome::Withheld);
         step.outcome = Outcome::Held;
