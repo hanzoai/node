@@ -974,6 +974,7 @@ pub struct Ha {
     mode: StdMutex<String>,
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
+    status_probe: Arc<AsyncMutex<()>>,
     keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
@@ -1017,6 +1018,7 @@ impl Ha {
             mode: StdMutex::new(initial_mode.to_string()),
             last_error: StdMutex::new(config_error),
             backend_ref: StdMutex::new(None),
+            status_probe: Arc::new(AsyncMutex::new(())),
             keeper_ref: StdMutex::new(None),
             quasar_zap_ref: StdMutex::new(None),
             lease_tls_ref: StdMutex::new(None),
@@ -1542,6 +1544,34 @@ impl Ha {
     }
 
     pub fn status(&self) -> Value {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        self.status_value(backend.map(|b| b.status()).unwrap_or_default())
+    }
+
+    // db_size acquires the journal writer lock, which may be doing a durable
+    // flush. Never wait for that lock on an async worker or under backend_ref.
+    async fn probe_status(&self) -> Result<Value, &'static str> {
+        let guard = Arc::clone(&self.status_probe).lock_owned().await;
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Ok(self.status_value(BackendStatus::default()));
+        };
+        let probe = Arc::clone(&backend);
+        let measured = tokio::task::spawn_blocking(move || {
+            // A cancelled request must not leave unbounded probes behind.
+            let _guard = guard;
+            probe.status()
+        })
+        .await
+        .map_err(|_| "HA storage status probe failed")?;
+        let current = self.backend_ref.lock().unwrap().clone();
+        if !current.as_ref().is_some_and(|b| Arc::ptr_eq(b, &backend)) {
+            return Err("HA storage backend changed during status probe");
+        }
+        Ok(self.status_value(measured))
+    }
+
+    fn status_value(&self, bstat: BackendStatus) -> Value {
         let native = self.is_native_running();
         let mode = if self.cfg.config_error.is_some() {
             "error".to_string()
@@ -1552,13 +1582,6 @@ impl Ha {
         } else {
             self.mode.lock().unwrap().clone()
         };
-        let bstat: BackendStatus = self
-            .backend_ref
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|b| b.status())
-            .unwrap_or_default();
 
         json!({
             "ok": true,
@@ -2709,7 +2732,10 @@ impl Subsystem for Ha {
             let path = req.target.split('?').next().unwrap_or(&req.target);
             match (req.method.as_str(), path) {
                 ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
-                    Ok(Reply::Whole(Response::json(200, &self.status())))
+                    Ok(Reply::Whole(match self.probe_status().await {
+                        Ok(status) => Response::json(200, &status),
+                        Err(reason) => Response::error(503, reason),
+                    }))
                 }
                 ("GET", "/v1/ha/ledger") => {
                     Ok(Reply::Whole(self.ledger_list_response(&req.target).await))
@@ -2937,6 +2963,50 @@ mod tests {
             "WatchProgressRequest returned stale rev {got_rev}, expected >= {rev_after}"
         );
         handle.stop().await;
+    }
+
+    #[test]
+    fn status_probe_yields_without_holding_the_backend_handle() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        use tokio::sync::oneshot;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = HaConfig::from_sources(&Value::Null, &HashMap::new());
+            let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
+            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+
+            let dsn = format!("quasar://{}?node-id=status-test&sync=false", dir.path().display());
+            let backend = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+            *ha.backend_ref.lock().unwrap() = Some(Arc::new(backend.clone()));
+            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+
+            let (started, waiting) = oneshot::channel();
+            let (resume, blocked) = oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.blocking_recv();
+            });
+            waiting.await.unwrap();
+            let mut probe = std::pin::pin!(ha.probe_status());
+            poll_fn(|cx| {
+                assert!(probe.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert!(ha.status_probe.try_lock().is_err());
+            ha.backend_ref.try_lock().unwrap().take();
+            resume.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(probe.await.is_err(), "reported a removed backend");
+            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+            backend.stop().await;
+        });
     }
 
     fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
