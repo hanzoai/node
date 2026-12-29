@@ -25,7 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(8);
 const HOOK_TRANSITION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -88,6 +88,8 @@ struct Call<'a> {
     follow: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deadline_unix_ms: Option<u64>,
 }
 
 /// A local hook is the only kind there is: a hook that names another host
@@ -249,15 +251,46 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
         ttl_ms: Option<u64>,
+        deadline_unix_ms: Option<u64>,
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms })
+        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, deadline_unix_ms })
             .map_err(|e| HookError::Failed(e.to_string()))?;
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
+    // Both hook transports carry the same JSON body. Older local hooks
+    // ignore the deadline but still receive only the remaining TTL.
+    pub(super) async fn notify_holder(
+        &self,
+        service: &str,
+        lease: &super::lease_coordinator::HaWriterLease,
+        key: &str,
+        ttl: Duration,
+        promote: bool,
+    ) -> Result<(), HookError> {
+        let now = SystemTime::now();
+        let expires = lease.expiry().ok_or_else(|| HookError::Failed("invalid lease expiry".into()))?;
+        let deadline = expires.min(now + ttl);
+        let left = deadline.duration_since(now).unwrap_or_default();
+        if left.as_millis() == 0 {
+            return Err(HookError::Failed("lease expired before hook dispatch".into()));
+        }
+        let (path, timeout) = if promote {
+            ("/promote", HOOK_TRANSITION_TIMEOUT)
+        } else {
+            ("/keepalive", HOOK_TIMEOUT)
+        };
+        self.call(
+            path, service, lease.epoch, &lease.node, key, None,
+            Some(left.as_millis() as u64),
+            Some(deadline.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64),
+            timeout.min(left),
+        ).await
+    }
+
     pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", service, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/promote", service, epoch, holder, key, None, None, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -268,7 +301,7 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, follow, None, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, follow, None, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn keepalive(
@@ -287,6 +320,7 @@ impl Hook {
             key,
             None,
             Some(ttl.as_millis() as u64),
+            None,
             HOOK_TIMEOUT,
         )
         .await

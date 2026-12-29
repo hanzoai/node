@@ -95,6 +95,24 @@ pub struct Call {
     /// How long the engine may stay writable without another keepalive.
     #[serde(default)]
     pub ttl_ms: Option<u64>,
+    /// Optional same-host deadline from the local coordinator. The wire
+    /// envelope is unchanged for both ZAP/Unix and loopback HTTP.
+    #[serde(default)]
+    pub deadline_unix_ms: Option<u64>,
+}
+
+impl Call {
+    fn deadline(&self) -> Result<Instant, HookError> {
+        let start = Instant::now();
+        let mut ttl = Duration::from_millis(self.ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1));
+        if let Some(ms) = self.deadline_unix_ms {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| HookError::Engine("invalid local clock".into()))?;
+            ttl = ttl.min(Duration::from_millis(ms).saturating_sub(now));
+        }
+        start.checked_add(ttl).filter(|t| *t > start)
+            .ok_or_else(|| HookError::Engine("invalid or expired lease deadline".into()))
+    }
 }
 
 /// Writable-for-this-long after a promote that names no ttl.
@@ -186,9 +204,28 @@ impl<B: Backend> Hook<B> {
         Ok(())
     }
 
-    fn arm(&self, ttl_ms: Option<u64>) {
-        let ttl = Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1));
-        *self.until.lock().unwrap() = Some(Instant::now() + ttl);
+    // Never grant a fresh TTL after waiting on the gate or engine. Keep
+    // the watchdog armed for retry even if immediate re-fencing fails.
+    async fn authorize(&self, call: &Call, deadline: Instant, reopen: bool) -> Result<(), HookError> {
+        if Instant::now() >= deadline {
+            return Err(HookError::Engine("lease expired before engine authorization".into()));
+        }
+        if reopen {
+            // Cancellation during an engine transition must leave a retry due.
+            *self.until.lock().unwrap() = Some(Instant::now());
+            if let Err(e) = self.backend.make_writable(call).await {
+                self.backend.fence_writes().await?;
+                *self.until.lock().unwrap() = None;
+                return Err(e);
+            }
+        }
+        *self.until.lock().unwrap() = Some(deadline);
+        if Instant::now() >= deadline {
+            self.backend.fence_writes().await?;
+            *self.until.lock().unwrap() = None;
+            return Err(HookError::Engine("lease expired during engine authorization".into()));
+        }
+        Ok(())
     }
 
     /// The dead-man switch: fence once the last keepalive's ttl has lapsed.
@@ -210,6 +247,7 @@ impl<B: Backend> Hook<B> {
     /// Renew the writer's lease on the engine. Only the holder of the current
     /// epoch may; a lapsed engine reopens here, and any other epoch needs a promote.
     pub async fn keepalive(&self, call: &Call) -> Result<Position, HookError> {
+        let deadline = call.deadline()?;
         let _g = self.gate.lock().await;
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
@@ -221,11 +259,8 @@ impl<B: Backend> Hook<B> {
                 call.epoch, call.holder
             )));
         }
-        let was_open = self.until.lock().unwrap().is_some();
-        if !was_open {
-            self.backend.make_writable(call).await?;
-        }
-        self.arm(call.ttl_ms);
+        let was_open = self.until.lock().unwrap().is_some_and(|t| t > Instant::now());
+        self.authorize(call, deadline, !was_open).await?;
         drop(_g);
         self.position().await
     }
@@ -317,15 +352,17 @@ impl<B: Backend> Hook<B> {
     }
 
     pub async fn promote(&self, call: &Call) -> Result<Position, HookError> {
+        let deadline = call.deadline()?;
         let _g = self.gate.lock().await;
         self.ready.store(false, Ordering::SeqCst);
-        let r = self.promote_locked(call).await;
+        let r = self.promote_locked(call, deadline).await;
         self.ready.store(true, Ordering::SeqCst);
+        drop(_g);
         r?;
         self.position().await
     }
 
-    async fn promote_locked(&self, call: &Call) -> Result<(), HookError> {
+    async fn promote_locked(&self, call: &Call, deadline: Instant) -> Result<(), HookError> {
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
@@ -347,6 +384,9 @@ impl<B: Backend> Hook<B> {
                 ));
             }
         }
+        if Instant::now() >= deadline {
+            return Err(HookError::Engine("lease expired before promotion".into()));
+        }
         self.fence
             .persist(FenceRecord {
                 epoch: call.epoch,
@@ -355,12 +395,9 @@ impl<B: Backend> Hook<B> {
                 fenced_at_unix: None,
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        self.backend.make_writable(call).await?;
-        if let Ok((_, _, timeline)) = self.backend.role_position().await {
-            self.observe(timeline);
-        }
-        self.arm(call.ttl_ms);
-        Ok(())
+        // position() observes the timeline after releasing the gate. Never
+        // hold up the watchdog on an extra diagnostic query.
+        self.authorize(call, deadline, true).await
     }
 
     fn read_fence(&self) -> Result<FenceRecord, HookError> {
@@ -470,7 +507,7 @@ mod tests {
     use super::*;
 
     fn call(epoch: u64, holder: &str) -> Call {
-        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000) }
+        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), deadline_unix_ms: None }
     }
 
     async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {
@@ -579,6 +616,52 @@ mod tests {
         let f = pgt::fake(recovery, lsn);
         let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(pgt::follow()));
         (Hook::new(node, Fence::new(d.path().join("fence")), b), f, d)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_lease_calls_cannot_restart_the_deadline() {
+        let (h, f, _d) = pg_hook("evo", true, 100);
+        let mut c = call(7, "evo");
+        c.ttl_ms = Some(200);
+        let guard = h.gate.lock().await;
+        let (result, ()) = tokio::join!(h.promote(&c), async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(guard);
+        });
+        assert!(result.is_err());
+        assert!(f.0.lock().unwrap().recovery);
+        assert_eq!(h.read_fence().unwrap().epoch, 0);
+        h.promote(&c).await.unwrap();
+        let old = *h.until.lock().unwrap();
+        let guard = h.gate.lock().await;
+        let (result, ()) = tokio::join!(h.keepalive(&c), async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(guard);
+        });
+        assert!(result.is_err());
+        assert_eq!(*h.until.lock().unwrap(), old);
+        f.0.lock().unwrap().down = true;
+        assert!(h.watchdog().await.is_err());
+        f.0.lock().unwrap().down = false;
+        assert!(h.watchdog().await.unwrap(), "retry an unsuccessful fence");
+        assert!(f.0.lock().unwrap().live["synchronous_standby_names"].contains("hanzo_fenced"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_host_deadline_caps_relative_ttl_and_legacy_calls_still_work() {
+        let (h, _, _d) = pg_hook("evo", true, 100);
+        let mut c: Call = serde_json::from_str(
+            r#"{"service":"pg","holder":"evo","epoch":7,"ttl_ms":30000}"#
+        ).unwrap();
+        h.promote(&c).await.unwrap();
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        c.deadline_unix_ms = Some(now_ms + 2_000);
+        h.keepalive(&c).await.unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(h.watchdog().await.unwrap());
+        c.deadline_unix_ms = Some(now_ms);
+        assert!(h.keepalive(&c).await.is_err());
+        assert!(h.until.lock().unwrap().is_none());
     }
 
     #[tokio::test]

@@ -25,6 +25,8 @@ pub(crate) struct Eng {
     pub(crate) misconfigured: bool,
     /// The hook cannot read the engine: `/position` answers 503.
     pub(crate) position_down: bool,
+    pub(crate) position_delay: Option<Duration>,
+    pub(crate) last_deadline_ms: Option<u64>,
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
@@ -83,6 +85,12 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 let body: serde_json::Value =
                     serde_json::from_slice(&buf[head_end..]).unwrap_or(serde_json::Value::Null);
                 let epoch = body["epoch"].as_u64().unwrap_or(0);
+                if line.starts_with("GET /position") {
+                    let delay = eng.lock().unwrap().position_delay;
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
                     if line.starts_with("GET /position") && e.position_down {
@@ -123,6 +131,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             (409, String::new())
                         } else {
                             e.keepalives.push(epoch);
+                            e.last_deadline_ms = body["deadline_unix_ms"].as_u64();
                             let ms = body["ttl_ms"].as_u64().unwrap_or(0);
                             e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(ms));
                             (200, "{}".into())
@@ -242,6 +251,30 @@ async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
 
 fn s(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+#[tokio::test]
+async fn stalled_position_publication_is_bounded_and_charged_to_renewal() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    let el = &t.a.elector;
+    let mut policy = el.current_policy();
+    policy.renew_interval_ms = 500;
+    el.apply_policy(&policy);
+    t.a.eng.lock().unwrap().position_delay = Some(s(6));
+    let d = tokio::time::timeout(s(2), el.reconcile(&t.store, t0 + s(1))).await.unwrap();
+    assert_eq!(d.outcome, Outcome::Renewed, "{d:?}");
+    let lease = lease_of(&t.store).await;
+    let expiry = lease.expiry().unwrap();
+    let deadline_ms = t.a.eng.lock().unwrap().last_deadline_ms.unwrap();
+    assert!(UNIX_EPOCH + Duration::from_millis(deadline_ms) <= expiry);
+    assert!(deadline_ms > 0);
+    // No advisory position reached quorum. The next delayed publication
+    // uses the last 100ms of slack above the required commit margin.
+    let near = expiry - COMMIT_MARGIN - Duration::from_millis(100);
+    let d = el.reconcile(&t.store, near).await;
+    assert_eq!(d.outcome, Outcome::Withheld, "{d:?}");
+    assert!(!d.authorized);
+    assert_eq!(lease_of(&t.store).await, lease);
 }
 
 #[tokio::test]

@@ -596,7 +596,14 @@ fn spawn_watchdog(
                             eprintln!("hanzod ha hook: {svc} initialized after engine became reachable");
                         }
                     } else {
-                        let _ = api.watchdog().await;
+                        match api.watchdog().await {
+                            Ok(false) => {}
+                            Ok(true) => eprintln!("hanzod ha hook: {svc} watchdog fenced after keepalive expiry"),
+                            Err(e) => crate::proc::rate_limited_eprintln(
+                                &format!("ha.hook.{svc}.watchdog"),
+                                &format!("hanzod ha hook: {svc} watchdog fence failed: {}", e.message()),
+                            ),
+                        }
                     }
                 }
             }
