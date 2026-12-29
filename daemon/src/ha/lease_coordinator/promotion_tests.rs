@@ -200,7 +200,7 @@ pub(super) struct Node {
     pub(super) elector: Elector,
 }
 
-fn lease_config(id: &str, hook: Hook) -> LeaseCoordinatorConfig {
+pub(super) fn lease_config(id: &str, hook: Hook) -> LeaseCoordinatorConfig {
     let mut hooks = BTreeMap::new();
     hooks.insert("pg".to_string(), hook);
     LeaseCoordinatorConfig {
@@ -216,7 +216,7 @@ fn lease_config(id: &str, hook: Hook) -> LeaseCoordinatorConfig {
     }
 }
 
-fn pg_service(id: &str) -> ServiceLease {
+pub(super) fn pg_service(id: &str) -> ServiceLease {
     ServiceLease {
         name: "pg",
         key: CANONICAL_PG_WRITER_KEY,

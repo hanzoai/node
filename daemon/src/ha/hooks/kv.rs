@@ -197,17 +197,23 @@ impl KvBackend {
         let Some(Resp::Bulk(Some(b))) = replies.next() else {
             return Err(HookError::Engine("INFO replication: bad reply".into()));
         };
-        // The floor needs both settings above zero; one that cannot be read is off.
-        let floor = replies.len() == 2 && replies.all(|r| above_zero(&r));
-        Ok(Reading { floor, ..parse_info(&String::from_utf8_lossy(&b))? })
+        // The floor is the configured one and nothing else; a setting that
+        // cannot be read is off.
+        let write = replies.next().and_then(|r| number(&r));
+        let lag = replies.next().and_then(|r| number(&r));
+        let floor = self.min_replicas > 0
+            && write == Some(u64::from(self.min_replicas))
+            && lag.is_some_and(|l| l > 0);
+        let sealed = write.is_some_and(|w| w.to_string() == REFUSE_ALL);
+        Ok(Reading { floor, sealed, ..parse_info(&String::from_utf8_lossy(&b))? })
     }
 }
 
-/// Whether a `CONFIG GET` reply holds a number above zero.
-fn above_zero(reply: &Resp) -> bool {
-    let Resp::Array(v) = reply else { return false };
-    let Some(Resp::Bulk(Some(b))) = v.get(1) else { return false };
-    std::str::from_utf8(b).ok().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > 0)
+/// The number a `CONFIG GET` reply holds.
+fn number(reply: &Resp) -> Option<u64> {
+    let Resp::Array(v) = reply else { return None };
+    let Some(Resp::Bulk(Some(b))) = v.get(1) else { return None };
+    std::str::from_utf8(b).ok()?.parse().ok()
 }
 
 pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
@@ -233,7 +239,7 @@ pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
         Role::Replica => linked != Some(true) && off <= 1,
     };
     let detached = get("master_host").as_deref() == Some(NOWHERE.0) && get("master_port").as_deref() == Some(NOWHERE.1);
-    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked, floor: false, detached })
+    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked, floor: false, sealed: false, detached })
 }
 
 impl Backend for KvBackend {
@@ -380,6 +386,8 @@ pub(crate) mod tests {
         pub link_down: bool,
         /// INFO commands answered.
         pub infos: u32,
+        /// A `SET` of this key never answers.
+        pub stalls: Option<&'static str>,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
@@ -403,6 +411,11 @@ pub(crate) mod tests {
                             })
                             .collect();
                         let up = |i: usize| a.get(i).map(|s| s.to_uppercase()).unwrap_or_default();
+                        // Matches the key, or every key when it is "*".
+                        let stalls = st.lock().unwrap().stalls;
+                        if up(0) == "SET" && stalls.is_some_and(|k| k == "*" || k == a[1]) {
+                            std::future::pending::<()>().await;
+                        }
                         let reply: String = { let mut s = st.lock().unwrap(); match (up(0).as_str(), up(1).as_str()) {
                             ("CONFIG", "SET") => {
                                 s.min_replicas = a[3].parse().unwrap();

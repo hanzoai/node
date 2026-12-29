@@ -481,3 +481,18 @@ async fn a_kv_master_resyncs_instead_of_being_marked() {
     let p = h.position().await.unwrap();
     assert_eq!((p.timeline, p.reseeded), (None, true));
 }
+
+#[tokio::test]
+async fn an_open_that_cannot_be_fenced_again_has_no_floor_and_is_retried() {
+    let (mut h, st, _d) = kv_hook("evo", false, 100).await;
+    h.backend.timeout = Duration::from_millis(300);
+    st.lock().unwrap().stalls = Some("*");
+    assert_eq!(h.promote(&call(7, "evo")).await.unwrap_err().status(), 502);
+    assert!(!h.position().await.unwrap().floor);
+    assert!(h.watchdog().await.is_err(), "the fence is retried at once");
+    st.lock().unwrap().stalls = None;
+    assert!(h.watchdog().await.unwrap());
+    assert_eq!(st.lock().unwrap().min_replicas, 99);
+    h.keepalive(&call(7, "evo")).await.unwrap();
+    assert!(h.position().await.unwrap().floor, "opened in full");
+}

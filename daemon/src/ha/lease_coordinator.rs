@@ -1859,6 +1859,8 @@ mod failover_tests;
 pub(crate) mod promotion_tests;
 #[cfg(test)]
 mod scenario_tests;
+#[cfg(test)]
+mod proof_tests;
 
 #[cfg(test)]
 mod tests {
