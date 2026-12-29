@@ -733,3 +733,13 @@ HIP-1479; receipt wire: version 3 as `attestor/receipt`.
   polling `poai_unpaired` across `HANZO_POAI_RPC_PEERS` (or LAN peers), matching
   real billed usage from Hanzo Cloud Datastore (`hanzo.cloud_usage`), signing v3
   `Usage` statements with ML-DSA-65, and broadcasting `poai_evidence`.
+
+## KV failover: what the hooks need (29 Dec 2026 outage)
+
+Every hook call ends on the local engine through its per-node ClusterIP. hanzod arrives at a pod from the node
+VM's link (10.44.0.0/16), so a NetworkPolicy that omits it leaves every hook answering 502 and nothing can be
+promoted. The log line now carries the hook's reason. A takeover needs a fresh position from a majority; with one
+member unread the promotion names it in the log and in the fence record (`unread`). An engine that answers as
+primary takes a lapsed lease only when no fresh member is ahead. A standby that cannot promote still counts as
+ahead. A kv follower whose link is down is pointed at the holder again. KV replication is asynchronous:
+`min-replicas-to-write 1` bounds replica lag (10 s) and does not wait for an acknowledgement.
