@@ -4,6 +4,10 @@
 //! KV hook: fence with `min-replicas-to-write`, promote with `REPLICAOF NO ONE`.
 
 use super::{Backend, BackupLabel, BoxFut, Call, HookError, Role};
+use crate::ha::kv_zap::{
+    is_zap_kv_url, process_require_pq, resolve_kv_zap_config, split_follow_host_port,
+    KvZapClientConfig, KvZapSession, ZapKvValue,
+};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -23,6 +27,11 @@ pub struct KvBackend {
     /// min-replicas-to-write once writable (the engine's own durability floor).
     pub min_replicas: u32,
     pub timeout: Duration,
+    /// When set, speak Pure-PQ mTLS 1.3 binary ZAP (`ZAP_MSG_KV_BIN = 302`) exclusively
+    /// with zero plaintext RESP fallback.
+    pub zap: Option<KvZapClientConfig>,
+    /// Fail closed if Pure-PQ ZAP is required even without an explicit `zap` config.
+    pub require_pq: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,7 +45,15 @@ enum Resp {
 
 impl KvBackend {
     pub fn new(addr: impl Into<String>, password_file: Option<PathBuf>, min_replicas: u32) -> Self {
-        KvBackend { addr: addr.into(), password_file, user: None, min_replicas, timeout: Duration::from_secs(5) }
+        KvBackend {
+            addr: addr.into(),
+            password_file,
+            user: None,
+            min_replicas,
+            timeout: Duration::from_secs(5),
+            zap: None,
+            require_pq: false,
+        }
     }
 
     pub fn with_user(mut self, user: Option<String>) -> Self {
@@ -44,7 +61,89 @@ impl KvBackend {
         self
     }
 
+    pub fn with_zap(mut self, zap: KvZapClientConfig) -> Self {
+        self.zap = Some(zap);
+        self.require_pq = true;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_require_pq(mut self, require_pq: bool) -> Self {
+        self.require_pq = require_pq;
+        self
+    }
+
+    fn zap_value_to_resp(status: u32, val: ZapKvValue) -> Result<Resp, HookError> {
+        match val {
+            ZapKvValue::Error(e) => Ok(Resp::Err(e)),
+            _ if status != 200 => Err(HookError::Engine(format!(
+                "kv zap: unexpected status {status} with reply {val:?}"
+            ))),
+            ZapKvValue::Null => Ok(Resp::Bulk(None)),
+            ZapKvValue::String(b) => Ok(Resp::Bulk(Some(b))),
+            ZapKvValue::Int64(n) => Ok(Resp::Int(n)),
+            ZapKvValue::Bool(b) => Ok(Resp::Int(i64::from(b))),
+            ZapKvValue::Double(d) => Ok(Resp::Bulk(Some(d.to_string().into_bytes()))),
+            ZapKvValue::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(Self::zap_value_to_resp(200, item)?);
+                }
+                Ok(Resp::Array(out))
+            }
+        }
+    }
+
+    async fn run_zap(
+        &self,
+        cfg: &KvZapClientConfig,
+        cmds: &[Vec<&str>],
+    ) -> Result<Vec<Resp>, HookError> {
+        let fut = async {
+            let mut session = KvZapSession::connect(cfg, self.timeout)
+                .await
+                .map_err(|e| HookError::Engine(format!("kv zap: {e}")))?;
+            if let Some(p) = &self.password_file {
+                let pw = tokio::fs::read_to_string(p)
+                    .await
+                    .map_err(|e| HookError::Engine(format!("kv zap: read password: {e}")))?;
+                session
+                    .auth(self.user.as_deref(), pw.trim())
+                    .await
+                    .map_err(|e| HookError::Engine(format!("kv zap: {e}")))?;
+            }
+            let mut out = Vec::with_capacity(cmds.len());
+            for c in cmds {
+                let Some((&op, rest)) = c.split_first() else {
+                    return Err(HookError::Engine("kv zap: empty command".into()));
+                };
+                let args: Vec<&[u8]> = rest.iter().map(|s| s.as_bytes()).collect();
+                let (status, val) = session
+                    .command(op, &args)
+                    .await
+                    .map_err(|e| HookError::Engine(format!("kv zap: {e}")))?;
+                out.push(Self::zap_value_to_resp(status, val)?);
+            }
+            Ok::<_, HookError>(out)
+        };
+        tokio::time::timeout(self.timeout, fut)
+            .await
+            .map_err(|_| HookError::Engine("kv zap timed out".into()))?
+    }
+
     async fn run(&self, cmds: &[Vec<&str>]) -> Result<Vec<Resp>, HookError> {
+        if let Some(cfg) = &self.zap {
+            return self.run_zap(cfg, cmds).await;
+        }
+        if is_zap_kv_url(&self.addr) || self.require_pq || process_require_pq() {
+            let env_get = |k: &str| std::env::var(k).ok();
+            let cfg = resolve_kv_zap_config("HANZO_HA_KV_PROBE_ADDR", &self.addr, true, &env_get)
+                .map_err(|e| HookError::Engine(format!("kv zap: {e}")))?
+                .ok_or_else(|| {
+                    HookError::Engine("kv zap: Pure-PQ ZAP required (plaintext RESP disabled)".into())
+                })?;
+            return self.run_zap(&cfg, cmds).await;
+        }
         let fut = async {
             let s = TcpStream::connect(&self.addr).await?;
             let (r, mut w) = s.into_split();
@@ -80,6 +179,7 @@ impl KvBackend {
     async fn ok(&self, cmd: &[&str]) -> Result<(), HookError> {
         match self.one(cmd).await? {
             Resp::Simple(_) => Ok(()),
+            Resp::Bulk(Some(b)) if b.eq_ignore_ascii_case(b"OK") => Ok(()),
             Resp::Err(e) => Err(HookError::Engine(format!("{}: {e}", cmd[0]))),
             other => Err(HookError::Engine(format!("{}: unexpected {other:?}", cmd[0]))),
         }
@@ -168,10 +268,9 @@ impl Backend for KvBackend {
 
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
-            let (h, p) = addr
-                .rsplit_once(':')
-                .ok_or_else(|| HookError::Unsupported(format!("follow {addr:?}: want host:port")))?;
-            self.ok(&["REPLICAOF", h, p]).await?;
+            let (h, p) = split_follow_host_port(addr)
+                .map_err(|_| HookError::Unsupported(format!("follow {addr:?}: want host:port")))?;
+            self.ok(&["REPLICAOF", &h, &p]).await?;
             let (role, _) = self.info().await?;
             if role != Role::Replica {
                 return Err(HookError::Engine("still a primary after REPLICAOF".into()));
@@ -326,5 +425,91 @@ pub(crate) mod tests {
             (Role::Replica, 40)
         );
         assert!(parse_info("role:weird\r\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn kv_backend_speaks_pure_pq_binary_zap_for_promote_fence_and_follow() {
+        use crate::ha::kv_zap::tests::{spawn_mock_pq_zap_kv, MockZapKvState};
+        use crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki;
+        use crate::ha::quasar_zap::QuasarZapTlsConfig;
+
+        let pki = generate_ephemeral_pure_pq_pki("kv-hook-zap");
+        let dir = tempfile::tempdir().unwrap();
+        let pw_path = dir.path().join("ha.pass");
+        std::fs::write(&pw_path, "hook-pq-pass\n").unwrap();
+
+        let server_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem),
+            key_pem: Some(pki.server_key_pem),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let (addr, st) = spawn_mock_pq_zap_kv(
+            server_tls,
+            MockZapKvState {
+                master: false,
+                offset: 512,
+                require_auth: Some((Some("ha".into()), "hook-pq-pass".into())),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let zap_cfg = KvZapClientConfig {
+            addr: addr.clone(),
+            server_name: "localhost".into(),
+            tls: QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: true,
+                cert_pem: Some(pki.client_cert_pem),
+                key_pem: Some(pki.client_key_pem),
+                ca_pem: Some(pki.ca_cert_pem),
+                ..Default::default()
+            },
+            db: 0,
+        };
+
+        let backend = KvBackend::new(format!("zap+pq://{addr}"), Some(pw_path), 1)
+            .with_user(Some("ha".into()))
+            .with_zap(zap_cfg);
+
+        // 1. role_position over Pure-PQ ZAP
+        assert_eq!(backend.role_position().await.unwrap(), (Role::Replica, 512, None));
+
+        // 2. promote -> REPLICAOF NO ONE + durability floor + epoch fence key
+        let call = Call {
+            service: "kv".into(),
+            epoch: 7,
+            holder: "dgx".into(),
+            key: "/hanzo/ha/kv/master".into(),
+            follow: None,
+            ttl_ms: None,
+        };
+        backend.make_writable(&call).await.unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert!(s.master);
+            assert_eq!(s.min_replicas, 1);
+            assert_eq!(s.data.get(FENCE_KEY).map(String::as_str), Some("7:dgx"));
+        }
+
+        // 3. fence_writes -> min-replicas-to-write=99 + SET probe returns NOREPLICAS (status 400 TLV error)
+        backend.fence_writes().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+
+        // 4. follow -> strips zap+pq:// scheme and issues REPLICAOF <host> <port>
+        backend.follow("zap+pq://192.0.2.20:9653").await.unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert!(!s.master);
+            assert_eq!(s.following.as_deref(), Some("192.0.2.20:9653"));
+        }
+
+        // 5. Fail closed when require_pq=true and no TLS config is available (zero RESP fallback).
+        let (resp_addr, _) = fake(true, 10).await;
+        let fail_closed = KvBackend::new(format!("zap+pq://{resp_addr}"), None, 1);
+        assert!(fail_closed.role_position().await.is_err());
     }
 }

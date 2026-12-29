@@ -19,6 +19,7 @@ pub mod keeper_adapter;
 pub mod keeper_server;
 #[cfg(feature = "k3s-etcd-compat")]
 pub mod kine;
+pub mod kv_zap;
 pub mod metrics;
 #[cfg(unix)]
 mod bootstrap_zap;
@@ -44,7 +45,7 @@ use crate::ha::keeper_server::{
 };
 #[cfg(feature = "k3s-etcd-compat")]
 use crate::ha::kine::KineAdapter;
-use crate::ha::metrics::HaServerHandle;
+use crate::ha::metrics::{is_metrics_addr_disabled, HaServerHandle};
 use crate::ha::lease_coordinator::{
     ha_config_key, validate_service_name, HaWriterLease, LeaseCoordinatorConfig,
     LeaseCoordinatorHandle, ServiceHaPolicy, DEFAULT_LEASE_TTL_SECS, DEFAULT_RENEW_INTERVAL_SECS,
@@ -395,14 +396,38 @@ impl HaConfig {
             }
         });
 
-        let metrics_addr = str_opt(
-            &[
-                "HANZO_HA_METRICS_BIND_ADDRESS",
-                "HANZO_HA_METRICS",
-            ],
-            "metrics",
+        let metrics_disable_http = str_opt(
+            &["HANZO_HA_METRICS_DISABLE_HTTP"],
+            "metrics_disable_http",
         )
-        .unwrap_or_else(|| "127.0.0.1:2381".to_string());
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("metrics_disable_http")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+
+        let metrics_addr = if metrics_disable_http {
+            String::new()
+        } else if let Some(raw) = env_fn("HANZO_HA_METRICS_BIND_ADDRESS")
+            .or_else(|| env_fn("HANZO_HA_METRICS"))
+        {
+            if is_metrics_addr_disabled(&raw) {
+                String::new()
+            } else {
+                raw.trim().to_string()
+            }
+        } else if let Some(v) = json_cfg.get("metrics") {
+            match v {
+                Value::Bool(false) | Value::Null => String::new(),
+                Value::String(s) if is_metrics_addr_disabled(s) => String::new(),
+                Value::String(s) => s.trim().to_string(),
+                _ => "127.0.0.1:2381".to_string(),
+            }
+        } else {
+            "127.0.0.1:2381".to_string()
+        };
 
         let keeper_listen = str_opt(
             &["HANZO_HA_KEEPER_LISTEN", "HANZO_KEEPER_LISTEN"],
@@ -1559,7 +1584,7 @@ impl Ha {
             "db_size": bstat.db_size,
             "listen": (self.cfg.adapter != "zap-only").then_some(&self.cfg.listen_addr),
             "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
-            "metrics": self.cfg.metrics_addr,
+            "metrics": (!is_metrics_addr_disabled(&self.cfg.metrics_addr)).then_some(&self.cfg.metrics_addr),
             "keeper_listen": self.cfg.keeper_listen,
             "keeper": self
                 .keeper_ref
@@ -4973,5 +4998,67 @@ mod tests {
         let (ok, report) = HaConfig::preflight(&Value::Null, &inherited).await;
         assert!(ok, "{report:#}");
         assert_eq!(report["quasar_peer_tls_mtls"], true);
+    }
+
+    #[tokio::test]
+    async fn metrics_http_disabled_by_off_none_empty_and_disable_http_flag() {
+        for off_val in ["off", "OFF", "none", "false", "0", "disabled", "", "   "] {
+            let mut env = HashMap::new();
+            env.insert("HANZO_HA_NODE_ID".into(), "no-http-node".into());
+            env.insert("HANZO_HA_METRICS_BIND_ADDRESS".into(), off_val.into());
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert!(cfg.config_error.is_none(), "off_val={off_val:?}: {:?}", cfg.config_error);
+            assert!(
+                cfg.metrics_addr.is_empty(),
+                "off_val={off_val:?} must disable metrics_addr, got {:?}",
+                cfg.metrics_addr
+            );
+        }
+
+        // HANZO_HA_ADAPTER=zap-only + HANZO_HA_METRICS_DISABLE_HTTP=1 disables HTTP metrics.
+        let mut zap_no_http = HashMap::new();
+        zap_no_http.insert("HANZO_HA_NODE_ID".into(), "zap-no-http".into());
+        zap_no_http.insert("HANZO_HA_ADAPTER".into(), "zap-only".into());
+        zap_no_http.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), "127.0.0.1:9182".into());
+        zap_no_http.insert("HANZO_HA_METRICS_DISABLE_HTTP".into(), "1".into());
+        let cfg = HaConfig::from_sources(&Value::Null, &zap_no_http);
+        assert!(cfg.config_error.is_none(), "{:?}", cfg.config_error);
+        assert!(cfg.metrics_addr.is_empty());
+
+        // Live startup with HANZO_HA_METRICS_BIND_ADDRESS=off succeeds and binds ZERO HTTP port.
+        let dir = tempfile::tempdir().unwrap();
+        let qz_port = crate::proc::free_port().unwrap();
+        let qz_addr = format!("127.0.0.1:{qz_port}");
+        let mut env = HashMap::new();
+        env.insert("HANZO_HA_NODE_ID".into(), "http-free-0".into());
+        env.insert("HANZO_HA_ADAPTER".into(), "zap-only".into());
+        env.insert("HANZO_HA_METRICS_BIND_ADDRESS".into(), "off".into());
+        env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
+        env.insert("HANZO_HA_SYNC".into(), "false".into());
+        env.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), qz_addr.clone());
+        env.insert("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED".into(), "http-free-seed".into());
+
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        assert!(cfg.config_error.is_none());
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(ledger, cfg);
+        assert!(ha.ensure_running().await.unwrap());
+        {
+            let rt = ha.runtime.lock().await;
+            let running = rt.as_ref().unwrap();
+            assert!(
+                running.server.metrics_addr.is_none(),
+                "HANZO_HA_METRICS_BIND_ADDRESS=off must bind zero HTTP metrics port"
+            );
+            assert!(
+                running.server.grpc_addr.is_none(),
+                "zap-only must bind zero gRPC port"
+            );
+        }
+        let st = ha.status();
+        assert_eq!(st["running"], true);
+        assert_eq!(st["metrics"], Value::Null);
+        assert_eq!(st["listen"], Value::Null);
+        ha.stop_embedded().await;
     }
 }

@@ -216,6 +216,13 @@ pub enum Probe {
         user: String,
         password_file: PathBuf,
     },
+    /// Pure-PQ mTLS 1.3 binary ZAP KV (`ZAP_MSG_KV_BIN = 302`) `ROLE` probe
+    /// (after optional `AUTH [<user>] <password>`). Zero plaintext RESP fallback.
+    KvZap {
+        client: crate::ha::kv_zap::KvZapClientConfig,
+        user: Option<String>,
+        password_file: Option<PathBuf>,
+    },
     /// HTTP health probe (`GET <url>`). A 2xx response verifies authority
     /// (`Primary`), any non-2xx HTTP status fails closed (`NotPrimary`), and
     /// transport/timeout errors yield `Unreachable`.
@@ -235,9 +242,22 @@ impl Probe {
                 Probe::Kv {
                     addr,
                     password_file,
-                } => verify_kv(addr, password_file.as_deref(), None).await,
+                } => verify_kv(addr, password_file.as_deref(), None, timeout).await,
                 Probe::KvAcl { addr, user, password_file } => {
-                    verify_kv(addr, Some(password_file), Some(user)).await
+                    verify_kv(addr, Some(password_file), Some(user), timeout).await
+                }
+                Probe::KvZap {
+                    client,
+                    user,
+                    password_file,
+                } => {
+                    crate::ha::kv_zap::verify_kv_zap(
+                        client,
+                        password_file.as_deref(),
+                        user.as_deref(),
+                        timeout,
+                    )
+                    .await
                 }
                 Probe::Http { url } => verify_http(url, timeout).await,
             }
@@ -320,7 +340,34 @@ async fn verify_kv(
     addr: &str,
     password_file: Option<&std::path::Path>,
     user: Option<&str>,
+    timeout: Duration,
 ) -> Verdict {
+    if crate::ha::kv_zap::is_zap_kv_url(addr) || crate::ha::kv_zap::process_require_pq() {
+        let env_get = |k: &str| std::env::var(k).ok();
+        let cfg = match crate::ha::kv_zap::resolve_kv_zap_config(
+            "HANZO_HA_KV_PROBE_ADDR",
+            addr,
+            true,
+            &env_get,
+        ) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                crate::proc::rate_limited_eprintln(
+                    "ha.kv.zap.probe",
+                    "hanzod ha kv zap probe misconfigured: Pure-PQ ZAP required",
+                );
+                return Verdict::Misconfigured;
+            }
+            Err(why) => {
+                crate::proc::rate_limited_eprintln(
+                    "ha.kv.zap.probe",
+                    &format!("hanzod ha kv zap probe misconfigured: {why}"),
+                );
+                return Verdict::Misconfigured;
+            }
+        };
+        return crate::ha::kv_zap::verify_kv_zap(&cfg, password_file, user, timeout).await;
+    }
     let Ok(stream) = TcpStream::connect(addr).await else {
         return Verdict::Unreachable;
     };
@@ -574,31 +621,61 @@ impl LeaseCoordinatorConfig {
             }
         }
 
-        if let Some(addr) = get("HANZO_HA_KV_ADDR") {
-            let addr = host_port("HANZO_HA_KV_ADDR", &addr)?;
-            let probe_addr = match get("HANZO_HA_KV_PROBE_ADDR") {
-                Some(a) => host_port("HANZO_HA_KV_PROBE_ADDR", &a)?,
-                None => addr.clone(),
+        if let Some(raw_addr) = get("HANZO_HA_KV_ADDR") {
+            let parsed_addr = crate::ha::kv_zap::parse_kv_addr("HANZO_HA_KV_ADDR", &raw_addr)?;
+            let raw_probe = get("HANZO_HA_KV_PROBE_ADDR").unwrap_or_else(|| raw_addr.clone());
+            let parsed_probe =
+                crate::ha::kv_zap::parse_kv_addr("HANZO_HA_KV_PROBE_ADDR", &raw_probe)?;
+            let zap_cfg = crate::ha::kv_zap::resolve_kv_zap_config(
+                "HANZO_HA_KV_PROBE_ADDR",
+                &raw_probe,
+                parsed_addr.is_zap,
+                &env,
+            )?;
+            let (user, password_file) = match env("HANZO_HA_KV_USER") {
+                None => (None, get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from)),
+                Some(user) => {
+                    if user.is_empty()
+                        || user.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        return Err(
+                            "HANZO_HA_KV_USER must be a nonempty ACL name without whitespace"
+                                .into(),
+                        );
+                    }
+                    let file = get("HANZO_HA_KV_PASSWORD_FILE")
+                        .ok_or("HANZO_HA_KV_USER requires HANZO_HA_KV_PASSWORD_FILE")?;
+                    (Some(user), Some(PathBuf::from(file)))
+                }
+            };
+            let probe = match zap_cfg {
+                Some(client) => Probe::KvZap {
+                    client,
+                    user,
+                    password_file,
+                },
+                None => match user {
+                    None => Probe::Kv {
+                        addr: parsed_probe.host_port,
+                        password_file,
+                    },
+                    Some(user) => Probe::KvAcl {
+                        addr: parsed_probe.host_port,
+                        user,
+                        password_file: password_file.expect("validated above"),
+                    },
+                },
             };
             services.push(ServiceLease {
                 name: "kv",
                 key: CANONICAL_KV_MASTER_KEY,
-                addr,
-                default_port: 6380,
-                probe: match env("HANZO_HA_KV_USER") {
-                    None => Probe::Kv {
-                        addr: probe_addr,
-                        password_file: get("HANZO_HA_KV_PASSWORD_FILE").map(PathBuf::from),
-                    },
-                    Some(user) => {
-                        if user.is_empty() || user.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                            return Err("HANZO_HA_KV_USER must be a nonempty ACL name without whitespace".into());
-                        }
-                        let file = get("HANZO_HA_KV_PASSWORD_FILE")
-                            .ok_or("HANZO_HA_KV_USER requires HANZO_HA_KV_PASSWORD_FILE")?;
-                        Probe::KvAcl { addr: probe_addr, user, password_file: file.into() }
-                    }
+                addr: parsed_addr.host_port,
+                default_port: if parsed_addr.is_zap {
+                    crate::ha::kv_zap::ZAP_KV_DEFAULT_PORT
+                } else {
+                    6380
                 },
+                probe,
                 takeover: flag(get("HANZO_HA_KV_TAKEOVER")),
             });
         }
@@ -1904,6 +1981,70 @@ mod tests {
         assert_eq!(kv_role(&reply[..], &mut sent, Some(&file), user).await, Verdict::Unreachable);
         assert_eq!(kv_role(&reply[..], &mut sent, None, user).await, Verdict::Unreachable);
         assert!(sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn kv_zap_pq_config_and_fail_closed_without_resp_fallback() {
+        // 1. zap+pq:// in HANZO_HA_KV_PROBE_ADDR inherits HANZO_HA_QUASAR_ZAP_TLS_* and defaults server_name.
+        let cfg = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &members(&["a", "b", "c"]),
+            env_of(&[
+                ("HANZO_HA_KV_ADDR", "zap+pq://192.0.2.1:9653"),
+                ("HANZO_HA_KV_PROBE_ADDR", "zap+pq://127.0.0.1:9653"),
+                ("HANZO_HA_QUASAR_ZAP_TLS_CERT", "/etc/pq/tls.crt"),
+                ("HANZO_HA_QUASAR_ZAP_TLS_KEY", "/etc/pq/tls.key"),
+                ("HANZO_HA_QUASAR_ZAP_TLS_CA", "/etc/pq/ca.crt"),
+                ("HANZO_HA_KV_USER", "ha"),
+                ("HANZO_HA_KV_PASSWORD_FILE", "/run/hanzo/kv.pass"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.services.len(), 1);
+        let kv = &cfg.services[0];
+        assert_eq!(kv.addr, "192.0.2.1:9653");
+        assert_eq!(kv.default_port, 9653);
+        match &kv.probe {
+            Probe::KvZap { client, user, password_file } => {
+                assert_eq!(client.addr, "127.0.0.1:9653");
+                assert_eq!(client.server_name, crate::ha::kv_zap::DEFAULT_KV_ZAP_SERVER_NAME);
+                assert_eq!(user.as_deref(), Some("ha"));
+                assert_eq!(password_file.as_deref(), Some(std::path::Path::new("/run/hanzo/kv.pass")));
+            }
+            other => panic!("expected Probe::KvZap, got {other:?}"),
+        }
+
+        // 2. zap+pq:// or HANZO_ZAP_REQUIRE_PQ=true without TLS certs fails closed at config load.
+        assert!(LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &[],
+            env_of(&[("HANZO_HA_KV_ADDR", "zap+pq://127.0.0.1:9653")]),
+        )
+        .is_err());
+        assert!(LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &[],
+            env_of(&[
+                ("HANZO_HA_KV_ADDR", "127.0.0.1:9653"),
+                ("HANZO_ZAP_REQUIRE_PQ", "true"),
+            ]),
+        )
+        .is_err());
+
+        // 3. Direct Probe::Kv with zap+pq:// pointing at a plaintext RESP master NEVER falls back to RESP.
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = ln.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = ln.accept().await {
+                let _ = s.write_all(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n").await;
+            }
+        });
+        let probe = Probe::Kv {
+            addr: format!("zap+pq://{plain_addr}"),
+            password_file: None,
+        };
+        assert_ne!(probe.verify().await, Verdict::Primary);
     }
 
     #[test]

@@ -39,8 +39,20 @@ pub async fn bind_reuseaddr(listen_addr: &str) -> Result<TcpListener, String> {
         .map_err(|e| format!("listen {listen_addr}: {e}"))
 }
 
+/// True when a metrics bind address explicitly disables the loopback HTTP listener
+/// (empty string, `0`, `false`, `off`, `none`, or `disabled`).
+pub(crate) fn is_metrics_addr_disabled(addr: &str) -> bool {
+    let t = addr.trim();
+    t.is_empty()
+        || matches!(
+            t.to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "none" | "disabled"
+        )
+}
+
 pub struct HaServerHandle {
     pub grpc_addr: Option<SocketAddr>,
+    pub metrics_addr: Option<SocketAddr>,
     shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
     grpc_task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
@@ -53,19 +65,22 @@ impl HaServerHandle {
         backend: Arc<dyn StorageBackend>,
         metrics_addr: &str,
     ) -> Result<Self, String> {
-        let metrics_task = if !metrics_addr.is_empty() && metrics_addr != "0" {
+        let (bound_metrics, metrics_task) = if !is_metrics_addr_disabled(metrics_addr) {
             let mln = bind_reuseaddr(metrics_addr)
                 .await
                 .map_err(|e| format!("ha metrics {e}"))?;
-            Some(tokio::spawn(async move {
+            let local = mln.local_addr().ok();
+            let task = tokio::spawn(async move {
                 serve_metrics_http(mln, backend).await;
-            }))
+            });
+            (local, Some(task))
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
             grpc_addr: None,
+            metrics_addr: bound_metrics,
             shutdown_tx: StdMutex::new(None),
             grpc_task: None,
             metrics_task,

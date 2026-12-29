@@ -221,13 +221,31 @@ impl HookConfig {
         let fence = Fence::new(&self.fence_file);
         match self.service {
             "kv" => {
-                let addr = get("HANZO_HA_KV_PROBE_ADDR").or_else(|| get("HANZO_HA_KV_ADDR")).ok_or("HANZO_HA_KV_ADDR is required")?;
-                let min = get("HANZO_HA_KV_MIN_REPLICAS").map(|v| v.parse::<u32>().map_err(|e| e.to_string())).transpose()?.unwrap_or(1);
+                let kv_addr = get("HANZO_HA_KV_ADDR");
+                let raw_addr = get("HANZO_HA_KV_PROBE_ADDR")
+                    .or_else(|| kv_addr.clone())
+                    .ok_or("HANZO_HA_KV_ADDR is required")?;
+                let force_pq = kv_addr
+                    .as_deref()
+                    .is_some_and(crate::ha::kv_zap::is_zap_kv_url);
+                let min = get("HANZO_HA_KV_MIN_REPLICAS")
+                    .map(|v| v.parse::<u32>().map_err(|e| e.to_string()))
+                    .transpose()?
+                    .unwrap_or(1);
                 let pw_file = get("HANZO_HA_KV_HOOK_PASSWORD_FILE")
                     .or_else(|| get("HANZO_HA_KV_PASSWORD_FILE"))
                     .map(PathBuf::from);
                 let user = get("HANZO_HA_KV_HOOK_USER").or_else(|| get("HANZO_HA_KV_USER"));
-                Ok(Arc::new(Hook::new(&self.node, fence, KvBackend::new(addr, pw_file, min).with_user(user))))
+                let mut backend = KvBackend::new(raw_addr.clone(), pw_file, min).with_user(user);
+                if let Some(zap_cfg) = crate::ha::kv_zap::resolve_kv_zap_config(
+                    "HANZO_HA_KV_PROBE_ADDR",
+                    &raw_addr,
+                    force_pq,
+                    get,
+                )? {
+                    backend = backend.with_zap(zap_cfg);
+                }
+                Ok(Arc::new(Hook::new(&self.node, fence, backend)))
             }
             "pg" => {
                 let file = get("HANZO_HA_PG_CONNINFO_FILE").ok_or("HANZO_HA_PG_CONNINFO_FILE is required")?;
@@ -1256,5 +1274,94 @@ mod tests {
         let err = bind_zap_unix(&regular).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep-me");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kv_hook_over_zap_unix_drives_pure_pq_zap_kv_with_zero_resp_or_http() {
+        use crate::ha::kv_zap::tests::{spawn_mock_pq_zap_kv, MockZapKvState};
+        use crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki;
+        use crate::ha::quasar_zap::QuasarZapTlsConfig;
+
+        let pki = generate_ephemeral_pure_pq_pki("kv-hook-server-e2e");
+        let d = tempfile::tempdir().unwrap();
+        let tok = d.path().join("tok");
+        let fence = d.path().join("fence");
+        let sock = d.path().join("kv-ha-hook.sock");
+        let tls_dir = d.path().join("pq-tls");
+        let pw_file = d.path().join("ha.pass");
+        std::fs::create_dir_all(&tls_dir).unwrap();
+        std::fs::write(&tok, "zap-hook-tok\n").unwrap();
+        std::fs::write(&pw_file, "kv-pq-secret\n").unwrap();
+        std::fs::write(tls_dir.join("ca.crt"), &pki.ca_cert_pem).unwrap();
+        std::fs::write(tls_dir.join("tls.crt"), &pki.client_cert_pem).unwrap();
+        std::fs::write(tls_dir.join("tls.key"), &pki.client_key_pem).unwrap();
+
+        let server_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem),
+            key_pem: Some(pki.server_key_pem),
+            ca_pem: Some(pki.ca_cert_pem),
+            ..Default::default()
+        };
+        let (kv_addr, st) = spawn_mock_pq_zap_kv(
+            server_tls,
+            MockZapKvState {
+                master: false,
+                offset: 901,
+                require_auth: Some((Some("ha".into()), "kv-pq-secret".into())),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let url = format!("zap+unix://{}", sock.display());
+        let tok_s = tok.to_string_lossy().into_owned();
+        let fence_s = fence.to_string_lossy().into_owned();
+        let tls_dir_s = tls_dir.to_string_lossy().into_owned();
+        let pw_s = pw_file.to_string_lossy().into_owned();
+        let probe_url = format!("zap+pq://{kv_addr}");
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some(url.clone()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok_s.clone()),
+            "HANZO_HA_NODE_ID" => Some("dgx".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence_s.clone()),
+            "HANZO_HA_KV_ADDR" => Some(probe_url.clone()),
+            "HANZO_HA_KV_ZAP_TLS_DIR" => Some(tls_dir_s.clone()),
+            "HANZO_HA_KV_ZAP_SERVER_NAME" => Some("localhost".into()),
+            "HANZO_HA_KV_HOOK_USER" => Some("ha".into()),
+            "HANZO_HA_KV_HOOK_PASSWORD_FILE" => Some(pw_s.clone()),
+            _ => None,
+        };
+
+        let mut handles = spawn_from_env(&get).await.unwrap();
+        assert_eq!(handles.len(), 1);
+        let h = handles.remove(0);
+        assert!(h.addr().is_none(), "zap+unix hook must open zero TCP ports");
+
+        let client = crate::ha::promoter::Hook {
+            base: format!("zap+unix://{}", sock.display()),
+            token_file: tok.clone(),
+        };
+        let pos = client.position().await.unwrap();
+        assert_eq!((pos.role.as_str(), pos.position, pos.ready), ("replica", 901, true));
+
+        // Promote -> REPLICAOF NO ONE over Pure-PQ binary ZAP
+        client.promote("kv", 10, "dgx", "/hanzo/ha/kv/master").await.unwrap();
+        assert!(st.lock().unwrap().master);
+
+        // Demote + follow -> REPLICAOF <host> <port> over Pure-PQ binary ZAP
+        client
+            .demote("kv", 11, "evo", "/hanzo/ha/kv/master", Some("192.0.2.9:9653"))
+            .await
+            .unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert!(!s.master);
+            assert_eq!(s.following.as_deref(), Some("192.0.2.9:9653"));
+        }
+
+        h.shutdown().await;
     }
 }
