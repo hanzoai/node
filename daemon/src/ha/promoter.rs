@@ -78,19 +78,7 @@ impl std::fmt::Display for HookError {
     }
 }
 
-#[derive(Serialize)]
-struct Call<'a> {
-    service: &'a str,
-    epoch: u64,
-    holder: &'a str,
-    key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    follow: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ttl_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    deadline_unix_ms: Option<u64>,
-}
+use super::hooks::Call;
 
 /// A local hook is the only kind there is: a hook that names another host
 /// would let a lease grant reach across the network. Accepts native
@@ -136,10 +124,10 @@ impl Hook {
         sock_path: &str,
         method: &'static str,
         path: &'static str,
-        body: Option<String>,
+        call: Option<Call>,
         timeout: Duration,
-    ) -> Result<String, HookError> {
-        use crate::ha::hooks::{encode_hook_zap_request, HookOp, MAX_HOOK_ZAP_PAYLOAD};
+    ) -> Result<Position, HookError> {
+        use crate::ha::hooks::{encode_hook_zap_request, wire, HookOp, MAX_HOOK_ZAP_PAYLOAD};
         use crate::ha::zap::{
             read_frame_async_bounded, write_frame_async, ZapFrame, MSG_HOOK_REQ, MSG_HOOK_RESP,
         };
@@ -153,7 +141,12 @@ impl Hook {
         let token = tokio::fs::read_to_string(&self.token_file)
             .await
             .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
-        let payload = encode_hook_zap_request(op, &token, body.as_deref().unwrap_or("").as_bytes())
+        let body = match call {
+            None if op == HookOp::Position => Vec::new(),
+            Some(c) => wire::encode_call(op, &c).map_err(|e| HookError::Failed(e.to_string()))?,
+            None => return Err(HookError::Failed("missing hook call".into())),
+        };
+        let payload = encode_hook_zap_request(op, &token, &body)
             .map_err(HookError::Failed)?;
         let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
         let fut = async move {
@@ -164,7 +157,7 @@ impl Hook {
                 &mut stream,
                 &ZapFrame {
                     msg_type: MSG_HOOK_REQ,
-                    flags: 0,
+                    flags: wire::VERSION,
                     req_id,
                     payload,
                 },
@@ -183,9 +176,9 @@ impl Hook {
                 return Err(HookError::Failed(format!("hook {path}: invalid ZAP response frame")));
             }
             match resp.flags {
-                200 => String::from_utf8(resp.payload)
-                    .map_err(|e| HookError::Failed(format!("hook {path}: utf8: {e}"))),
-                409 => Err(HookError::Stale),
+                200 => wire::decode_position(&resp.payload)
+                    .map_err(|e| HookError::Failed(format!("hook {path}: {e}"))),
+                409 if resp.payload == [wire::VERSION as u8] => Err(HookError::Stale),
                 c => Err(HookError::Failed(format!("hook {path} answered {c}"))),
             }
         };
@@ -198,13 +191,13 @@ impl Hook {
         &self,
         method: &'static str,
         path: &'static str,
-        body: Option<String>,
+        body: Option<Call>,
         timeout: Duration,
-    ) -> Result<String, HookError> {
+    ) -> Result<Option<Position>, HookError> {
         if let Some(sock_path) = self.base.strip_prefix("zap+unix://") {
             #[cfg(unix)]
             {
-                return self.request_zap_unix(sock_path, method, path, body, timeout).await;
+                return self.request_zap_unix(sock_path, method, path, body, timeout).await.map(Some);
             }
             #[cfg(not(unix))]
             {
@@ -212,6 +205,9 @@ impl Hook {
                 return Err(HookError::Failed("zap+unix:// hooks require Unix".into()));
             }
         }
+        // Only explicitly configured legacy loopback HTTP uses JSON.
+        let body = body.as_ref().map(serde_json::to_string).transpose()
+            .map_err(|e| HookError::Failed(e.to_string()))?;
         let url = format!("{}{}", self.base, path);
         let token_file = self.token_file.clone();
         tokio::task::spawn_blocking(move || {
@@ -227,7 +223,15 @@ impl Hook {
                 None => req.call(),
             };
             match res {
-                Ok(r) => r.into_string().map_err(|e| HookError::Failed(e.to_string())),
+                Ok(r) => {
+                    let text = r.into_string().map_err(|e| HookError::Failed(e.to_string()))?;
+                    if method == "GET" {
+                        serde_json::from_str(&text).map(Some)
+                            .map_err(|e| HookError::Failed(format!("hook {path}: {e}")))
+                    } else {
+                        Ok(None)
+                    }
+                }
                 Err(ureq::Error::Status(409, _)) => Err(HookError::Stale),
                 Err(ureq::Error::Status(c, _)) => Err(HookError::Failed(format!("hook {path} answered {c}"))),
                 Err(e) => Err(HookError::Failed(format!("hook {path}: {e}"))),
@@ -238,8 +242,8 @@ impl Hook {
     }
 
     pub async fn position(&self) -> Result<Position, HookError> {
-        let s = self.request("GET", "/position", None, HOOK_TIMEOUT).await?;
-        serde_json::from_str(&s).map_err(|e| HookError::Failed(format!("hook /position: {e}")))
+        self.request("GET", "/position", None, HOOK_TIMEOUT).await?
+            .ok_or_else(|| HookError::Failed("missing position".into()))
     }
 
     async fn call(
@@ -254,8 +258,10 @@ impl Hook {
         deadline_unix_ms: Option<u64>,
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, deadline_unix_ms })
-            .map_err(|e| HookError::Failed(e.to_string()))?;
+        let body = Call {
+            service: service.into(), epoch, holder: holder.into(), key: key.into(),
+            follow: follow.map(str::to_owned), ttl_ms, deadline_unix_ms,
+        };
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 

@@ -29,6 +29,8 @@ mod fence;
 mod kv;
 mod pg;
 mod server;
+#[cfg(unix)]
+pub(super) mod wire;
 
 pub use fence::{Fence, FenceRecord};
 pub use kv::KvBackend;
@@ -81,7 +83,7 @@ impl HookError {
 }
 
 /// What a hook is asked to do. `holder` is the lease holder's node name.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Call {
     #[serde(default, alias = "domain")]
     pub service: String,
@@ -90,14 +92,14 @@ pub struct Call {
     #[serde(default)]
     pub key: String,
     /// `host:port` of the new writer, for a demoted engine that should follow it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<String>,
     /// How long the engine may stay writable without another keepalive.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
     /// Optional same-host deadline from the local coordinator. The wire
     /// envelope is unchanged for both ZAP/Unix and loopback HTTP.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
 }
 
