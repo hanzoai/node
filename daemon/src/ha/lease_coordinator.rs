@@ -49,7 +49,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
-use election::unread_among;
+use election::{positions_of, replicas_advice, unread_among};
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
@@ -1209,7 +1209,11 @@ impl Elector {
         if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &active_members, &records) {
             crate::proc::rate_limited_eprintln(
                 "ha.promote.ineligible",
-                &format!("hanzod ha {}: not eligible to promote: {why}", self.service.name),
+                &format!(
+                    "hanzod ha {}: not eligible to promote: {why}; {}",
+                    self.service.name,
+                    positions_of(&active_members, &records)
+                ),
             );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
@@ -1577,7 +1581,11 @@ impl Elector {
         let verdict = self.verify_local().await;
         let now = clock();
         if verdict != Verdict::Primary {
-            let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
+            let mut detail = format!("local writer is {verdict:?}; only a verified primary is granted");
+            if self.service.name == "kv" && verdict == Verdict::NotPrimary && self.hook().is_some() {
+                detail = format!("{detail}. {}", replicas_advice(&members, &records));
+                eprintln!("hanzod ha kv: grant refused: {detail}");
+            }
             return self.decide(Outcome::Refused, None, detail);
         }
         let epoch = floor.max(st.high_water) + 1;
