@@ -19,22 +19,63 @@ fn url_helpers_derive_quic_and_ws_endpoints() {
         quic_url_for("http://127.0.0.1:8080", "/v1/workflow/zap/w1"),
         None
     );
-    // Pure-PQ zap+pq:// derives both QUIC WebTransport and WSS endpoints.
+    // Canonical Pure-PQ zap:// (no -pq suffix required) plus backward-compatible
+    // aliases zap+pq:// and zap+purepq:// all derive QUIC WebTransport & WSS endpoints
+    // and enforce strict ML-KEM-1024.
+    for scheme in ["zap://", "zap+pq://", "zap+purepq://", "ZAP://"] {
+        assert!(is_zap_scheme(&format!("{scheme}api.hanzo.ai")));
+        assert_eq!(
+            quic_url_for(&format!("{scheme}api.hanzo.ai"), "/v1/zap").as_deref(),
+            Some("https://zap.hanzo.ai/v1/zap")
+        );
+        assert_eq!(
+            quic_url_for(&format!("{scheme}zap.hanzo.ai:443"), "/v1/zap").as_deref(),
+            Some("https://zap.hanzo.ai:443/v1/zap")
+        );
+        assert_eq!(
+            ws_url_for(&format!("{scheme}zap.hanzo.ai"), "/v1/ws").unwrap(),
+            "wss://zap.hanzo.ai/v1/ws"
+        );
+        assert!(ws_url_for(scheme, "/v1/ws").is_err(), "empty host {scheme}");
+        assert_eq!(quic_url_for(scheme, "/v1/zap"), None, "empty host {scheme}");
+    }
+    // Explicit plaintext ZAP downgrade and .svc.cluster.local schemes are rejected fail-closed.
+    assert!(!is_zap_scheme("zap+plain://api.hanzo.ai"));
+    assert!(ws_url_for("zap+plain://api.hanzo.ai", "/v1/ws").is_err());
+    assert_eq!(quic_url_for("zap+plain://api.hanzo.ai", "/v1/zap"), None);
+    assert!(ws_url_for("zap://cloud.hanzo.svc.cluster.local", "/v1/ws").is_err());
+    assert_eq!(quic_url_for("zap://cloud.hanzo.svc.cluster.local", "/v1/zap"), None);
+    // Native Zero-Trust .zt fabric endpoints work unconditionally over zap://.
     assert_eq!(
-        quic_url_for("zap+pq://api.hanzo.ai", "/v1/zap").as_deref(),
-        Some("https://zap.hanzo.ai/v1/zap")
+        ws_url_for("zap://cloud.hanzo.zt", "/v1/ws").unwrap(),
+        "wss://cloud.hanzo.zt/v1/ws"
     );
     assert_eq!(
-        quic_url_for("zap+pq://zap.hanzo.ai:443", "/v1/zap").as_deref(),
-        Some("https://zap.hanzo.ai:443/v1/zap")
+        quic_url_for("zap://cloud.hanzo.zt", "/v1/zap").as_deref(),
+        Some("https://cloud.hanzo.zt/v1/zap")
     );
+
+    // Strict ZAP TLS provider offers ML-KEM-1024 ONLY (zero hybrid or classical curves).
+    let strict_groups: Vec<rustls::NamedGroup> = tls_provider(true)
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(strict_groups, vec![rustls::NamedGroup::MLKEM1024]);
+
+    // Tier-2 external https:// provider offers [X25519MLKEM768, MLKEM1024] with zero classical-only curves.
+    let tier2_groups: Vec<rustls::NamedGroup> = tls_provider(false)
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
     assert_eq!(
-        ws_url_for("zap+pq://zap.hanzo.ai", "/v1/ws").unwrap(),
-        "wss://zap.hanzo.ai/v1/ws"
+        tier2_groups,
+        vec![
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::MLKEM1024,
+        ]
     );
-    // Plaintext zap:// is rejected fail-closed.
-    assert!(ws_url_for("zap://api.hanzo.ai", "/v1/ws").is_err());
-    assert_eq!(quic_url_for("zap://api.hanzo.ai", "/v1/zap"), None);
 }
 
 #[test]

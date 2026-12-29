@@ -825,6 +825,9 @@ fn universal_node_capabilities_qualification_covers_14_roles_15_chains_and_zero_
 
     let caps = build_node_capabilities(&hw, &ctx);
     assert_eq!(caps.device_id, "dev_abcdef0123456789abcdef01234567");
+    assert_eq!(caps.crypto_suite, "mlkem1024-mldsa65");
+    assert_eq!(caps.kem, "ML-KEM-1024");
+    assert_eq!(caps.sig, "ML-DSA-65");
     assert_eq!(caps.supported_roles.len(), 14);
     for role in NodeRole::ALL {
         assert!(caps.supported_roles.contains(role));

@@ -134,10 +134,10 @@ impl TrustedGrant {
 pub struct WorkerConfig {
     pub enabled: bool,
     pub cloud_api: String,
-    /// Optional Pure-PQ ZAP endpoint (`zap+pq://host:port`, ML-KEM-1024 + ML-DSA-65).
-    /// When configured, the fail-closed transport guard rejects plain `zap://` and
-    /// non-loopback `http://` links.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    /// Optional Pure-PQ ZAP endpoint (`zap://host:port`, or aliases `zap+pq://` / `zap+purepq://`,
+    /// unconditionally ML-KEM-1024 + ML-DSA-65). When configured, the fail-closed transport guard
+    /// rejects plaintext downgrades and non-loopback `http://` links.
+    #[serde(skip_serializing_if = "Option::is_none", default, alias = "zap_endpoint")]
     pub zap_pq_endpoint: Option<String>,
     pub worker_id: String,
     pub when_idle_only: bool,
@@ -217,16 +217,12 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
-    /// Returns `true` when Pure-PQ ZAP (`zap+pq://`) is configured for this worker.
+    /// Returns `true` when Pure-PQ ZAP (`zap://`, `zap+pq://`, or `zap+purepq://`) is configured.
     pub fn zap_pq_configured(&self) -> bool {
         self.zap_pq_endpoint
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .cloud_api
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("zap+pq://")
+            || crate::zap_ws::is_zap_scheme(&self.cloud_api)
     }
 }
 

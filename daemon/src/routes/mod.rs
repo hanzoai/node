@@ -73,6 +73,9 @@ pub fn platform_capabilities(placement: &str, air_gapped: bool) -> serde_json::V
     json!({
         "api_version": "1",
         "placement": normalized,
+        "crypto_suite": crate::node_capabilities::CANONICAL_CRYPTO_SUITE,
+        "kem": crate::node_capabilities::CANONICAL_KEM,
+        "sig": crate::node_capabilities::CANONICAL_SIG,
         "capabilities": {
             "chat": { "available": true, "streaming": true },
             "embeddings": { "available": true },
@@ -155,6 +158,9 @@ impl Subsystem for Platform {
                     "brand": b.id(),
                     "service": b.daemon_name(),
                     "version": env!("CARGO_PKG_VERSION"),
+                    "crypto_suite": crate::node_capabilities::CANONICAL_CRYPTO_SUITE,
+                    "kem": crate::node_capabilities::CANONICAL_KEM,
+                    "sig": crate::node_capabilities::CANONICAL_SIG,
                     "node": {
                         "online": true,
                         "brand": b.id(),
@@ -343,7 +349,10 @@ impl Subsystem for Hanzod {
                             "name": b.daemon_name(),
                             "version": env!("CARGO_PKG_VERSION"),
                             "hostname": local_hostname(),
-                            "running": true
+                            "running": true,
+                            "crypto_suite": crate::node_capabilities::CANONICAL_CRYPTO_SUITE,
+                            "kem": crate::node_capabilities::CANONICAL_KEM,
+                            "sig": crate::node_capabilities::CANONICAL_SIG,
                         }),
                     ))),
                     _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/health"))),

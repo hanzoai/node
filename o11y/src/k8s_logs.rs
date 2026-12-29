@@ -115,6 +115,25 @@ impl PodContainerTarget {
     }
 }
 
+/// Post-quantum TLS 1.3 provider for Kubernetes API log streaming: prefers Pure-PQ
+/// `MLKEM1024` first and accepts NIST-approved `X25519MLKEM768` (for k3s Go apiserver),
+/// refusing TLS <=1.2 and all classical-only key exchange groups (`X25519`, `P-256`, `P-384`).
+fn k8s_pq_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs;
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: vec![
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        kx_groups: vec![
+            aws_lc_rs::kx_group::MLKEM1024,
+            aws_lc_rs::kx_group::X25519MLKEM768,
+        ],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
 impl K8sApiClient {
     /// Discovers a readable local kubeconfig without requiring root privileges.
     pub fn discover(explicit: Option<&Path>, home_dir: Option<&Path>) -> Option<PathBuf> {
@@ -186,10 +205,10 @@ impl K8sApiClient {
                 .map_err(|e| format!("add k8s CA cert: {e}"))?;
         }
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = k8s_pq_tls_provider();
         let builder = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("k8s TLS protocol versions: {e}"))?
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("k8s TLS 1.3 protocol versions: {e}"))?
             .with_root_certificates(roots);
 
         let client_cfg = if user.user.cert_data.is_some() || user.user.cert_file.is_some() {
@@ -1229,5 +1248,22 @@ mod tests {
         assert_eq!(r.next_line().await.unwrap().as_deref(), Some("2026-12-21T00:00:00Z hello"));
         assert_eq!(r.next_line().await.unwrap().as_deref(), Some("2026-12-21T00:00:01Z ok"));
         assert_eq!(r.next_line().await.unwrap(), None);
+    }
+
+    #[test]
+    fn k8s_pq_tls_provider_prefers_mlkem1024_and_forbids_classical_curves() {
+        let provider = k8s_pq_tls_provider();
+        let groups: Vec<rustls::NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(
+            groups,
+            vec![
+                rustls::NamedGroup::MLKEM1024,
+                rustls::NamedGroup::X25519MLKEM768,
+            ]
+        );
+        assert!(provider
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
     }
 }

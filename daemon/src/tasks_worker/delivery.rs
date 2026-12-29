@@ -184,12 +184,13 @@ pub(crate) fn is_loopback_http(url: &str) -> bool {
 /// Fail-closed Pure-PQ ZAP transport guard for `tasks_worker`.
 ///
 /// Rules:
-/// - Plain `zap://` is ALWAYS rejected (fail-closed: must use `zap+pq://` ML-KEM-1024 + ML-DSA-65).
-/// - Non-loopback plaintext `http://` is ALWAYS rejected.
-/// - `zap+pq://` requires a non-empty host authority.
-/// - When `pq_zap_configured` is `true`, only `zap+pq://` (or local loopback `http://` for
-///   in-process test harnesses) is permitted; plain `zap://`, non-loopback `http://`, and
-///   non-PQ `https://` downgrades are rejected.
+/// - `zap://` is unconditionally Pure-PQ strict (`ML-KEM-1024 + ML-DSA-65`), with
+///   `zap+pq://` and `zap+purepq://` accepted as backward-compatible aliases; all require
+///   a non-empty host authority.
+/// - Plaintext ZAP downgrades (`zap+plain://`, `zap+insecure://`) and non-loopback `http://`
+///   are ALWAYS rejected fail-closed.
+/// - When `pq_zap_configured` is `true`, only a ZAP scheme (or local loopback `http://` for
+///   in-process test harnesses) is permitted; non-PQ `https://` downgrades are rejected.
 pub(crate) fn validate_transport_endpoint(
     url: &str,
     pq_zap_configured: bool,
@@ -199,15 +200,20 @@ pub(crate) fn validate_transport_endpoint(
         return Err("fail-closed: transport endpoint must not be empty".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("zap://") {
+    if lower.contains(".svc.cluster.local") {
         return Err(format!(
-            "fail-closed: plain zap:// transport is forbidden ({trimmed}); use zap+pq:// (ML-KEM-1024 + ML-DSA-65)"
+            "fail-closed: .svc.cluster.local is forbidden ({trimmed}); use native Zero-Trust .zt over zap://"
         ));
     }
-    if let Some(rest) = lower.strip_prefix("zap+pq://") {
+    if lower.starts_with("zap+plain://") || lower.starts_with("zap+insecure://") {
+        return Err(format!(
+            "fail-closed: plaintext ZAP downgrade is forbidden ({trimmed}); use zap:// (ML-KEM-1024 + ML-DSA-65)"
+        ));
+    }
+    if let Some(rest) = crate::zap_ws::strip_zap_scheme(trimmed) {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() {
-            return Err("fail-closed: zap+pq:// endpoint is missing host".to_string());
+            return Err("fail-closed: zap:// endpoint is missing host".to_string());
         }
         return Ok(());
     }
@@ -216,7 +222,7 @@ pub(crate) fn validate_transport_endpoint(
             return Ok(());
         }
         return Err(format!(
-            "fail-closed: non-loopback plaintext http:// transport is forbidden ({trimmed}); use zap+pq://"
+            "fail-closed: non-loopback plaintext http:// transport is forbidden ({trimmed}); use zap://"
         ));
     }
     if let Some(rest) = lower.strip_prefix("https://") {
@@ -232,17 +238,17 @@ pub(crate) fn validate_transport_endpoint(
         return Ok(());
     }
     Err(format!(
-        "fail-closed: unsupported transport scheme ({trimmed}); expected zap+pq://"
+        "fail-closed: unsupported transport scheme ({trimmed}); expected zap://"
     ))
 }
 
-/// Validates an explicit `zap_pq_endpoint` value: must be `zap+pq://<host>[:port]`.
+/// Validates an explicit ZAP endpoint value: must use `zap://` (or aliases `zap+pq://`,
+/// `zap+purepq://`) with a non-empty host authority.
 pub(crate) fn validate_pq_zap_endpoint(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.starts_with("zap+pq://") {
+    if !crate::zap_ws::is_zap_scheme(trimmed) {
         return Err(format!(
-            "fail-closed: zap_pq_endpoint must use zap+pq:// (ML-KEM-1024 + ML-DSA-65), got {trimmed}"
+            "fail-closed: ZAP endpoint must use zap:// (ML-KEM-1024 + ML-DSA-65), got {trimmed}"
         ));
     }
     validate_transport_endpoint(trimmed, true)

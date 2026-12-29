@@ -54,23 +54,33 @@ pub fn shared_http_agent_no_redirects() -> &'static ureq::Agent {
     })
 }
 
-/// Normalizes an API base URL (`https://...`, `http://...`, or `zap+pq://...`) into
-/// an HTTP(S) base for unary `POST /v1/zap` delivery, rejecting plain `zap://` fail-closed.
+/// Normalizes an API base URL (`zap://...`, aliases `zap+pq://...`/`zap+purepq://...`,
+/// `https://...`, or loopback `http://...`) into an HTTP(S) base for unary `POST /v1/zap`
+/// delivery. All ZAP schemes unconditionally map to TLS `https://`; plaintext downgrade
+/// schemes (`zap+plain://`, `zap+insecure://`) are rejected fail-closed.
 pub(crate) fn http_base_for(api_base: &str) -> io::Result<String> {
     let trimmed = api_base.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("zap://") {
+    if lower.contains(".svc.cluster.local") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("fail-closed: plain zap:// is forbidden ({trimmed}); use zap+pq://"),
+            format!(
+                "fail-closed: .svc.cluster.local is forbidden ({trimmed}); use native Zero-Trust .zt over zap://"
+            ),
         ));
     }
-    if lower.starts_with("zap+pq://") {
-        let rest = trimmed["zap+pq://".len()..].trim_end_matches('/');
+    if lower.starts_with("zap+plain://") || lower.starts_with("zap+insecure://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("fail-closed: plaintext ZAP scheme is forbidden ({trimmed}); use zap://"),
+        ));
+    }
+    if let Some(tail) = crate::zap_ws::strip_zap_scheme(trimmed) {
+        let rest = tail.trim_end_matches('/');
         if rest.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "zap+pq:// endpoint is missing host",
+                "zap:// endpoint is missing host",
             ));
         }
         return Ok(format!("https://{rest}"));
@@ -191,6 +201,9 @@ fn resolve_default_api_base() -> String {
         .unwrap_or_default();
     let tw = file_cfg.get("tasks_worker");
     for candidate in [
+        tw.and_then(|v| v.get("zap_endpoint"))
+            .and_then(|v| v.as_str()),
+        file_cfg.get("zap_endpoint").and_then(|v| v.as_str()),
         tw.and_then(|v| v.get("zap_pq_endpoint"))
             .and_then(|v| v.as_str()),
         file_cfg.get("zap_pq_endpoint").and_then(|v| v.as_str()),

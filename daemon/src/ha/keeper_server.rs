@@ -16,8 +16,10 @@ use crate::ha::keeper_adapter::{
     Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, KeeperWatchEvent,
     WatchEventType, WatchKind, ZNodeStat, SESSION_PASSWORD_LEN,
 };
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use crate::ha::quasar_zap::{
+    build_pure_pq_server_acceptor, verify_negotiated_server_tls, QuasarZapTlsConfig,
+    CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG,
+};
 use serde_json::{json, Value};
 use std::io;
 use std::net::SocketAddr;
@@ -376,10 +378,10 @@ impl KeeperTlsConfig {
             || self.ca_path.is_some()
     }
 
-    /// Validates TLS configuration and constructs a TLS 1.3-only mTLS [`TlsAcceptor`]
-    /// enforcing client certificate verification via `WebPkiClientVerifier`.
+    /// Validates TLS configuration and constructs a fail-closed Pure-PQ TLS 1.3 mTLS
+    /// [`TlsAcceptor`] (`ML-KEM-1024 + ML-DSA-65`) enforcing client certificate verification.
     /// Returns `Ok(None)` only when `require_tls` is false and no TLS paths are configured.
-    pub fn build_acceptor(&self) -> Result<Option<TlsAcceptor>, String> {
+    pub fn build_acceptor(&self) -> Result<Option<(TlsAcceptor, QuasarZapTlsConfig)>, String> {
         if !self.is_enabled() {
             return Ok(None);
         }
@@ -393,55 +395,17 @@ impl KeeperTlsConfig {
             "keeper mTLS requires HANZO_KEEPER_TLS_CA when TLS is enabled".to_string()
         })?;
 
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-            .map_err(|e| format!("keeper mTLS read cert {}: {e}", cert_path.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("keeper mTLS parse cert {}: {e}", cert_path.display()))?;
-        if certs.is_empty() {
-            return Err(format!(
-                "keeper mTLS cert {} contains no certificates",
-                cert_path.display()
-            ));
-        }
-
-        let key = PrivateKeyDer::from_pem_file(key_path)
-            .map_err(|e| format!("keeper mTLS read key {}: {e}", key_path.display()))?;
-
-        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(ca_path)
-            .map_err(|e| format!("keeper mTLS read CA {}: {e}", ca_path.display()))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("keeper mTLS parse CA {}: {e}", ca_path.display()))?;
-        if ca_certs.is_empty() {
-            return Err(format!(
-                "keeper mTLS CA {} contains no certificates",
-                ca_path.display()
-            ));
-        }
-        let mut roots = rustls::RootCertStore::empty();
-        let (added, _) = roots.add_parsable_certificates(ca_certs);
-        if added == 0 {
-            return Err(format!(
-                "keeper mTLS CA {} yielded zero valid root certificates",
-                ca_path.display()
-            ));
-        }
-
-        let provider = Arc::new(super::quasar_zap::mlkem1024_provider());
-        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            Arc::clone(&provider),
-        )
-        .build()
-        .map_err(|e| format!("keeper mTLS client verifier: {e}"))?;
-
-        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| format!("keeper mTLS TLS 1.3 config: {e}"))?
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("keeper mTLS server cert/key mismatch: {e}"))?;
-
-        Ok(Some(TlsAcceptor::from(Arc::new(server_cfg))))
+        let pq_cfg = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_path: Some(cert_path.clone()),
+            key_path: Some(key_path.clone()),
+            ca_path: Some(ca_path.clone()),
+            ..Default::default()
+        };
+        let acceptor = build_pure_pq_server_acceptor(&pq_cfg)
+            .map_err(|e| format!("keeper Pure-PQ mTLS: {e}"))?;
+        Ok(Some((acceptor, pq_cfg)))
     }
 }
 
@@ -507,6 +471,9 @@ impl KeeperServerHandle {
             "protocol": "lp0400-zookeeper-tcp",
             "consensus": "quasar",
             "tls_mtls": self.tls_enabled,
+            "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
+            "kem": CANONICAL_PQ_KEM,
+            "sig": CANONICAL_PQ_SIG,
             "require_auth": self.adapter.auth_config().require_auth,
             "has_quorum": bstat.has_quorum,
             "last_zxid": self.adapter.last_committed_index(),
@@ -653,9 +620,9 @@ impl KeeperServer {
                                 let m = Arc::clone(&accept_metrics);
                                 let s = Arc::clone(&accept_stop);
                                 let n = Arc::clone(&accept_notify);
-                                if let Some(acceptor) = tls_acceptor.clone() {
+                                if let Some((acceptor, tcfg)) = tls_acceptor.clone() {
                                     tokio::spawn(async move {
-                                        // Enforce TLS 1.3 + WebPKI client-cert verification before reading
+                                        // Enforce Pure-PQ TLS 1.3 (ML-KEM-1024 + ML-DSA-65) mTLS before reading
                                         // a single byte of Keeper wire framing.
                                         match tokio::time::timeout(
                                             Duration::from_secs(10),
@@ -664,6 +631,16 @@ impl KeeperServer {
                                         .await
                                         {
                                             Ok(Ok(tls_stream)) => {
+                                                if verify_negotiated_server_tls(
+                                                    tls_stream.get_ref().1,
+                                                    &tcfg,
+                                                )
+                                                .is_err()
+                                                {
+                                                    m.rejected_tls_handshakes
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    return;
+                                                }
                                                 handle_connection(tls_stream, a, m, s, n).await;
                                             }
                                             _ => {
@@ -3063,8 +3040,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_keeper_tcp_mtls_accepts_verified_peer_and_rejects_plaintext_and_untrusted_client() {
+        use crate::ha::quasar_zap::{
+            build_pure_pq_client_connector, tests::generate_ephemeral_pure_pq_pki,
+        };
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-        use rustls_pki_types::ServerName;
+        use rustls::crypto::{aws_lc_rs, CryptoProvider};
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
         use tokio_rustls::TlsConnector;
 
         let dir = tempfile::tempdir().unwrap();
@@ -3094,37 +3076,50 @@ mod tests {
             "require_tls=true without cert/key/CA must fail closed on startup"
         );
 
-        // Build real trusted CA, server cert, trusted client cert, and untrusted CA + client cert.
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate().unwrap();
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        // 0b. Classical P-256 server cert/key MUST be rejected fail-closed at startup.
+        {
+            let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let ca_key = KeyPair::generate().unwrap();
+            let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+            let srv_params =
+                CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+                    .unwrap();
+            let srv_key = KeyPair::generate().unwrap();
+            let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+            let p256_ca = dir.path().join("p256-ca.crt");
+            let p256_cert = dir.path().join("p256-srv.crt");
+            let p256_key = dir.path().join("p256-srv.key");
+            std::fs::write(&p256_ca, ca_cert.pem()).unwrap();
+            std::fs::write(&p256_cert, srv_cert.pem()).unwrap();
+            std::fs::write(&p256_key, srv_key.serialize_pem()).unwrap();
+            let p256_cfg = KeeperServerConfig {
+                tls: KeeperTlsConfig {
+                    cert_path: Some(p256_cert),
+                    key_path: Some(p256_key),
+                    ca_path: Some(p256_ca),
+                    require_tls: true,
+                },
+                ..Default::default()
+            };
+            assert!(
+                KeeperServer::serve_with_config(Arc::clone(&adapter), "127.0.0.1:0", p256_cfg)
+                    .await
+                    .is_err(),
+                "classical P-256 server cert/key must be refused by Pure-PQ KeeperServer"
+            );
+        }
 
-        let srv_params =
-            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
-        let srv_key = KeyPair::generate().unwrap();
-        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
-
-        let cli_params = CertificateParams::new(vec!["datastore-client".to_string()]).unwrap();
-        let cli_key = KeyPair::generate().unwrap();
-        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
-
-        let mut bad_ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        bad_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let bad_ca_key = KeyPair::generate().unwrap();
-        let bad_ca_cert = bad_ca_params.self_signed(&bad_ca_key).unwrap();
-        let bad_cli_params = CertificateParams::new(vec!["rogue-client".to_string()]).unwrap();
-        let bad_cli_key = KeyPair::generate().unwrap();
-        let bad_cli_cert = bad_cli_params
-            .signed_by(&bad_cli_key, &bad_ca_cert, &bad_ca_key)
-            .unwrap();
+        // Build real trusted Pure-PQ ML-DSA-65 PKI and an untrusted ML-DSA-65 PKI.
+        let pki = generate_ephemeral_pure_pq_pki("keeper-mtls");
+        let rogue_pki = generate_ephemeral_pure_pq_pki("keeper-rogue");
 
         let ca_path = dir.path().join("ca.crt");
         let srv_cert_path = dir.path().join("server.crt");
         let srv_key_path = dir.path().join("server.key");
-        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
-        std::fs::write(&srv_cert_path, srv_cert.pem()).unwrap();
-        std::fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+        std::fs::write(&ca_path, &pki.ca_cert_pem).unwrap();
+        std::fs::write(&srv_cert_path, &pki.server_cert_pem).unwrap();
+        std::fs::write(&srv_key_path, &pki.server_key_pem).unwrap();
 
         let tls_cfg = KeeperTlsConfig {
             cert_path: Some(srv_cert_path),
@@ -3143,6 +3138,9 @@ mod tests {
         .await
         .unwrap();
         assert!(server.tls_enabled);
+        assert_eq!(server.status()["crypto_suite"], CANONICAL_PQ_CRYPTO_SUITE);
+        assert_eq!(server.status()["kem"], CANONICAL_PQ_KEM);
+        assert_eq!(server.status()["sig"], CANONICAL_PQ_SIG);
 
         // 1. Plaintext TCP connection MUST be rejected immediately before any Keeper framing.
         {
@@ -3157,51 +3155,66 @@ mod tests {
             );
         }
 
-        let provider = Arc::new(crate::ha::quasar_zap::mlkem1024_provider());
+        // 1b. Classical TLS client (ring::default_provider without MLKEM1024) AND hybrid
+        // X25519MLKEM768 client MUST both be rejected fail-closed.
+        let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(pki.ca_cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
         let mut client_roots = rustls::RootCertStore::empty();
-        client_roots.add(ca_cert.der().clone()).unwrap();
-
-        // 1b. Classical TLS client (ring::default_provider without MLKEM1024) MUST be rejected fail-closed.
-        {
-            let classical_provider = Arc::new(rustls::crypto::ring::default_provider());
-            let classical_key = PrivateKeyDer::try_from(cli_key.serialize_der()).unwrap();
-            let classical_cfg = rustls::ClientConfig::builder_with_provider(classical_provider)
+        client_roots.add_parsable_certificates(ca_certs);
+        let cli_certs: Vec<_> = CertificateDer::pem_slice_iter(pki.client_cert_pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (label, bad_provider) in [
+            ("classical-ring", Arc::new(rustls::crypto::ring::default_provider())),
+            (
+                "hybrid-x25519mlkem768",
+                Arc::new(CryptoProvider {
+                    kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
+                    ..aws_lc_rs::default_provider()
+                }),
+            ),
+        ] {
+            let cli_key = PrivateKeyDer::from_pem_slice(pki.client_key_pem.as_bytes()).unwrap();
+            let bad_cfg = rustls::ClientConfig::builder_with_provider(bad_provider)
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .unwrap()
                 .with_root_certificates(client_roots.clone())
-                .with_client_auth_cert(vec![cli_cert.der().clone()], classical_key)
-                .unwrap();
-            let connector = TlsConnector::from(Arc::new(classical_cfg));
-            let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
-            let res = connector
-                .connect(ServerName::try_from("localhost").unwrap(), tcp)
-                .await;
-            let rejected = match res {
-                Err(_) => true,
-                Ok(mut tls) => {
-                    let _ = tls.write_all(b"ruok").await;
-                    let _ = tls.flush().await;
-                    let mut buf = Vec::new();
-                    match tls.read_to_end(&mut buf).await {
-                        Err(_) => true,
-                        Ok(_) => buf.is_empty(),
+                .with_client_auth_cert(cli_certs.clone(), cli_key);
+            if let Ok(bad_cfg) = bad_cfg {
+                let connector = TlsConnector::from(Arc::new(bad_cfg));
+                let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
+                let res = connector
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await;
+                let rejected = match res {
+                    Err(_) => true,
+                    Ok(mut tls) => {
+                        let _ = tls.write_all(b"ruok").await;
+                        let _ = tls.flush().await;
+                        let mut buf = Vec::new();
+                        match tls.read_to_end(&mut buf).await {
+                            Err(_) => true,
+                            Ok(_) => buf.is_empty(),
+                        }
                     }
-                }
-            };
-            assert!(
-                rejected,
-                "classical TLS client without MLKEM1024 must be rejected by KeeperServer"
-            );
+                };
+                assert!(
+                    rejected,
+                    "{label} client must be rejected by Pure-PQ KeeperServer"
+                );
+            }
         }
 
-        // 2. TLS 1.3 client with NO client certificate MUST be rejected.
+        // 2. Pure-PQ TLS 1.3 client with NO client certificate MUST be rejected.
         {
-            let no_auth_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(client_roots.clone())
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(no_auth_cfg));
+            let no_auth_tls = QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: false,
+                ca_pem: Some(pki.ca_cert_pem.clone()),
+                ..Default::default()
+            };
+            let connector = build_pure_pq_client_connector(&no_auth_tls).unwrap();
             let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
             let res = connector
                 .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -3224,16 +3237,17 @@ mod tests {
             );
         }
 
-        // 3. TLS 1.3 client with UNTRUSTED-CA client certificate MUST be rejected.
+        // 3. Pure-PQ TLS 1.3 client with UNTRUSTED-CA ML-DSA-65 client certificate MUST be rejected.
         {
-            let bad_key = PrivateKeyDer::try_from(bad_cli_key.serialize_der()).unwrap();
-            let untrusted_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(client_roots.clone())
-                .with_client_auth_cert(vec![bad_cli_cert.der().clone()], bad_key)
-                .unwrap();
-            let connector = TlsConnector::from(Arc::new(untrusted_cfg));
+            let untrusted_tls = QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: true,
+                cert_pem: Some(rogue_pki.client_cert_pem.clone()),
+                key_pem: Some(rogue_pki.client_key_pem.clone()),
+                ca_pem: Some(pki.ca_cert_pem.clone()),
+                ..Default::default()
+            };
+            let connector = build_pure_pq_client_connector(&untrusted_tls).unwrap();
             let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
             let res = connector
                 .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -3256,17 +3270,18 @@ mod tests {
             );
         }
 
-        // 4. Verified TLS 1.3 mTLS peer MUST succeed (both 4LW and full ZooKeeper binary CRUD).
-        let trusted_key = PrivateKeyDer::try_from(cli_key.serialize_der()).unwrap();
-        let trusted_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_root_certificates(client_roots)
-            .with_client_auth_cert(vec![cli_cert.der().clone()], trusted_key)
-            .unwrap();
-        let connector = TlsConnector::from(Arc::new(trusted_cfg));
+        // 4. Verified Pure-PQ ML-KEM-1024 + ML-DSA-65 mTLS peer MUST succeed (4LW & ZooKeeper CRUD).
+        let trusted_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem),
+            key_pem: Some(pki.client_key_pem),
+            ca_pem: Some(pki.ca_cert_pem),
+            ..Default::default()
+        };
+        let connector = build_pure_pq_client_connector(&trusted_tls).unwrap();
 
-        // 4a. 4LW `ruok` over TLS 1.3 mTLS
+        // 4a. 4LW `ruok` over Pure-PQ TLS 1.3 mTLS
         {
             let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
             let mut tls = connector
@@ -3285,7 +3300,7 @@ mod tests {
             assert_eq!(out, "imok");
         }
 
-        // 4b. Full ZooKeeper binary handshake + Create + Get over TLS 1.3 mTLS
+        // 4b. Full ZooKeeper binary handshake + Create + Get over Pure-PQ TLS 1.3 mTLS
         {
             let tcp = TcpStream::connect(server.listen_addr).await.unwrap();
             let tls = connector

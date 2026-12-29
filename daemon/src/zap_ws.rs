@@ -35,21 +35,47 @@ pub use wire::*;
 
 // ---- Transport Layer: QUIC WebTransport (ML-KEM-1024) Primary -> Binary ZAP WS Fallback ----
 
-/// Converts an HTTP(S), WS(S), or Pure-PQ `zap+pq://` base URL + path into a WS(S) URL.
-/// Rejects plaintext `zap://` fail-closed.
+/// Strips any canonical Pure-PQ ZAP URL scheme (`zap://`, or backward-compatible aliases
+/// `zap+pq://` and `zap+purepq://`) case-insensitively and returns the host/authority tail.
+/// Plaintext downgrade schemes (`zap+plain://`, `zap+insecure://`) return `None`.
+pub fn strip_zap_scheme(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["zap://", "zap+pq://", "zap+purepq://"] {
+        if lower.starts_with(prefix) {
+            return Some(&trimmed[prefix.len()..]);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `raw` uses a ZAP scheme (`zap://`, `zap+pq://`, or `zap+purepq://`),
+/// all of which unconditionally enforce Pure-PQ strict (`ML-KEM-1024`).
+pub fn is_zap_scheme(raw: &str) -> bool {
+    strip_zap_scheme(raw).is_some()
+}
+
+/// Converts a Pure-PQ ZAP (`zap://`, or aliases `zap+pq://`, `zap+purepq://`), HTTP(S), or
+/// WS(S) base URL + path into a WS(S) URL. All ZAP schemes unconditionally map to TLS `wss://`
+/// with strict `ML-KEM-1024`.
 pub fn ws_url_for(api_base: &str, path: &str) -> Result<String, String> {
     let raw = api_base.trim();
     let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("zap://") {
+    if lower.contains(".svc.cluster.local") {
         return Err(format!(
-            "fail-closed: plain zap:// is forbidden ({raw}); use zap+pq://"
+            "fail-closed: .svc.cluster.local is forbidden ({raw}); use native Zero-Trust .zt over zap://"
+        ));
+    }
+    if lower.starts_with("zap+plain://") || lower.starts_with("zap+insecure://") {
+        return Err(format!(
+            "fail-closed: plaintext ZAP scheme is forbidden ({raw}); use zap:// (Pure-PQ strict ML-KEM-1024)"
         ));
     }
     let base = raw.trim_end_matches('/');
-    let rest = if lower.starts_with("zap+pq://") {
-        let h = raw["zap+pq://".len()..].trim_end_matches('/');
+    let rest = if let Some(tail) = strip_zap_scheme(raw) {
+        let h = tail.trim_end_matches('/');
         if h.is_empty() {
-            return Err("empty zap+pq:// host".to_string());
+            return Err("empty zap:// host".to_string());
         }
         format!("wss://{h}")
     } else if let Some(h) = base.strip_prefix("https://") {
@@ -68,15 +94,14 @@ pub fn ws_url_for(api_base: &str, path: &str) -> Result<String, String> {
     }
 }
 
-/// Derives the `https://zap.<apex><path>` WebTransport QUIC URL for an `https://api.<apex>`
-/// or `zap+pq://<host>` base. Rejects plaintext `zap://` fail-closed.
+/// Derives the `https://zap.<apex><path>` WebTransport QUIC URL for a Pure-PQ ZAP
+/// (`zap://`, `zap+pq://`, `zap+purepq://`) or Tier-2 `https://api.<apex>` base.
 pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     let base = api_base.trim().trim_end_matches('/');
-    let lower = base.to_ascii_lowercase();
-    if lower.starts_with("zap://") {
+    if base.to_ascii_lowercase().contains(".svc.cluster.local") {
         return None;
     }
-    let (explicit_pq, host) = if let Some(h) = base.strip_prefix("zap+pq://") {
+    let (explicit_pq, host) = if let Some(h) = strip_zap_scheme(base) {
         if h.is_empty() {
             return None;
         }
@@ -100,10 +125,10 @@ pub fn quic_url_for(api_base: &str, path: &str) -> Option<String> {
     }
 }
 
-/// Key exchange for an outbound ZAP connection. A `zap+pq://` endpoint is ML-KEM-1024
-/// and nothing else. A public `https://` endpoint is offered the X25519+ML-KEM-768
-/// hybrid first, the post-quantum group its edge speaks.
-fn tls_provider(strict: bool) -> rustls::crypto::CryptoProvider {
+/// Key exchange for an outbound ZAP connection. Any ZAP scheme (`zap://`, `zap+pq://`,
+/// `zap+purepq://`) is unconditionally Pure-PQ strict `ML-KEM-1024` alone. A Tier-2 public
+/// `https://` endpoint offers `[X25519MLKEM768, MLKEM1024]` (zero classical-only curves).
+pub(crate) fn tls_provider(strict: bool) -> rustls::crypto::CryptoProvider {
     let mut provider = crate::ha::quasar_zap::mlkem1024_provider();
     if !strict {
         provider
@@ -173,10 +198,7 @@ impl ZapTransport {
     /// when a `zap.<apex>` endpoint is derivable, falling back strictly to the one
     /// canonical binary ZAP WebSocket endpoint (`/v1/ws`).
     pub async fn connect_auto(api_base: &str) -> io::Result<Self> {
-        let strict = api_base
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("zap+pq://");
+        let strict = is_zap_scheme(api_base);
         if let Some(wt_url) = quic_url_for(api_base, "/v1/zap") {
             if let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(2), Self::connect_quic(&wt_url, strict)).await

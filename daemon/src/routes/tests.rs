@@ -95,6 +95,9 @@ async fn platform_subsystem_serves_capabilities_and_health_and_rejects_bad_metho
     let health_json: serde_json::Value = serde_json::from_slice(&health_resp.body).unwrap();
     assert_eq!(health_json["ok"], true);
     assert_eq!(health_json["api_version"], "1");
+    assert_eq!(health_json["crypto_suite"], "mlkem1024-mldsa65");
+    assert_eq!(health_json["kem"], "ML-KEM-1024");
+    assert_eq!(health_json["sig"], "ML-DSA-65");
 
     let Reply::Whole(post_resp) = platform
         .frame("http", make_req("POST", "/v1/platform/capabilities"))
@@ -562,6 +565,9 @@ async fn node_capabilities_endpoint_returns_universal_qualification_and_rejects_
     assert_eq!(caps_resp.status, 200);
     let doc: serde_json::Value = serde_json::from_slice(&caps_resp.body).unwrap();
     assert_eq!(doc["api_version"], "1");
+    assert_eq!(doc["crypto_suite"], "mlkem1024-mldsa65");
+    assert_eq!(doc["kem"], "ML-KEM-1024");
+    assert_eq!(doc["sig"], "ML-DSA-65");
     assert!(doc["device_id"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(doc["supported_roles"].as_array().is_some_and(|a| !a.is_empty()));
     assert!(doc["active_roles"].as_array().is_some_and(|a| !a.is_empty()));
@@ -577,4 +583,13 @@ async fn node_capabilities_endpoint_returns_universal_qualification_and_rejects_
     // Must reject non-GET with 405.
     let post_resp = call_sub(node.as_ref(), "POST", "/v1/node/capabilities", vec![]).await;
     assert_eq!(post_resp.status, 405);
+
+    // /v1/node/health advertises Pure-PQ suite metadata.
+    let health_resp = call_sub(node.as_ref(), "GET", "/v1/node/health", vec![]).await;
+    assert_eq!(health_resp.status, 200);
+    let health_doc: serde_json::Value = serde_json::from_slice(&health_resp.body).unwrap();
+    assert_eq!(health_doc["ok"], true);
+    assert_eq!(health_doc["crypto_suite"], "mlkem1024-mldsa65");
+    assert_eq!(health_doc["kem"], "ML-KEM-1024");
+    assert_eq!(health_doc["sig"], "ML-DSA-65");
 }

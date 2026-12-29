@@ -1184,10 +1184,10 @@ fn gate6_mixed_versions_protocol_boundary_fail_closed() {
             version: 0x03,
             profile: Profile::STRICT_PQ,
             chain,
-            kem: Kem::MLKEM768,
+            kem: Kem::MLKEM1024,
             node: a.node(),
             identity_key: a.public().to_vec(),
-            kem_key: vec![0x22u8; 1184],
+            kem_key: vec![0x22u8; 1568],
             signature: vec![0x33u8; IDENTITY_SIGNATURE_LEN],
         }
         .canonical();

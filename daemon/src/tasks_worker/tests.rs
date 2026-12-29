@@ -463,23 +463,34 @@ async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
 }
 
 #[tokio::test]
-async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_http() {
+async fn pure_pq_zap_transport_guard_enforces_strict_zap_and_rejects_downgrades() {
     use super::delivery::{validate_pq_zap_endpoint, validate_transport_endpoint};
 
-    // Valid endpoints.
-    assert!(validate_transport_endpoint("zap+pq://tasks.hanzo.ai:3691", true).is_ok());
-    assert!(validate_transport_endpoint("zap+pq://tasks.hanzo.ai:3691", false).is_ok());
-    assert!(validate_pq_zap_endpoint("zap+pq://tasks.hanzo.ai:3691").is_ok());
+    // Valid endpoints: canonical Pure-PQ strict `zap://` plus backward-compat aliases.
+    for ep in [
+        "zap://tasks.hanzo.ai:3691",
+        "ZAP://tasks.hanzo.ai:3691",
+        "zap+pq://tasks.hanzo.ai:3691",
+        "zap+purepq://tasks.hanzo.ai:3691",
+    ] {
+        assert!(validate_transport_endpoint(ep, true).is_ok(), "{ep}");
+        assert!(validate_transport_endpoint(ep, false).is_ok(), "{ep}");
+        assert!(validate_pq_zap_endpoint(ep).is_ok(), "{ep}");
+    }
     assert!(validate_transport_endpoint("https://api.hanzo.ai", false).is_ok());
     assert!(validate_transport_endpoint("http://127.0.0.1:3690", false).is_ok());
     assert!(validate_transport_endpoint("http://localhost:3690", true).is_ok());
     assert!(validate_transport_endpoint("http://[::1]:3690", true).is_ok());
 
-    // Fail-closed on plain zap:// (always, even on loopback).
+    // Fail-closed on plaintext ZAP downgrades, .svc.cluster.local, and empty hosts.
     for bad in [
-        "zap://tasks.hanzo.ai:3691",
-        "zap://127.0.0.1:3691",
-        "ZAP://host:3691",
+        "zap+plain://tasks.hanzo.ai:3691",
+        "zap+insecure://127.0.0.1:3691",
+        "zap://tasks.hanzo.svc.cluster.local:3691",
+        "https://tasks.hanzo.svc.cluster.local",
+        "zap://",
+        "zap+pq://",
+        "zap+purepq://",
     ] {
         assert!(validate_transport_endpoint(bad, false).is_err(), "{bad}");
         assert!(validate_transport_endpoint(bad, true).is_err(), "{bad}");
@@ -497,10 +508,9 @@ async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_
         assert!(validate_transport_endpoint(bad, true).is_err(), "{bad}");
     }
 
-    // Fail-closed on non-PQ https:// downgrade when zap+pq:// is configured.
+    // Fail-closed on non-PQ https:// downgrade when ZAP is configured.
     assert!(validate_transport_endpoint("https://api.hanzo.ai", true).is_err());
     assert!(validate_pq_zap_endpoint("https://api.hanzo.ai").is_err());
-    assert!(validate_pq_zap_endpoint("zap+pq://").is_err());
 
     // Worker patch & claim paths enforce the guard fail-closed.
     let srv = MockTasksServer::start();
@@ -509,7 +519,7 @@ async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_
     assert!(worker
         .apply_patch(
             WorkerConfigPatch {
-                zap_pq_endpoint: Some(Some("zap://plain.hanzo.ai:3691".into())),
+                zap_pq_endpoint: Some(Some("zap+plain://plain.hanzo.ai:3691".into())),
                 ..Default::default()
             },
             false,
@@ -527,7 +537,7 @@ async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_
     worker
         .apply_patch(
             WorkerConfigPatch {
-                zap_pq_endpoint: Some(Some("zap+pq://tasks.hanzo.ai:3691".into())),
+                zap_pq_endpoint: Some(Some("zap://tasks.hanzo.ai:3691".into())),
                 ..Default::default()
             },
             false,
@@ -543,7 +553,7 @@ async fn pure_pq_zap_transport_guard_fails_closed_on_plain_zap_and_non_loopback_
             false,
         )
         .is_err());
-    worker.cfg.lock().unwrap().cloud_api = "zap://downgraded.hanzo.ai:3691".into();
+    worker.cfg.lock().unwrap().cloud_api = "zap+plain://downgraded.hanzo.ai:3691".into();
     let err = worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await

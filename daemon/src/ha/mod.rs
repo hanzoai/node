@@ -54,7 +54,7 @@ use crate::ha::lease_coordinator::{
 use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle};
 use crate::ha::quasar_zap::{
     QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle, QuasarZapTlsConfig,
-    HANZO_NETWORK_CHAIN_ID,
+    CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
 use crate::ha::upgrade::{
@@ -1598,6 +1598,9 @@ impl Ha {
                         "protocol": "lp0400-zookeeper-tcp",
                         "consensus": "quasar",
                         "tls_mtls": *tls_mtls,
+                        "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
+                        "kem": CANONICAL_PQ_KEM,
+                        "sig": CANONICAL_PQ_SIG,
                         "require_auth": kadapter.auth_config().require_auth,
                         "last_zxid": kadapter.last_committed_index(),
                         "active_watches": kadapter.watch_count(),
@@ -1615,7 +1618,11 @@ impl Ha {
                     json!({
                         "running": true,
                         "listen": qz.listen_addr.to_string(),
-                        "protocol": "zap+pq",
+                        "protocol": "zap",
+                        "pure_pq": true,
+                        "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
+                        "kem": CANONICAL_PQ_KEM,
+                        "sig": CANONICAL_PQ_SIG,
                         "opcodes": "0x39-0x3D",
                         "consensus": "quasar",
                         "tls_mtls": qz.tls_enabled,
@@ -1641,6 +1648,9 @@ impl Ha {
                         "protocol": "https-lease-only",
                         "pure_pq": *pure_pq,
                         "mtls": *mtls,
+                        "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
+                        "kem": CANONICAL_PQ_KEM,
+                        "sig": CANONICAL_PQ_SIG,
                     })
                 })
                 .unwrap_or(Value::Null),
@@ -4925,7 +4935,11 @@ mod tests {
         assert_eq!(st["running"], true);
         assert_eq!(st["keeper"], Value::Null);
         assert_eq!(st["quasar_zap"]["running"], true);
-        assert_eq!(st["quasar_zap"]["protocol"], "zap+pq");
+        assert_eq!(st["quasar_zap"]["protocol"], "zap");
+        assert_eq!(st["quasar_zap"]["pure_pq"], true);
+        assert_eq!(st["quasar_zap"]["crypto_suite"], CANONICAL_PQ_CRYPTO_SUITE);
+        assert_eq!(st["quasar_zap"]["kem"], CANONICAL_PQ_KEM);
+        assert_eq!(st["quasar_zap"]["sig"], CANONICAL_PQ_SIG);
         assert_eq!(st["listen"], Value::Null);
         let _unused_grpc = std::net::TcpListener::bind(("127.0.0.1", grpc_port)).unwrap();
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await.is_ok());

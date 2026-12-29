@@ -736,6 +736,9 @@ impl Rpc {
             "ready": true,
             "mode": "light",
             "version": self.version,
+            "crypto_suite": "mlkem1024-mldsa65",
+            "kem": "ML-KEM-1024",
+            "sig": "ML-DSA-65",
             "archiveRpc": self.archive.as_ref().map(|a| a.url.clone()),
             "chains": chains,
             "endpoints": endpoints,
@@ -750,11 +753,28 @@ impl Rpc {
             .map(|(k, _)| k.as_str())
             .collect();
         if sick.is_empty() {
-            (200, json!({"healthy": true}))
+            (
+                200,
+                json!({
+                    "healthy": true,
+                    "crypto_suite": "mlkem1024-mldsa65",
+                    "kem": "ML-KEM-1024",
+                    "sig": "ML-DSA-65",
+                }),
+            )
         } else {
             // Fail closed: an unhealthy chain answers with a status a load
             // balancer acts on, not a 200 carrying bad news in its body.
-            (503, json!({"healthy": false, "failing": sick}))
+            (
+                503,
+                json!({
+                    "healthy": false,
+                    "failing": sick,
+                    "crypto_suite": "mlkem1024-mldsa65",
+                    "kem": "ML-KEM-1024",
+                    "sig": "ML-DSA-65",
+                }),
+            )
         }
     }
 }

@@ -15,6 +15,9 @@ use std::sync::{Arc, OnceLock};
 use tokio_rustls::TlsConnector;
 
 pub const DEFAULT_PQ_SERVER_NAME: &str = "hanzo-pq-zap.internal";
+pub const CANONICAL_PQ_CRYPTO_SUITE: &str = "mlkem1024-mldsa65";
+pub const CANONICAL_PQ_KEM: &str = "ML-KEM-1024";
+pub const CANONICAL_PQ_SIG: &str = "ML-DSA-65";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurePqTlsConfig {
@@ -93,14 +96,7 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
             .mapping
             .iter()
             .copied()
-            .filter(|(scheme, _)| {
-                matches!(
-                    *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
-                )
-            })
+            .filter(|(scheme, _)| matches!(*scheme, SignatureScheme::ML_DSA_65))
             .collect();
         let mut pq_all = Vec::new();
         for (_, algs) in &pq_mapping {
@@ -149,14 +145,10 @@ fn verify_local_key_is_mldsa(
         .key_provider
         .load_private_key(key.clone_key())
         .map_err(|e| format!("o11y PQ TLS: load client key: {e}"))?;
-    let pq_schemes = [
-        SignatureScheme::ML_DSA_65,
-        SignatureScheme::ML_DSA_87,
-        SignatureScheme::ML_DSA_44,
-    ];
+    let pq_schemes = [SignatureScheme::ML_DSA_65];
     if signing.choose_scheme(&pq_schemes).is_none() {
         return Err(
-            "o11y PQ TLS requires a FIPS 204 ML-DSA-65/87/44 client key (classical keys are forbidden)"
+            "o11y PQ TLS requires a FIPS 204 ML-DSA-65 client key (classical and non-ML-DSA-65 keys are forbidden)"
                 .into(),
         );
     }
@@ -232,14 +224,10 @@ mod tests {
         assert_eq!(provider.kx_groups[0].name(), NamedGroup::MLKEM1024);
         assert!(!provider.signature_verification_algorithms.mapping.is_empty());
         for (scheme, _) in provider.signature_verification_algorithms.mapping {
-            assert!(
-                matches!(
-                    *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
-                ),
-                "unexpected classical scheme: {scheme:?}"
+            assert_eq!(
+                *scheme,
+                SignatureScheme::ML_DSA_65,
+                "unexpected non-ML-DSA-65 scheme: {scheme:?}"
             );
         }
     }

@@ -85,6 +85,13 @@ pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
 /// Default Hanzo Network chain ID (`hanzo.network`).
 pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
 
+/// Canonical Pure-PQ internal crypto suite identifier (`ML-KEM-1024 + ML-DSA-65`).
+pub const CANONICAL_PQ_CRYPTO_SUITE: &str = "mlkem1024-mldsa65";
+/// Canonical Pure-PQ key encapsulation mechanism.
+pub const CANONICAL_PQ_KEM: &str = "ML-KEM-1024";
+/// Canonical Pure-PQ certificate & quorum signature algorithm.
+pub const CANONICAL_PQ_SIG: &str = "ML-DSA-65";
+
 /// Canonical FIPS 204 ML-DSA-65 context string matching `PurePQTLS.h::QUASAR_FIPS_MLDSA_CONTEXT`
 /// and `hanzoai/ha/quasar/quasar.go::quasarFIPSContext`.
 pub const QUASAR_FIPS_MLDSA_CONTEXT: &[u8] = b"Hanzo/HA/Quasar/v1";
@@ -914,14 +921,7 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
             .mapping
             .iter()
             .copied()
-            .filter(|(scheme, _)| {
-                matches!(
-                    *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
-                )
-            })
+            .filter(|(scheme, _)| matches!(*scheme, SignatureScheme::ML_DSA_65))
             .collect();
         let mut pq_all = Vec::new();
         for (_, algs) in &pq_mapping {
@@ -991,26 +991,25 @@ fn parse_key_from_pem(pem_bytes: &[u8], label: &str) -> Result<PrivateKeyDer<'st
         .map_err(|e| format!("quasar-zap TLS: parse {label} private key: {e}"))
 }
 
-fn verify_local_key_is_mldsa(provider: &CryptoProvider, key: &PrivateKeyDer<'_>) -> Result<(), String> {
+pub(crate) fn verify_local_key_is_mldsa(
+    provider: &CryptoProvider,
+    key: &PrivateKeyDer<'_>,
+) -> Result<(), String> {
     let signing = provider
         .key_provider
         .load_private_key(key.clone_key())
         .map_err(|e| format!("quasar-zap TLS: load private key: {e}"))?;
-    let pq_schemes = [
-        SignatureScheme::ML_DSA_65,
-        SignatureScheme::ML_DSA_87,
-        SignatureScheme::ML_DSA_44,
-    ];
+    let pq_schemes = [SignatureScheme::ML_DSA_65];
     if signing.choose_scheme(&pq_schemes).is_none() {
         return Err(
-            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65/87/44 private key (classical P-256/RSA/Ed25519 keys are forbidden)"
+            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65 private key (classical and non-ML-DSA-65 keys are forbidden)"
                 .into(),
         );
     }
     Ok(())
 }
 
-/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87/44`).
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65`).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
     let provider = build_pure_pq_crypto_provider();
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
@@ -6917,5 +6916,37 @@ pub(crate) mod tests {
         drop(cli);
         handle.stop().await;
         backend.stop().await;
+    }
+
+    #[test]
+    fn pure_pq_provider_restricts_to_mlkem1024_and_mldsa65_only() {
+        let provider = build_pure_pq_crypto_provider();
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, vec![NamedGroup::MLKEM1024]);
+        assert!(provider
+            .cipher_suites
+            .iter()
+            .all(|s| s.version() == &rustls::version::TLS13));
+        assert!(!provider.signature_verification_algorithms.mapping.is_empty());
+        for (scheme, _) in provider.signature_verification_algorithms.mapping {
+            assert_eq!(
+                *scheme,
+                SignatureScheme::ML_DSA_65,
+                "Pure-PQ provider must admit only ML-DSA-65, found {scheme:?}"
+            );
+        }
+
+        // Classical P-256 key MUST be refused fail-closed.
+        let p256 = rcgen::KeyPair::generate().unwrap();
+        let p256_der = PrivateKeyDer::try_from(p256.serialize_der()).unwrap();
+        assert!(
+            verify_local_key_is_mldsa(&provider, &p256_der).is_err(),
+            "classical P-256 private key must be refused"
+        );
+
+        // Canonical ML-DSA-65 key MUST be accepted.
+        let pki = generate_ephemeral_pure_pq_pki("provider-check");
+        let pq_key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
+        assert!(verify_local_key_is_mldsa(&provider, &pq_key).is_ok());
     }
 }

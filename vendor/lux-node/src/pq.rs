@@ -250,7 +250,7 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Unconditional strict-PQ default (ML-DSA-65 + ML-KEM-768).
+    /// Unconditional strict-PQ default (ML-DSA-65 + ML-KEM-1024).
     ///
     /// The chain commitment is zero because that is the value a Go node sends
     /// on legacy unpinned links (`mesh.go`). Prefer [`Config::for_chain`] for
@@ -259,7 +259,7 @@ impl Config {
         Self {
             profile: Profile::STRICT_PQ,
             chain: [0u8; CHAIN_ID_LEN],
-            kem: Kem::MLKEM768,
+            kem: Kem::MLKEM1024,
             channel: Vec::new(),
         }
     }
@@ -270,7 +270,7 @@ impl Config {
         Self {
             profile: Profile::STRICT_PQ,
             chain,
-            kem: Kem::MLKEM768,
+            kem: Kem::MLKEM1024,
             channel: Vec::new(),
         }
     }
@@ -1401,8 +1401,8 @@ mod tests {
 
         std::thread::spawn(move || {
             let mut s = TcpStream::connect(addr).expect("dial");
-            let (_secret, kem_key) = Ephemeral::generate(Kem::MLKEM768).expect("kem");
             let cfg = Config::strict_pq();
+            let (_secret, kem_key) = Ephemeral::generate(cfg.kem).expect("kem");
             let mut init = Init {
                 version: PROTOCOL_VERSION,
                 profile: cfg.profile,
@@ -1442,8 +1442,8 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
             let mut s = TcpStream::connect(addr).expect("dial");
-            let (_secret, kem_key) = Ephemeral::generate(Kem::MLKEM768).expect("kem");
             let cfg = Config::strict_pq();
+            let (_secret, kem_key) = Ephemeral::generate(cfg.kem).expect("kem");
             let mut init = Init {
                 version: PROTOCOL_VERSION,
                 profile: cfg.profile,
@@ -1498,9 +1498,9 @@ mod tests {
 
     #[test]
     fn a_peer_offering_another_scheme_is_refused_before_the_signature() {
-        let mut wider = Config::strict_pq();
-        wider.kem = Kem::MLKEM1024;
-        let (_, accepter, _, _) = run_with(wider, Config::strict_pq());
+        let mut weaker = Config::strict_pq();
+        weaker.kem = Kem::MLKEM768;
+        let (_, accepter, _, _) = run_with(weaker, Config::strict_pq());
         assert!(matches!(accepter, Err(Error::KemScheme { .. })), "{accepter:?}");
     }
 
@@ -1672,7 +1672,7 @@ mod tests {
         let cfg_clone = cfg.clone();
         std::thread::spawn(move || {
             let mut s = TcpStream::connect(addr).expect("dial");
-            let (_secret, kem_key) = Ephemeral::generate(Kem::MLKEM768).expect("kem");
+            let (_secret, kem_key) = Ephemeral::generate(cfg_clone.kem).expect("kem");
             let mut init = Init {
                 version: PROTOCOL_VERSION,
                 profile: cfg_clone.profile,

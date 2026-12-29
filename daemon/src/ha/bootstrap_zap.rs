@@ -61,6 +61,7 @@ fn tls_acceptor(dir: &std::path::Path) -> io::Result<TlsAcceptor> {
     .build()
     .map_err(io::Error::other)?;
     let key = PrivateKeyDer::from_pem_file(dir.join("tls.key")).map_err(io::Error::other)?;
+    super::quasar_zap::verify_local_key_is_mldsa(&provider, &key).map_err(io::Error::other)?;
     let cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(io::Error::other)?
@@ -155,6 +156,16 @@ impl Server {
                         clients.spawn(async move {
                             if let Some(acceptor) = tls {
                                 let stream = timeout(IO_TIMEOUT, acceptor.accept(socket)).await??;
+                                let tcfg = super::quasar_zap::QuasarZapTlsConfig {
+                                    enabled: true,
+                                    require_client_cert: true,
+                                    ..Default::default()
+                                };
+                                super::quasar_zap::verify_negotiated_server_tls(
+                                    stream.get_ref().1,
+                                    &tcfg,
+                                )
+                                .map_err(io::Error::other)?;
                                 serve(stream, db, hello).await
                             } else {
                                 serve(socket, db, hello).await
@@ -589,5 +600,32 @@ mod tests {
         let mut out = Vec::new();
         tls.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"ok");
+
+        // Classical P-256 server key must be refused fail-closed at bind time.
+        let p256_dir = dir.path().join("tls-p256");
+        fs::create_dir(&p256_dir).unwrap();
+        fs::set_permissions(&p256_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&srv_key, &ca_cert, &ca_key)
+            .unwrap();
+        for (file, pem, mode) in [
+            ("ca.crt", ca_cert.pem(), 0o644),
+            ("tls.crt", srv_cert.pem(), 0o644),
+            ("tls.key", srv_key.serialize_pem(), 0o600),
+        ] {
+            let p = p256_dir.join(file);
+            fs::write(&p, pem).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert!(
+            tls_acceptor(&p256_dir).is_err(),
+            "classical P-256 server cert/key must be refused by Pure-PQ bootstrap_zap"
+        );
     }
 }

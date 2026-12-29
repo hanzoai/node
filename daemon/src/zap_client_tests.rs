@@ -565,17 +565,24 @@ async fn shared_zap_client_call_http_uses_cached_ticket_and_retries_401_with_bea
 }
 
 #[test]
-fn http_base_for_accepts_zap_pq_and_rejects_plain_zap() {
-    assert_eq!(
-        http_base_for("zap+pq://api.hanzo.ai/").unwrap(),
-        "https://api.hanzo.ai"
-    );
-    assert_eq!(
-        http_base_for("https://api.hanzo.ai/").unwrap(),
-        "https://api.hanzo.ai"
-    );
-    assert!(http_base_for("zap://api.hanzo.ai").is_err());
-    assert!(http_base_for("zap+pq://").is_err());
+fn http_base_for_accepts_pure_pq_zap_schemes_and_rejects_plaintext_downgrade() {
+    for url in [
+        "zap://api.hanzo.ai/",
+        "zap+pq://api.hanzo.ai/",
+        "zap+purepq://api.hanzo.ai/",
+        "https://api.hanzo.ai/",
+    ] {
+        assert_eq!(http_base_for(url).unwrap(), "https://api.hanzo.ai", "{url}");
+    }
+    for bad in [
+        "zap://",
+        "zap+pq://",
+        "zap+purepq://",
+        "zap+plain://api.hanzo.ai",
+        "zap+insecure://api.hanzo.ai",
+    ] {
+        assert!(http_base_for(bad).is_err(), "{bad}");
+    }
 }
 
 #[tokio::test]

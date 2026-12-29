@@ -148,7 +148,7 @@ impl TasksWorker {
             if let Some(api) = patch.cloud_api.filter(|s| !s.trim().is_empty()) {
                 let trimmed = api.trim().trim_end_matches('/').to_string();
                 let require_pq = cfg.zap_pq_endpoint.is_some()
-                    || trimmed.to_ascii_lowercase().starts_with("zap+pq://");
+                    || crate::zap_ws::is_zap_scheme(&trimmed);
                 super::delivery::validate_transport_endpoint(&trimmed, require_pq)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 cfg.cloud_api = trimmed;

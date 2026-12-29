@@ -27,6 +27,13 @@ pub const CANONICAL_CHAIN_COUNT: usize = 15;
 /// Canonical sandbox microVM runtime name.
 pub const CANONICAL_SANDBOX_RUNTIME: &str = "hanzo-vm";
 
+/// Canonical Pure-PQ crypto suite advertised by `GET /v1/node/capabilities`.
+pub const CANONICAL_CRYPTO_SUITE: &str = "mlkem1024-mldsa65";
+/// Canonical Pure-PQ key encapsulation mechanism.
+pub const CANONICAL_KEM: &str = "ML-KEM-1024";
+/// Canonical Pure-PQ signature algorithm.
+pub const CANONICAL_SIG: &str = "ML-DSA-65";
+
 /// Canonical list of all 15 unified chains embedded in `hanzod`.
 pub const CANONICAL_CHAINS: &[&str] = &[
     "lux/mainnet",
@@ -158,6 +165,9 @@ pub struct NodeRuntimeContext {
 pub struct NodeCapabilities {
     pub api_version: String,
     pub device_id: String,
+    pub crypto_suite: String,
+    pub kem: String,
+    pub sig: String,
     pub supported_roles: Vec<NodeRole>,
     pub active_roles: Vec<NodeRole>,
     pub os: String,
@@ -422,6 +432,9 @@ pub fn build_node_capabilities(
     NodeCapabilities {
         api_version: "1".to_string(),
         device_id,
+        crypto_suite: CANONICAL_CRYPTO_SUITE.to_string(),
+        kem: CANONICAL_KEM.to_string(),
+        sig: CANONICAL_SIG.to_string(),
         supported_roles,
         active_roles,
         os: qual.os.clone(),
@@ -498,6 +511,9 @@ mod tests {
         let caps = build_node_capabilities(&hw, &ctx);
         assert_eq!(caps.api_version, "1");
         assert_eq!(caps.device_id, "dev_0123456789abcdef0123456789abcdef");
+        assert_eq!(caps.crypto_suite, CANONICAL_CRYPTO_SUITE);
+        assert_eq!(caps.kem, CANONICAL_KEM);
+        assert_eq!(caps.sig, CANONICAL_SIG);
         assert_eq!(caps.supported_roles.len(), 14);
         for role in NodeRole::ALL {
             assert!(caps.supported_roles.contains(role), "missing role {role:?}");

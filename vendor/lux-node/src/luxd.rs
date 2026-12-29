@@ -484,22 +484,21 @@ impl Peer {
         Ok(peer)
     }
 
-    /// Unconditional strict-PQ transport: TCP, TLS 1.3 (`X25519MLKEM768`), and
-    /// `PQHandshake V2` (ML-DSA-65 + ML-KEM-768) bound to the RFC 5705 TLS
-    /// exporter (`"EXPERIMENTAL lux pq handshake v2"`). No permissive or
-    /// classical fallback path exists.
+    /// Unconditional Pure-PQ transport: TCP, TLS 1.3 (`MLKEM1024` only), and
+    /// `PQHandshake V2` (ML-DSA-65 + ML-KEM-1024) bound to the RFC 5705 TLS
+    /// exporter (`"EXPERIMENTAL lux pq handshake v2"`). No permissive, hybrid,
+    /// or classical fallback path exists.
     pub fn connect(at: SocketAddr, staking: &Staking) -> Result<Self, Error> {
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        // Pin the single hybrid group luxd mandates (`CurvePreferences: [X25519MLKEM768]`)
-        // so TLS 1.3 never falls back to classical X25519 even if a peer offers it.
-        provider.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
-        if provider.kx_groups.is_empty() {
-            return Err(Error::Tls(
-                "this build cannot offer X25519MLKEM768, which is the only group luxd accepts"
-                    .into(),
-            ));
-        }
-        let provider = Arc::new(provider);
+        use rustls::crypto::aws_lc_rs;
+        let provider = Arc::new(rustls::crypto::CryptoProvider {
+            cipher_suites: vec![
+                aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            kx_groups: vec![aws_lc_rs::kx_group::MLKEM1024],
+            ..aws_lc_rs::default_provider()
+        });
 
         let chain = vec![rustls::pki_types::CertificateDer::from(staking.certificate().to_vec())];
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(staking.pkcs8.clone());
@@ -1328,7 +1327,7 @@ mod tests {
     fn strict_pq_is_the_unconditional_default() {
         let cfg = crate::pq::Config::default();
         assert_eq!(cfg.profile, crate::pq::Profile::STRICT_PQ);
-        assert_eq!(cfg.kem, crate::pq::Kem::MLKEM768);
+        assert_eq!(cfg.kem, crate::pq::Kem::MLKEM1024);
         assert!(cfg.profile.is_strict());
     }
 
@@ -1368,10 +1367,14 @@ mod tests {
         }
     }
 
-    fn test_tls_server_config(staking: &Staking) -> Arc<rustls::ServerConfig> {
-        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-        provider.kx_groups.retain(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
-        let provider = Arc::new(provider);
+    fn test_tls_server_config_with_group(
+        staking: &Staking,
+        group: &'static dyn rustls::crypto::SupportedKxGroup,
+    ) -> Arc<rustls::ServerConfig> {
+        let provider = Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: vec![group],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
         let verifier = Arc::new(AcceptAnyClientCert(provider.clone()));
         let chain = vec![rustls::pki_types::CertificateDer::from(staking.certificate().to_vec())];
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(staking.pkcs8.clone());
@@ -1383,6 +1386,10 @@ mod tests {
                 .with_single_cert(chain, key.into())
                 .expect("server cert"),
         )
+    }
+
+    fn test_tls_server_config(staking: &Staking) -> Arc<rustls::ServerConfig> {
+        test_tls_server_config_with_group(staking, rustls::crypto::aws_lc_rs::kx_group::MLKEM1024)
     }
 
     #[test]
@@ -1419,10 +1426,40 @@ mod tests {
         let peer = Peer::connect(addr, &client_staking).expect("client connect + pq v2");
         let server_session = server_thread.join().expect("server thread");
 
-        assert_eq!(peer.group(), Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(peer.group(), Some(rustls::NamedGroup::MLKEM1024));
         assert_eq!(peer.peer_node_id, Some(expected_server_node));
         assert_eq!(peer.node_id, expected_client_node);
         assert_eq!(server_session.peer, expected_client_node);
+    }
+
+    #[test]
+    fn peer_connect_rejects_classical_and_hybrid_only_servers() {
+        let server_staking = Staking::generate().expect("server staking");
+        let client_staking = Staking::generate().expect("client staking");
+        for (label, group) in [
+            ("classical-x25519", rustls::crypto::aws_lc_rs::kx_group::X25519),
+            ("hybrid-x25519mlkem768", rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768),
+        ] {
+            let server_cfg = test_tls_server_config_with_group(&server_staking, group);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server_thread = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let mut conn = rustls::ServerConnection::new(server_cfg).expect("server conn");
+                while conn.is_handshaking() {
+                    if conn.complete_io(&mut sock).is_err() {
+                        return false;
+                    }
+                }
+                true
+            });
+            let res = Peer::connect(addr, &client_staking);
+            assert!(res.is_err(), "{label} server must be rejected by Pure-PQ ML-KEM-1024 client");
+            assert!(
+                !server_thread.join().expect("server thread"),
+                "{label} server must fail TLS handshake"
+            );
+        }
     }
 
     #[test]

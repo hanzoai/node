@@ -16,7 +16,10 @@
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::lease_coordinator::HaWriterLease;
-use crate::ha::quasar_zap::{build_pure_pq_server_acceptor, QuasarZapTlsConfig};
+use crate::ha::quasar_zap::{
+    build_pure_pq_server_acceptor, QuasarZapTlsConfig, CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM,
+    CANONICAL_PQ_SIG,
+};
 use crate::ha::zap::configure_low_latency_tcp;
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
 use serde_json::{json, Value};
@@ -463,6 +466,9 @@ async fn dispatch(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
                     "listener": "lease-tls",
                     "pure_pq": true,
                     "mtls": true,
+                    "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
+                    "kem": CANONICAL_PQ_KEM,
+                    "sig": CANONICAL_PQ_SIG,
                     "node_id": if bstat.node_id.is_empty() { state.node_id.clone() } else { bstat.node_id },
                     "has_quorum": bstat.has_quorum,
                     "term": bstat.term,
