@@ -40,6 +40,18 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 
 
+const PERMANENT_FORBIDDEN: u32 = u32::MAX;
+
+/// Bounded exponential backoff for transient non-permanent HTTP 403 queue responses:
+/// 30s -> 60s -> 120s -> 240s -> 300s cap (never a 1-hour blackout after a rollout blip).
+pub(super) fn transient_forbidden_cooldown(count: u32) -> Duration {
+    if count < 2 {
+        return Duration::ZERO;
+    }
+    let shift = (count - 2).min(4);
+    Duration::from_secs((30u64 << shift).min(300))
+}
+
 /// Activity types that run external subprocesses and may unload an idle resident engine.
 fn is_subprocess_gpu_activity(act_type: &str) -> bool {
     matches!(
@@ -185,8 +197,6 @@ impl TasksWorker {
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
 
-        const FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(3600);
-        const PERMANENT_FORBIDDEN: u32 = u32::MAX;
         let ns = JOBS_NS;
         let queues = self.claim_queues_for(linked.as_deref());
         for (idx, q) in queues.iter().enumerate() {
@@ -195,7 +205,7 @@ impl TasksWorker {
                 let fq = self.forbidden_queues.lock().unwrap();
                 if let Some(&(count, since)) = fq.get(&fkey) {
                     if count == PERMANENT_FORBIDDEN
-                        || (count >= 2 && since.elapsed() < FORBIDDEN_COOLDOWN)
+                        || (count >= 2 && since.elapsed() < transient_forbidden_cooldown(count))
                     {
                         continue;
                     }

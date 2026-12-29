@@ -338,9 +338,11 @@ pub(super) fn claim_one(
         Err(ureq::Error::Status(404, _)) => Ok(ClaimOutcome::Missing),
         Err(ureq::Error::Status(403, resp)) => {
             let txt = resp.into_string().unwrap_or_default();
-            Ok(ClaimOutcome::Forbidden(format!(
-                "claim {queue} HTTP 403: {txt}"
-            )))
+            let msg = format!("claim {queue} HTTP 403: {txt}");
+            if crate::me::is_http_401(&msg) {
+                return Err(msg);
+            }
+            Ok(ClaimOutcome::Forbidden(msg))
         }
         Err(ureq::Error::Status(code, resp)) => {
             let txt = resp.into_string().unwrap_or_default();

@@ -308,6 +308,62 @@ async fn poll_propagates_401_unauthorized_error_fail_closed() {
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn claim_403_identity_required_propagates_auth_refresh_without_blackholing_queues() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = build_named_test_worker(
+        dir.path(),
+        &srv.addr,
+        "evo",
+        "evo",
+        vec!["p1".into(), "normal".into()],
+    );
+
+    srv.claim_status_overrides.lock().unwrap().push((
+        P1.into(),
+        403,
+        r#"{"error":"identity required","code":403}"#.into(),
+    ));
+
+    let err = worker
+        .poll_and_execute_once("stale-jwt-token", 0)
+        .await
+        .expect_err("HTTP 403 identity required must propagate Err for reactive token refresh");
+    assert!(
+        crate::me::is_http_401(&err),
+        "403 identity required must trigger reactive token refresh, got: {err:?}"
+    );
+    assert!(
+        worker.forbidden_queues.lock().unwrap().is_empty(),
+        "403 identity required must not poison forbidden_queues"
+    );
+    assert_eq!(
+        super::claim::transient_forbidden_cooldown(1),
+        Duration::ZERO
+    );
+    assert_eq!(
+        super::claim::transient_forbidden_cooldown(2),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        super::claim::transient_forbidden_cooldown(3),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        super::claim::transient_forbidden_cooldown(4),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        super::claim::transient_forbidden_cooldown(5),
+        Duration::from_secs(240)
+    );
+    assert_eq!(
+        super::claim::transient_forbidden_cooldown(6),
+        Duration::from_secs(300)
+    );
+}
+
 /// A research job that runs until `release-<id>` exists, and says so by creating
 /// `started-<id>` first. `extra` is merged into its input.
 fn held_job(id: &str, dir: &std::path::Path, extra: Value) -> (String, Value) {

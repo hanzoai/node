@@ -499,6 +499,12 @@ impl TasksWorker {
         let refreshed = me::force_refresh_token()?;
         let exp = me::expiry(&refreshed).unwrap_or(now + 900);
         *self.cached_cli_token.lock().unwrap() = Some((refreshed.clone(), exp));
+        // A newly minted credential clears transient forbidden-queue cooldowns so
+        // previously auth-rejected queues resume immediately.
+        self.forbidden_queues
+            .lock()
+            .unwrap()
+            .retain(|_, (count, _)| *count == u32::MAX);
         Some(refreshed)
     }
 

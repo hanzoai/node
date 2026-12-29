@@ -335,9 +335,20 @@ fn default_link_token_command_in(home: std::path::PathBuf) -> Option<String> {
     Some(path.display().to_string())
 }
 
-/// Whether an upstream error string reports an HTTP 401 Unauthorized response.
+/// Whether an upstream error string reports an authentication/credential rejection
+/// (HTTP 401, or HTTP 403 caused by missing/expired identity during IAM/Cloud churn).
 pub fn is_http_401(err: &str) -> bool {
-    err.contains("HTTP 401")
+    if err.contains("HTTP 401") {
+        return true;
+    }
+    if err.contains("HTTP 403") {
+        let lower = err.to_ascii_lowercase();
+        return lower.contains("identity required")
+            || lower.contains("token expired")
+            || lower.contains("invalid token")
+            || lower.contains("credentials expired");
+    }
+    false
 }
 
 struct CachedCmdToken {
@@ -945,6 +956,12 @@ mod owner_tests {
         assert_eq!(command_token(&cmd).as_deref(), Some("tok-2"));
         assert!(is_http_401(
             "HTTP 401 on /v1/workflow/namespaces/gpu/activities/claim: expired"
+        ));
+        assert!(is_http_401(
+            r#"claim gpu:dev_123 HTTP 403: {"error":"identity required","code":403}"#
+        ));
+        assert!(is_http_401(
+            r#"claim gpu:dev_123 HTTP 403: {"error":"token expired"}"#
         ));
         assert!(!is_http_401("HTTP 403 on /v1/workflow: forbidden"));
     }
