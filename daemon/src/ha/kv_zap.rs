@@ -1060,6 +1060,7 @@ pub(crate) mod tests {
                 holder: "loopback".into(),
                 key: "/hanzo/ha/kv/master".into(),
                 ttl_ms: Some(5000),
+                deadline_unix_ms: None,
                 follow: None,
                 unread: Vec::new(),
                 detach: false,

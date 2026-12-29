@@ -25,7 +25,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(8);
 const HOOK_TRANSITION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -99,32 +99,15 @@ impl std::fmt::Display for HookError {
     }
 }
 
-#[derive(Serialize)]
-struct Call<'a> {
-    service: &'a str,
-    epoch: u64,
-    holder: &'a str,
-    key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    follow: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ttl_ms: Option<u64>,
-    /// Members whose position a promotion was decided without.
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    unread: &'a [String],
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    detach: bool,
-}
+use super::hooks::Call;
 
 /// What a hook that refused said, so the log names the cause (an unreachable
 /// engine, a refused password) and not only the status.
-fn answered(path: &str, code: u16, body: &[u8]) -> HookError {
-    let reason = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["error"].as_str().map(|s| s.chars().take(200).collect::<String>()));
-    HookError::Failed(match reason {
-        Some(r) => format!("hook {path} answered {code}: {r}"),
-        None => format!("hook {path} answered {code}"),
+fn answered(path: &str, code: u16, reason: &str) -> HookError {
+    let reason: String = reason.chars().take(200).collect();
+    HookError::Failed(match reason.is_empty() {
+        false => format!("hook {path} answered {code}: {reason}"),
+        true => format!("hook {path} answered {code}"),
     })
 }
 
@@ -165,6 +148,25 @@ pub fn loopback_base(url: &str) -> Result<String, String> {
     Ok(u.to_string())
 }
 
+/// What a typed hook answered. The response flags carry the status, so the
+/// body starts with the version byte: without it the answer is not this
+/// protocol's and says nothing, a stale epoch included.
+#[cfg(unix)]
+pub(crate) fn typed_reply(path: &str, status: u16, payload: &[u8]) -> Result<Option<Position>, HookError> {
+    use crate::ha::hooks::wire;
+    let versioned = payload.split_first().filter(|(v, _)| **v == wire::VERSION as u8);
+    match (status, versioned) {
+        // A demote may answer the fence alone, with no position.
+        (200, Some((_, []))) if path == "/demote" => Ok(None),
+        (200, _) => wire::decode_position(payload)
+            .map(Some)
+            .map_err(|e| HookError::Failed(format!("hook {path}: {e}"))),
+        (409, Some(_)) => Err(HookError::Stale),
+        (c, Some((_, why))) => Err(answered(path, c, &String::from_utf8_lossy(why))),
+        (c, None) => Err(HookError::Failed(format!("hook {path} answered {c}"))),
+    }
+}
+
 impl Hook {
     #[cfg(unix)]
     async fn request_zap_unix(
@@ -172,10 +174,10 @@ impl Hook {
         sock_path: &str,
         method: &'static str,
         path: &'static str,
-        body: Option<String>,
+        call: Option<Call>,
         timeout: Duration,
-    ) -> Result<String, HookError> {
-        use crate::ha::hooks::{encode_hook_zap_request, HookOp, MAX_HOOK_ZAP_PAYLOAD};
+    ) -> Result<Option<Position>, HookError> {
+        use crate::ha::hooks::{encode_hook_zap_request, wire, HookOp, MAX_HOOK_ZAP_PAYLOAD};
         use crate::ha::zap::{
             read_frame_async_bounded, write_frame_async, ZapFrame, MSG_HOOK_REQ, MSG_HOOK_RESP,
         };
@@ -186,13 +188,20 @@ impl Hook {
 
         let op = HookOp::from_method_path(method, path)
             .ok_or_else(|| HookError::Failed(format!("unsupported hook call {method} {path}")))?;
-        let token = tokio::fs::read_to_string(&self.token_file)
-            .await
-            .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
-        let payload = encode_hook_zap_request(op, &token, body.as_deref().unwrap_or("").as_bytes())
-            .map_err(HookError::Failed)?;
-        let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        // Credential loading shares the runtime blocking pool with storage.
+        // Charge its queueing delay to the same deadline as the hook RPC.
         let fut = async move {
+            let token = tokio::fs::read_to_string(&self.token_file)
+                .await
+                .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
+            let body = match call {
+                None if op == HookOp::Position => Vec::new(),
+                Some(c) => wire::encode_call(op, &c).map_err(|e| HookError::Failed(e.to_string()))?,
+                None => return Err(HookError::Failed("missing hook call".into())),
+            };
+            let payload = encode_hook_zap_request(op, &token, &body)
+                .map_err(HookError::Failed)?;
+            let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
             let mut stream = tokio::net::UnixStream::connect(sock_path)
                 .await
                 .map_err(|e| HookError::Failed(format!("hook {path}: zap+unix://{sock_path}: {e}")))?;
@@ -200,7 +209,7 @@ impl Hook {
                 &mut stream,
                 &ZapFrame {
                     msg_type: MSG_HOOK_REQ,
-                    flags: 0,
+                    flags: wire::VERSION,
                     req_id,
                     payload,
                 },
@@ -218,12 +227,7 @@ impl Hook {
             if resp.msg_type != MSG_HOOK_RESP || resp.req_id != req_id {
                 return Err(HookError::Failed(format!("hook {path}: invalid ZAP response frame")));
             }
-            match resp.flags {
-                200 => String::from_utf8(resp.payload)
-                    .map_err(|e| HookError::Failed(format!("hook {path}: utf8: {e}"))),
-                409 => Err(HookError::Stale),
-                c => Err(answered(path, c, &resp.payload)),
-            }
+            typed_reply(path, resp.flags, &resp.payload)
         };
         tokio::time::timeout(timeout, fut)
             .await
@@ -234,9 +238,9 @@ impl Hook {
         &self,
         method: &'static str,
         path: &'static str,
-        body: Option<String>,
+        body: Option<Call>,
         timeout: Duration,
-    ) -> Result<String, HookError> {
+    ) -> Result<Option<Position>, HookError> {
         if let Some(sock_path) = self.base.strip_prefix("zap+unix://") {
             #[cfg(unix)]
             {
@@ -248,6 +252,9 @@ impl Hook {
                 return Err(HookError::Failed("zap+unix:// hooks require Unix".into()));
             }
         }
+        // Only explicitly configured legacy loopback HTTP uses JSON.
+        let body = body.as_ref().map(serde_json::to_string).transpose()
+            .map_err(|e| HookError::Failed(e.to_string()))?;
         let url = format!("{}{}", self.base, path);
         let token_file = self.token_file.clone();
         tokio::task::spawn_blocking(move || {
@@ -263,10 +270,21 @@ impl Hook {
                 None => req.call(),
             };
             match res {
-                Ok(r) => r.into_string().map_err(|e| HookError::Failed(e.to_string())),
+                Ok(r) => {
+                    let text = r.into_string().map_err(|e| HookError::Failed(e.to_string()))?;
+                    if method == "GET" {
+                        serde_json::from_str(&text).map(Some)
+                            .map_err(|e| HookError::Failed(format!("hook {path}: {e}")))
+                    } else {
+                        Ok(None)
+                    }
+                }
                 Err(ureq::Error::Status(409, _)) => Err(HookError::Stale),
                 Err(ureq::Error::Status(c, r)) => {
-                    Err(answered(path, c, r.into_string().unwrap_or_default().as_bytes()))
+                    let reason = serde_json::from_str::<serde_json::Value>(&r.into_string().unwrap_or_default())
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_owned));
+                    Err(answered(path, c, &reason.unwrap_or_default()))
                 }
                 Err(e) => Err(HookError::Failed(format!("hook {path}: {e}"))),
             }
@@ -276,8 +294,8 @@ impl Hook {
     }
 
     pub async fn position(&self) -> Result<Position, HookError> {
-        let s = self.request("GET", "/position", None, HOOK_TIMEOUT).await?;
-        serde_json::from_str(&s).map_err(|e| HookError::Failed(format!("hook /position: {e}")))
+        self.request("GET", "/position", None, HOOK_TIMEOUT).await?
+            .ok_or_else(|| HookError::Failed("missing position".into()))
     }
 
     async fn call(
@@ -291,32 +309,55 @@ impl Hook {
         ttl_ms: Option<u64>,
         unread: &[String],
         detach: bool,
+        deadline_unix_ms: Option<u64>,
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, unread, detach })
-            .map_err(|e| HookError::Failed(e.to_string()))?;
+        let body = Call {
+            service: service.into(), epoch, holder: holder.into(), key: key.into(),
+            follow: follow.map(str::to_owned), ttl_ms, unread: unread.to_vec(), detach, deadline_unix_ms,
+        };
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
+    }
+
+    /// Keeps the holder's engine open, or with `promote` makes it the writer:
+    /// a promotion decided by a majority without the position of the members
+    /// named, which the engine's fence record keeps. The engine stays writable
+    /// for what is left of the lease and no longer. Both hook transports carry
+    /// the same call. Older local hooks ignore the deadline but still receive
+    /// only the remaining TTL.
+    pub(super) async fn notify_holder(
+        &self,
+        service: &str,
+        lease: &super::lease_coordinator::HaWriterLease,
+        key: &str,
+        ttl: Duration,
+        promote: Option<&[String]>,
+    ) -> Result<(), HookError> {
+        let now = SystemTime::now();
+        let expires = lease.expiry().ok_or_else(|| HookError::Failed("invalid lease expiry".into()))?;
+        let deadline = expires.min(now + ttl);
+        let left = deadline.duration_since(now).unwrap_or_default();
+        if left.as_millis() == 0 {
+            return Err(HookError::Failed("lease expired before hook dispatch".into()));
+        }
+        let (path, timeout) = if promote.is_some() {
+            ("/promote", HOOK_TRANSITION_TIMEOUT)
+        } else {
+            ("/keepalive", HOOK_TIMEOUT)
+        };
+        self.call(
+            path, service, lease.epoch, &lease.node, key, None,
+            Some(left.as_millis() as u64),
+            promote.unwrap_or_default(),
+            false,
+            Some(deadline.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64),
+            timeout.min(left),
+        ).await
     }
 
     #[cfg(test)]
     pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.promote_unread(service, epoch, holder, key, &[], Duration::from_secs(30)).await
-    }
-
-    /// A promotion decided by a majority, without the position of `unread`,
-    /// which the engine's fence record keeps. The engine stays writable for
-    /// `ttl`, what is left of the lease, and no longer.
-    pub async fn promote_unread(
-        &self,
-        service: &str,
-        epoch: u64,
-        holder: &str,
-        key: &str,
-        unread: &[String],
-        ttl: Duration,
-    ) -> Result<(), HookError> {
-        let ttl_ms = Some(ttl.as_millis() as u64);
-        self.call("/promote", service, epoch, holder, key, None, ttl_ms, unread, false, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/promote", service, epoch, holder, key, None, None, &[], false, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -327,14 +368,15 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, follow, None, &[], false, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, follow, None, &[], false, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     /// Demotes a replica and has it follow no writer at all.
     pub async fn detach(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, None, None, &[], true, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, None, None, &[], true, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
+    #[cfg(test)]
     pub async fn keepalive(
         &self,
         service: &str,
@@ -353,6 +395,7 @@ impl Hook {
             Some(ttl.as_millis() as u64),
             &[],
             false,
+            None,
             HOOK_TIMEOUT,
         )
         .await
@@ -533,6 +576,41 @@ pub fn eligible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn zap_hook_deadline_includes_waiting_for_file_io() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook {
+            base: format!("zap+unix://{}/unused.sock", dir.path().display()),
+            token_file: dir.path().join("unused"),
+        };
+        rt.block_on(async {
+            // Keep the sole blocking worker busy so the read cannot even start.
+            let (busy, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                busy.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+            });
+            started.await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                hook.request("GET", "/position", None, Duration::from_millis(50)),
+            ).await;
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(matches!(
+                result,
+                Ok(Err(HookError::Failed(ref msg))) if msg == "hook /position: timed out"
+            ));
+        });
+    }
 
     fn rec(node: &str, position: u64, ready: bool) -> (PositionRecord, bool) {
         (

@@ -189,16 +189,16 @@ mod tests {
         std::fs::write(&disk, b"the node's own bytes").unwrap();
         let before = std::fs::read(&disk).unwrap();
         // It is not made again, not formatted, not checked for room, whatever the host looks like.
-        assert!(!ensure(&disk, 64 * MIB, &mke2fs(), &room(1000, 1)).unwrap());
-        assert!(!ensure(
-            &disk,
-            64 * MIB,
-            Path::new("/absent/mke2fs"),
-            &room(1000, 900)
-        )
-        .unwrap());
+        let absent = dir.path().join("absent-mke2fs");
+        assert!(!ensure(&disk, 64 * MIB, &absent, &room(1000, 1)).unwrap());
+        assert!(!ensure(&disk, 64 * MIB, &absent, &room(1000, 900)).unwrap());
         assert_eq!(std::fs::read(&disk).unwrap(), before);
-        assert!(ensure(dir.path(), 64 * MIB, &mke2fs(), &room(1000, 900)).is_err());
+        assert_eq!(
+            ensure(dir.path(), 64 * MIB, &absent, &room(1000, 900))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]
@@ -207,7 +207,8 @@ mod tests {
         let disk = dir.path().join("node-data.ext4");
         let gib = 1u64 << 30;
         // 100 GiB of 1000 free: 600 more leaves nothing, and the host's 95% rule says no.
-        let e = ensure(&disk, 600 * gib, &mke2fs(), &room(1000, 100)).unwrap_err();
+        let absent = dir.path().join("absent-mke2fs");
+        let e = ensure(&disk, 600 * gib, &absent, &room(1000, 100)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::StorageFull);
         assert!(e.to_string().contains("ERR_STORAGE_CAPACITY_DENIED"), "{e}");
         // Room for the disk and the protected floor: allowed by the rule (nothing is allocated here

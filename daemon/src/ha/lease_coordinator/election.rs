@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::ha::promoter::{behind, positions_prefix, prefix_end, Position};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// `/hanzo/ha/pg/writer` -> `/hanzo/ha/pg/lapse`.
 fn lapse_key(lease_key: &str) -> String {
@@ -28,9 +29,13 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         now: SystemTime,
         grace: Duration,
+        deadline: Instant,
     ) -> Option<HaWriterLease> {
-        let Ok(Read::Valid(rev, lease)) = self.read(backend).await else { return None };
-        let expires = parse_rfc3339_utc(&lease.expires_at)?;
+        let slots = &self.aux_slots;
+        let Ok(Read::Valid(rev, lease)) = self.read_in(slots, backend, deadline, "lapse-read").await else {
+            return None;
+        };
+        let expires = lease.expiry()?;
         let since = {
             let mut watched = self.watched.lock().unwrap();
             if watched.0 != rev {
@@ -43,14 +48,7 @@ impl Elector {
             return None;
         }
         let (key, value) = (lapse_key(self.service.key), rev.to_string().into_bytes());
-        let written = match backend.get(&key, 0, false).await {
-            Ok((_, None)) => backend.create(&key, value, 0).await.map(|_| ()),
-            Ok((_, Some(kv))) if kv.value != value => {
-                backend.update(&key, value, kv.mod_revision, 0).await.map(|_| ())
-            }
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        };
+        let written = self.put_if_changed(slots, "lapse-write", deadline, backend, key, value).await;
         // Without the mark no position counts, so a failure elects nobody.
         if let Err(e) = written {
             if e != BackendError::KeyExists {
@@ -58,6 +56,34 @@ impl Elector {
             }
         }
         Some(lease)
+    }
+
+    /// Writes `value` at `key` unless it is there already, never waiting past
+    /// `deadline`; the write is a compare-and-swap on what was read.
+    pub(super) async fn put_if_changed(
+        &self,
+        slots: &Arc<Semaphore>,
+        phase: &'static str,
+        deadline: Instant,
+        backend: &Arc<dyn StorageBackend>,
+        key: String,
+        value: Vec<u8>,
+    ) -> Result<(), BackendError> {
+        let (reader, read_key) = (Arc::clone(backend), key.clone());
+        let (_, existing) = self
+            .bounded(slots, phase, deadline, async move { reader.get(&read_key, 0, false).await })
+            .await?;
+        if existing.as_ref().is_some_and(|kv| kv.value == value) {
+            return Ok(());
+        }
+        let writer = Arc::clone(backend);
+        self.bounded(slots, phase, deadline, async move {
+            match existing {
+                None => writer.create(&key, value, 0).await.map(|_| ()),
+                Some(kv) => writer.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
+            }
+        })
+        .await
     }
 
     /// The members whose record was passed, once the lease is already won; see
@@ -108,15 +134,40 @@ impl Elector {
         lapsed: Option<i64>,
         lease_ttl: Duration,
     ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
+        self.read_positions_in(&self.read_slots, backend, now, lapsed, lease_ttl).await
+    }
+
+    async fn read_positions_in(
+        &self,
+        slots: &Arc<Semaphore>,
+        backend: &Arc<dyn StorageBackend>,
+        now: SystemTime,
+        lapsed: Option<i64>,
+        lease_ttl: Duration,
+    ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
+        let began = Instant::now();
+        let deadline = self.read_deadline();
         let after = match lapsed {
             None => 0,
-            Some(rev) => match backend.get(&lapse_key(self.service.key), 0, false).await?.1 {
-                Some(mark) if mark.value == rev.to_string().into_bytes() => mark.mod_revision,
-                _ => i64::MAX,
-            },
+            Some(rev) => {
+                let (reader, key) = (Arc::clone(backend), lapse_key(self.service.key));
+                let mark = self
+                    .bounded(slots, "lapse-read", deadline, async move { reader.get(&key, 0, false).await })
+                    .await?;
+                match mark.1 {
+                    Some(mark) if mark.value == rev.to_string().into_bytes() => mark.mod_revision,
+                    _ => i64::MAX,
+                }
+            }
         };
         let prefix = positions_prefix(self.service.key);
-        let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
+        let reader = Arc::clone(backend);
+        let (_, kvs) = self
+            .bounded(slots, "positions-read", deadline, async move {
+                reader.list(&prefix, &prefix_end(&prefix), 0, 0, false).await
+            })
+            .await?;
+        let now = now + began.elapsed();
         Ok(kvs
             .into_iter()
             .filter_map(|kv| {
@@ -155,7 +206,7 @@ impl Elector {
         if self.hook().is_none() {
             return Ok(Vec::new());
         }
-        let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+        let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
         if now < expires + policy.renew_interval {
             return Err("waiting out the old holder's fencing grace".into());
         }
@@ -207,13 +258,35 @@ impl Elector {
         if p.replicas == 0 {
             return true;
         }
-        let Ok(records) = self.read_positions(backend, now, None, ttl).await else { return false };
+        let Ok(records) = self.read_positions_in(&self.aux_slots, backend, now, None, ttl).await else {
+            return false;
+        };
         let attached = records
             .iter()
             .filter(|(r, fresh)| *fresh && r.node != self.node_id && members.contains(&r.node))
             .filter(|(r, _)| r.role == "replica" && !r.detached && r.linked != Some(false))
             .count();
         p.replicas <= attached as u64
+    }
+
+    /// A storage read can start durable replica repair, and a CAS can own a
+    /// whole group commit. Dropping the publication wait must not cancel either.
+    /// Only this one storage operation survives a timeout. The caller must get
+    /// the permit back before it can start another phase.
+    async fn position_io<T: Send + 'static>(
+        slot: OwnedSemaphorePermit,
+        deadline: Instant,
+        op: impl Future<Output = Result<T, BackendError>> + Send + 'static,
+    ) -> Result<(OwnedSemaphorePermit, T), BackendError> {
+        tokio::spawn(async move {
+            if Instant::now() >= deadline {
+                return Err(BackendError::Internal("missed position deadline".into()));
+            }
+            let result = op.await?;
+            Ok((slot, result))
+        })
+        .await
+        .map_err(|_| BackendError::Internal("position storage task failed".into()))?
     }
 
     /// Writes this node's engine position into the quorum, where every member
@@ -225,42 +298,77 @@ impl Elector {
         hook: &Hook,
         now: SystemTime,
         ttl: Duration,
+        deadline: Instant,
+        phase: &mut &'static str,
     ) {
+        let began = Instant::now();
         let p = match hook.position().await {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
         };
-        let floor = p.floor && self.only_members(backend, &p, now, ttl).await;
+        // Not known to be on until the members are read: a publication cut
+        // short here must not leave an earlier answer standing.
+        self.observed(&p, false);
+        *phase = "position-floor";
+        let floor = p.floor
+            && tokio::time::timeout_at(deadline, self.only_members(backend, &p, now, ttl))
+                .await
+                .unwrap_or(false);
         self.observed(&p, floor);
+        let Ok(slot) = Arc::clone(&self.position_slot).try_acquire_owned() else {
+            return self.report_phase("position-busy", "prior publication still running", began);
+        };
         let key = format!("{}{}", positions_prefix(self.service.key), self.node_id);
-        // No position is unread: the record from before must not stand in for it.
-        let Some(position) = p.position else {
-            if let Ok((_, Some(kv))) = backend.get(&key, 0, false).await {
-                let _ = backend.delete(&key, kv.mod_revision).await;
+        let value = match p.position {
+            None => None,
+            Some(position) => {
+                let rec = PositionRecord {
+                    node: self.node_id.clone(),
+                    role: p.role,
+                    position,
+                    timeline: p.timeline,
+                    fenced_epoch: p.fenced_epoch,
+                    ready: p.ready,
+                    reseeded: p.reseeded,
+                    detached: p.detached,
+                    linked: p.linked,
+                    updated_at: system_time_to_rfc3339(now),
+                };
+                let Ok(value) = serde_json::to_vec(&rec) else {
+                    return self.report_phase("position-encode", "serialization failed", began);
+                };
+                Some(value)
             }
-            return;
         };
-        let rec = PositionRecord {
-            node: self.node_id.clone(),
-            role: p.role,
-            position,
-            timeline: p.timeline,
-            fenced_epoch: p.fenced_epoch,
-            ready: p.ready,
-            reseeded: p.reseeded,
-            detached: p.detached,
-            linked: p.linked,
-            updated_at: system_time_to_rfc3339(now),
+        *phase = "position-read";
+        let reader = Arc::clone(backend);
+        let read_key = key.clone();
+        let (slot, (_, existing)) = match Self::position_io(slot, deadline, async move {
+            reader.get(&read_key, 0, false).await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(e) => return self.report_phase(phase, &e.to_string(), began),
         };
-        let Ok(value) = serde_json::to_vec(&rec) else { return };
-        match backend.get(&key, 0, false).await {
-            Ok((_, None)) => {
-                let _ = backend.create(&key, value, 0).await;
+        *phase = "position-write";
+        let writer = Arc::clone(backend);
+        let result = Self::position_io(slot, deadline, async move {
+            match (value, existing) {
+                (Some(value), None) => writer.create(&key, value, 0).await.map(|_| true),
+                (Some(value), Some(kv)) => {
+                    writer.update(&key, value, kv.mod_revision, 0).await.map(|(_, _, ok)| ok)
+                }
+                // No position is unread: the record from before must not stand in for it.
+                (None, Some(kv)) => writer.delete(&key, kv.mod_revision).await.map(|(_, _, ok)| ok),
+                (None, None) => Ok(true),
             }
-            Ok((_, Some(kv))) => {
-                let _ = backend.update(&key, value, kv.mod_revision, 0).await;
-            }
-            Err(_) => {}
+        })
+        .await;
+        match result {
+            Ok((_, true)) => {}
+            Ok((_, false)) => self.report_phase(phase, "revision changed", began),
+            Err(e) => self.report_phase(phase, &e.to_string(), began),
         }
     }
 }

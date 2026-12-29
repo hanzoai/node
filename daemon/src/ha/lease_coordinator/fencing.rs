@@ -60,7 +60,8 @@ impl Elector {
     }
 
     /// Records that this node's engine may be writable beyond the lease's reach.
-    /// Never for an engine whose fence is confirmed.
+    /// Never for an engine whose fence is confirmed. A quorum that does not
+    /// answer in time does not hold up the fence that follows.
     async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64, now: SystemTime) {
         let record = {
             let engine = self.engine.lock().unwrap();
@@ -70,12 +71,8 @@ impl Elector {
             Unfenced { epoch, floor: engine.floor, at: system_time_to_rfc3339(now) }
         };
         let (key, value) = (self.unfenced_key(), serde_json::to_vec(&record).unwrap_or_default());
-        let written = match backend.get(&key, 0, false).await {
-            Ok((_, None)) => backend.create(&key, value, 0).await.map(|_| ()),
-            Ok((_, Some(kv))) => backend.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
-            Err(e) => Err(e),
-        };
-        match written {
+        let slots = &self.record_slots;
+        match self.put_if_changed(slots, "unfenced-write", self.read_deadline(), backend, key, value).await {
             Ok(()) | Err(BackendError::KeyExists) => {}
             Err(e) => crate::proc::rate_limited_eprintln(
                 "ha.unfenced",
@@ -84,10 +81,26 @@ impl Elector {
         }
     }
 
+    /// This node's own record, when the quorum answers in time.
+    async fn own_record(&self, backend: &Arc<dyn StorageBackend>, deadline: Instant) -> Option<i64> {
+        let (reader, key) = (Arc::clone(backend), self.unfenced_key());
+        self.bounded(&self.record_slots, "unfenced-read", deadline, async move { reader.get(&key, 0, false).await })
+            .await
+            .ok()?
+            .1
+            .map(|kv| kv.mod_revision)
+    }
+
+    /// Removes the record read, at its revision: a later one is not touched.
     async fn release_elections(&self, backend: &Arc<dyn StorageBackend>) {
-        let key = self.unfenced_key();
-        if let Ok((_, Some(kv))) = backend.get(&key, 0, false).await {
-            let _ = backend.delete(&key, kv.mod_revision).await;
+        let deadline = self.read_deadline();
+        if let Some(rev) = self.own_record(backend, deadline).await {
+            let (writer, key) = (Arc::clone(backend), self.unfenced_key());
+            let _ = self
+                .bounded(&self.record_slots, "unfenced-delete", deadline, async move {
+                    writer.delete(&key, rev).await
+                })
+                .await;
         }
     }
 
@@ -100,7 +113,12 @@ impl Elector {
         ttl: Duration,
     ) -> Result<Vec<(String, String, bool)>, BackendError> {
         let prefix = unfenced_prefix(self.service.key);
-        let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
+        let (reader, start) = (Arc::clone(backend), prefix.clone());
+        let (_, kvs) = self
+            .bounded(&self.record_slots, "unfenced-list", self.read_deadline(), async move {
+                reader.list(&start, &prefix_end(&start), 0, 0, false).await
+            })
+            .await?;
         let own = self.unfenced_key();
         Ok(kvs
             .into_iter()
@@ -245,15 +263,19 @@ impl Elector {
         }
     }
 
-    /// Promotes the local engine at `epoch`, telling its fence record whom the
-    /// decision was made without.
-    async fn promote_at(&self, hook: &Hook, epoch: u64, ttl: Duration) -> Result<(), HookError> {
-        let unread = match &self.state.lock().await.unread {
-            (at, unread) if *at == epoch => unread.clone(),
+    /// Promotes the local engine at the lease's epoch, telling its fence record
+    /// whom the decision was made without.
+    async fn promote_at(&self, hook: &Hook, lease: &HaWriterLease, ttl: Duration) -> Result<(), HookError> {
+        let state = tokio::time::timeout_at(self.read_deadline(), self.state.lock())
+            .await
+            .map_err(|_| HookError::Failed("elector state lock timed out".into()))?;
+        let unread = match &state.unread {
+            (at, unread) if *at == lease.epoch => unread.clone(),
             _ => Vec::new(),
         };
+        drop(state);
         self.opening(true);
-        hook.promote_unread(self.service.name, epoch, &self.node_id, self.service.key, &unread, ttl).await
+        hook.notify_holder(self.service.name, lease, self.service.key, ttl, Some(&unread)).await
     }
 
     /// What the engine is told after a step: kept alive while this node holds
@@ -265,6 +287,7 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         hook: &Hook,
         d: &Decision,
+        ttl: Duration,
         clock: &(dyn Fn() -> SystemTime + Send + Sync),
     ) {
         let Some(lease) = d.lease.as_ref() else { return };
@@ -282,20 +305,20 @@ impl Elector {
                 // The engine's dead-man switch ends when the lease does: what
                 // is left of it, counted now, never a whole ttl counted from
                 // whenever a slow probe answered.
-                let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
-                let left = || expires.duration_since(clock()).unwrap_or_default();
+                let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
+                let left = || expires.duration_since(clock()).unwrap_or_default().min(ttl);
                 if left().is_zero() {
                     self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true, clock()).await;
                     return;
                 }
                 self.opening(false);
-                let ka = || hook.keepalive(name, lease.epoch, &self.node_id, key, left());
+                let ka = || hook.notify_holder(name, lease, key, left(), None);
                 let kept = match ka().await {
                     // The lease is this node's at an epoch the engine has not
                     // yet been promoted at (a re-acquisition, or an engine that
                     // was already primary): promote at the lease epoch, which
                     // is idempotent for the holder, then keep alive.
-                    Err(HookError::Stale) => match self.promote_at(hook, lease.epoch, left()).await {
+                    Err(HookError::Stale) => match self.promote_at(hook, lease, left()).await {
                         Ok(()) => ka().await.map_err(|e| ("keepalive", e)),
                         Err(e) => Err(("promote at lease epoch", e)),
                     },
@@ -339,7 +362,7 @@ impl Elector {
             // engine is not confirmed fenced: it is told to fence again, and a
             // fence that takes ends the record.
             _ => {
-                if matches!(backend.get(&self.unfenced_key(), 0, true).await, Ok((_, Some(_)))) {
+                if self.own_record(backend, self.read_deadline()).await.is_some() {
                     self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, false, clock()).await;
                 }
             }

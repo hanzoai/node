@@ -434,36 +434,31 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a K3S_SOURCE checkout containing the native bootstrap client"]
     async fn k3s_go_interop() {
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use crate::ha::quasar_zap::tests::generate_named_pure_pq_pki;
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let db = open(dir.path()).await;
         let path = dir.path().join("boot.sock");
-        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let signer = KeyPair::generate().unwrap();
-        let ca = params.self_signed(&signer).unwrap();
-        let issue = |name: &str| {
+        let pki = generate_named_pure_pq_pki(
+            &dir.path().file_name().unwrap().to_string_lossy(),
+            &["k3s-bootstrap.hanzo.internal"],
+        );
+        let issue = |name: &str, cert: &str, key: &str| {
             let path = dir.path().join(name);
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-            let key = KeyPair::generate().unwrap();
-            let cert = CertificateParams::new(vec![name.to_owned()])
-                .unwrap()
-                .signed_by(&key, &ca, &signer)
-                .unwrap();
             for (file, data) in [
-                ("ca.crt", ca.pem()),
-                ("tls.crt", cert.pem()),
-                ("tls.key", key.serialize_pem()),
+                ("ca.crt", pki.ca_cert_pem.as_str()),
+                ("tls.crt", cert),
+                ("tls.key", key),
             ] {
                 fs::write(path.join(file), data).unwrap();
                 fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o600)).unwrap();
             }
             path
         };
-        let server = issue("k3s-bootstrap.hanzo.internal");
-        let client = issue("k3s-client.hanzo.internal");
+        let server = issue("server", &pki.server_cert_pem, &pki.server_key_pem);
+        let client = issue("client", &pki.client_cert_pem, &pki.client_key_pem);
         let _server = Server::bind(
             path.clone(),
             "bootstrap-test".into(),

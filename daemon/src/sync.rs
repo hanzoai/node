@@ -879,6 +879,10 @@ impl SyncCore {
             },
         );
         let now = now_unix();
+        // record() also returns Ok for a refused HTTP response so callers can
+        // inspect its status. Only an accepted beat can trigger publication.
+        #[cfg(unix)]
+        let accepted = matches!(&outcome, Ok((200..=299, _, _)));
         let result = {
             let mut st = self.state.lock().unwrap();
             st.compute.hardware = Some(hw);
@@ -893,16 +897,15 @@ impl SyncCore {
         };
         self.keep(next.as_ref());
         #[cfg(unix)]
-        if let (Ok(_), Some(link), Some(token)) = (&result, next.as_ref(), token.as_deref()) {
+        if let (true, Some(link), Some(token)) = (accepted, next.as_ref(), token.as_deref()) {
             self.publish(&api, token, &link.id);
         }
         result
     }
 
-    /// Puts this computer on its organisation's network, once per link: linking
-    /// is all it takes. The service forwards to the door and carries the device
-    /// id, so two computers never share a name. A refusal is tried again at the
-    /// next beat.
+    /// After an accepted heartbeat, request publication under the same bearer.
+    /// The overlay independently checks the caller's authority. A refusal leaves
+    /// the link intact and publication pending until the next accepted beat.
     #[cfg(unix)]
     fn publish(&self, api: &str, token: &str, id: &str) {
         if self.published.lock().unwrap().as_deref() == Some(id) {
@@ -915,10 +918,12 @@ impl SyncCore {
                 *self.published.lock().unwrap() = Some(id.to_string());
                 return;
             }
-            Ok((code, _)) => format!("HTTP {code}"),
-            Err(e) => e,
+            failure => publication_failure(failure),
         };
-        crate::proc::rate_limited_eprintln("sync.publish", &format!("hanzod sync: publishing {name}: {why}"));
+        crate::proc::rate_limited_eprintln(
+            "sync.publish",
+            &format!("hanzod sync: publishing computer service: {why}"),
+        );
     }
 
     /// Name `link` on the mesh card and keep it in the settings document when what
@@ -1602,6 +1607,44 @@ fn post_heartbeat(
     }
 }
 
+/// Render only the HTTP status and fixed categories. Even a Cloud problem
+/// document can quote an upstream denial, and transport errors can include
+/// the endpoint. Neither the name from the device response nor any incoming
+/// text belongs in this diagnostic. The classification never controls a retry.
+#[cfg(unix)]
+fn publication_failure(outcome: Result<(u16, Value), String>) -> String {
+    let Ok((status, body)) = outcome else {
+        return "transport_error".to_string();
+    };
+    let code = body.get("code").and_then(Value::as_str);
+    let detail = body.get("detail").and_then(Value::as_str);
+    // The Cloud error handler emits an RFC 9457 document. Do not attribute
+    // a denial to one layer when a proxy supplied a different status.
+    let category = match (status, body.get("status").and_then(Value::as_u64), code) {
+        (403, Some(403), Some("key_not_tenant")) => "code=key_not_tenant",
+        (403, Some(403), Some("key_foreign_user")) => "code=key_foreign_user",
+        (403, Some(403), Some("key_org_not_open")) => "code=key_org_not_open",
+        (403, Some(403), Some("forbidden")) => match detail {
+            Some("publishing a service is for an admin of the org or its own machine client") => {
+                "code=forbidden reason=steward_required"
+            }
+            Some("an org scope is required") => "code=forbidden reason=org_required",
+            Some("this API key may only read network; edit its permissions to write") => {
+                "code=forbidden reason=network_read_only"
+            }
+            Some("this API key may not reach network; edit its permissions to allow it") => {
+                "code=forbidden reason=network_not_allowed"
+            }
+            Some(msg) if msg.starts_with("zt: upstream 403: ") => {
+                "code=forbidden reason=zt_upstream"
+            }
+            _ => "code=forbidden reason=unknown",
+        },
+        _ => "code=unknown",
+    };
+    format!("HTTP {status} {category}")
+}
+
 /// Schedule a graceful self-reload after `hanzod` replaces its own binary.
 /// Under systemd (`INVOCATION_ID` present) on Unix, sends `SIGTERM` to self so
 /// `hanzod`'s signal handler flushes Quasar WAL and drains sockets cleanly before
@@ -2019,6 +2062,93 @@ pub(crate) mod tests {
         assert_eq!(core.published.lock().unwrap().as_deref(), Some("dev_a"));
         let sent = beat(vec![(200, "{}")]);
         assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_accepted_beat_can_request_publication() {
+        let (core, _dir) = test_core();
+        let (api, sent) = cloud(vec![
+            (201, r#"{"id":"dev_a"}"#),
+            (403, "{}"), // refused beat
+            (503, "{}"), // unavailable registry
+            (200, "{}"),
+            (403, "{}"), // declined publication after an accepted beat
+            (200, "{}"),
+            (201, "{}"), // publication succeeds
+        ]);
+        core.config.lock().unwrap().cloud_api = api;
+        for (status, published) in [(403, None), (503, None), (200, None), (200, Some("dev_a"))] {
+            let out = core.beat_with(Some("tok".into()), &[]).unwrap();
+            assert_eq!(out["status"], status);
+            assert_eq!(out["registered"], status == 200);
+            assert_eq!(out["machine_id"], "dev_a");
+            assert_eq!(core.published.lock().unwrap().as_deref(), published);
+        }
+        let sent = sent.join().unwrap();
+        let beat = "POST /v1/devices/dev_a/heartbeat ";
+        let publish = "POST /v1/network/services ";
+        let expected = ["POST /v1/devices ", beat, beat, beat, publish, beat, publish];
+        assert_eq!(sent.len(), expected.len(), "{sent:?}");
+        for (line, prefix) in sent.iter().zip(expected) {
+            assert!(line.starts_with(prefix), "{sent:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_diagnostics_never_echo_the_response() {
+        let report = |code: &str, detail: &str| {
+            publication_failure(Ok((
+                403,
+                json!({
+                    "status": 403, "code": code, "detail": detail, "extra": "private"
+                }),
+            )))
+        };
+        for (detail, reason) in [
+            (
+                "publishing a service is for an admin of the org or its own machine client",
+                "steward_required",
+            ),
+            ("an org scope is required", "org_required"),
+            (
+                "this API key may only read network; edit its permissions to write",
+                "network_read_only",
+            ),
+            (
+                "this API key may not reach network; edit its permissions to allow it",
+                "network_not_allowed",
+            ),
+            ("zt: upstream 403: private\nextra line", "zt_upstream"),
+            ("prefix zt: upstream 403: private", "unknown"),
+            ("an org scope is required\nprivate", "unknown"),
+        ] {
+            assert_eq!(
+                report("forbidden", detail),
+                format!("HTTP 403 code=forbidden reason={reason}")
+            );
+        }
+        for code in ["key_not_tenant", "key_foreign_user", "key_org_not_open"] {
+            assert_eq!(report(code, "private"), format!("HTTP 403 code={code}"));
+        }
+        assert_eq!(
+            report("forbidden\nprivate", "private"),
+            "HTTP 403 code=unknown"
+        );
+        let body = json!({"status":403,"code":"key_not_tenant","detail":"private"});
+        assert_eq!(
+            publication_failure(Ok((502, body))),
+            "HTTP 502 code=unknown"
+        );
+        assert_eq!(
+            publication_failure(Ok((403, json!({"raw":"private"})))),
+            "HTTP 403 code=unknown"
+        );
+        assert_eq!(
+            publication_failure(Err("private".into())),
+            "transport_error"
+        );
     }
 
     #[test]

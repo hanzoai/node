@@ -287,7 +287,7 @@ async fn copies_that_all_restarted_as_replicas_wait_for_an_operator_who_is_told_
     };
     store.create(CANONICAL_KV_MASTER_KEY, serde_json::to_vec(&lease).unwrap(), 0).await.unwrap();
     for n in &nodes {
-        n.elector.mark_lapse(&store, t0, s(5)).await;
+        n.elector.mark_lapse(&store, t0, s(5), Instant::now() + s(5)).await;
     }
     for n in nodes.iter().rev() {
         n.elector.reconcile(&store, t0 + s(40)).await;
@@ -306,11 +306,11 @@ async fn copies_that_all_restarted_as_replicas_wait_for_an_operator_who_is_told_
 /// Every member has published since the lapse and none has decided.
 async fn published(t: &Trio, at: SystemTime) {
     for n in [&t.a, &t.b, &t.c] {
-        n.elector.mark_lapse(&t.store, at, s(5)).await;
+        n.elector.mark_lapse(&t.store, at, s(5), Instant::now() + s(5)).await;
     }
     for n in [&t.a, &t.b, &t.c] {
         let hook = n.elector.hook().expect("hooked");
-        n.elector.publish_position(&t.store, &hook, at, s(30)).await;
+        n.elector.publish_position(&t.store, &hook, at, s(30), Instant::now() + s(5), &mut "").await;
     }
 }
 
@@ -609,9 +609,9 @@ async fn a_lease_given_back_after_a_storage_error_is_the_previous_holders_again(
         watch(&n.elector, &t.store, late + s(1)).await;
     }
     for n in [&t.a, &t.c] {
-        n.elector.mark_lapse(&t.store, again, s(5)).await;
+        n.elector.mark_lapse(&t.store, again, s(5), Instant::now() + s(5)).await;
         let hook = n.elector.hook().expect("hooked");
-        n.elector.publish_position(&t.store, &hook, again, s(30)).await;
+        n.elector.publish_position(&t.store, &hook, again, s(30), Instant::now() + s(5), &mut "").await;
     }
     let d = t.b.elector.reconcile(&t.store, again).await;
     assert!(d.detail.contains("member a is ahead"), "{d:?}");

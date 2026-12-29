@@ -23,7 +23,7 @@ out=$root/dist/$want
 rm -rf "$out"; mkdir -p "$out"
 
 # shellcheck source=cargo-env.sh
-. "$here/cargo-env.sh"
+. "$here/cargo-env.sh" ""
 
 # Reproducibility inputs, recorded in the provenance below.
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH

@@ -8,6 +8,8 @@ test:
   - name: build
     run: |
       set -e
+      bash .hanzo/scripts/check-vm-tools.sh
+      export RUST_TEST_THREADS=2
       cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/hanzo-node-git.XXXXXX")
       trap 'rm -f "$cfg"' EXIT
       export GIT_CONFIG_GLOBAL="$cfg" GIT_CONFIG_NOSYSTEM=1
@@ -20,9 +22,7 @@ test:
       # Compilation alone is not a test of the research security boundary or HA proxy invariants.
       cargo test --release --locked -p hanzod --bin hanzod research::tests
       cargo test --release --locked -p hanzod --test usage
-      cargo test --release --locked -p hanzod --lib ha::
-      cargo test --release --locked -p hanzod --lib vm_node::
-      cargo test --release --locked -p hanzod --lib cluster::
+      cargo test --release --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests
 
   # A validator that cannot state its own identity cannot join a committee, so
   # the smoke is: publish a line, then answer for the chain it was issued.

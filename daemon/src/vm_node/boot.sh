@@ -41,6 +41,8 @@ cleanup() {
 	sync
 }
 
+# Correlate kubelet's Node status with this guest boot before completing a join.
+cat /proc/sys/kernel/random/boot_id > /run/hanzo-out/boot-id || die "cannot report guest boot identity"
 /opt/host-bin/k3s server --data-dir "$hanzo_data" --default-local-storage-path "$hanzo_data/storage" --private-registry /etc/hanzo/k3s/registries.yaml --config "$cfg/config.yaml" &
 k3s=$!
 

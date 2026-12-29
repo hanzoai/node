@@ -33,26 +33,25 @@ env:
 jobs:
   gate:
     runs-on: [linux-amd64]
-    timeout-minutes: 60
+    # Cold release LTO for the daemon, library and usage test alone took 56m.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
       - name: Tests
         run: |
           set -euo pipefail
-          . .hanzo/scripts/cargo-env.sh
+          bash .hanzo/scripts/check-vm-tools.sh
+          bash .hanzo/scripts/test-rust-toolchain.sh
+          . .hanzo/scripts/cargo-env.sh ""
+          # Bound simultaneous 1 GiB VM disk fixtures on a standard runner.
+          export RUST_TEST_THREADS=2
           # Compilation alone proves neither the research security boundary nor the HA proxy invariants.
-          cargo test --release --locked -p hanzod --bin hanzod research::tests
+          # libtest ORs the filters. Keep usage unfiltered and link one target at a time.
+          cargo test --release --locked -p hanzod --bin hanzod -- research::tests vm_manager::tests auth::tests engine::tests cluster::read
           cargo test --release --locked -p hanzod --test usage
-          cargo test --release --locked -p hanzod --bin hanzod vm_manager::tests
-          cargo test --release --locked -p hanzod --bin hanzod auth::tests
-          cargo test --release --locked -p hanzod --bin hanzod engine::tests
-          cargo test --release --locked -p hanzod --bin hanzod cluster::read
-          cargo test --release --locked -p hanzod --lib ha::
-          cargo test --release --locked -p hanzod --lib vm_node::
-          cargo test --release --locked -p hanzod --lib cluster::
+          cargo test --release --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests network_worker::
           # Settlement outbox, PoAI receipts, protocol, fault-evidence and chain genesis gates.
-          cargo test --release --locked -p hanzod --lib network_worker::
           cargo test --release --locked -p hanzo-chain
           cargo test --release --locked -p steward
       - name: Prepare draft release

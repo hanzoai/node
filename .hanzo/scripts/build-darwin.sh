@@ -37,14 +37,12 @@ out=$root/dist/darwin-$arch
 rm -rf "$out"; mkdir -p "$out"
 
 # shellcheck source=cargo-env.sh
-. "$here/cargo-env.sh"
+. "$here/cargo-env.sh" "$target"
 
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src"
 export CARGO_INCREMENTAL=0
 
-command -v rustup >/dev/null || { echo "::error::rustup is required to add the $target standard library"; exit 1; }
-rustup target add "$target"
 cargo zigbuild --release --locked --target "$target" -p hanzod --bin hanzod
 
 bin=target/$target/release/hanzod

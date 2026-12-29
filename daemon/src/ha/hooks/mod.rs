@@ -30,6 +30,8 @@ mod fence;
 mod kv;
 mod pg;
 mod server;
+#[cfg(unix)]
+pub(super) mod wire;
 
 pub use command::{run_fence, FENCE_USAGE};
 pub use fence::{Fence, FenceRecord};
@@ -83,7 +85,7 @@ impl HookError {
 }
 
 /// What a hook is asked to do. `holder` is the lease holder's node name.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Call {
     #[serde(default, alias = "domain")]
     pub service: String,
@@ -92,17 +94,37 @@ pub struct Call {
     #[serde(default)]
     pub key: String,
     /// `host:port` of the new writer, for a demoted engine that should follow it.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<String>,
     /// How long the engine may stay writable without another keepalive.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
     /// Members whose position a promotion was decided without.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<String>,
     /// For a demote: a replica is told to follow no writer at all.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detach: bool,
+    /// Optional same-host deadline from the local coordinator. The wire
+    /// envelope is unchanged for both ZAP/Unix and loopback HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_unix_ms: Option<u64>,
+}
+
+impl Call {
+    /// When a call that arrives now stops being good. Taken on receipt: the
+    /// time spent waiting and opening the engine is not added to the lease.
+    fn deadline(&self) -> Result<Instant, HookError> {
+        let start = Instant::now();
+        let mut ttl = Duration::from_millis(self.ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1));
+        if let Some(ms) = self.deadline_unix_ms {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| HookError::Engine("invalid local clock".into()))?;
+            ttl = ttl.min(Duration::from_millis(ms).saturating_sub(now));
+        }
+        start.checked_add(ttl).filter(|t| *t > start)
+            .ok_or_else(|| HookError::Engine("invalid or expired lease deadline".into()))
+    }
 }
 
 /// Writable-for-this-long after a promote that names no ttl.
@@ -233,14 +255,34 @@ impl<B: Backend> Hook<B> {
         Ok(())
     }
 
-    /// When a call that arrives now stops being good. Taken on receipt: the
-    /// time spent waiting and opening the engine is not added to the lease.
-    fn deadline(ttl_ms: Option<u64>) -> Instant {
-        Instant::now() + Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1))
-    }
-
-    fn arm(&self, deadline: Instant) {
+    // Never grant a fresh TTL after waiting on the gate or engine. Keep
+    // the watchdog armed for retry even if immediate re-fencing fails. An
+    // open that fails part way may leave the engine writable without its
+    // floor, so it is fenced again and reads as floorless until one completes.
+    async fn authorize(&self, call: &Call, deadline: Instant, reopen: bool) -> Result<(), HookError> {
+        if Instant::now() >= deadline {
+            return Err(HookError::Engine("lease expired before engine authorization".into()));
+        }
+        if reopen {
+            // Cancellation during an engine transition must leave a retry due.
+            *self.until.lock().unwrap() = Some(Instant::now());
+            self.half_open.store(true, Ordering::SeqCst);
+            if let Err(e) = self.backend.make_writable(call).await {
+                match self.backend.fence_writes().await {
+                    Ok(()) => *self.until.lock().unwrap() = None,
+                    Err(f) => eprintln!("hanzod ha hook: not fenced after a failed open: {}", f.message()),
+                }
+                return Err(e);
+            }
+            self.half_open.store(false, Ordering::SeqCst);
+        }
         *self.until.lock().unwrap() = Some(deadline);
+        if Instant::now() >= deadline {
+            self.backend.fence_writes().await?;
+            *self.until.lock().unwrap() = None;
+            return Err(HookError::Engine("lease expired during engine authorization".into()));
+        }
+        Ok(())
     }
 
     /// The dead-man switch: fence once the last keepalive's ttl has lapsed.
@@ -283,7 +325,7 @@ impl<B: Backend> Hook<B> {
     /// Renew the writer's lease on the engine. Only the holder of the current
     /// epoch may; a lapsed engine reopens here, and any other epoch needs a promote.
     pub async fn keepalive(&self, call: &Call) -> Result<Position, HookError> {
-        let deadline = Self::deadline(call.ttl_ms);
+        let deadline = call.deadline()?;
         let _g = self.gate.lock().await;
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
@@ -295,42 +337,21 @@ impl<B: Backend> Hook<B> {
                 call.epoch, call.holder
             )));
         }
-        let was_open = self.until.lock().unwrap().is_some();
+        // Lapsed and not yet fenced is not open: it is opened again.
+        let unfenced = *self.until.lock().unwrap();
         // A stopping hook that has fenced answers the holder without reopening:
         // the caller learns the engine is safe. One that could not is an error.
         if self.retired.load(Ordering::SeqCst) {
-            if was_open {
+            if unfenced.is_some() {
                 self.refuse_if_retired()?;
             }
             drop(_g);
             return self.position().await;
         }
-        if !was_open || self.half_open.load(Ordering::SeqCst) {
-            if Instant::now() >= deadline {
-                return Err(HookError::Engine("the keepalive's ttl lapsed before the engine could be opened".into()));
-            }
-            self.open(call).await?;
-        }
-        self.arm(deadline);
+        let was_open = unfenced.is_some_and(|t| t > Instant::now()) && !self.half_open.load(Ordering::SeqCst);
+        self.authorize(call, deadline, !was_open).await?;
         drop(_g);
         self.position().await
-    }
-
-    /// Opens the engine, under the gate. An open that fails part way may leave
-    /// it writable without its floor, so it is fenced again.
-    async fn open(&self, call: &Call) -> Result<(), HookError> {
-        self.half_open.store(true, Ordering::SeqCst);
-        let Err(e) = self.backend.make_writable(call).await else {
-            self.half_open.store(false, Ordering::SeqCst);
-            return Ok(());
-        };
-        let fenced = self.backend.fence_writes().await;
-        if let Err(f) = &fenced {
-            eprintln!("hanzod ha hook: not fenced after a failed open: {}", f.message());
-        }
-        // A fence that did not take is retried by the watchdog, at once.
-        *self.until.lock().unwrap() = fenced.is_err().then(Instant::now);
-        Err(e)
     }
 
     pub async fn position(&self) -> Result<Position, HookError> {
@@ -367,6 +388,7 @@ impl<B: Backend> Hook<B> {
         self.ready.store(false, Ordering::SeqCst);
         let r = self.demote_locked(call).await;
         self.ready.store(true, Ordering::SeqCst);
+        drop(_g);
         r?;
         Ok(self.position().await.ok())
     }
@@ -375,6 +397,14 @@ impl<B: Backend> Hook<B> {
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
+        }
+        // Once a demotion is accepted, any error or cancellation leaves an
+        // immediate fence due. A stale request above must not arm it, and a
+        // retry must never move an already elapsed deadline forward.
+        {
+            let mut until = self.until.lock().unwrap();
+            let now = Instant::now();
+            *until = Some(until.map_or(now, |previous| previous.min(now)));
         }
         // Persist first: if the engine step fails the fence still stands.
         let reseed_above = self.superseded(&rec, call).await;
@@ -392,8 +422,8 @@ impl<B: Backend> Hook<B> {
                 unread: if call.epoch == rec.epoch { rec.unread.clone() } else { Vec::new() },
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
+        *self.until.lock().unwrap() = None;
         if call.detach && self.backend.role_position().await?.role == Role::Replica {
             self.backend.detach().await?;
         }
@@ -431,11 +461,12 @@ impl<B: Backend> Hook<B> {
     }
 
     pub async fn promote(&self, call: &Call) -> Result<Position, HookError> {
-        let deadline = Self::deadline(call.ttl_ms);
+        let deadline = call.deadline()?;
         let _g = self.gate.lock().await;
         self.ready.store(false, Ordering::SeqCst);
         let r = self.promote_locked(call, deadline).await;
         self.ready.store(true, Ordering::SeqCst);
+        drop(_g);
         r?;
         self.position().await
     }
@@ -463,6 +494,9 @@ impl<B: Backend> Hook<B> {
                 ));
             }
         }
+        if Instant::now() >= deadline {
+            return Err(HookError::Engine("lease expired before promotion".into()));
+        }
         self.fence
             .persist(FenceRecord {
                 epoch: call.epoch,
@@ -477,12 +511,9 @@ impl<B: Backend> Hook<B> {
                 },
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        self.open(call).await?;
-        if let Ok(reading) = self.backend.role_position().await {
-            self.observe(reading.timeline);
-        }
-        self.arm(deadline);
-        Ok(())
+        // position() observes the timeline after releasing the gate. Never
+        // hold up the watchdog on an extra diagnostic query.
+        self.authorize(call, deadline, true).await
     }
 
     fn read_fence(&self) -> Result<FenceRecord, HookError> {

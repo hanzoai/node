@@ -494,6 +494,14 @@ pub struct PgSessions {
 
 impl PgSessions {
     async fn client(&self) -> Result<tokio_postgres::Client, HookError> {
+        // The driver bounds TCP connect only. An accepted socket can stall
+        // during TLS or PostgreSQL startup while the watchdog holds the gate.
+        tokio::time::timeout(self.timeout, self.open_session())
+            .await
+            .map_err(|_| HookError::Engine("pg connection timed out".into()))?
+    }
+
+    async fn open_session(&self) -> Result<tokio_postgres::Client, HookError> {
         let ci = tokio::fs::read_to_string(&self.conninfo_file)
             .await
             .map_err(|e| HookError::Engine(format!("conninfo: {e}")))?;
@@ -873,6 +881,7 @@ pub(crate) mod tests {
             ttl_ms: Some(30_000),
             unread: Vec::new(),
             detach: false,
+            deadline_unix_ms: None,
         }
     }
 
@@ -1168,6 +1177,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_pg_startup_releases_the_hook_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("pg");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sql = sessions(dir.path(), &pki, listener.local_addr().unwrap().port());
+        sql.timeout = Duration::from_millis(500);
+        let stall = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Accept TCP and read SSLRequest, then never answer it. The hook
+            // must abandon the session and close the socket without a query.
+            assert_eq!(socket.read_u32().await.unwrap(), 8);
+            assert_eq!(socket.read_u32().await.unwrap(), 80877103);
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(sql.rows(IN_RECOVERY), stall)
+        }).await.expect("a stalled PG startup kept the hook busy");
+        assert!(matches!(result, Err(HookError::Engine(ref e)) if e == "pg connection timed out"));
+    }
+
+    #[tokio::test]
     async fn a_checked_statement_goes_down_the_session_that_said_off_after_the_check_and_down_no_other() {
         let dir = tempfile::tempdir().unwrap();
         let pki = generate_ephemeral_pure_pq_pki("pg");
@@ -1363,6 +1393,7 @@ pub(crate) mod tests {
             ttl_ms: Some(30_000),
             unread: Vec::new(),
             detach: false,
+            deadline_unix_ms: None,
         };
         b.make_writable(&c).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();

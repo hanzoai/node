@@ -441,6 +441,15 @@ entry of such an election says `passed the unfenced record of <node>`.
 A lease won and then found beside a record, or one whose records could not be read, is given back: the
 previous holder is its holder again, expired, at the new epoch, and its engine counts as ahead.
 
+No read or write of the quorum beside the lease's own swap is waited for past its deadline: a quorum that
+does not answer does not hold up a fence, and the record is tried again on the next step. A late write is
+a compare-and-swap on what was read in time.
+
+The hook call on `zap+unix://` is version 2: it carries whom a promotion did not read, a detach, the lease
+deadline, and every field of a position that an election reads. A refusal carries its reason. Caller and
+hooks are one binary; a mismatch is refused, never guessed at. A keepalive whose ttl ran out while it
+waited is refused.
+
 ### What halts, and what to do
 
 | Halts when | Prove | Do |
@@ -803,6 +812,12 @@ A member acknowledges nothing it has not first made durable.
   `ok:false` with their results and the `OUTCOME_UNKNOWN` text.
 
 ## A promote swap with an unknown outcome (`daemon/src/ha/lease_coordinator.rs`)
+
+Lease reads share one renewal interval with acquisition of the elector lock, capped at five seconds.
+Position reads and readbacks each have the same bound. At most two backend reads per elector may
+finish replica repair after the waiter leaves. A late answer cannot grant authority or start a swap.
+The deadline never cancels or retries a lease write. Renewal timing uses the exact fractional UTC
+timestamp. Expiry still rounds down to the whole second so older peers fence at the same instant.
 
 A lease swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and counts as
 won when the record is the one written (`Elector::swap`); any other read leaves the takeover unclaimed.

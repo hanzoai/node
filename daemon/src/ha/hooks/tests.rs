@@ -6,7 +6,7 @@ use super::pg::tests as pgt;
 use super::*;
 
 fn call(epoch: u64, holder: &str) -> Call {
-    Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), unread: Vec::new(), detach: false }
+    Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), unread: Vec::new(), detach: false, deadline_unix_ms: None }
 }
 
 async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {
@@ -104,8 +104,8 @@ async fn the_ttl_counts_from_the_call_not_from_when_the_engine_opened() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         drop(gate);
     });
-    kept.unwrap();
-    assert!(h.watchdog().await.unwrap(), "already lapsed when it was applied");
+    assert!(kept.unwrap_err().message().contains("lease expired"), "a lapsed call is refused, not applied");
+    assert!(h.watchdog().await.unwrap(), "its ttl ran out while it waited");
     assert_eq!(st.lock().unwrap().min_replicas, 99);
 }
 
@@ -495,4 +495,125 @@ async fn an_open_that_cannot_be_fenced_again_has_no_floor_and_is_retried() {
     assert_eq!(st.lock().unwrap().min_replicas, 99);
     h.keepalive(&call(7, "evo")).await.unwrap();
     assert!(h.position().await.unwrap().floor, "opened in full");
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_demote_keeps_the_watchdog_due_until_fencing_succeeds() {
+    let (h, pg, _d) = pg_hook("evo", true, 100);
+    h.promote(&call(7, "evo")).await.unwrap();
+    let original = *h.until.lock().unwrap();
+    assert_eq!(h.demote(&call(6, "van")).await.unwrap_err().status(), 409);
+    assert_eq!(*h.until.lock().unwrap(), original);
+    pg.0.lock().unwrap().down = true;
+    assert!(h.demote(&call(8, "van")).await.is_err());
+    let due = h.until.lock().unwrap().expect("demotion must leave a retry due");
+    assert!(due <= Instant::now() && due <= original.unwrap());
+    assert!(h.watchdog().await.is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(h.demote(&call(8, "van")).await.is_err());
+    assert_eq!(*h.until.lock().unwrap(), Some(due));
+    assert_eq!(h.keepalive(&call(7, "evo")).await.unwrap_err().status(), 409);
+    pg.0.lock().unwrap().down = false;
+    assert!(h.watchdog().await.unwrap());
+    assert_eq!(pg.0.lock().unwrap().live["default_transaction_read_only"], "on");
+    assert!(!h.watchdog().await.unwrap());
+}
+
+#[tokio::test]
+async fn cancelling_demote_releases_a_waiting_watchdog_to_retry() {
+    struct PausedFence(AtomicU64);
+    impl Backend for PausedFence {
+        fn role_position(&self) -> BoxFut<'_, Result<Reading, HookError>> {
+            Box::pin(async {
+                Ok(Reading { role: Role::Primary, position: Some(1), timeline: None, linked: None, floor: true, sealed: false, detached: false, standbys: Vec::new(), replicas: 0 })
+            })
+        }
+        fn reseed_on_demotion(&self) -> bool { false }
+        fn restored_from(&self) -> BoxFut<'_, Result<Option<BackupLabel>, HookError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
+            Box::pin(async {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
+        }
+        fn make_writable<'a>(&'a self, _: &'a Call) -> BoxFut<'a, Result<(), HookError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn detach(&self) -> BoxFut<'_, Result<(), HookError>> {
+            unreachable!()
+        }
+        fn follow<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<(), HookError>> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let h = Hook::new("evo", Fence::new(dir.path().join("fence")), PausedFence(AtomicU64::new(0)));
+    h.promote(&call(7, "evo")).await.unwrap();
+    let demotion = call(8, "van");
+    let mut demote = Box::pin(h.demote(&demotion));
+    let mut watchdog = Box::pin(h.watchdog());
+    // Poll each once, in order. The first fence is now pending inside
+    // the gate and the watchdog must queue behind it, never run twice.
+    tokio::select! {
+        biased;
+        _ = &mut demote => panic!("demotion should still be fencing"),
+        _ = &mut watchdog => panic!("watchdog should wait on the gate"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(h.backend.0.load(Ordering::SeqCst), 1);
+    assert_eq!(h.read_fence().unwrap().epoch, 8);
+    drop(demote);
+    assert!(tokio::time::timeout(Duration::from_secs(1), watchdog).await.unwrap().unwrap());
+    assert_eq!(h.backend.0.load(Ordering::SeqCst), 2);
+    assert!(!h.watchdog().await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_lease_calls_cannot_restart_the_deadline() {
+    let (h, f, _d) = pg_hook("evo", true, 100);
+    let mut c = call(7, "evo");
+    c.ttl_ms = Some(200);
+    let guard = h.gate.lock().await;
+    let (result, ()) = tokio::join!(h.promote(&c), async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(guard);
+    });
+    assert!(result.is_err());
+    assert!(f.0.lock().unwrap().recovery);
+    assert_eq!(h.read_fence().unwrap().epoch, 0);
+    h.promote(&c).await.unwrap();
+    let old = *h.until.lock().unwrap();
+    let guard = h.gate.lock().await;
+    let (result, ()) = tokio::join!(h.keepalive(&c), async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(guard);
+    });
+    assert!(result.is_err());
+    assert_eq!(*h.until.lock().unwrap(), old);
+    f.0.lock().unwrap().down = true;
+    assert!(h.watchdog().await.is_err());
+    f.0.lock().unwrap().down = false;
+    assert!(h.watchdog().await.unwrap(), "retry an unsuccessful fence");
+    assert!(f.0.lock().unwrap().live["synchronous_standby_names"].contains("hanzo_fenced"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_host_deadline_caps_relative_ttl_and_legacy_calls_still_work() {
+    let (h, _, _d) = pg_hook("evo", true, 100);
+    let mut c: Call = serde_json::from_str(
+        r#"{"service":"pg","holder":"evo","epoch":7,"ttl_ms":30000}"#
+    ).unwrap();
+    h.promote(&c).await.unwrap();
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    c.deadline_unix_ms = Some(now_ms + 2_000);
+    h.keepalive(&c).await.unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(h.watchdog().await.unwrap());
+    c.deadline_unix_ms = Some(now_ms);
+    assert!(h.keepalive(&c).await.is_err());
+    assert!(h.until.lock().unwrap().is_none());
 }

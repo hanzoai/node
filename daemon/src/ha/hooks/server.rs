@@ -649,7 +649,14 @@ fn spawn_watchdog(
                             eprintln!("hanzod ha hook: {svc} initialized after engine became reachable");
                         }
                     } else {
-                        let _ = api.watchdog().await;
+                        match api.watchdog().await {
+                            Ok(false) => {}
+                            Ok(true) => eprintln!("hanzod ha hook: {svc} watchdog fenced after keepalive expiry"),
+                            Err(e) => crate::proc::rate_limited_eprintln(
+                                &format!("ha.hook.{svc}.watchdog"),
+                                &format!("hanzod ha hook: {svc} watchdog fence failed: {}", e.message()),
+                            ),
+                        }
                     }
                 }
             }
@@ -712,14 +719,20 @@ async fn handle_zap_unix(
 ) -> std::io::Result<()> {
     let (mut r, mut w) = s.into_split();
     while let Some((frame, _)) = read_frame_async_bounded(&mut r, MAX_HOOK_ZAP_PAYLOAD).await? {
-        let (status, payload) = if frame.msg_type != MSG_HOOK_REQ {
-            (400, err("unexpected ZAP message type"))
+        let typed = frame.flags == super::wire::VERSION;
+        let reject = |why: &str| if typed { vec![super::wire::VERSION as u8] } else { err(why) };
+        let (status, payload) = if frame.flags != 0 && !typed {
+            (400, Vec::new())
+        } else if frame.msg_type != MSG_HOOK_REQ {
+            (400, reject("unexpected ZAP message type"))
         } else {
             match decode_hook_zap_request(&frame.payload) {
-                Err(m) => (400, err(m)),
+                Err(m) => (400, reject(m)),
                 Ok((op, token, body)) => {
                     if !authorized_token(&cfg.token_file, token).await {
-                        (401, err("unauthorized"))
+                        (401, reject("unauthorized"))
+                    } else if typed {
+                        typed_route(op, body, cfg, api, initialized).await
                     } else {
                         let (method, path) = op.method_path();
                         route(method, path, body, cfg, api, initialized).await
@@ -845,6 +858,50 @@ async fn authorized_token(token_file: &PathBuf, given: &str) -> bool {
     !b.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+// Keep initialization, validation and mutations identical for both codecs.
+async fn invoke(
+    op: HookOp, call: Option<Call>, api: &dyn Api, initialized: &AtomicBool,
+) -> Result<Option<super::Position>, HookError> {
+    if matches!(op, HookOp::Position | HookOp::Keepalive) && !initialized.load(Ordering::Acquire) {
+        api.init().await?;
+        initialized.store(true, Ordering::Release);
+    }
+    if op == HookOp::Position {
+        return api.position().await.map(Some);
+    }
+    let c = call.ok_or_else(|| HookError::Engine("missing call".into()))?;
+    let position = match op {
+        HookOp::Demote => api.demote(&c).await?,
+        HookOp::Keepalive => Some(api.keepalive(&c).await?),
+        HookOp::Promote => Some(api.promote(&c).await?),
+        HookOp::Position => unreachable!(),
+    };
+    initialized.store(true, Ordering::Release);
+    Ok(position)
+}
+
+#[cfg(unix)]
+async fn typed_route(
+    op: HookOp, body: &[u8], cfg: &HookConfig, api: &dyn Api, initialized: &AtomicBool,
+) -> (u16, Vec<u8>) {
+    use super::wire;
+    let reject = |code| (code, vec![wire::VERSION as u8]);
+    let call = match op {
+        HookOp::Position if body.is_empty() => None,
+        _ => match wire::decode_call(op, body) {
+            Ok(c) if c.service == cfg.service => Some(c),
+            _ => return reject(400),
+        },
+    };
+    match invoke(op, call, api, initialized).await {
+        Ok(Some(p)) => (200, wire::encode_position(&p)),
+        // A demote whose fence took and whose position could not be read after it.
+        Ok(None) => (200, vec![wire::VERSION as u8]),
+        // The reason follows the version byte, so the caller's log names it.
+        Err(e) => (e.status(), [&[wire::VERSION as u8][..], e.message().as_bytes()].concat()),
+    }
+}
+
 async fn route(
     method: &str,
     path: &str,
@@ -853,48 +910,22 @@ async fn route(
     api: &dyn Api,
     initialized: &AtomicBool,
 ) -> (u16, Vec<u8>) {
-    let reply = |r: Result<Option<super::Position>, HookError>| match r {
+    let Some(op) = HookOp::from_method_path(method, path) else {
+        return (404, err("not found"));
+    };
+    let call = if op == HookOp::Position {
+        None
+    } else {
+        match serde_json::from_slice::<Call>(body) {
+            Ok(c) if c.service.is_empty() || c.service == cfg.service => Some(c),
+            Ok(_) => return (400, err("service does not match this hook")),
+            Err(e) => return (400, err(&format!("bad body: {e}"))),
+        }
+    };
+    match invoke(op, call, api, initialized).await {
         Ok(Some(p)) => (200, serde_json::to_vec(&p).unwrap()),
         Ok(None) => (200, b"{}".to_vec()),
         Err(e) => (e.status(), err(e.message())),
-    };
-    match (method, path) {
-        ("GET", "/position") => {
-            if !initialized.load(Ordering::Acquire) {
-                match api.init().await {
-                    Ok(()) => initialized.store(true, Ordering::Release),
-                    Err(e) => return (e.status(), err(e.message())),
-                }
-            }
-            reply(api.position().await.map(Some))
-        }
-        ("POST", "/demote") | ("POST", "/promote") | ("POST", "/keepalive") => {
-            let call: Call = match serde_json::from_slice(body) {
-                Ok(c) => c,
-                Err(e) => return (400, err(&format!("bad body: {e}"))),
-            };
-            if !call.service.is_empty() && call.service != cfg.service {
-                return (400, err("service does not match this hook"));
-            }
-            let res = match path {
-                "/demote" => api.demote(&call).await,
-                "/keepalive" => {
-                    if !initialized.load(Ordering::Acquire) {
-                        match api.init().await {
-                            Ok(()) => initialized.store(true, Ordering::Release),
-                            Err(e) => return (e.status(), err(e.message())),
-                        }
-                    }
-                    api.keepalive(&call).await.map(Some)
-                }
-                _ => api.promote(&call).await.map(Some),
-            };
-            if res.is_ok() {
-                initialized.store(true, Ordering::Release);
-            }
-            reply(res)
-        }
-        _ => (404, err("not found")),
     }
 }
 
@@ -947,6 +978,56 @@ mod tests {
         let wrong = r#"{"service":"pg","epoch":9,"holder":"evo","key":"k"}"#;
         assert_eq!(http(addr, "POST", "/promote", Some("s3cret"), wrong).await.0, 400);
         assert_eq!(http(addr, "GET", "/nope", Some("s3cret"), "").await.0, 404);
+    }
+
+    /// The typed surface and the client's reading of it, without a socket.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_typed_call_and_its_answer_cross_both_halves() {
+        use super::super::wire;
+        use crate::ha::promoter::{typed_reply, HookError as Refusal};
+        let d = tempfile::tempdir().unwrap();
+        let (kv, _st) = kvt::fake(false, 99).await;
+        let cfg = HookConfig {
+            service: "kv",
+            bind: HookBind::Http("127.0.0.1:0".parse().unwrap()),
+            token_file: d.path().join("tok"),
+            node: "evo".into(),
+            fence_file: d.path().join("fence"),
+        };
+        let api = Hook::new("evo", Fence::new(&cfg.fence_file), KvBackend::new(kv, None, 1));
+        let initialized = AtomicBool::new(false);
+        let call = |epoch, ttl_ms| Call {
+            service: "kv".into(),
+            epoch,
+            holder: "evo".into(),
+            key: "/hanzo/ha/kv/master".into(),
+            follow: None,
+            ttl_ms,
+            unread: Vec::new(),
+            detach: false,
+            deadline_unix_ms: None,
+        };
+        let send = |op: HookOp, c: Call| {
+            let body = wire::encode_call(op, &c).unwrap();
+            let (cfg, api, initialized) = (&cfg, &api, &initialized);
+            async move { typed_route(op, &body, cfg, api, initialized).await }
+        };
+        let (status, body) = send(HookOp::Promote, Call { unread: vec!["van".into()], ..call(5, None) }).await;
+        let p = typed_reply("/promote", status, &body).unwrap().unwrap();
+        assert_eq!((p.role.as_str(), p.fenced_epoch, p.position), ("primary", 5, Some(99)));
+        assert_eq!(api.read_fence().unwrap().unread, ["van"]);
+        let (status, body) = send(HookOp::Keepalive, call(4, Some(5_000))).await;
+        assert_eq!(typed_reply("/keepalive", status, &body), Err(Refusal::Stale));
+        // A refusal says why, and an answer of another version says nothing.
+        let gone = Hook::new("evo", Fence::new(d.path().join("other")), KvBackend::new("127.0.0.1:1", None, 1));
+        let body = wire::encode_call(HookOp::Promote, &call(5, None)).unwrap();
+        let (status, body) = typed_route(HookOp::Promote, &body, &cfg, &gone, &initialized).await;
+        let why = typed_reply("/promote", status, &body).unwrap_err().to_string();
+        assert!(status == 502 && why.len() > "hook /promote answered 502: ".len(), "{why}");
+        assert!(matches!(typed_reply("/promote", 409, &[1]), Err(Refusal::Failed(_))));
+        assert!(matches!(typed_reply("/keepalive", 200, &[wire::VERSION as u8]), Err(Refusal::Failed(_))));
+        assert_eq!(typed_reply("/demote", 200, &[wire::VERSION as u8]), Ok(None));
     }
 
     #[test]
@@ -1266,12 +1347,13 @@ mod tests {
             op: HookOp,
             token: &str,
             body: &str,
-        ) -> (u16, serde_json::Value) {
+            flags: u16,
+        ) -> (u16, Vec<u8>) {
             let mut s = UnixStream::connect(sock).await.unwrap();
             let payload = encode_hook_zap_request(op, token, body.as_bytes()).unwrap();
             write_frame_async(
                 &mut s,
-                &ZapFrame { msg_type: MSG_HOOK_REQ, flags: 0, req_id: 7, payload },
+                &ZapFrame { msg_type: MSG_HOOK_REQ, flags, req_id: 7, payload },
             )
             .await
             .unwrap();
@@ -1282,13 +1364,21 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.msg_type, MSG_HOOK_RESP);
             assert_eq!(resp.req_id, 7);
-            let json = serde_json::from_slice(&resp.payload).unwrap_or_default();
-            (resp.flags, json)
+            (resp.flags, resp.payload)
         }
 
         // Auth checks (missing / wrong token -> 401).
-        assert_eq!(zap_call(&sock, HookOp::Position, "", "").await.0, 401);
-        assert_eq!(zap_call(&sock, HookOp::Position, "wrong!", "").await.0, 401);
+        assert_eq!(zap_call(&sock, HookOp::Position, "", "", 0).await.0, 401);
+        assert_eq!(zap_call(&sock, HookOp::Position, "wrong!", "", 0).await.0, 401);
+        assert_eq!(zap_call(&sock, HookOp::Position, "wrong!", "", 2).await, (401, vec![2]));
+
+        // A version mismatch must never process a valid legacy mutation.
+        let legacy = r#"{"service":"kv","epoch":90,"holder":"dgx","key":"/hanzo/ha/kv/master"}"#;
+        assert_eq!(zap_call(&sock, HookOp::Promote, "zap-s3cret", legacy, 99).await.0, 400);
+        assert_eq!(zap_call(&sock, HookOp::Promote, "zap-s3cret", legacy, 2).await, (400, vec![2]));
+        let (code, bytes) = zap_call(&sock, HookOp::Position, "zap-s3cret", "", 0).await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["role"], "replica");
 
         // Full promoter::Hook client roundtrip over zap+unix://!
         let client = crate::ha::promoter::Hook {
@@ -1315,9 +1405,47 @@ mod tests {
         client.demote("kv", 6, "evo", "/hanzo/ha/kv/master", None).await.unwrap();
         assert_eq!(st.lock().unwrap().min_replicas, 99);
 
+        // The unchanged v0 client can still mutate and receive its old position representation.
+        let (code, body) = zap_call(&sock, HookOp::Promote, "zap-s3cret", legacy, 0).await;
+        assert_eq!(code, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["fenced_epoch"], 90);
+        assert_eq!(client.position().await.unwrap().fenced_epoch, 90);
+
         // Clean shutdown removes the Unix socket file.
         h.shutdown().await;
         assert!(!sock.exists(), "socket file should be cleaned up on shutdown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn typed_hook_never_replays_a_mutation_on_legacy_response() {
+        let d = tempfile::tempdir().unwrap();
+        let sock = d.path().join("pg.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let token_file = d.path().join("token");
+        std::fs::write(&token_file, "local-test").unwrap();
+        let client = crate::ha::promoter::Hook {
+            base: format!("zap+unix://{}", sock.display()),
+            token_file,
+        };
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (frame, _) = read_frame_async_bounded(&mut socket, MAX_HOOK_ZAP_PAYLOAD).await.unwrap().unwrap();
+            assert_eq!((frame.msg_type, frame.flags), (MSG_HOOK_REQ, 2));
+            let (op, _, body) = decode_hook_zap_request(&frame.payload).unwrap();
+            assert_eq!(op, HookOp::Promote);
+            assert_eq!(body, [1,0,7,0,0,0,0,0,0,0,1,0,0,0,b'a']);
+            write_frame_async(&mut socket, &ZapFrame {
+                msg_type: MSG_HOOK_RESP, flags: 200, req_id: frame.req_id,
+                payload: br#"{"role":"primary","position":7}"#.to_vec(),
+            }).await.unwrap();
+            drop(socket);
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(client.promote("pg", 7, "a", "/hanzo/ha/pg/writer"), server)
+        }).await.unwrap();
+        assert!(matches!(reply, Err(crate::ha::promoter::HookError::Failed(_))));
+        assert!(tokio::time::timeout(Duration::from_millis(25), listener.accept()).await.is_err());
     }
 
     #[cfg(unix)]

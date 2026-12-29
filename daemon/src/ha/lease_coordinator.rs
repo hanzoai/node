@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, Semaphore};
 use tokio::time::Instant;
 use election::{positions_of, replicas_advice, unread_among};
 
@@ -798,6 +798,46 @@ pub struct Decision {
     pub detail: String,
 }
 
+impl Decision {
+    /// A faster advisory position read can put this tick just before
+    /// updated_at + interval. Wake at that boundary instead of losing a
+    /// whole interval. Charge all work, including fencing, to the delay.
+    fn next_delay(&self, start: SystemTime, elapsed: Duration, interval: Duration) -> Duration {
+        let age = if self.authorized && self.outcome == Outcome::Held {
+            self.lease.as_ref()
+                .and_then(|l| parse_rfc3339_utc(&l.updated_at))
+                .and_then(|updated| start.duration_since(updated).ok())
+                .unwrap_or_default()
+        } else {
+            Duration::ZERO
+        };
+        interval.saturating_sub(age).saturating_sub(elapsed)
+    }
+
+    /// The last completed step may predate a blocked probe or hook. The
+    /// status endpoint must never extend the validity of its cached grant.
+    /// Keep the observed lease for diagnosis without changing the elector.
+    fn status_at(mut self, now: SystemTime) -> Self {
+        if self.authorized || self.outcome == Outcome::Follower {
+            match &self.lease {
+                Some(lease) if !lease.is_expired(now) => {}
+                lease => {
+                    self.authorized = false;
+                    self.outcome = if lease.as_ref().and_then(HaWriterLease::expiry).is_some() {
+                        if self.detail.is_empty() {
+                            self.detail = "last observed lease expired; current holder unconfirmed".into();
+                        }
+                        Outcome::Expired
+                    } else {
+                        Outcome::InvalidGrant
+                    };
+                }
+            }
+        }
+        self
+    }
+}
+
 pub(crate) type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync>;
 
 struct ElectorState {
@@ -831,6 +871,16 @@ pub struct Elector {
     engine: StdMutex<Engine>,
     /// The lease record's revision, and when this node first saw it by its own clock.
     watched: StdMutex<(i64, SystemTime)>,
+    // One outstanding quorum read may finish replica repair in the background.
+    // Allow a fresh read on the next tick, but cap detached work per service.
+    read_slots: Arc<Semaphore>,
+    // At most one advisory storage operation per service can outlive its waiter.
+    position_slot: Arc<Semaphore>,
+    // Reads and writes beside the decision, each capped apart so that neither
+    // can take the lease read's slot: the lapse mark and the floor's members,
+    // and the unfenced records.
+    aux_slots: Arc<Semaphore>,
+    record_slots: Arc<Semaphore>,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -869,6 +919,10 @@ impl Elector {
             promotion: cfg.promotion.clone(),
             engine: StdMutex::default(),
             watched: StdMutex::new((0, UNIX_EPOCH)),
+            read_slots: Arc::new(Semaphore::new(2)),
+            position_slot: Arc::new(Semaphore::new(1)),
+            aux_slots: Arc::new(Semaphore::new(2)),
+            record_slots: Arc::new(Semaphore::new(2)),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -962,7 +1016,7 @@ impl Elector {
         {
             return;
         }
-        let bstat = backend.status();
+        let (term, current_revision) = backend.ledger_position();
         let entry = StateLedgerEntry {
             timestamp_ms: now
                 .duration_since(UNIX_EPOCH)
@@ -975,11 +1029,11 @@ impl Elector {
             epoch: lease.epoch,
             owner: lease.node.clone(),
             addr: lease.effective_addr(self.service.default_port),
-            quorum_term: bstat.term,
+            quorum_term: term,
             quorum_revision: if quorum_revision > 0 {
                 quorum_revision
             } else {
-                bstat.current_revision
+                current_revision
             },
             detail: detail.to_string(),
         };
@@ -1009,8 +1063,81 @@ impl Elector {
         }
     }
 
-    async fn read(&self, backend: &Arc<dyn StorageBackend>) -> Result<Read, BackendError> {
-        let (_, kv) = backend.get(self.service.key, 0, false).await?;
+    fn read_deadline(&self) -> Instant {
+        let interval = self.runtime_policy().renew_interval;
+        Instant::now() + interval.min(Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS))
+    }
+
+    /// The linearizable read path may pull and durably install a missing range.
+    /// Stop waiting after one renewal interval without dropping that work in
+    /// the middle. Only the storage read is spawned. A late result has no path
+    /// to the elector state, lease CAS or engine hook.
+    /// `slots` caps the caller's detached work. A write given here is a
+    /// compare-and-swap on a revision read before it, so one that lands late
+    /// replaces nothing newer.
+    async fn bounded<T: Send + 'static>(
+        &self,
+        slots: &Arc<Semaphore>,
+        phase: &'static str,
+        deadline: Instant,
+        read: impl Future<Output = Result<T, BackendError>> + Send + 'static,
+    ) -> Result<T, BackendError> {
+        let began = Instant::now();
+        let timed_out = || {
+            self.report_phase(phase, "quorum read timed out", began);
+            BackendError::Internal(format!("{phase}: quorum read timed out"))
+        };
+        if began >= deadline {
+            return Err(timed_out());
+        }
+        let slot = Arc::clone(slots).try_acquire_owned()
+            .map_err(|_| BackendError::Internal(format!("{phase}: prior quorum reads still running")))?;
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            if Instant::now() >= deadline {
+                return Err(BackendError::Internal(format!("{phase}: missed read deadline")));
+            }
+            read.await
+        });
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(answer)) if Instant::now() < deadline => answer,
+            Ok(Err(_)) => Err(BackendError::Internal(format!("{phase}: quorum read task failed"))),
+            _ => Err(timed_out()),
+        }
+    }
+
+    async fn read_locked(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Result<(MutexGuard<'_, ElectorState>, Read), BackendError> {
+        let deadline = self.read_deadline();
+        let state = tokio::time::timeout_at(deadline, self.state.lock()).await
+            .map_err(|_| BackendError::Internal("elector state lock timed out".into()))?;
+        let record = self.read(backend, deadline, "lease-read").await?;
+        Ok((state, record))
+    }
+
+    async fn read(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<Read, BackendError> {
+        self.read_in(&self.read_slots, backend, deadline, phase).await
+    }
+
+    async fn read_in(
+        &self,
+        slots: &Arc<Semaphore>,
+        backend: &Arc<dyn StorageBackend>,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<Read, BackendError> {
+        let backend = Arc::clone(backend);
+        let key = self.service.key;
+        let (_, kv) = self.bounded(slots, phase, deadline, async move {
+            backend.get(key, 0, false).await
+        }).await?;
         let Some(kv) = kv else {
             return Ok(Read::Absent);
         };
@@ -1025,7 +1152,7 @@ impl Elector {
         if lease.node.trim().is_empty() || lease.epoch == 0 {
             return Ok(Read::Invalid("lease has no holder or epoch 0".into()));
         }
-        if parse_rfc3339_utc(&lease.expires_at).is_none() {
+        if lease.expiry().is_none() {
             return Ok(Read::Invalid(format!("expires_at {:?}", lease.expires_at)));
         }
         Ok(Read::Valid(rev, lease))
@@ -1073,7 +1200,7 @@ impl Elector {
         // read back before anything is decided: if it is the lease just
         // written, the swap was won.
         let result = match result {
-            Err(BackendError::OutcomeUnknown(why)) => match self.read(backend).await {
+            Err(BackendError::OutcomeUnknown(why)) => match self.read(backend, self.read_deadline(), "lease-readback").await {
                 Ok(Read::Valid(landed, lease)) if lease == next => Ok(Some(landed)),
                 _ => Err(BackendError::OutcomeUnknown(why)),
             },
@@ -1126,7 +1253,7 @@ impl Elector {
                 None,
                 "the record changed first; re-read next step".into(),
             ),
-            Err(e) => self.decide(Outcome::QuorumLost, None, e.to_string()),
+            Err(e) => self.decide(Outcome::QuorumLost, None, format!("lease CAS: {e}")),
         }
     }
 
@@ -1142,29 +1269,72 @@ impl Elector {
                 "coordination disabled by dynamic HA policy".into(),
             );
         }
-        let Some(hook) = self.hook() else {
-            return self.reconcile_core(backend, now, policy).await;
-        };
-        let began = Instant::now();
-        let clock = move || now + began.elapsed();
-        let lapsed = self.mark_lapse(backend, now, policy.renew_interval).await;
-        if let Some(lease) = lapsed.filter(|_| policy.takeover && policy.fencing) {
-            self.detach_for_election(backend, &hook, &lease, now, policy.lease_ttl).await;
+        let start = Instant::now();
+        let clock = move || now + start.elapsed();
+        let hook = self.hook();
+        if let Some(hook) = &hook {
+            // Position is advisory, but election must still use only fresh records.
+            // Keep publication ahead of eligibility, with one budget across hook,
+            // quorum read and CAS. A late write retains its original timestamp.
+            // The lapse mark comes first, under the same bound: only a position
+            // written after it counts.
+            let budget = (policy.renew_interval / 2).min(Duration::from_secs(2));
+            let lapsed = self.mark_lapse(backend, now, policy.renew_interval, start + budget).await;
+            if let Some(lease) = lapsed.filter(|_| policy.takeover && policy.fencing) {
+                self.detach_for_election(backend, hook, &lease, clock(), policy.lease_ttl).await;
+            }
+            let began = Instant::now();
+            let mut phase = "position-hook";
+            let deadline = began + budget;
+            // The record carries the step's own time: a late write never looks newer.
+            let publication =
+                self.publish_position(backend, hook, now, policy.lease_ttl, deadline, &mut phase);
+            if tokio::time::timeout_at(deadline, publication).await.is_err() {
+                self.report_phase(phase, "publication timed out", began);
+            }
         }
-        self.publish_position(backend, &hook, now, policy.lease_ttl).await;
-        let mut d = self.reconcile_core(backend, now, policy).await;
-        // A holder that is not authorized has lost its lease, whatever the
-        // reason: its engine is fenced.
-        if matches!(d.outcome, Outcome::Expired | Outcome::Misconfigured | Outcome::QuorumLost)
-            && !d.authorized
-            && d.lease.as_ref().is_some_and(|l| l.node == self.node_id)
+        let core = Instant::now();
+        let mut d = self.reconcile_core(backend, clock(), policy).await;
+        if matches!(d.outcome, Outcome::QuorumLost | Outcome::Lost | Outcome::Withheld)
+            || core.elapsed() >= policy.renew_interval
         {
-            d.outcome = Outcome::Withheld;
+            self.report_phase("reconcile", &format!("{:?} {}", d.outcome, d.detail), core);
         }
-        if policy.fencing {
-            self.fence(backend, &hook, &d, &clock).await;
+        if let Some(hook) = hook {
+            // Authority that ended during the step is gone before the engine is told.
+            if d.authorized && d.lease.as_ref().is_some_and(|l| l.is_expired(clock())) {
+                self.report_phase("reconcile", "lease expired before completion", start);
+                d = self.decide(Outcome::Expired, d.lease, "lease expired before completion".into());
+            }
+            // A holder that is not authorized has lost its lease, whatever the
+            // reason: its engine is fenced.
+            if matches!(d.outcome, Outcome::Expired | Outcome::Misconfigured | Outcome::QuorumLost)
+                && !d.authorized
+                && d.lease.as_ref().is_some_and(|l| l.node == self.node_id)
+            {
+                d.outcome = Outcome::Withheld;
+            }
+            if policy.fencing {
+                let began = Instant::now();
+                self.fence(backend, &hook, &d, policy.lease_ttl, &clock).await;
+                if began.elapsed() >= policy.renew_interval {
+                    self.report_phase("fence", "slow hook", began);
+                }
+            }
+        }
+        if d.authorized && d.lease.as_ref().is_some_and(|l| l.is_expired(clock())) {
+            self.report_phase("reconcile", "lease expired before completion", start);
+            d = self.decide(Outcome::Expired, d.lease, "lease expired before completion".into());
         }
         d
+    }
+
+    fn report_phase(&self, phase: &str, detail: &str, began: Instant) {
+        let name = self.service.name;
+        crate::proc::rate_limited_eprintln(
+            &format!("ha.{name}.{phase}"),
+            &format!("hanzod ha {name} phase={phase} elapsed_ms={} {detail}", began.elapsed().as_millis()),
+        );
     }
 
     fn hook(&self) -> Option<Hook> {
@@ -1173,7 +1343,7 @@ impl Elector {
 
     fn hook_failed(&self, what: &str, e: &crate::ha::promoter::HookError) {
         crate::proc::rate_limited_eprintln(
-            "ha.hook",
+            &format!("ha.hook.{}.{what}", self.service.name),
             &format!("hanzod ha {} hook {what}: {e}", self.service.name),
         );
     }
@@ -1196,7 +1366,7 @@ impl Elector {
         now: SystemTime,
         policy: RuntimePolicy,
     ) -> Decision {
-        let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+        let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
         if now < expires + policy.renew_interval {
             return self.decide(
                 Outcome::Expired,
@@ -1237,9 +1407,9 @@ impl Elector {
             return won;
         }
         let (name, key) = (self.service.name, self.service.key);
+        let Some(committed) = won.lease.as_ref() else { return won };
         self.opening(true);
-        let ttl = (sent + policy.lease_ttl).duration_since(now).unwrap_or_default();
-        let failure = match hook.promote_unread(name, epoch, &self.node_id, key, &unread, ttl).await {
+        let failure = match hook.notify_holder(name, committed, key, policy.lease_ttl, Some(&unread)).await {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
                 Some("the engine is not primary after promote".to_string())
@@ -1261,12 +1431,14 @@ impl Elector {
     ) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
-        let mut st = self.state.lock().await;
-        let (rev, lease) = match self.read(backend).await {
-            Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
-            Ok(Read::Absent) => return self.decide(Outcome::NoGrant, None, String::new()),
-            Ok(Read::Invalid(why)) => return self.decide(Outcome::InvalidGrant, None, why),
-            Ok(Read::Valid(rev, lease)) => (rev, lease),
+        let (mut st, record) = match self.read_locked(backend).await {
+            Ok(value) => value,
+            Err(e) => return self.decide(Outcome::QuorumLost, None, format!("lease read: {e}")),
+        };
+        let (rev, lease) = match record {
+            Read::Absent => return self.decide(Outcome::NoGrant, None, String::new()),
+            Read::Invalid(why) => return self.decide(Outcome::InvalidGrant, None, why),
+            Read::Valid(rev, lease) => (rev, lease),
         };
         if lease.epoch < st.high_water {
             let detail = format!("epoch {} below high water {}", lease.epoch, st.high_water);
@@ -1286,10 +1458,14 @@ impl Elector {
             if !mine {
                 return self.decide(Outcome::Follower, Some(lease), String::new());
             }
-            let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+            let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
+            let verifying = Instant::now();
             let mut verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
+            if verifying.elapsed() >= policy.renew_interval || verdict == Verdict::Unreachable {
+                self.report_phase("writer-probe", &format!("{verdict:?}"), verifying);
+            }
             let published = lease.effective_addr(self.service.default_port);
             // If this node's hook just restarted and fenced an active primary at this
             // exact unexpired lease epoch, verify the engine is still primary (not in
@@ -1305,12 +1481,10 @@ impl Elector {
                             // confirmed fenced, and its floor is rewritten.
                             self.opening(true);
                             if hook
-                                .keepalive(
-                                    self.service.name,
-                                    lease.epoch,
-                                    &self.node_id,
-                                    self.service.key,
-                                    expires.duration_since(clock()).unwrap_or_default(),
+                                .notify_holder(
+                                    self.service.name, &lease, self.service.key,
+                                    policy.lease_ttl.min(expires.duration_since(clock()).unwrap_or_default()),
+                                    None,
                                 )
                                 .await
                                 .is_ok()
@@ -1337,13 +1511,7 @@ impl Elector {
                         now
                     }
                 };
-                let held = now.duration_since(since).unwrap_or_default();
-                if held >= BLIND_HOLD {
-                    refusal = Some(format!(
-                        "the local writer's probe has been misconfigured for {}s, longer than the lease is held unverified; letting the lease expire",
-                        held.as_secs()
-                    ));
-                } else if let Some(hook) = self.hook() {
+                if let Some(hook) = self.hook().filter(|_| now.duration_since(since).unwrap_or_default() < BLIND_HOLD) {
                     refusal = match hook.position().await {
                         Ok(p) if p.role == "primary" && p.ready && p.fenced_epoch == lease.epoch => None,
                         Ok(p) => Some(format!(
@@ -1354,6 +1522,14 @@ impl Elector {
                             "the local writer's probe is misconfigured and its hook cannot confirm the engine ({e}); letting the lease expire"
                         )),
                     };
+                }
+                // A position reply cannot extend the unverified hold.
+                let held = clock().duration_since(since).unwrap_or_default();
+                if held >= BLIND_HOLD {
+                    refusal = Some(format!(
+                        "the local writer's probe has been misconfigured for {}s, longer than the lease is held unverified; letting the lease expire",
+                        held.as_secs()
+                    ));
                 }
                 match &refusal {
                     Some(why) => {
@@ -1407,6 +1583,7 @@ impl Elector {
             }
             // An expired lease is only re-taken at a higher epoch, so one that
             // may end before a renewal commits is not renewed.
+            let now = clock();
             if now + COMMIT_MARGIN >= expires {
                 let detail = "the lease ends before a renewal can commit".to_string();
                 self.record_ledger_transition(
@@ -1428,7 +1605,13 @@ impl Elector {
                 || lease.addr.trim().is_empty();
             let kept = if due {
                 let next = self.mint(lease.epoch, sent, policy.lease_ttl);
-                self.swap(backend, &mut st, now, Some((rev, lease)), next, Outcome::Renewed).await
+                let writing = Instant::now();
+                let prior = Some((rev, lease.clone()));
+                let result = self.swap(backend, &mut st, now, prior, next, Outcome::Renewed).await;
+                if writing.elapsed() >= policy.renew_interval || !result.authorized {
+                    self.report_phase("lease-renew", &format!("{:?}", result.outcome), writing);
+                }
+                result
             } else {
                 Decision {
                     service: self.service.name,
@@ -1520,8 +1703,7 @@ impl Elector {
         let policy = self.runtime_policy();
         let began = Instant::now();
         let clock = || now + began.elapsed();
-        let mut st = self.state.lock().await;
-        let current = match self.read(backend).await {
+        let (mut st, current) = match self.read_locked(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
         };
@@ -1562,7 +1744,7 @@ impl Elector {
                             detail,
                         };
                     }
-                    let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+                    let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
                     let left = expires.duration_since(clock()).unwrap_or_default();
                     let verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
                     if verdict != Verdict::Primary {
@@ -1583,7 +1765,7 @@ impl Elector {
                         authorized: true,
                         lease: Some(lease),
                         detail: String::new(),
-                    };
+                    }.status_at(clock());
                 }
                 let epoch = lease.epoch;
                 (Some((rev, lease)), epoch)
@@ -1592,7 +1774,8 @@ impl Elector {
         // Not even an operator's grant makes a writer beside one that was not
         // confirmed fenced: the record is deleted first.
         let members = self.active_members(backend);
-        self.mark_lapse(backend, clock(), policy.renew_interval).await;
+        let marking = Instant::now() + (policy.renew_interval / 2).min(Duration::from_secs(2));
+        self.mark_lapse(backend, clock(), policy.renew_interval, marking).await;
         let rev = prior.as_ref().map(|(rev, _)| *rev);
         let records = self.read_positions(backend, clock(), rev, policy.lease_ttl).await.unwrap_or_default();
         if let Err(why) = self.unfenced_elsewhere(backend, &members, &records, clock(), policy.lease_ttl).await {
@@ -1611,14 +1794,22 @@ impl Elector {
         }
         let epoch = floor.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
+        // A delayed probe cannot create authority measured from its reply.
+        // Keep the original issue time, including whole-second fencing.
+        if next.is_expired(now) {
+            return self.decide(Outcome::Refused, None, "grant expired during verification".into());
+        }
         // The operator decides; what was not read is recorded all the same.
         st.unread = (epoch, Vec::new());
         if self.hook().is_some() {
             st.unread.1 = unread_among(&members, &records);
             st.unread.1.retain(|m| m != &self.node_id);
         }
+        // Let the CAS and ledger write settle. The committed record is still
+        // evidence of the epoch, even if its reply is too late to authorize.
         self.swap(backend, &mut st, now, prior, next, Outcome::Granted)
             .await
+            .status_at(clock())
     }
 }
 
@@ -1660,7 +1851,9 @@ impl LeaseCoordinatorHandle {
                 while !s.load(Ordering::Acquire) {
                     let began = Instant::now();
                     let every = elector.runtime_policy().renew_interval;
-                    let step = elector.reconcile(&b, SystemTime::now()).await;
+                    let start = SystemTime::now();
+                    let step = elector.reconcile(&b, start).await;
+                    let delay = step.next_delay(start, began.elapsed(), every);
                     l.lock().unwrap()[slot] = Some(step);
                     // Registered before the flag is read, so a stop is not slept through.
                     let woken = n.notified();
@@ -1670,7 +1863,7 @@ impl LeaseCoordinatorHandle {
                         break;
                     }
                     tokio::select! {
-                        _ = tokio::time::sleep(every.saturating_sub(began.elapsed())) => {}
+                        _ = tokio::time::sleep(delay) => {}
                         _ = woken => {}
                     }
                 }
@@ -1729,7 +1922,9 @@ impl LeaseCoordinatorHandle {
 
     /// The decisions of the latest step, for `/v1/ha` status.
     pub fn decisions(&self) -> Vec<Decision> {
-        self.last.lock().unwrap().iter().flatten().cloned().collect()
+        let last = self.last.lock().unwrap().clone();
+        let now = SystemTime::now();
+        last.into_iter().flatten().map(|d| d.status_at(now)).collect()
     }
 
     /// `POST /v1/ha/grant`: `None` when this node does not serve `service`.
@@ -1828,8 +2023,17 @@ impl HaWriterLease {
         String::new()
     }
 
+    pub(super) fn expiry(&self) -> Option<SystemTime> {
+        // Older members fence and consider a takeover on the whole second.
+        // Preserve that conservative boundary during mixed-version operation.
+        // Renewal scheduling uses the full updated_at precision independently.
+        let raw = parse_rfc3339_utc(&self.expires_at)?;
+        let seconds = raw.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+    }
+
     pub fn is_expired(&self, now: SystemTime) -> bool {
-        match parse_rfc3339_utc(&self.expires_at) {
+        match self.expiry() {
             Some(exp) => now >= exp,
             None => true,
         }
@@ -1837,22 +2041,46 @@ impl HaWriterLease {
 }
 
 fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
-    let s = s.trim();
-    if s.len() < 20 || !s.ends_with('Z') {
-        return None;
+    let s = s.trim().strip_suffix('Z')?;
+    let base = s.get(..19)?.as_bytes();
+    for (i, &b) in base.iter().enumerate() {
+        let valid = match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        };
+        if !valid {
+            return None;
+        }
     }
+    let nanos = if s.len() == 19 {
+        0
+    } else {
+        let fraction = s.get(19..)?.strip_prefix('.')?;
+        if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        fraction.parse::<u32>().ok()? * 10u32.pow(9 - fraction.len() as u32)
+    };
     let y: i64 = s.get(0..4)?.parse().ok()?;
     let m: u32 = s.get(5..7)?.parse().ok()?;
     let d: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
     let hh: i64 = s.get(11..13)?.parse().ok()?;
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
     let days = days_from_civil(y, m, d);
+    if hh > 23 || mm > 59 || ss > 59 || civil_from_days(days) != (y, m, d) {
+        return None;
+    }
     let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
     if secs < 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -1912,7 +2140,33 @@ mod tests {
     #[test]
     fn rfc3339_roundtrip() {
         let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
-        assert_eq!(parse_rfc3339_utc(&system_time_to_rfc3339(ts)), Some(ts));
+        for nanos in [0, 1, 1_000, 100_000_000, 751_003_401, 999_999_999] {
+            let t = ts + Duration::from_nanos(nanos);
+            assert_eq!(parse_rfc3339_utc(&system_time_to_rfc3339(t)), Some(t));
+        }
+        for malformed in [
+            "2026-01-02T03:04:05.Z", "2026-01-02T03:04:05.1234567890Z",
+            "2026-01-02T03:04:05junkZ", "2026-01-02T03:04:05.+3Z",
+            "2026-02-29T03:04:05Z", "2026-00-00T00:00:00Z", "2026-01-02T24:00:00Z",
+        ] {
+            assert!(parse_rfc3339_utc(malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn fractional_update_times_do_not_delay_legacy_fencing() {
+        let end = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
+        let updated = end - Duration::from_millis(29_100);
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let lease = a.elector.mint(4, updated, Duration::from_secs(30));
+        assert_eq!(lease.expiry(), Some(end));
+        assert!(lease.is_expired(end));
+        let mut step = a.elector.decide(Outcome::Held, Some(lease), String::new());
+        step.authorized = true;
+        assert_eq!(
+            step.next_delay(updated + Duration::from_millis(50), Duration::ZERO, Duration::from_millis(500)),
+            Duration::from_millis(450),
+        );
     }
 
     // ---- configuration ------------------------------------------------------
@@ -2344,6 +2598,50 @@ mod tests {
         system_time_to_rfc3339(t)
     }
 
+    #[test]
+    fn cached_status_drops_writer_authority_at_expiry_without_touching_the_elector() {
+        let expiry = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut step = Decision {
+            service: "pg",
+            outcome: Outcome::Renewed,
+            authorized: true,
+            lease: Some(HaWriterLease {
+                key: CANONICAL_PG_WRITER_KEY.into(),
+                node: "a".into(),
+                addr: A_PG.into(),
+                ip: String::new(),
+                epoch: 293,
+                ttl_seconds: 30,
+                expires_at: system_time_to_rfc3339(expiry),
+                updated_at: system_time_to_rfc3339(expiry - Duration::from_secs(30)),
+            }),
+            detail: String::new(),
+        };
+        assert!(step.clone().status_at(expiry - Duration::from_nanos(1)).authorized);
+        let stale = step.clone().status_at(expiry);
+        assert!(!stale.authorized);
+        assert_eq!(stale.outcome, Outcome::Expired);
+        assert_eq!(stale.lease.unwrap().epoch, 293);
+        assert!(step.authorized);
+        step.authorized = false;
+        step.outcome = Outcome::Follower;
+        let follower = step.clone().status_at(expiry);
+        assert_eq!(follower.outcome, Outcome::Expired);
+        assert!(!follower.authorized);
+        assert!(follower.detail.contains("last observed lease expired"));
+        assert!(step.detail.is_empty());
+        step.outcome = Outcome::Withheld;
+        assert_eq!(step.clone().status_at(expiry).outcome, Outcome::Withheld);
+        step.outcome = Outcome::Held;
+        step.authorized = true;
+        step.lease.as_mut().unwrap().expires_at = "invalid".into();
+        assert_eq!(step.clone().status_at(expiry).outcome, Outcome::InvalidGrant);
+        step.lease = None;
+        let missing = step.status_at(expiry);
+        assert_eq!(missing.outcome, Outcome::InvalidGrant);
+        assert!(!missing.authorized);
+    }
+
     async fn seed(store: &Arc<dyn StorageBackend>, node: &str, addr: &str, epoch: u64, expires: String) {
         let lease = HaWriterLease {
             key: CANONICAL_PG_WRITER_KEY.into(),
@@ -2527,6 +2825,23 @@ mod tests {
         });
         assert_eq!(d.outcome, Outcome::Granted, "{}", d.detail);
         assert_eq!(d.lease.unwrap().epoch, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_grant_cannot_mint_an_expired_lease_after_slow_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let service = probed(CANONICAL_PG_WRITER_KEY, A_PG);
+        let cfg = only(vec![service.clone()]);
+        let ttl = cfg.lease_ttl;
+        let verify: Verifier = Arc::new(move || Box::pin(async move {
+            tokio::time::sleep(ttl).await;
+            Verdict::Primary
+        }));
+        let a = Elector::with_verifier(&cfg, service, verify);
+        let d = a.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false), "{d:?}");
+        assert!(stored(&store).await.is_none());
     }
 
     #[tokio::test]
