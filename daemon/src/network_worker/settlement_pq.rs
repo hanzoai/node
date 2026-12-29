@@ -28,7 +28,7 @@ pub const POAI_SELECTOR_MINT: u32 = poai_selector::MINT;
 pub const POAI_SELECTOR_APPLY_ANCHOR: u32 = poai_selector::APPLY_ANCHOR;
 /// Canonical EIP-2718 Post-Quantum transaction type byte (`0x50` = `'P'`).
 pub const PQ_TX_TYPE: u8 = LUX_PQ_TX_TYPE;
-/// Canonical FIPS 204 §5.3 domain separation context (`b"lux-evm-pq-tx-v1"`).
+/// Canonical FIPS 204 §5.3 domain separation context (`b"evm-pq-tx-v1"`).
 #[allow(dead_code)]
 pub const PQ_TX_CONTEXT: &[u8] = LUX_PQ_TX_CONTEXT;
 /// Fail-closed error code returned when a payout recipient is a bare classical EOA (`eth_getCode == "0x"`).
@@ -262,7 +262,7 @@ pub fn encode_poai_calldata(selector: u32, envelope: &[u8]) -> Result<Vec<u8>, S
 
 /// Encodes and signs a canonical EIP-2718 `0x50` Post-Quantum transaction targeting
 /// `0x0300000000000000000000000000000000000000` using FIPS 204 ML-DSA-65 under
-/// `PQ_TX_CONTEXT = b"lux-evm-pq-tx-v1"` (exact byte-for-byte parity with
+/// `PQ_TX_CONTEXT = b"evm-pq-tx-v1"` (exact byte-for-byte parity with
 /// `vendor/lux-evm/src/pq_tx.rs`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_signed_pq_poai_tx(

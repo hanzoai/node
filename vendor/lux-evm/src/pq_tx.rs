@@ -52,10 +52,10 @@
 //! - `sig_scheme = 1` (**ML-DSA-65**) and `sig_scheme = 2` (**ML-DSA-87**):
 //!   verified with unmodified FIPS 204 `ML-DSA.Verify` over `signing_hash` under
 //!   explicit FIPS 204 §5.3 domain separation context [`PQ_TX_CONTEXT`]
-//!   (`b"lux-evm-pq-tx-v1"`).
+//!   (`b"evm-pq-tx-v1"`).
 //! - `sig_scheme = 3` (**SLH-DSA-SHA2-128s**): verified with unmodified FIPS 205
 //!   `SLH-DSA.Verify` (`slh_verify`) over `signing_hash` under the same explicit
-//!   FIPS 205 §10.2 context string [`PQ_TX_CONTEXT`] (`b"lux-evm-pq-tx-v1"`).
+//!   FIPS 205 §10.2 context string [`PQ_TX_CONTEXT`] (`b"evm-pq-tx-v1"`).
 //!
 //! ## Sender Address Derivation
 //!
@@ -97,7 +97,7 @@ pub use slh_dsa;
 pub const PQ_TX_TYPE: u8 = 0x50;
 
 /// FIPS 204 §5.3 / FIPS 205 §10.2 domain separation context for native PQ EVM transactions.
-pub const PQ_TX_CONTEXT: &[u8] = b"lux-evm-pq-tx-v1";
+pub const PQ_TX_CONTEXT: &[u8] = b"evm-pq-tx-v1";
 
 /// Canonical error message returned when a classical secp256k1 transaction is
 /// submitted or executed at/after `pqOnlyTimestamp`.
@@ -1089,7 +1089,7 @@ mod tests {
     /// Canonical cross-client golden vectors for EIP-2718 `0x50`.
     ///
     /// Brandless seeds (`SHA-256` of minimal protocol labels), FIPS 204
-    /// deterministic signatures under context `b"lux-evm-pq-tx-v1"`, and
+    /// deterministic signatures under context `b"evm-pq-tx-v1"`, and
     /// HIP-0085 / scheme-domain-separated sender addresses locked across
     /// Rust, Go, and C++.
     #[test]
@@ -1155,12 +1155,12 @@ mod tests {
             sender: address!("defc61fd77af9248bd423c6c74b24141b423d812"),
             pk_keccak: b256!("633363fce901a72788d81734defc61fd77af9248bd423c6c74b24141b423d812"),
             signing_hash: b256!("2c013c67d7de8e7892b9abfb8aaccf6450c533713d62f897693d338272ded9c8"),
-            sig_keccak: b256!("f9e7b63d2cf7f9bd60d573302dcf43dfb2d9e4565c3d128fd87c9676da892f79"),
-            tx_hash: b256!("c4589eca5ddc92212f42c55024d084f368d6ab2f0530803fc9e1a31c1e6a7b57"),
-            raw_sha256: b256!("adc790f2f323133533938945a36a64ef880c3afbc5cc2544c0c5ab50c56e16ce"),
+            sig_keccak: b256!("edb8e0c8df44d89eba76b60691e1a5f94e0dc6b6f49116f558d897200a48da64"),
+            tx_hash: b256!("e214ed1ebd22cc466f724953fa6ae3abc0f26687667c26d2ca1041cd833a244a"),
+            raw_sha256: b256!("a06d0bdcbd69b3e08a18712b7acb798303e7acdd0df2afa0c09e5f96f1a04fc0"),
             raw_len: 5322,
             raw_prefix: "50f914c682906380843b9aca008505d21dba00825208940000000000000000000000000000000000000085880de0b6b3a764000080c001b907a0a3ff212b964c",
-            raw_suffix: "3e4c8a8e92bdbec3da06628b9bcbcfda000000000000000000000a0b121a262d",
+            raw_suffix: "2239a9b7d6000000000000000000000000000000000000000000080b13171d22",
         };
         let v1_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_from(V1.label, V1.seed));
         let v1_signed = TxPq {
@@ -1188,12 +1188,12 @@ mod tests {
             sender: address!("36afb106c9e4968347c21a08191a104effb5ba99"),
             pk_keccak: b256!("c1a5c36d71babeae9fdeae6736afb106c9e4968347c21a08191a104effb5ba99"),
             signing_hash: b256!("dd87bf711ee0e3f1c336937fd71e710f7fd6d1836eed31c40efc09830a219f02"),
-            sig_keccak: b256!("5c661f2ea46674aa4a9b1c61c66a6afb24a136b94f3485d41f67080e70f02f6b"),
-            tx_hash: b256!("851cd9246283f6ad68ca6e68b88790212feb2b6ee063db4eddc573bf5532b89b"),
-            raw_sha256: b256!("0c2978eb456306c350b92622c27727c65633cf135cb93325644bad9e06e08ba9"),
+            sig_keccak: b256!("8983d0222c382150740676e75eae6e209ab2e793fae7fe72e8c5eaf8df9ac03b"),
+            tx_hash: b256!("0c4103ca71bc538c66d88c87ebdc761838f443230a052f4acbea8bdf395b254d"),
+            raw_sha256: b256!("572564823c56f946d384867a2fe2c8c976d41350ed584ee991dfb9c1c18d5ad6"),
             raw_len: 5394,
             raw_prefix: "50f9150e8301787180843b9aca008505d21dba00830186a0808086605060005500f85bf859940200000000000000000000000000000000000006f842a0000000",
-            raw_suffix: "d7e0fd0e152d45798e9fac000000000000000000000000000000050c13192028",
+            raw_suffix: "000000000000000000000000000000000000000000000000000004090d121517",
         };
         let v2_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_from(V2.label, V2.seed));
         let v2_signed = TxPq {
@@ -1227,12 +1227,12 @@ mod tests {
             sender: address!("6143cf0972a2115cb3eb48115455fe7427f9260a"),
             pk_keccak: b256!("89e9605ad5f28d24737e7457d1b8cf34d939023a1d54f73e31997f5e93eb79c1"),
             signing_hash: b256!("fb669bb4b59c00dc5a39abf87a657bfc2eb9b33bedb61b0a02b03cefb793cd18"),
-            sig_keccak: b256!("40a2130d78cab430b27e5a3bde6cbd3ec5048de9ecb848bfa0c6a91be89bb78e"),
-            tx_hash: b256!("cbc0e274187512824ab110a99d0080496ba07cc518faf25fdf03ad1fe46e2957"),
-            raw_sha256: b256!("395e9b65740e066477f3e42c3f374a78663976e0a29e03c1b09bb18c5c0eaa66"),
+            sig_keccak: b256!("9856919e897fac37dc83e7bac1a24b31d93c0b77800b48091f99c57e9fd4a2b4"),
+            tx_hash: b256!("e1268b994326ce1f20f4ff9235e51237e1432f3c3a638c390f8928cfac73945f"),
+            raw_sha256: b256!("9b2f2d0c3e6623c877db4d64380df0916ae1afccb993c8813e792c5929f8941a"),
             raw_len: 7281,
             raw_prefix: "50f91c6d83030e0880843b9aca008505d21dba00825218940000000000000000000000000000000000009999880de0b6b3a764000050c002b90a208837c02557",
-            raw_suffix: "323f00000000000000000000000000000000000000000000060f191f242b3235",
+            raw_suffix: "686ac7ccd2eaeef2182427426e6fef000000000000000000090f181e29303b42",
         };
         let v3_sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_from(V3.label, V3.seed));
         let v3_signed = TxPq {

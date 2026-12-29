@@ -888,7 +888,7 @@ fn pq_0x50_tx_envelope_matches_lux_evm_and_poai_selectors() {
 
         assert_eq!(encoded.tx_type, lux_evm::pq_tx::PQ_TX_TYPE);
         assert_eq!(encoded.tx_type, 0x50);
-        assert_eq!(PQ_TX_CONTEXT, b"lux-evm-pq-tx-v1");
+        assert_eq!(PQ_TX_CONTEXT, b"evm-pq-tx-v1");
         assert_eq!(encoded.to, POAI_PRECOMPILE_ADDRESS);
         assert_eq!(encoded.sender, kp.pq_evm_address());
         assert_eq!(encoded.selector, selector);
