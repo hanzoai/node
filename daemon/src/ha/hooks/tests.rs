@@ -126,6 +126,23 @@ async fn a_retired_holder_is_fenced_and_not_reopened() {
     assert_eq!(st.lock().unwrap().min_replicas, 1);
 }
 
+/// A demote for another holder records it first; if the fence then fails, the
+/// engine is still open and the stop must not leave it so.
+#[tokio::test]
+async fn a_stopping_hook_fences_while_a_fence_is_still_due() {
+    let d = tempfile::tempdir().unwrap();
+    let engine = pgt::fake(false, 100);
+    let h = Hook::new("a", Fence::new(d.path().join("fence")), PgBackend::new(engine.clone(), "ANY 1 (a, b)", None));
+    let mut c = call(7, "b");
+    c.service = "pg".into();
+    engine.0.lock().unwrap().down = true;
+    assert!(h.demote(&c).await.is_err());
+    engine.0.lock().unwrap().down = false;
+    assert_eq!(engine.0.lock().unwrap().live["default_transaction_read_only"], "off");
+    h.retire().await.unwrap();
+    assert_eq!(engine.0.lock().unwrap().live["default_transaction_read_only"], "on");
+}
+
 #[tokio::test]
 async fn keepalive_is_refused_for_a_stale_epoch_a_foreign_holder_or_an_unpromoted_epoch() {
     let (h, _st, _d) = kv_hook("evo", false, 100).await;

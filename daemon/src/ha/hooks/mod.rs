@@ -302,12 +302,13 @@ impl<B: Backend> Hook<B> {
     }
 
     /// Called on an orderly stop, after which nothing is left to fence this
-    /// engine: fenced now if this node holds the lease. On failure the dead-man
-    /// switch stays armed and the call may be repeated.
+    /// engine: fenced now if this node holds the lease, or if the engine is open
+    /// or a fence is still due, whoever the record names. On failure the
+    /// dead-man switch stays armed and the call may be repeated.
     pub async fn retire(&self) -> Result<(), HookError> {
         self.retired.store(true, Ordering::SeqCst);
         let _g = self.gate.lock().await;
-        if self.read_fence()?.holder != self.node {
+        if self.read_fence()?.holder != self.node && self.until.lock().unwrap().is_none() {
             return Ok(());
         }
         self.backend.fence_writes().await?;
