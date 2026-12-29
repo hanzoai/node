@@ -218,6 +218,17 @@ impl Backend for KvBackend {
         })
     }
 
+    fn linked(&self) -> BoxFut<'_, Option<bool>> {
+        Box::pin(async move {
+            let Ok(Resp::Bulk(Some(b))) = self.one(&["INFO", "replication"]).await else {
+                return None;
+            };
+            String::from_utf8_lossy(&b)
+                .lines()
+                .find_map(|l| l.strip_prefix("master_link_status:").map(|v| v.trim() == "up"))
+        })
+    }
+
     /// A demoted master resyncs from the new one (`REPLICAOF`) and drops its tail.
     fn reseed_on_demotion(&self) -> bool {
         false
@@ -344,6 +355,8 @@ pub(crate) mod tests {
         pub offset: u64,
         pub data: HashMap<String, String>,
         pub following: Option<String>,
+        /// A replica's link to its writer is down.
+        pub link_down: bool,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
@@ -401,7 +414,8 @@ pub(crate) mod tests {
                                 let t = if s.master {
                                     format!("role:master\r\nmaster_repl_offset:{}\r\n", s.offset)
                                 } else {
-                                    format!("role:slave\r\nslave_repl_offset:{}\r\n", s.offset)
+                                    let link = if s.link_down { "down" } else { "up" };
+                                    format!("role:slave\r\nmaster_link_status:{link}\r\nslave_repl_offset:{}\r\n", s.offset)
                                 };
                                 format!("${}\r\n{}\r\n", t.len(), t)
                             }

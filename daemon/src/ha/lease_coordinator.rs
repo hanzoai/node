@@ -1253,7 +1253,10 @@ impl Elector {
                 }
             }
             Outcome::Follower => match hook.position().await {
-                Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch => {
+                // A replica whose link is down may have restarted with nobody to follow:
+                // it is pointed at the holder again, which an engine already
+                // following it answers without starting over.
+                Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch || p.linked == Some(false) => {
                     let follow_addr = lease.effective_addr(self.service.default_port);
                     let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
                         .then_some(follow_addr.as_str());
@@ -1893,6 +1896,8 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+#[cfg(test)]
+mod failover_tests;
 #[cfg(test)]
 pub(crate) mod promotion_tests;
 

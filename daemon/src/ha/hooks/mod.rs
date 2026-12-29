@@ -114,6 +114,9 @@ pub struct Position {
     /// False while the engine holds writes a newer writer never saw and has not
     /// been re-seeded from that writer.
     pub reseeded: bool,
+    /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
 }
 
 /// Source metadata read from `backup_label.old` on a Postgres volume.
@@ -154,6 +157,11 @@ pub trait Backend: Send + Sync {
             let backup = self.restored_from().await;
             Ok((role, position, timeline, backup))
         })
+    }
+    /// Whether a replica's link to its writer is up. An engine that started
+    /// with no writer to follow reports it down until it is pointed at one.
+    fn linked(&self) -> BoxFut<'_, Option<bool>> {
+        Box::pin(async { None })
     }
     /// Refuse every write and drop writers. Returns once a write is refused.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>>;
@@ -245,7 +253,9 @@ impl<B: Backend> Hook<B> {
             self.observe(timeline);
             (role, position, timeline, true)
         };
+        let linked = if role == Role::Replica { self.backend.linked().await } else { None };
         Ok(Position {
+            linked,
             role,
             position,
             timeline,
@@ -570,6 +580,16 @@ mod tests {
         assert_eq!(h.keepalive(&call(8, "evo")).await.unwrap_err().status(), 409, "a newer epoch needs a promote");
         h.demote(&call(9, "dgx")).await.unwrap();
         assert_eq!(h.keepalive(&call(7, "evo")).await.unwrap_err().status(), 409, "a demoted engine cannot be renewed");
+    }
+
+    #[tokio::test]
+    async fn a_kv_replica_says_whether_its_link_is_up() {
+        let (h, st, _d) = kv_hook("van", false, 7).await;
+        assert_eq!(h.position().await.unwrap().linked, Some(true));
+        st.lock().unwrap().link_down = true;
+        assert_eq!(h.position().await.unwrap().linked, Some(false));
+        st.lock().unwrap().master = true;
+        assert_eq!(h.position().await.unwrap().linked, None, "a primary has no link");
     }
 
     #[tokio::test]

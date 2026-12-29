@@ -60,6 +60,10 @@ pub struct Position {
     /// Absent from a hook that does not report it, which reads as unknown.
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// Whether a replica's link to its writer is up; absent where the hook
+    /// does not tell.
+    #[serde(default)]
+    pub linked: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
