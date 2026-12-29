@@ -35,7 +35,7 @@
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::hooks::writer_addr;
 use crate::ha::promoter::{
-    eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
+    behind, eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
 };
 use crate::ha::state_ledger::{
     canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
@@ -1123,6 +1123,38 @@ impl Elector {
         );
     }
 
+    fn active_members(&self, backend: &Arc<dyn StorageBackend>) -> Vec<String> {
+        let live = backend.members();
+        if live.len() <= 1 && !self.promotion.members.is_empty() {
+            self.promotion.members.clone()
+        } else {
+            live
+        }
+    }
+
+    /// Why an engine that already answers as a primary may not take the lapsed
+    /// lease: the holder taking its own back must be behind no fresh member, and
+    /// any other node must pass the same test as a promotion.
+    async fn unfit_primary(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        lease: &HaWriterLease,
+        now: SystemTime,
+        policy: RuntimePolicy,
+    ) -> Option<String> {
+        self.hook()?;
+        let records = match self.read_positions(backend, now, policy.lease_ttl).await {
+            Ok(r) => r,
+            Err(e) => return Some(e.to_string()),
+        };
+        let members = self.active_members(backend);
+        if lease.node == self.node_id {
+            behind(&self.node_id, lease.epoch, &members, &records)
+        } else {
+            eligible(&self.node_id, &lease.node, lease.epoch, &members, &records).err()
+        }
+    }
+
     /// Writes this node's engine position into the quorum, where every member
     /// reads it before deciding who may promote. A hook that does not answer
     /// publishes nothing, so the record goes stale and this node is passed over.
@@ -1266,13 +1298,8 @@ impl Elector {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
-        let live_members = backend.members();
-        let active_members = if live_members.len() <= 1 && !self.promotion.members.is_empty() {
-            &self.promotion.members
-        } else {
-            &live_members
-        };
-        if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, active_members, &records) {
+        let active_members = self.active_members(backend);
+        if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &active_members, &records) {
             crate::proc::rate_limited_eprintln(
                 "ha.promote.ineligible",
                 &format!("hanzod ha {}: not eligible to promote: {why}", self.service.name),
@@ -1518,6 +1545,16 @@ impl Elector {
             )
             .await;
             return self.decide(Outcome::Expired, Some(lease), detail);
+        }
+        if mine || policy.takeover {
+            if let Some(why) = self.unfit_primary(backend, &lease, now, policy).await {
+                let detail = format!("the local primary may not take the lease: {why}");
+                crate::proc::rate_limited_eprintln(
+                    "ha.promote.ineligible",
+                    &format!("hanzod ha {}: {detail}", self.service.name),
+                );
+                return self.decide(Outcome::Expired, Some(lease), detail);
+            }
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
         if mine {
