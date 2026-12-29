@@ -3,7 +3,7 @@
 
 //! What happens when one server fails or stops, and when two steps meet.
 
-use super::promotion_tests::{lease_of, s, trio, Node, Trio};
+use super::promotion_tests::{kv_node, lease_of, s, trio, Node, Trio};
 use super::*;
 use crate::ha::backend::{BatchOp, KeyValue};
 use crate::ha::promoter::unfenced_prefix;
@@ -229,4 +229,45 @@ async fn a_demote_that_answers_502_holds_elections_until_the_proof_or_a_confirme
         t.a.elector.reconcile(&t.store, t0 + s(16)).await;
         assert!(!recorded(&t, "a").await, "a confirmed fence is not recorded as unconfirmed again");
     }
+}
+
+#[tokio::test]
+async fn copies_that_all_restarted_as_replicas_wait_for_an_operator_who_is_told_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let store = super::tests::single(qdir.path()).await;
+    let t0 = SystemTime::now();
+    let mut nodes = Vec::new();
+    // b and c restarted and have linked to no writer since: they report no offset.
+    for (id, offset) in [("a", 120), ("b", 0), ("c", 0)] {
+        let n = kv_node(id, dir.path(), offset).await;
+        n.eng.lock().unwrap().no_position = offset == 0;
+        nodes.push(n);
+    }
+    let lease = HaWriterLease {
+        key: CANONICAL_KV_MASTER_KEY.into(),
+        node: "a".into(),
+        addr: "192.0.2.1:6380".into(),
+        ip: String::new(),
+        epoch: 5,
+        ttl_seconds: 30,
+        updated_at: system_time_to_rfc3339(t0),
+        expires_at: system_time_to_rfc3339(t0 + s(30)),
+    };
+    store.create(CANONICAL_KV_MASTER_KEY, serde_json::to_vec(&lease).unwrap(), 0).await.unwrap();
+    for n in &nodes {
+        n.elector.mark_lapse(&store, t0, s(5)).await;
+    }
+    for n in nodes.iter().rev() {
+        n.elector.reconcile(&store, t0 + s(40)).await;
+    }
+    let d = nodes[0].elector.grant(&store, t0 + s(41)).await;
+    assert_eq!(d.outcome, Outcome::Refused, "{d:?}");
+    assert!(d.detail.contains("run REPLICAOF NO ONE on it, then grant"), "{d:?}");
+    assert!(d.detail.contains("positions: a replica 120, b none, c none"), "{d:?}");
+    assert!(nodes.iter().all(|n| n.eng.lock().unwrap().promotes.is_empty()), "no copy is chosen for them");
+    // The operator's choice, then the grant.
+    nodes[0].eng.lock().unwrap().primary = true;
+    let d = nodes[0].elector.grant(&store, t0 + s(42)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true), "{d:?}");
 }

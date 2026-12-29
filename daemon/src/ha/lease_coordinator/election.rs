@@ -215,3 +215,26 @@ pub(super) fn unread_among(members: &[String], records: &[(PositionRecord, bool)
         .cloned()
         .collect()
 }
+
+/// Each member's position as this election reads it, to see which copy is fullest.
+pub(super) fn positions_of(members: &[String], records: &[(PositionRecord, bool)]) -> String {
+    let said: Vec<String> = members
+        .iter()
+        .map(|m| match records.iter().find(|(r, fresh)| *fresh && &r.node == m) {
+            Some((r, _)) => format!("{m} {} {}", r.role, r.position),
+            None => format!("{m} none"),
+        })
+        .collect();
+    format!("positions: {}", said.join(", "))
+}
+
+/// What an operator does when every KV copy came back as a replica. The choice
+/// of copy is theirs: a restarted copy reports no offset until it links, so the
+/// positions alone may not say which is fullest.
+pub(super) fn replicas_advice(members: &[String], records: &[(PositionRecord, bool)]) -> String {
+    format!(
+        "If every copy restarted as a replica, pick the fullest one, run REPLICAOF NO ONE on it, then grant on that \
+         node. A copy shown as none restarted and has not linked: compare DBSIZE and its files on disk. {}",
+        positions_of(members, records)
+    )
+}

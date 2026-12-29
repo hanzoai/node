@@ -228,6 +228,16 @@ fn pg_service(id: &str) -> ServiceLease {
 }
 
 pub(super) async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, ready: bool) -> Node {
+    node_of(pg_service(id), id, dir, primary, position, ready).await
+}
+
+/// A KV member whose engine is a replica.
+pub(super) async fn kv_node(id: &str, dir: &std::path::Path, position: u64) -> Node {
+    let service = ServiceLease { name: "kv", key: CANONICAL_KV_MASTER_KEY, default_port: 6380, ..pg_service(id) };
+    node_of(service, id, dir, false, position, true).await
+}
+
+async fn node_of(service: ServiceLease, id: &str, dir: &std::path::Path, primary: bool, position: u64, ready: bool) -> Node {
     let eng: Shared = Arc::new(StdMutexT::new(Eng {
         primary,
         position,
@@ -237,7 +247,9 @@ pub(super) async fn node(id: &str, dir: &std::path::Path, primary: bool, positio
     let base = serve(Arc::clone(&eng)).await;
     let token = dir.join(format!("token-{id}"));
     std::fs::write(&token, "t\n").unwrap();
-    let cfg = lease_config(id, Hook { base, token_file: token });
+    let mut cfg = lease_config(id, Hook { base, token_file: token });
+    let hook = cfg.promotion.hooks["pg"].clone();
+    cfg.promotion.hooks.insert(service.name.to_string(), hook);
     let cell = Arc::clone(&eng);
     let verify: Verifier = Arc::new(move || {
         let e = cell.lock().unwrap();
@@ -253,7 +265,7 @@ pub(super) async fn node(id: &str, dir: &std::path::Path, primary: bool, positio
             v
         })
     });
-    Node { eng, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
+    Node { eng, elector: Elector::with_verifier(&cfg, service, verify) }
 }
 
 pub(super) async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime) {
