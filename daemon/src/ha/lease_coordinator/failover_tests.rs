@@ -4,9 +4,9 @@
 //! Failover when a hook does not answer: one member must be writing within a
 //! bound, and a copy that is behind another readable one must never be it.
 
-use super::promotion_tests::{lease_of, s, trio, Node, Trio};
+use super::promotion_tests::{lease_of, s, trio, watch, Node, Trio};
 use super::*;
-use crate::ha::promoter::unfenced_prefix;
+use crate::ha::promoter::{positions_prefix, unfenced_prefix};
 
 /// The lease (30 s in these tests), its grace and two steps.
 const BOUND: u64 = 45;
@@ -128,6 +128,11 @@ async fn no_one_is_elected_while_a_writable_holder_sits_behind_a_502() {
     // a's hook can no longer reach the engine, which stays writable.
     t.a.eng.lock().unwrap().hook_down = true;
     for at in [6, 31, 36, 41, 46, 90] {
+        if at == 90 {
+            // The steps skipped here: both saw the last renewal as it landed.
+            watch(&t.b.elector, &t.store, t0 + s(51)).await;
+            watch(&t.c.elector, &t.store, t0 + s(51)).await;
+        }
         t.c.elector.reconcile(&t.store, t0 + s(at)).await;
         let d = t.b.elector.reconcile(&t.store, t0 + s(at)).await;
         assert!(!d.authorized, "at +{at}s: {d:?}");
@@ -349,4 +354,22 @@ async fn a_node_holding_elections_fences_again_on_a_step_that_says_nothing_of_it
     assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, false), "{d:?}");
     assert!(!t.a.eng.lock().unwrap().primary, "fenced, not waited for");
     assert!(t.store.get(&key, 0, false).await.unwrap().1.is_none());
+}
+
+#[tokio::test]
+async fn a_fast_clock_does_not_make_an_early_position_count() {
+    let (t, t0) = trio((100, 100, 150)).await;
+    // b's clock runs 10 s ahead: published at +25, it is stamped +35, after
+    // the lease's end. Then its hook fails while its engine takes more commits.
+    let (_, kv) = t.store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
+    let kv = kv.unwrap();
+    t.store.update(CANONICAL_PG_WRITER_KEY, kv.value, kv.mod_revision, 0).await.unwrap();
+    watch(&t.b.elector, &t.store, t0 + s(10)).await;
+    watch(&t.c.elector, &t.store, t0).await;
+    t.b.elector.reconcile(&t.store, t0 + s(35)).await;
+    t.b.eng.lock().unwrap().position_down = true;
+    let d = t.c.elector.reconcile(&t.store, t0 + s(35)).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    assert!(d.detail.contains("need majority quorum 2"), "{d:?}");
+    assert!(t.c.eng.lock().unwrap().promotes.is_empty());
 }

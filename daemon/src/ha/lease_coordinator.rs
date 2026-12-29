@@ -34,9 +34,7 @@
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::hooks::writer_addr;
-use crate::ha::promoter::{
-    behind, eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
-};
+use crate::ha::promoter::{eligible, loopback_base, Hook, PositionRecord, Promotion};
 use crate::ha::state_ledger::{
     canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
 };
@@ -51,6 +49,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
+use election::unread_among;
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
 pub const CANONICAL_KV_MASTER_KEY: &str = "/hanzo/ha/kv/master";
@@ -827,6 +826,8 @@ pub struct Elector {
     policy: StdMutex<RuntimePolicy>,
     verify: Verifier,
     promotion: Promotion,
+    /// The lease record's revision, and when this node first saw it by its own clock.
+    watched: StdMutex<(i64, SystemTime)>,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -863,6 +864,7 @@ impl Elector {
             policy: StdMutex::new(runtime),
             verify,
             promotion: cfg.promotion.clone(),
+            watched: StdMutex::new((0, UNIX_EPOCH)),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -1122,6 +1124,7 @@ impl Elector {
         };
         let began = Instant::now();
         let clock = move || now + began.elapsed();
+        self.mark_lapse(backend, now, policy.renew_interval).await;
         self.publish_position(backend, &hook, now).await;
         let mut d = self.reconcile_core(backend, now, policy).await;
         // A holder that is not authorized has lost its lease, whatever the
@@ -1147,109 +1150,6 @@ impl Elector {
             "ha.hook",
             &format!("hanzod ha {} hook {what}: {e}", self.service.name),
         );
-    }
-
-    fn active_members(&self, backend: &Arc<dyn StorageBackend>) -> Vec<String> {
-        let live = backend.members();
-        if live.len() <= 1 && !self.promotion.members.is_empty() {
-            self.promotion.members.clone()
-        } else {
-            live
-        }
-    }
-
-    /// Whether an engine that already answers as a primary may take the lapsed
-    /// lease: the holder taking its own back must be behind no fresh member, and
-    /// any other node must pass the same test as a promotion. `Ok` names the
-    /// members it was decided without, `Err` why it may not.
-    async fn unfit_primary(
-        &self,
-        backend: &Arc<dyn StorageBackend>,
-        lease: &HaWriterLease,
-        now: SystemTime,
-        policy: RuntimePolicy,
-    ) -> Result<Vec<String>, String> {
-        if self.hook().is_none() {
-            return Ok(Vec::new());
-        }
-        if let Some(why) = self.unfenced_elsewhere(backend).await {
-            return Err(why);
-        }
-        let lapsed = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
-        let records = match self.read_positions(backend, now, lapsed, policy.lease_ttl).await {
-            Ok(r) => r,
-            Err(e) => return Err(e.to_string()),
-        };
-        let members = self.active_members(backend);
-        if lease.node == self.node_id {
-            behind(&self.node_id, lease.epoch, &members, &records).map_or(Ok(()), Err)?;
-        } else {
-            eligible(&self.node_id, &lease.node, lease.epoch, &members, &records)?;
-        }
-        Ok(unread_among(&members, &records))
-    }
-
-    /// Writes this node's engine position into the quorum, where every member
-    /// reads it before deciding who may promote. A hook that does not answer
-    /// publishes nothing, so the record goes stale and this node is passed over.
-    async fn publish_position(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, now: SystemTime) {
-        let p = match hook.position().await {
-            Ok(p) => p,
-            Err(e) => return self.hook_failed("position", &e),
-        };
-        let key = format!("{}{}", positions_prefix(self.service.key), self.node_id);
-        // No position is unread: the record from before must not stand in for it.
-        let Some(position) = p.position else {
-            if let Ok((_, Some(kv))) = backend.get(&key, 0, false).await {
-                let _ = backend.delete(&key, kv.mod_revision).await;
-            }
-            return;
-        };
-        let rec = PositionRecord {
-            node: self.node_id.clone(),
-            role: p.role,
-            position,
-            timeline: p.timeline,
-            fenced_epoch: p.fenced_epoch,
-            ready: p.ready,
-            reseeded: p.reseeded,
-            updated_at: system_time_to_rfc3339(now),
-        };
-        let Ok(value) = serde_json::to_vec(&rec) else { return };
-        match backend.get(&key, 0, false).await {
-            Ok((_, None)) => {
-                let _ = backend.create(&key, value, 0).await;
-            }
-            Ok((_, Some(kv))) => {
-                let _ = backend.update(&key, value, kv.mod_revision, 0).await;
-            }
-            Err(_) => {}
-        }
-    }
-
-    /// Every member's last published position and whether it is fresh: inside
-    /// the lease ttl, and published after `lapsed`, when the old writer's lease
-    /// ended. One published before may predate its last commits.
-    async fn read_positions(
-        &self,
-        backend: &Arc<dyn StorageBackend>,
-        now: SystemTime,
-        lapsed: SystemTime,
-        lease_ttl: Duration,
-    ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
-        let prefix = positions_prefix(self.service.key);
-        let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
-        Ok(kvs
-            .into_iter()
-            .filter_map(|kv| serde_json::from_slice::<PositionRecord>(&kv.value).ok())
-            .map(|r| {
-                let fresh = parse_rfc3339_utc(&r.updated_at)
-                    .filter(|t| *t > lapsed)
-                    .and_then(|t| now.duration_since(t).ok().or(Some(Duration::ZERO)))
-                    .is_some_and(|age| age <= lease_ttl);
-                (r, fresh)
-            })
-            .collect())
     }
 
     /// An expired lease and a local engine that is a replica: promote it only
@@ -1281,7 +1181,7 @@ impl Elector {
         if let Some(why) = self.unfenced_elsewhere(backend).await {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
-        let records = match self.read_positions(backend, now, expires, policy.lease_ttl).await {
+        let records = match self.read_positions(backend, now, Some(rev), policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
@@ -1536,7 +1436,7 @@ impl Elector {
         }
         let mut unread = Vec::new();
         if mine || policy.takeover {
-            match self.unfit_primary(backend, &lease, now, policy).await {
+            match self.unfit_primary(backend, &lease, rev, now, policy).await {
                 Ok(without) => unread = without,
                 Err(why) => {
                     let detail = format!("the local primary may not take the lease: {why}");
@@ -1581,7 +1481,6 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
         };
-        let mut lapsed = UNIX_EPOCH;
         let (rev, floor) = match current {
             Read::Absent => (None, 0),
             Read::Invalid(why) => {
@@ -1642,7 +1541,6 @@ impl Elector {
                         detail: String::new(),
                     };
                 }
-                lapsed = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
                 (Some(rev), lease.epoch)
             }
         };
@@ -1664,7 +1562,8 @@ impl Elector {
         st.unread = (epoch, Vec::new());
         if self.hook().is_some() {
             let members = self.active_members(backend);
-            let records = self.read_positions(backend, now, lapsed, policy.lease_ttl).await.unwrap_or_default();
+            self.mark_lapse(backend, now, policy.renew_interval).await;
+            let records = self.read_positions(backend, now, rev, policy.lease_ttl).await.unwrap_or_default();
             st.unread.1 = unread_among(&members, &records);
             st.unread.1.retain(|m| m != &self.node_id);
         }
@@ -1820,15 +1719,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y, m as u32, d as u32)
 }
 
-/// The members with no position that counts.
-fn unread_among(members: &[String], records: &[(PositionRecord, bool)]) -> Vec<String> {
-    members
-        .iter()
-        .filter(|m| !records.iter().any(|(r, fresh)| *fresh && &r.node == *m))
-        .cloned()
-        .collect()
-}
-
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
@@ -1900,6 +1790,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+mod election;
 mod fencing;
 #[cfg(test)]
 mod failover_tests;

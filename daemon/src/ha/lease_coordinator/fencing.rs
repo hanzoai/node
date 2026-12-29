@@ -11,7 +11,7 @@
 //! confirming the engine is down.
 
 use super::*;
-use crate::ha::promoter::{unfenced_prefix, HookError};
+use crate::ha::promoter::{prefix_end, unfenced_prefix, HookError};
 
 impl Elector {
     fn unfenced_key(&self) -> String {
