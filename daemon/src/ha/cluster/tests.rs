@@ -12,6 +12,7 @@ use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
+mod five_voters;
 mod lost_answer;
 
 #[tokio::test]
