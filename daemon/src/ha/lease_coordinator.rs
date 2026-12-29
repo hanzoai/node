@@ -1288,6 +1288,9 @@ impl Elector {
                 if let Some(hook) = self.hook() {
                     if let Ok(pos) = hook.position().await {
                         if pos.role == "primary" && pos.fenced_epoch == lease.epoch {
+                            // Opened again, the engine is no longer the one
+                            // confirmed fenced, and its floor is rewritten.
+                            self.opening(true);
                             if hook
                                 .keepalive(
                                     self.service.name,

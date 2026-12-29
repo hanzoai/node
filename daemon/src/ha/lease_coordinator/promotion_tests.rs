@@ -631,7 +631,7 @@ pub(super) async fn pg_node_on(pg: crate::ha::hooks::fixture::Fake, id: &str, di
     let verify: Verifier = Arc::new(move || {
         let p = cell.0.lock().unwrap();
         let writable = !p.recovery && p.live.get("default_transaction_read_only").map(String::as_str) == Some("off");
-        let v = match (p.down, writable) {
+        let v = match (p.down || p.probe_down, writable) {
             (true, _) => Verdict::Unreachable,
             (false, true) => Verdict::Primary,
             (false, false) => Verdict::NotPrimary,
