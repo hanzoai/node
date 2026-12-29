@@ -294,6 +294,7 @@ impl<B: Backend> Hook<B> {
         self.ready.store(false, Ordering::SeqCst);
         let r = self.demote_locked(call).await;
         self.ready.store(true, Ordering::SeqCst);
+        drop(_g);
         r?;
         self.position().await
     }
@@ -302,6 +303,14 @@ impl<B: Backend> Hook<B> {
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
+        }
+        // Once a demotion is accepted, any error or cancellation leaves an
+        // immediate fence due. A stale request above must not arm it, and a
+        // retry must never move an already elapsed deadline forward.
+        {
+            let mut until = self.until.lock().unwrap();
+            let now = Instant::now();
+            *until = Some(until.map_or(now, |previous| previous.min(now)));
         }
         // Persist first: if the engine step fails the fence still stands.
         let reseed_above = self.superseded(&rec, call).await;
@@ -318,8 +327,8 @@ impl<B: Backend> Hook<B> {
                 fenced_at_unix,
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
+        *self.until.lock().unwrap() = None;
         if let Some(addr) = call.follow.as_deref().filter(|_| call.holder != self.node) {
             self.backend.follow(addr).await?;
         }
@@ -562,6 +571,76 @@ mod tests {
         h.demote(&call(3, "evo")).await.unwrap();
         assert_eq!(st.lock().unwrap().min_replicas, 99);
         assert!(st.lock().unwrap().data.get("hanzo:fence_probe").is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_demote_keeps_the_watchdog_due_until_fencing_succeeds() {
+        let (h, pg, _d) = pg_hook("evo", true, 100);
+        h.promote(&call(7, "evo")).await.unwrap();
+        let original = *h.until.lock().unwrap();
+        assert_eq!(h.demote(&call(6, "van")).await.unwrap_err().status(), 409);
+        assert_eq!(*h.until.lock().unwrap(), original);
+        pg.0.lock().unwrap().down = true;
+        assert!(h.demote(&call(8, "van")).await.is_err());
+        let due = h.until.lock().unwrap().expect("demotion must leave a retry due");
+        assert!(due <= Instant::now() && due <= original.unwrap());
+        assert!(h.watchdog().await.is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(h.demote(&call(8, "van")).await.is_err());
+        assert_eq!(*h.until.lock().unwrap(), Some(due));
+        assert_eq!(h.keepalive(&call(7, "evo")).await.unwrap_err().status(), 409);
+        pg.0.lock().unwrap().down = false;
+        assert!(h.watchdog().await.unwrap());
+        assert_eq!(pg.0.lock().unwrap().live["default_transaction_read_only"], "on");
+        assert!(!h.watchdog().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancelling_demote_releases_a_waiting_watchdog_to_retry() {
+        struct PausedFence(AtomicU64);
+        impl Backend for PausedFence {
+            fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
+                Box::pin(async { Ok((Role::Primary, 1, None)) })
+            }
+            fn reseed_on_demotion(&self) -> bool { false }
+            fn restored_from(&self) -> BoxFut<'_, Result<Option<BackupLabel>, HookError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
+                Box::pin(async {
+                    if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                })
+            }
+            fn make_writable<'a>(&'a self, _: &'a Call) -> BoxFut<'a, Result<(), HookError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn follow<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<(), HookError>> {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let h = Hook::new("evo", Fence::new(dir.path().join("fence")), PausedFence(AtomicU64::new(0)));
+        h.promote(&call(7, "evo")).await.unwrap();
+        let demotion = call(8, "van");
+        let mut demote = Box::pin(h.demote(&demotion));
+        let mut watchdog = Box::pin(h.watchdog());
+        // Poll each once, in order. The first fence is now pending inside
+        // the gate and the watchdog must queue behind it, never run twice.
+        tokio::select! {
+            biased;
+            _ = &mut demote => panic!("demotion should still be fencing"),
+            _ = &mut watchdog => panic!("watchdog should wait on the gate"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(h.backend.0.load(Ordering::SeqCst), 1);
+        assert_eq!(h.read_fence().unwrap().epoch, 8);
+        drop(demote);
+        assert!(tokio::time::timeout(Duration::from_secs(1), watchdog).await.unwrap().unwrap());
+        assert_eq!(h.backend.0.load(Ordering::SeqCst), 2);
+        assert!(!h.watchdog().await.unwrap());
     }
 
     #[tokio::test]
