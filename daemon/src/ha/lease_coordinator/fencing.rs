@@ -13,7 +13,8 @@
 //! the record after proving the engine is down.
 
 use super::*;
-use crate::ha::promoter::{prefix_end, unfenced_prefix, HookError, Position};
+use crate::ha::host::{pending, DRAIN_PREFIX};
+use crate::ha::promoter::{positions_prefix, prefix_end, unfenced_prefix, HookError, Position};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Unfenced {
@@ -40,6 +41,9 @@ pub(super) struct Engine {
     /// Whether this step's probe found the engine writable, or could not
     /// tell what answered; `None` when no probe ran.
     writable: Option<bool>,
+    /// After a promotion that did not take, this node neither takes nor keeps
+    /// the lease until then.
+    stand_back: Option<SystemTime>,
     /// Unfenced records written so far.
     writes: u64,
     /// A fence was confirmed and nothing has opened the engine since.
@@ -49,6 +53,74 @@ pub(super) struct Engine {
 impl Elector {
     fn unfenced_key(&self) -> String {
         format!("{}{}", unfenced_prefix(self.service.key), self.node_id)
+    }
+
+    pub(super) fn stand_back(&self, until: Option<SystemTime>) {
+        self.engine.lock().unwrap().stand_back = until;
+    }
+
+    /// Whether this node gives the lease up: a drain orders it (`ha::host`), or
+    /// its engine just failed to become the writer. A quorum that does not answer
+    /// in time leaves the last order read standing, so a node that has begun to
+    /// give a writer up does not reopen it.
+    pub(super) async fn yields(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime, deadline: Instant) -> bool {
+        let (reader, key) = (Arc::clone(backend), format!("{DRAIN_PREFIX}{}", self.node_id));
+        let read = self
+            .bounded(&self.aux_slots, "drain-read", deadline, async move { reader.get(&key, 0, false).await })
+            .await;
+        let stood_back = self.engine.lock().unwrap().stand_back.is_some_and(|until| now < until);
+        let mut order = self.order.lock().unwrap();
+        if let Ok((_, kv)) = read {
+            *order = kv.and_then(|kv| serde_json::from_slice(&kv.value).ok());
+        }
+        stood_back
+            || order
+                .as_ref()
+                .is_some_and(|o| pending(&o.until, now) && o.services.iter().any(|s| s == self.service.name))
+    }
+
+    /// Whether the holder's engine has been writable under this lease, by what it
+    /// last published. A promotion that has not taken reads as a standby.
+    async fn opened(&self, backend: &Arc<dyn StorageBackend>, lease: &HaWriterLease) -> bool {
+        let key = format!("{}{}", positions_prefix(self.service.key), lease.node);
+        let reader = Arc::clone(backend);
+        let read = self
+            .bounded(&self.aux_slots, "holder-read", self.read_deadline(), async move {
+                reader.get(&key, 0, false).await
+            })
+            .await;
+        read.ok()
+            .and_then(|(_, kv)| serde_json::from_slice::<PositionRecord>(&kv?.value).ok())
+            .is_some_and(|r| r.role == "primary" && r.fenced_epoch >= lease.epoch)
+    }
+
+    /// A fenced postgres primary takes another node's lapsed lease only when no
+    /// member can have opened since: each one is read, now, as a standby on this
+    /// engine's own timeline. One that opened may hold writes this engine lacks,
+    /// and the lease may have passed on from it to one that did not.
+    pub(super) fn never_opened(
+        &self,
+        holder: &str,
+        members: &[String],
+        records: &[(PositionRecord, bool)],
+    ) -> Result<(), String> {
+        let fresh = |node: &str| records.iter().find(|(r, fresh)| *fresh && r.node == node).map(|(r, _)| r);
+        let Some(mine) = fresh(&self.node_id).filter(|r| r.role == "primary") else { return Ok(()) };
+        if self.service.name != "pg" || holder == self.node_id {
+            return Ok(());
+        }
+        let stayed = |m: &&String| {
+            fresh(m).is_some_and(|r| r.role == "replica" && r.timeline == mine.timeline)
+        };
+        let unknown: Vec<&str> =
+            members.iter().filter(|m| **m != self.node_id && !stayed(m)).map(String::as_str).collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "{holder} held the lease and {} not shown to have stayed a standby since; bring its hanzod and engine back",
+            unknown.join(", ")
+        ))
     }
 
     /// A step begins: nothing has been heard from the engine yet.
@@ -355,7 +427,15 @@ impl Elector {
         let failure = match hook.notify_holder(name, &committed, key, ttl, Some(unread)).await {
             Err(e) => format!("promote failed: {e}"),
             Ok(()) if self.verify_local().await != Verdict::Primary => "the engine is not primary after promote".into(),
-            Ok(()) => return won,
+            Ok(()) => {
+                self.stand_back(None);
+                // Said at once, not a step later: the old writer is marked on this.
+                let (policy, mut phase) = (self.runtime_policy(), "position-hook");
+                let deadline = self.read_deadline();
+                let said = self.publish_position(backend, hook, now, policy, deadline, &mut phase);
+                let _ = tokio::time::timeout_at(deadline, said).await;
+                return won;
+            }
         };
         self.demote_confirmed(backend, hook, committed.epoch, &self.node_id, None, true, now).await;
         self.decide(Outcome::Withheld, Some(committed), failure)
@@ -384,7 +464,8 @@ impl Elector {
         if let Some(other) = last.filter(|l| l.node != self.node_id) {
             return Err(format!(
                 "the lease names {} as the last writer, not this node: grant on {0}. If {0} is lost, prove it takes no \
-                 write and restore this copy from the newest backup or standby",
+                 write. If it also never opened, delete the lease key and grant here; otherwise restore this copy \
+                 from the newest backup or standby",
                 other.node
             ));
         }
@@ -474,7 +555,9 @@ impl Elector {
                 let follow_addr = lease.effective_addr(self.service.default_port);
                 let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
                     .then_some(follow_addr.as_str());
-                let writer = match hook.position().await {
+                let position = hook.position().await;
+                let replica = matches!(&position, Ok(p) if p.role == "replica");
+                let writer = match position {
                     Ok(p) if p.role == "primary" => true,
                     // A replica whose link is down may have restarted with
                     // nobody to follow: it is pointed at the holder again, which
@@ -489,7 +572,15 @@ impl Elector {
                         false
                     }
                 };
-                self.demote_confirmed(backend, hook, lease.epoch, &lease.node, follow, writer, clock()).await;
+                // A postgres primary is marked superseded only once the new holder
+                // has been writable. Until then it is fenced under its own name,
+                // so a holder that cannot promote leaves a writer to go back to.
+                let early = self.service.name == "pg" && !replica && !self.opened(backend, lease).await;
+                let (holder, follow) = match early {
+                    true => (self.node_id.as_str(), None),
+                    false => (lease.node.as_str(), follow),
+                };
+                self.demote_confirmed(backend, hook, lease.epoch, holder, follow, writer, clock()).await;
             }
             // A step that says nothing about this engine, taken by a node whose
             // engine is not confirmed fenced: it is told to fence again, and a

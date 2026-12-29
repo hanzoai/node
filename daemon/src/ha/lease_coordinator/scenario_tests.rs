@@ -440,6 +440,89 @@ async fn a_grant_refuses_a_standby() {
     assert!(t.b.pg.0.lock().unwrap().recovery);
 }
 
+/// What `hanzod host drain` writes for a's postgres writer, for 180 s.
+async fn drain_a(t: &PgTrio, t0: SystemTime) {
+    use crate::ha::host::{DrainOrder, DRAIN_PREFIX};
+    let order = DrainOrder { services: vec!["pg".into()], until: system_time_to_rfc3339(t0 + s(186)) };
+    t.store.create(&format!("{DRAIN_PREFIX}a"), serde_json::to_vec(&order).unwrap(), 0).await.unwrap();
+}
+
+fn superseded(t: &PgTrio) -> bool {
+    let fence = std::fs::read_to_string(t.dir.join("fence-a")).unwrap();
+    fence.contains("reseed_above")
+}
+
+/// Steps `live` every five seconds, never with two writers.
+async fn steps(live: &[&PgNode], all: &PgTrio, t0: SystemTime, from: u64, to: u64) {
+    for at in (from..to).step_by(5) {
+        for n in live {
+            n.elector.reconcile(&all.store, t0 + s(at)).await;
+            let writers = [&all.a, &all.b, &all.c].iter().filter(|n| writable(n)).count();
+            assert!(writers <= 1, "two writers at +{at}s");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_drain_whose_peers_cannot_promote_returns_the_writer() {
+    let (t, t0, _dir) = pg_trio().await;
+    for n in [&t.b, &t.c] {
+        n.pg.0.lock().unwrap().cannot_promote = true;
+    }
+    drain_a(&t, t0).await;
+    steps(&[&t.a, &t.b, &t.c], &t, t0, 6, 400).await;
+    let tried = |n: &PgNode| n.pg.0.lock().unwrap().log.iter().any(|q| q.starts_with("SELECT pg_promote"));
+    assert!(tried(&t.b), "a peer won the lease and could not promote");
+    assert!(writable(&t.a) && !superseded(&t), "no writer is left");
+    assert_eq!(lease_of(&t.store).await.node, "a");
+}
+
+#[tokio::test]
+async fn a_drain_passes_a_peer_that_cannot_promote_and_marks_the_old_writer_only_then() {
+    let (t, t0, _dir) = pg_trio().await;
+    t.b.pg.0.lock().unwrap().cannot_promote = true;
+    drain_a(&t, t0).await;
+    let mut at = 6;
+    while !writable(&t.c) && at < 190 {
+        steps(&[&t.a, &t.b, &t.c], &t, t0, at, at + 5).await;
+        assert!(writable(&t.c) || !superseded(&t), "marked before any peer was writable, at +{at}s");
+        at += 5;
+    }
+    assert!(writable(&t.c), "within the drain");
+    steps(&[&t.c, &t.a], &t, t0, at, at + 15).await;
+    assert!(superseded(&t), "then the old writer is marked");
+}
+
+/// `pg_promote` may finish after it was given up on: a has followed b by then,
+/// unmarked, and b is lost with what it wrote before it could say it had opened.
+#[tokio::test]
+async fn a_peer_that_opened_and_was_lost_is_not_replaced_by_the_old_writer() {
+    let (t, t0, _dir) = pg_trio().await;
+    // c wins the lease after b and can not promote either.
+    for n in [&t.b, &t.c] {
+        n.pg.0.lock().unwrap().cannot_promote = true;
+    }
+    drain_a(&t, t0).await;
+    steps(&[&t.a], &t, t0, 6, 7).await;
+    let mut at = 6;
+    while lease_of(&t.store).await.node != "b" && at < 100 {
+        steps(&[&t.b, &t.c], &t, t0, at, at + 5).await;
+        at += 5;
+    }
+    steps(&[&t.a], &t, t0, at, at + 1).await;
+    assert!(!superseded(&t), "b has not been writable");
+    {
+        let mut b = t.b.pg.0.lock().unwrap();
+        (b.recovery, b.timeline, b.down) = (false, b.timeline + 1, true);
+    }
+    for at in (at + 5..400).step_by(5) {
+        for n in [&t.a, &t.c] {
+            n.elector.reconcile(&t.store, t0 + s(at)).await;
+        }
+        assert!(!writable(&t.a), "a is writable over b's writes at +{at}s");
+    }
+}
+
 /// Two members step at once, and neither writes the lease before both have
 /// decided to. `stale` is what the second is shown of a member.
 async fn race(t: &Trio, one: &Node, other: &Node, stale: (&'static str, u64), at: SystemTime) -> (Decision, Decision) {
@@ -603,6 +686,8 @@ async fn clocks_three_seconds_apart_neither_count_an_early_position_nor_stop_the
 
 pub(super) struct PgTrio {
     _qdir: tempfile::TempDir,
+    /// Where each node's fence file is.
+    dir: std::path::PathBuf,
     pub(super) store: Arc<dyn StorageBackend>,
     pub(super) a: PgNode,
     pub(super) b: PgNode,
@@ -651,7 +736,7 @@ pub(super) async fn pg_trio_of(names: &str, role_override: bool) -> (PgTrio, Sys
     for at in [1, 2] {
         assert!(a.elector.reconcile(&store, t0 + s(at)).await.authorized);
     }
-    (PgTrio { _qdir: qdir, store, a, b, c }, t0, dir)
+    (PgTrio { _qdir: qdir, dir: dir.path().to_path_buf(), store, a, b, c }, t0, dir)
 }
 
 #[tokio::test]

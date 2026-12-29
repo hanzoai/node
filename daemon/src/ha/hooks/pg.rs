@@ -595,6 +595,8 @@ pub(crate) mod tests {
         pub lost_once_open: bool,
         /// The writer probe gets no answer; the hook still reaches the engine.
         pub probe_down: bool,
+        /// `pg_promote` leaves the server in recovery: a peer that cannot promote.
+        pub cannot_promote: bool,
         pub pending: Vec<(String, Option<String>)>,
         pub live: std::collections::HashMap<String, String>,
         pub log: Vec<String>,
@@ -661,7 +663,7 @@ pub(crate) mod tests {
                         None => p.live.insert(k, reset.to_string()),
                     };
                 }
-            } else if sql.starts_with("SELECT pg_promote") {
+            } else if sql.starts_with("SELECT pg_promote") && !p.cannot_promote {
                 p.recovery = false;
                 p.timeline += 1;
             }

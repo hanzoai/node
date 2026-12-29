@@ -160,7 +160,12 @@ A restart of `hanzo.service` restarts every pod on that server, so it goes throu
   takes that. Both are what `hanzod host restart --check` prints.
 - Not verified: services without an engine hook (s3, pubsub, git) have no positions.
 - A hand-over pauses writes for about one lease TTL plus a renew interval (~35 s).
-- A `pg` hand-over leaves the old primary needing a re-seed; it needs `--accept pg`.
+- A `pg` hand-over leaves the old primary needing a re-seed; it needs `--accept pg`. The old primary
+  is marked only once the new one has been writable. A peer that wins the lease and cannot promote
+  stands back for two lease ttls; with no peer able to, the old writer takes the lease back after the
+  drain's deadline (180 s, writes paused), provided every member is read as a standby on its timeline.
+  If one is not, bring its hanzod and engine back. If it is lost for good: prove it takes no write and
+  never opened, delete `/hanzo/ha/pg/writer`, then `POST /v1/ha/grant` on the old writer's node.
 - `--accept <service>` takes a named loss; `git` is not coordinated and cannot be moved.
 - Every daemon must run the guard before any check can pass: peers without a host record fail it.
 - The drop-in (`RefuseManualStop=yes`) does not cover `systemctl kill`, signals, crashes, the OOM

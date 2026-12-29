@@ -34,7 +34,7 @@
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::hooks::writer_addr;
-use crate::ha::host::{pending, DrainOrder, DRAIN_PREFIX};
+use crate::ha::host::DrainOrder;
 use crate::ha::promoter::{eligible, loopback_base, Hook, PositionRecord, Promotion};
 use crate::ha::state_ledger::{
     canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
@@ -1317,23 +1317,6 @@ impl Elector {
         d
     }
 
-    /// Whether a drain orders this node to give the lease up (`ha::host`). A
-    /// quorum that does not answer in time leaves the last order read standing,
-    /// so a node that has begun to give a writer up does not reopen it.
-    async fn yields(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime, deadline: Instant) -> bool {
-        let (reader, key) = (Arc::clone(backend), format!("{DRAIN_PREFIX}{}", self.node_id));
-        let read = self
-            .bounded(&self.aux_slots, "drain-read", deadline, async move { reader.get(&key, 0, false).await })
-            .await;
-        let mut order = self.order.lock().unwrap();
-        if let Ok((_, kv)) = read {
-            *order = kv.and_then(|kv| serde_json::from_slice(&kv.value).ok());
-        }
-        order
-            .as_ref()
-            .is_some_and(|o| pending(&o.until, now) && o.services.iter().any(|s| s == self.service.name))
-    }
-
     fn report_phase(&self, phase: &str, detail: &str, began: Instant) {
         let name = self.service.name;
         crate::proc::rate_limited_eprintln(
@@ -1387,7 +1370,8 @@ impl Elector {
         if let Err(why) = self.unfenced_elsewhere(backend, &active_members, &records, now, policy.lease_ttl).await {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
-        if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &active_members, &records) {
+        let fit = eligible(&self.node_id, &lease.node, lease.epoch, &active_members, &records);
+        if let Err(why) = fit.and_then(|()| self.never_opened(&lease.node, &active_members, &records)) {
             crate::proc::rate_limited_eprintln(
                 "ha.promote.ineligible",
                 &format!(
@@ -1408,7 +1392,13 @@ impl Elector {
         let won = self
             .swap(backend, st, now, Some((rev, lease)), next, Outcome::TookOver)
             .await;
-        self.open_won(backend, hook, won, &unread, policy.lease_ttl, now).await
+        let tried = won.authorized;
+        let won = self.open_won(backend, hook, won, &unread, policy.lease_ttl, now).await;
+        if tried && !won.authorized {
+            // Two leases long: another member has the time to see this one lapse.
+            self.stand_back(Some(now + 2 * policy.lease_ttl));
+        }
+        won
     }
 
     async fn reconcile_core(
