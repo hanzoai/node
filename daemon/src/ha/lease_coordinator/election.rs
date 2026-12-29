@@ -163,7 +163,30 @@ impl Elector {
         } else {
             eligible(&self.node_id, &lease.node, lease.epoch, &members, &records)?;
         }
+        if let Some(why) = self.reporting_soon(&members, &records, now, policy.renew_interval) {
+            return Err(why);
+        }
         Ok(unread_among(&members, &records))
+    }
+
+    /// A member that was publishing a moment ago and has not yet done so since
+    /// the lease lapsed: it is alive, so it is read before anything is decided
+    /// without it. One that stopped is not waited for past two steps.
+    pub(super) fn reporting_soon(
+        &self,
+        members: &[String],
+        records: &[(PositionRecord, bool)],
+        now: SystemTime,
+        renew: Duration,
+    ) -> Option<String> {
+        records
+            .iter()
+            .filter(|(r, fresh)| !fresh && r.node != self.node_id && members.contains(&r.node))
+            .find(|(r, _)| {
+                parse_rfc3339_utc(&r.updated_at)
+                    .is_some_and(|t| now.duration_since(t).unwrap_or_default() < 2 * renew)
+            })
+            .map(|(r, _)| format!("waiting for member {} to publish since the lease lapsed", r.node))
     }
 
     /// Writes this node's engine position into the quorum, where every member
