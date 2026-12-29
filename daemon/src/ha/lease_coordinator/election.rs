@@ -316,11 +316,12 @@ impl Elector {
         // short here must not leave an earlier answer standing.
         self.observed(&p, false);
         *phase = "position-floor";
-        let floor = p.floor
-            && tokio::time::timeout_at(deadline, self.only_members(backend, &p, now, policy.lease_ttl))
-                .await
-                .unwrap_or(false);
-        self.observed(&p, floor);
+        // `None`: the members could not be read in time.
+        let floor = match p.floor {
+            false => Some(false),
+            true => tokio::time::timeout_at(deadline, self.only_members(backend, &p, now, policy.lease_ttl)).await.ok(),
+        };
+        self.observed(&p, floor == Some(true));
         let Ok(slot) = Arc::clone(&self.position_slot).try_acquire_owned() else {
             return self.report_phase("position-busy", "prior publication still running", began);
         };
@@ -339,6 +340,7 @@ impl Elector {
                     detached: p.detached,
                     linked: p.linked,
                     draining: policy.yielding,
+                    floor,
                     updated_at: system_time_to_rfc3339(now),
                 };
                 let Ok(value) = serde_json::to_vec(&rec) else {

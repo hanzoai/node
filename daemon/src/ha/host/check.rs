@@ -227,6 +227,7 @@ fn replicas(a: &Snapshot, b: &Snapshot, o: &Opts, out: &mut Out) {
             continue;
         }
         out.ok(name, format!("{} at {}", l.node, p.position));
+        let mut standbys = 0;
         for n in b.health.members.iter().filter(|n| **n != l.node) {
             let name = format!("replica:{svc}@{n}");
             if n == me && o.accept.contains(&svc) {
@@ -252,9 +253,50 @@ fn replicas(a: &Snapshot, b: &Snapshot, o: &Opts, out: &mut Out) {
             } else if r.position < first.position {
                 out.wait(name, format!("behind: at {}, the primary was at {}", r.position, first.position));
             } else {
+                standbys += usize::from(r.reseeded == Some(true));
                 out.ok(name, format!("attached and caught up at {}", r.position));
             }
         }
+        if svc == "pg" && standbys == 0 && !matches!(o.stage, Stage::Rejoin(_)) {
+            let only = if l.node == *me {
+                "this server holds the only live copy of the database".to_string()
+            } else {
+                format!("the only live copy of the database is on {}", l.node)
+            };
+            out.wait(
+                "standbys:pg",
+                format!("{only}: no standby is attached and caught up. Repair or re-seed a standby before any restart"),
+            );
+        }
+    }
+}
+
+/// The durability floor of the database's writer. Handing that writer over, or
+/// restarting it, with the floor off or unknown can lose acknowledged commits,
+/// so its server is refused unless the operator accepts `pg-floor` by name.
+fn floor(a: &Snapshot, b: &Snapshot, o: &Opts, out: &mut Out) {
+    if !b.declared().get("pg").is_some_and(|d| d.hooked) {
+        return;
+    }
+    let holder = live(b.leases.get("pg"), o.now).map(|l| l.node.clone());
+    let read = holder.as_ref().and_then(|n| {
+        let key = ("pg".to_string(), n.clone());
+        let (first, last) = (a.positions.get(&key)?, b.positions.get(&key)?);
+        last.floor.filter(|_| last.role == "primary" && last.updated_at != first.updated_at)
+    });
+    let held_here = holder.as_deref() == Some(b.health.node_id.as_str()) && !matches!(o.stage, Stage::Rejoin(_));
+    let detail = match read {
+        Some(true) => return out.ok("floor:pg", "on: a commit is acknowledged only with a standby"),
+        Some(false) => "off: commits are acknowledged without a standby, and a hand-over can lose them",
+        None => "unknown: the writer does not say whether a commit waits for a standby",
+    };
+    if !held_here {
+        out.note("floor:pg", detail);
+    } else if o.accept.contains("pg-floor") {
+        out.note("floor:pg", format!("accepted: {detail}"));
+    } else {
+        let detail = format!("{detail}. Turn the floor on, or take the loss with --accept pg-floor");
+        out.push("floor:pg", State::Fail, read.is_none(), detail);
     }
 }
 
@@ -304,6 +346,7 @@ pub fn evaluate(a: &Snapshot, b: &Snapshot, o: &Opts) -> Vec<Condition> {
     peers(a, b, o, &mut out);
     leases(b, o, &mut out);
     replicas(a, b, o, &mut out);
+    floor(a, b, o, &mut out);
     unfenced(b, &mut out);
     holds(b, o, &mut out);
     out.0

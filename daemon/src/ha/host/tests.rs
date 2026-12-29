@@ -68,6 +68,7 @@ fn position(node: &str, role: &str, position: u64, updated: u64) -> PositionReco
         ready: true,
         reseeded: Some(true),
         draining: false,
+        floor: Some(true),
         detached: false,
         linked: None,
         updated_at: at(updated),
@@ -339,6 +340,64 @@ fn before_a_drain_a_held_lease_must_be_movable_or_accepted() {
     assert!(!safe(&evaluate(&a, &b, &opts(Stage::Now, &["pg"]))));
 }
 
+/// Production on 29 Dec 2026: one live copy of the database and no floor.
+#[test]
+fn one_live_copy_with_the_floor_off_is_refused_in_plain_words() {
+    let (mut a, mut b) = pair();
+    for s in [&mut a, &mut b] {
+        s.leases.get_mut("pg").unwrap().node = "c".into();
+        s.positions.retain(|(svc, n), _| svc != "pg" || n == "c");
+        let writer = pos(s, "pg", "c");
+        (writer.role, writer.floor) = ("primary".into(), Some(false));
+    }
+    let lines = |stage, accept: &[&str]| -> Vec<String> {
+        let got = evaluate(&a, &b, &opts(stage, accept));
+        got.iter().filter(|c| c.name.contains("pg")).map(Condition::to_string).collect()
+    };
+    assert_eq!(
+        lines(Stage::Now, &[]),
+        [
+            "FAIL lease:pg: this server holds it at epoch 7; drain first",
+            "ok   primary:pg: c at 110",
+            "FAIL replica:pg@a: its position cannot be read",
+            "FAIL replica:pg@b: its position cannot be read",
+            "FAIL standbys:pg: this server holds the only live copy of the database: no standby is attached and caught up. Repair or re-seed a standby before any restart",
+            "FAIL floor:pg: off: commits are acknowledged without a standby, and a hand-over can lose them. Turn the floor on, or take the loss with --accept pg-floor",
+        ]
+    );
+    // Accepting the re-seed does not accept the floor, and nothing accepts the missing standby.
+    let drain = lines(Stage::BeforeDrain, &["pg"]);
+    assert!(drain.iter().any(|l| l.starts_with("FAIL floor:pg: off")), "{drain:?}");
+    let drain = lines(Stage::BeforeDrain, &["pg", "pg-floor"]);
+    assert!(drain.iter().any(|l| l.starts_with("note floor:pg: accepted: off")), "{drain:?}");
+    assert!(drain.iter().any(|l| l.starts_with("FAIL standbys:pg")), "{drain:?}");
+}
+
+#[test]
+fn the_floor_is_reported_on_off_or_unknown() {
+    let said = |floor: Option<bool>, holder: &str| {
+        let (mut a, mut b) = pair();
+        for s in [&mut a, &mut b] {
+            s.leases.get_mut("pg").unwrap().node = holder.into();
+            for n in NODES {
+                let p = pos(s, "pg", n);
+                (p.role, p.floor) = (if n == holder { "primary" } else { "replica" }.into(), floor);
+            }
+        }
+        let got = evaluate(&a, &b, &opts(Stage::BeforeDrain, &["pg"]));
+        let line = got.iter().find(|c| c.name == "floor:pg").expect("always reported");
+        (line.state, line.detail.split(':').next().unwrap().to_string())
+    };
+    for holder in ["b", "c"] {
+        assert_eq!(said(Some(true), holder), (State::Ok, "on".into()));
+    }
+    // Held elsewhere it is said; held here it refuses the drain.
+    assert_eq!(said(Some(false), "b"), (State::Note, "off".into()));
+    assert_eq!(said(None, "b"), (State::Note, "unknown".into()));
+    assert_eq!(said(Some(false), "c"), (State::Fail, "off".into()));
+    assert_eq!(said(None, "c"), (State::Fail, "unknown".into()));
+}
+
 #[test]
 fn a_draining_member_loses_ties_and_still_blocks_those_behind() {
     let record = |node: &str, position: u64, draining: bool| {
@@ -420,7 +479,7 @@ impl Sim {
         for n in NODES {
             for (svc, _) in SERVICES {
                 let eng: Shared =
-                    Arc::new(Mutex::new(Eng { primary: n == "a", position: 100, ready: true, ..Default::default() }));
+                    Arc::new(Mutex::new(Eng { primary: n == "a", position: 100, ready: true, floor: true, ..Default::default() }));
                 let base = serve(Arc::clone(&eng)).await;
                 engines.insert((n, svc), eng);
                 hooks.insert((n, svc), Hook { base, token_file: token.clone() });

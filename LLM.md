@@ -154,6 +154,10 @@ A restart of `hanzo.service` restarts every pod on that server, so it goes throu
   advanced and reached what the primary held at the first reading; no restart, drain, upgrade,
   permit or policy hold; no unfenced record of any server; no replica detached or with its link down.
   What cannot be read fails.
+- The database: `floor:pg` says whether a commit on the writer waits for a standby (`on`, `off`,
+  `unknown`). On the server that holds `pg`, `off` or `unknown` refuses a drain or restart unless
+  `--accept pg-floor`. `standbys:pg` refuses when no standby is attached and caught up; no `--accept`
+  takes that. Both are what `hanzod host restart --check` prints.
 - Not verified: services without an engine hook (s3, pubsub, git) have no positions.
 - A hand-over pauses writes for about one lease TTL plus a renew interval (~35 s).
 - A `pg` hand-over leaves the old primary needing a re-seed; it needs `--accept pg`.

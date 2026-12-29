@@ -425,6 +425,10 @@ pub struct PositionRecord {
     /// and no longer anyone level with it.
     #[serde(default)]
     pub draining: bool,
+    /// The durability floor as this member read it: its engine acknowledges a
+    /// commit only with a standby that is a member. `None` when it could not tell.
+    #[serde(default)]
+    pub floor: Option<bool>,
     pub updated_at: String,
 }
 
@@ -631,6 +635,7 @@ mod tests {
                 reseeded: Some(true),
                 detached: false,
                 draining: false,
+                floor: None,
                 updated_at: String::new(),
             },
             true,

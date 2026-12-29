@@ -18,6 +18,7 @@ usage: hanzod host restart --check   say whether restarting this server is safe 
        hanzod host guard             make systemd refuse a plain stop or restart
 
   --accept <service>   take the loss of that service's copy or writer here (repeatable)
+  --accept pg-floor    move or restart the database writer with its durability floor off or unknown
   --min-age <minutes>  how long ago another server must have started (default 15)
   --timeout <seconds>  bound on the hand-over (default 180)";
 
