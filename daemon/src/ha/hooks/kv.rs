@@ -3,7 +3,7 @@
 
 //! KV hook: fence with `min-replicas-to-write`, promote with `REPLICAOF NO ONE`.
 
-use super::{Backend, BackupLabel, BoxFut, Call, HookError, Role};
+use super::{Backend, BackupLabel, BoxFut, Call, HookError, Reading, Role};
 use crate::ha::kv_zap::{
     is_zap_kv_url, process_require_pq, resolve_kv_zap_config, split_follow_host_port,
     KvZapClientConfig, KvZapSession, ZapKvValue,
@@ -185,7 +185,7 @@ impl KvBackend {
         }
     }
 
-    async fn info(&self) -> Result<(Role, u64), HookError> {
+    async fn info(&self) -> Result<Reading, HookError> {
         let Resp::Bulk(Some(b)) = self.one(&["INFO", "replication"]).await? else {
             return Err(HookError::Engine("INFO replication: bad reply".into()));
         };
@@ -193,7 +193,7 @@ impl KvBackend {
     }
 }
 
-pub(crate) fn parse_info(text: &str) -> Result<(Role, u64), HookError> {
+pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
     let get = |k: &str| {
         text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(':')).map(|v| v.trim().to_string()))
     };
@@ -207,26 +207,13 @@ pub(crate) fn parse_info(text: &str) -> Result<(Role, u64), HookError> {
         .or_else(|| get("master_repl_offset"))
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| HookError::Engine("no replication offset".into()))?;
-    Ok((role, off))
+    let linked = get("master_link_status").map(|v| v == "up");
+    Ok(Reading { role, position: off, timeline: None, linked })
 }
 
 impl Backend for KvBackend {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
-        Box::pin(async move {
-            let (role, offset) = self.info().await?;
-            Ok((role, offset, None))
-        })
-    }
-
-    fn linked(&self) -> BoxFut<'_, Option<bool>> {
-        Box::pin(async move {
-            let Ok(Resp::Bulk(Some(b))) = self.one(&["INFO", "replication"]).await else {
-                return None;
-            };
-            String::from_utf8_lossy(&b)
-                .lines()
-                .find_map(|l| l.strip_prefix("master_link_status:").map(|v| v.trim() == "up"))
-        })
+    fn role_position(&self) -> BoxFut<'_, Result<Reading, HookError>> {
+        Box::pin(self.info())
     }
 
     /// A demoted master resyncs from the new one (`REPLICAOF`) and drops its tail.
@@ -266,8 +253,7 @@ impl Backend for KvBackend {
             let rec = format!("{}:{}", call.epoch, call.holder);
             self.ok(&["SET", FENCE_KEY, &rec]).await?;
             self.ok(&["CONFIG", "SET", "min-replicas-to-write", &self.min_replicas.to_string()]).await?;
-            let (role, _) = self.info().await?;
-            if role != Role::Primary {
+            if self.info().await?.role != Role::Primary {
                 return Err(HookError::Engine("not a primary after REPLICAOF NO ONE".into()));
             }
             match self.one(&["CONFIG", "GET", "min-replicas-to-write"]).await? {
@@ -282,8 +268,7 @@ impl Backend for KvBackend {
             let (h, p) = split_follow_host_port(addr)
                 .map_err(|_| HookError::Unsupported(format!("follow {addr:?}: want host:port")))?;
             self.ok(&["REPLICAOF", &h, &p]).await?;
-            let (role, _) = self.info().await?;
-            if role != Role::Replica {
+            if self.info().await?.role != Role::Replica {
                 return Err(HookError::Engine("still a primary after REPLICAOF".into()));
             }
             Ok(())
@@ -357,6 +342,8 @@ pub(crate) mod tests {
         pub following: Option<String>,
         /// A replica's link to its writer is down.
         pub link_down: bool,
+        /// INFO commands answered.
+        pub infos: u32,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
@@ -411,6 +398,7 @@ pub(crate) mod tests {
                             }
                             ("CLIENT", _) => ":0\r\n".into(),
                             ("INFO", _) => {
+                                s.infos += 1;
                                 let t = if s.master {
                                     format!("role:master\r\nmaster_repl_offset:{}\r\n", s.offset)
                                 } else {
@@ -433,10 +421,11 @@ pub(crate) mod tests {
 
     #[test]
     fn info_parses_role_and_offset() {
-        assert_eq!(parse_info("role:master\r\nmaster_repl_offset:42\r\n").unwrap(), (Role::Primary, 42));
+        let read = |t: &str| parse_info(t).map(|r| (r.role, r.position, r.linked)).unwrap();
+        assert_eq!(read("role:master\r\nmaster_repl_offset:42\r\n"), (Role::Primary, 42, None));
         assert_eq!(
-            parse_info("role:slave\r\nmaster_repl_offset:1\r\nslave_repl_offset:40\r\n").unwrap(),
-            (Role::Replica, 40)
+            read("role:slave\r\nmaster_link_status:up\r\nmaster_repl_offset:1\r\nslave_repl_offset:40\r\n"),
+            (Role::Replica, 40, Some(true))
         );
         assert!(parse_info("role:weird\r\n").is_err());
     }
@@ -490,7 +479,8 @@ pub(crate) mod tests {
             .with_zap(zap_cfg);
 
         // 1. role_position over Pure-PQ ZAP
-        assert_eq!(backend.role_position().await.unwrap(), (Role::Replica, 512, None));
+        let r = backend.role_position().await.unwrap();
+        assert_eq!((r.role, r.position, r.timeline), (Role::Replica, 512, None));
 
         // 2. promote -> REPLICAOF NO ONE + durability floor + epoch fence key
         let call = Call {
