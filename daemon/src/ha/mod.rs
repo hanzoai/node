@@ -15,6 +15,7 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod hardstate;
 pub mod hooks;
+pub mod host;
 pub mod keeper_adapter;
 pub mod keeper_server;
 #[cfg(feature = "k3s-etcd-compat")]
@@ -1358,6 +1359,7 @@ impl Ha {
         });
         if let Some(ref lc) = lease_coord {
             lc.load_persisted_policies().await;
+            lc.publish_host(Arc::clone(&self.ledger), &ha_handle);
         }
         *self.coord_ref.lock().unwrap() = lease_coord.clone();
 

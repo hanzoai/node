@@ -815,6 +815,8 @@ struct RuntimePolicy {
     lease_ttl: Duration,
     renew_interval: Duration,
     fencing: bool,
+    /// Ordered by a drain to give the lease up (`ha::host`).
+    yielding: bool,
 }
 
 /// The fenced writer-lease state machine for one service on this node.
@@ -853,6 +855,7 @@ impl Elector {
             lease_ttl: cfg.lease_ttl,
             renew_interval: cfg.renew_interval,
             fencing: true,
+            yielding: false,
         };
         Self {
             node_id: cfg.node_id.clone(),
@@ -1093,7 +1096,7 @@ impl Elector {
     /// With an engine hook configured the step also publishes this node's
     /// position before deciding and fences or keeps alive the engine after.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
-        let policy = self.runtime_policy();
+        let mut policy = self.runtime_policy();
         if !policy.enabled {
             return self.decide(
                 Outcome::Disabled,
@@ -1101,10 +1104,13 @@ impl Elector {
                 "coordination disabled by dynamic HA policy".into(),
             );
         }
+        // Without fencing a given-up writer would stay writable beside its successor.
+        policy.yielding = policy.fencing
+            && crate::ha::host::yielding(backend, &self.node_id, self.service.name, now).await;
         let Some(hook) = self.hook() else {
             return self.reconcile_core(backend, now, policy).await;
         };
-        self.publish_position(backend, &hook, now).await;
+        self.publish_position(backend, &hook, now, policy.yielding).await;
         let d = self.reconcile_core(backend, now, policy).await;
         if policy.fencing {
             self.fence(&hook, &d, policy.lease_ttl).await;
@@ -1126,7 +1132,13 @@ impl Elector {
     /// Writes this node's engine position into the quorum, where every member
     /// reads it before deciding who may promote. A hook that does not answer
     /// publishes nothing, so the record goes stale and this node is passed over.
-    async fn publish_position(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, now: SystemTime) {
+    async fn publish_position(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        now: SystemTime,
+        draining: bool,
+    ) {
         let p = match hook.position().await {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
@@ -1140,6 +1152,7 @@ impl Elector {
             fenced_epoch: p.fenced_epoch,
             ready: p.ready,
             reseeded: p.reseeded,
+            draining,
             updated_at: system_time_to_rfc3339(now),
         };
         let Ok(value) = serde_json::to_vec(&rec) else { return };
@@ -1330,6 +1343,13 @@ impl Elector {
             if !mine {
                 return self.decide(Outcome::Follower, Some(lease), String::new());
             }
+            if policy.yielding {
+                // Withheld: the hook fences the engine and the lease runs out.
+                let detail = "drain: this node gives the lease up".to_string();
+                self.record_ledger_transition(backend, &mut st, clock(), Outcome::Withheld, &lease, rev, &detail)
+                    .await;
+                return self.decide(Outcome::Withheld, Some(lease), detail);
+            }
             let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
@@ -1484,6 +1504,10 @@ impl Elector {
                 return Decision { outcome: Outcome::Misconfigured, detail, ..kept };
             }
             return kept;
+        }
+
+        if policy.yielding {
+            return self.decide(Outcome::Expired, Some(lease), "drain: this node does not take the lease".into());
         }
 
         let sent = clock();
@@ -1678,6 +1702,36 @@ impl LeaseCoordinatorHandle {
         }
     }
 
+    /// This daemon's heartbeat for the restart guard, and its start in the
+    /// operator ledger once the quorum answers.
+    pub(crate) fn publish_host(&self, ledger: Arc<crate::ledger::Ledger>, ha_handle: &tokio::runtime::Handle) {
+        let Some(first) = self.electors.first() else { return };
+        let node = first.node_id.clone();
+        let every = first.runtime_policy().renew_interval;
+        let services: Vec<crate::ha::host::Declared> = self
+            .electors
+            .iter()
+            .map(|e| crate::ha::host::Declared {
+                name: e.service.name.into(),
+                key: e.service.key.into(),
+                hooked: e.hook().is_some(),
+            })
+            .collect();
+        let (backend, shutdown) = (Arc::clone(&self.backend), Arc::clone(&self.shutdown));
+        ha_handle.spawn(async move {
+            let started = SystemTime::now();
+            let mut recorded = false;
+            while !shutdown.load(Ordering::Acquire) {
+                let now = SystemTime::now();
+                if crate::ha::host::publish(&backend, &node, &services, started, now).await && !recorded {
+                    crate::ha::host::record_start(&backend, &ledger, &node, now).await;
+                    recorded = true;
+                }
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
     /// Load persisted `/hanzo/ha/config/*` dynamic HA policies from Quasar at boot
     /// and apply them to matching electors immediately.
     pub async fn load_persisted_policies(&self) {
@@ -1815,7 +1869,7 @@ impl HaWriterLease {
     }
 }
 
-fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
     let s = s.trim();
     if s.len() < 20 || !s.ends_with('Z') {
         return None;

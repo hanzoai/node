@@ -144,6 +144,8 @@ With no command, runs the daemon.
   harden        harden this host
   tap-up        create the network device the cluster VM uses
   si-at-home    contribute this machine
+  host          check, drain and restart this server safely
+  host          check, drain and restart this server safely
   install       install the service
   uninstall     remove the service";
 
@@ -166,6 +168,7 @@ enum CliAction {
     TapUp(Vec<String>),
     HaPreflight(Option<String>),
     HaServe,
+    Host(Vec<String>),
     Install(Vec<String>),
     Uninstall(Vec<String>),
     Status,
@@ -238,6 +241,7 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
                 arg: a.to_string(),
             },
         },
+        "host" => CliAction::Host(rest.to_vec()),
         "install" => CliAction::Install(rest.to_vec()),
         "uninstall" => CliAction::Uninstall(rest.to_vec()),
         "status" => match rest.first().map(String::as_str) {
@@ -428,6 +432,9 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             };
+        }
+        CliAction::Host(rest) => {
+            return ExitCode::from(ha::host::cli::run(&rest));
         }
         CliAction::Install(rest) => {
             return ExitCode::from(service::run_install(&rest) as u8);

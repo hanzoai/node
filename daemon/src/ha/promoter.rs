@@ -308,6 +308,10 @@ pub struct PositionRecord {
     /// `None` is unknown, never "re-seeded".
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// The member is giving the writer up: it still blocks anyone behind it,
+    /// and no longer anyone level with it.
+    #[serde(default)]
+    pub draining: bool,
     pub updated_at: String,
 }
 
@@ -410,7 +414,7 @@ pub fn eligible(
         if unacknowledged(r, lease_epoch).is_some() {
             continue;
         }
-        if rank(r) > rank(mine) || (rank(r) == rank(mine) && r.node.as_str() < me) {
+        if rank(r) > rank(mine) || (!r.draining && rank(r) == rank(mine) && r.node.as_str() < me) {
             return Err(format!("member {} is ahead ({} >= {})", r.node, r.position, mine.position));
         }
     }
@@ -431,6 +435,7 @@ mod tests {
                 fenced_epoch: LEASE_EPOCH,
                 ready,
                 reseeded: Some(true),
+                draining: false,
                 updated_at: String::new(),
             },
             true,
