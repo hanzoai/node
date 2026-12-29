@@ -1810,7 +1810,7 @@ impl Elector {
                         authorized: true,
                         lease: Some(lease),
                         detail: String::new(),
-                    };
+                    }.status_at(clock());
                 }
                 (Some(rev), lease.epoch)
             }
@@ -1823,8 +1823,16 @@ impl Elector {
             return self.decide(Outcome::Refused, None, detail);
         }
         let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
+        // A delayed probe cannot create authority measured from its reply.
+        // Keep the original issue time, including whole-second fencing.
+        if next.is_expired(now) {
+            return self.decide(Outcome::Refused, None, "grant expired during verification".into());
+        }
+        // Let the CAS and ledger write settle. The committed record is still
+        // evidence of the epoch, even if its reply is too late to authorize.
         self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
             .await
+            .status_at(clock())
     }
 }
 
@@ -2806,6 +2814,23 @@ mod tests {
         });
         assert_eq!(d.outcome, Outcome::Granted, "{}", d.detail);
         assert_eq!(d.lease.unwrap().epoch, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_grant_cannot_mint_an_expired_lease_after_slow_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let service = probed(CANONICAL_PG_WRITER_KEY, A_PG);
+        let cfg = only(vec![service.clone()]);
+        let ttl = cfg.lease_ttl;
+        let verify: Verifier = Arc::new(move || Box::pin(async move {
+            tokio::time::sleep(ttl).await;
+            Verdict::Primary
+        }));
+        let a = Elector::with_verifier(&cfg, service, verify);
+        let d = a.grant(&store, SystemTime::now()).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false), "{d:?}");
+        assert!(stored(&store).await.is_none());
     }
 
     #[tokio::test]
