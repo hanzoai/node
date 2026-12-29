@@ -1105,9 +1105,17 @@ impl Elector {
             return self.reconcile_core(backend, now, policy).await;
         };
         self.publish_position(backend, &hook, now).await;
-        let d = self.reconcile_core(backend, now, policy).await;
+        let mut d = self.reconcile_core(backend, now, policy).await;
+        // A holder that is not authorized has lost its lease, whatever the
+        // reason: its engine is fenced.
+        if matches!(d.outcome, Outcome::Expired | Outcome::Misconfigured | Outcome::QuorumLost)
+            && !d.authorized
+            && d.lease.as_ref().is_some_and(|l| l.node == self.node_id)
+        {
+            d.outcome = Outcome::Withheld;
+        }
         if policy.fencing {
-            self.fence(&hook, &d, policy.lease_ttl).await;
+            self.fence(backend, &hook, &d, policy.lease_ttl).await;
         }
         d
     }
@@ -1143,6 +1151,9 @@ impl Elector {
         policy: RuntimePolicy,
     ) -> Option<String> {
         self.hook()?;
+        if let Some(why) = self.unfenced_elsewhere(backend).await {
+            return Some(why);
+        }
         let records = match self.read_positions(backend, now, policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return Some(e.to_string()),
@@ -1214,70 +1225,6 @@ impl Elector {
             .collect())
     }
 
-    /// What the engine is told after a step: kept alive while this node holds
-    /// the lease, demoted the moment renewal is withheld, and demoted when a
-    /// lease held elsewhere finds it still writable or fenced below that epoch.
-    async fn fence(&self, hook: &Hook, d: &Decision, lease_ttl: Duration) {
-        let Some(lease) = d.lease.as_ref() else { return };
-        let name = self.service.name;
-        let key = self.service.key;
-        match d.outcome {
-            Outcome::Renewed
-            | Outcome::Held
-            | Outcome::Reacquired
-            | Outcome::TookOver
-            | Outcome::Granted
-            | Outcome::Misconfigured
-                if d.authorized =>
-            {
-                let ka = |h: &Hook| {
-                    let h = h.clone();
-                    let (n, e, id, k, ttl) = (name, lease.epoch, self.node_id.clone(), key, lease_ttl);
-                    async move { h.keepalive(n, e, &id, k, ttl).await }
-                };
-                match ka(hook).await {
-                    Ok(()) => {}
-                    // The lease is this node's at an epoch the engine has not
-                    // yet been promoted at (a re-acquisition, or an engine that
-                    // was already primary): promote at the lease epoch, which
-                    // is idempotent for the holder, then keep alive.
-                    Err(crate::ha::promoter::HookError::Stale) => {
-                        match hook.promote(name, lease.epoch, &self.node_id, key).await {
-                            Ok(()) => {
-                                if let Err(e) = ka(hook).await {
-                                    self.hook_failed("keepalive", &e);
-                                }
-                            }
-                            Err(e) => self.hook_failed("promote at lease epoch", &e),
-                        }
-                    }
-                    Err(e) => self.hook_failed("keepalive", &e),
-                }
-            }
-            Outcome::Withheld => {
-                if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, None).await {
-                    self.hook_failed("demote", &e);
-                }
-            }
-            Outcome::Follower => match hook.position().await {
-                // A replica whose link is down may have restarted with nobody to follow:
-                // it is pointed at the holder again, which an engine already
-                // following it answers without starting over.
-                Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch || p.linked == Some(false) => {
-                    let follow_addr = lease.effective_addr(self.service.default_port);
-                    let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
-                        .then_some(follow_addr.as_str());
-                    if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, follow).await {
-                        self.hook_failed("demote", &e);
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => self.hook_failed("position", &e),
-            },
-            _ => {}
-        }
-    }
-
     /// An expired lease and a local engine that is a replica: promote it only
     /// if this node is the best-placed member, after the old holder's engine
     /// has had time to fence itself. The lease is won first, at an epoch above
@@ -1303,6 +1250,9 @@ impl Elector {
                 Some(lease),
                 "waiting out the old holder's fencing grace".into(),
             );
+        }
+        if let Some(why) = self.unfenced_elsewhere(backend).await {
+            return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         let records = match self.read_positions(backend, now, policy.lease_ttl).await {
             Ok(r) => r,
@@ -1345,9 +1295,7 @@ impl Elector {
             Ok(()) => None,
         };
         if let Some(detail) = failure {
-            if let Err(e) = hook.demote(name, epoch, &self.node_id, key, None).await {
-                self.hook_failed("demote", &e);
-            }
+            self.demote_confirmed(backend, &hook, epoch, &self.node_id, None, true).await;
             return self.decide(Outcome::Withheld, won.lease, detail);
         }
         won
@@ -1575,7 +1523,8 @@ impl Elector {
                     "ha.promote.ineligible",
                     &format!("hanzod ha {}: {detail}", self.service.name),
                 );
-                return self.decide(Outcome::Expired, Some(lease), detail);
+                // Refused while it answers as a primary: it is fenced.
+                return self.decide(Outcome::Withheld, Some(lease), detail);
             }
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
@@ -1903,6 +1852,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+mod fencing;
 #[cfg(test)]
 mod failover_tests;
 #[cfg(test)]
