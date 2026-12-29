@@ -160,25 +160,50 @@ impl Elector {
         Ok(passed)
     }
 
-    /// A record that appeared between the check and the swap: the lease just
-    /// won is ended at once, so that nothing renews it or opens an engine on it.
+    /// A record that appeared between the check and the swap, or could not be
+    /// read after it: the lease just won is given back at once. The holder it
+    /// was taken from is its holder again, expired, so that engine counts as
+    /// the writer's own. The epoch stays: it never goes back.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn give_back(
         &self,
         backend: &Arc<dyn StorageBackend>,
+        state: &mut ElectorState,
         now: SystemTime,
         rev: i64,
-        mut lease: HaWriterLease,
+        lease: HaWriterLease,
+        previous: Option<HaWriterLease>,
         won: Outcome,
         why: String,
     ) -> Decision {
-        lease.expires_at = system_time_to_rfc3339(now);
-        if let Ok(value) = serde_json::to_vec(&lease) {
-            // Should this not commit, the lease lapses by itself: its holder's
-            // engine is fenced by this step either way.
-            let _ = backend.update(self.service.key, value, rev, 0).await;
-        }
+        let previous = previous.unwrap_or_else(|| lease.clone());
+        let back = HaWriterLease {
+            node: previous.node,
+            addr: previous.addr,
+            ip: previous.ip,
+            expires_at: system_time_to_rfc3339(now),
+            ..lease.clone()
+        };
+        self.hand_back(backend, state, rev, back).await;
         let outcome = if won == Outcome::Granted { Outcome::Refused } else { Outcome::Withheld };
-        self.decide(outcome, Some(lease), why)
+        // The engine here is fenced under the lease as it was won.
+        self.decide(outcome, Some(HaWriterLease { expires_at: system_time_to_rfc3339(now), ..lease }), why)
+    }
+
+    /// Writes `back` over the lease at `rev`. One that does not commit is kept,
+    /// and written again by the next step.
+    pub(super) async fn hand_back(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        state: &mut ElectorState,
+        rev: i64,
+        back: HaWriterLease,
+    ) {
+        let written = match serde_json::to_vec(&back) {
+            Ok(value) => matches!(backend.update(self.service.key, value, rev, 0).await, Ok((_, _, true))),
+            Err(_) => false,
+        };
+        state.unreturned = (!written).then_some(back);
     }
 
     /// Demotes the engine and says whether it is confirmed fenced. `writer`
