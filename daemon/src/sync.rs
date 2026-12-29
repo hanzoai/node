@@ -522,13 +522,13 @@ impl SyncCore {
         *self.ha.lock().unwrap() = Some(ha);
     }
 
-    /// Returns true when an HA backend is attached and active, and this node does
-    /// NOT currently hold the Quasar rolling-upgrade lock.
+    /// The Quasar lock authorizes only the coordinator to swap its verified artifact.
+    /// A concurrent manifest sync must defer hanzod even on the lock holder.
     pub fn ha_blocks_direct_hanzod_reload(&self) -> bool {
         let Some(ha) = self.ha.lock().unwrap().clone() else {
             return false;
         };
-        ha.is_rolling_upgrade_gated() && !ha.holds_local_upgrade_lock()
+        ha.is_rolling_upgrade_gated()
     }
 
     /// Whether the cloud revoked this host's device key (a 410).
@@ -1634,7 +1634,7 @@ pub(crate) fn schedule_self_reload() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::proc::read_request;
     use std::io::Write;
@@ -1827,7 +1827,7 @@ mod tests {
         )
     }
 
-    fn test_core() -> (Arc<SyncCore>, tempfile::TempDir) {
+    pub(crate) fn test_core() -> (Arc<SyncCore>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         (core_at(dir.path(), &dir.path().join("source-key.ed25519")), dir)
     }

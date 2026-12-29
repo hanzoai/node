@@ -1158,6 +1158,47 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
+    #[tokio::test]
+    async fn upgrade_lock_never_authorizes_direct_manifest_updates() {
+        let (sync, dir) = crate::sync::tests::test_core();
+        assert!(!sync.ha_blocks_direct_hanzod_reload());
+        let ledger = Arc::new(Ledger::open(dir.path().join("ha-ledger")));
+        let mut env = std::collections::HashMap::new();
+        let standalone = crate::ha::HaConfig::from_sources(&serde_json::Value::Null, &env);
+        sync.attach_ha(Ha::with_config(ledger.clone(), standalone));
+        assert!(!sync.ha_blocks_direct_hanzod_reload());
+
+        let peers = "a@192.0.2.1:2380,b@192.0.2.2:2380,c@192.0.2.3:2380";
+        env.insert("HANZO_HA_NODE_ID".into(), "a".into());
+        env.insert("HANZO_HA_PEERS".into(), peers.into());
+        let cfg = crate::ha::HaConfig::from_sources(&serde_json::Value::Null, &env);
+        let ha = Ha::with_config(ledger, cfg);
+        sync.attach_ha(ha.clone());
+
+        // Exercise the same local lock bit the coordinator sets during a swap.
+        // No listener, download, swap, or background polling is needed here.
+        let dsn = format!("quasar://{}?node-id=a&sync=false", dir.path().join("db").display());
+        let backend = QuasarBackend::open_with_overrides(parse_quasar_dsn(&dsn).unwrap(), Default::default())
+            .await
+            .unwrap();
+        let coordinator = ClusterUpgradeCoordinator::new(
+            ClusterUpgradeConfig::from_ha("a".into(), peers, 2),
+            Arc::new(backend),
+            Arc::new(DefaultUpgradeInstallOps),
+        );
+        *ha.upgrade_ref.lock().unwrap() = Some(Arc::new(ClusterUpgradeHandle {
+            coordinator: coordinator.clone(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(Notify::new()),
+            task: StdMutex::new(None),
+        }));
+        for held in [false, true, false] {
+            coordinator.holds_lock.store(held, Ordering::Release);
+            assert_eq!(ha.holds_local_upgrade_lock(), held);
+            assert!(sync.ha_blocks_direct_hanzod_reload());
+        }
+    }
+
     fn sha256_hex(bytes: &[u8]) -> String {
         let mut h = Sha256::new();
         h.update(bytes);
