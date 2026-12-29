@@ -599,14 +599,20 @@ async fn restarted_primary_hook_fenced_at_own_active_epoch_reopens_via_keepalive
 
 /// A node whose engine is a real hook over a fake Postgres, so the position it
 /// publishes and the promote it accepts are the hook's own.
-struct PgNode {
-    pg: crate::ha::hooks::fixture::Fake,
-    elector: Elector,
+pub(super) struct PgNode {
+    pub(super) pg: crate::ha::hooks::fixture::Fake,
+    pub(super) elector: Elector,
+    pub(super) api: Arc<dyn crate::ha::hooks::Api>,
 }
 
-async fn pg_node(id: &str, dir: &std::path::Path, recovery: bool, lsn: u64) -> PgNode {
+pub(super) async fn pg_node(id: &str, dir: &std::path::Path, recovery: bool, lsn: u64) -> PgNode {
+    pg_node_on(crate::ha::hooks::fixture::fake(recovery, lsn), id, dir).await
+}
+
+/// A hanzod started over an engine that is already there: a new hook and a new
+/// elector, the same data and the same fence file.
+pub(super) async fn pg_node_on(pg: crate::ha::hooks::fixture::Fake, id: &str, dir: &std::path::Path) -> PgNode {
     use crate::ha::hooks::{fixture, Api, Fence, Hook as Engine, HookBind, HookConfig, PgBackend};
-    let pg = fixture::fake(recovery, lsn);
     let token = dir.join(format!("token-{id}"));
     std::fs::write(&token, "t\n").unwrap();
     let hook = HookConfig {
@@ -616,19 +622,23 @@ async fn pg_node(id: &str, dir: &std::path::Path, recovery: bool, lsn: u64) -> P
         node: id.into(),
         fence_file: dir.join(format!("fence-{id}")),
     };
-    let api: Arc<dyn Api> = Arc::new(Engine::new(id, Fence::new(&hook.fence_file), PgBackend::new(pg.clone(), "ANY 1 (*)", None)));
+    let api: Arc<dyn Api> = Arc::new(Engine::new(id, Fence::new(&hook.fence_file), PgBackend::new(pg.clone(), "ANY 1 (*)", Some(fixture::follow()))));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
-    tokio::spawn(fixture::serve_on(l, hook, api));
+    tokio::spawn(fixture::serve_on(l, hook, Arc::clone(&api)));
     let cfg = lease_config(id, Hook { base, token_file: token });
     let cell = pg.clone();
     let verify: Verifier = Arc::new(move || {
         let p = cell.0.lock().unwrap();
         let writable = !p.recovery && p.live.get("default_transaction_read_only").map(String::as_str) == Some("off");
-        let v = if writable { Verdict::Primary } else { Verdict::NotPrimary };
+        let v = match (p.down, writable) {
+            (true, _) => Verdict::Unreachable,
+            (false, true) => Verdict::Primary,
+            (false, false) => Verdict::NotPrimary,
+        };
         Box::pin(async move { v })
     });
-    PgNode { pg, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
+    PgNode { pg, elector: Elector::with_verifier(&cfg, pg_service(id), verify), api }
 }
 
 struct Split {

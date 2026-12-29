@@ -556,7 +556,8 @@ impl<B: Backend> Api for Hook<B> {
 /// from the lease coordinator.
 #[cfg(test)]
 pub(crate) mod fixture {
-    pub(crate) use super::pg::tests::{fake, Fake};
+    pub(crate) use super::pg::tests::{fake, follow, Fake};
+    pub(crate) use super::kv::tests::fake as kv;
     pub(crate) use super::server::serve_on;
 }
 
