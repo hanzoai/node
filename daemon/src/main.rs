@@ -583,10 +583,10 @@ async fn ha_serve_only() -> std::io::Result<()> {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-    ha_sub.stop_embedded().await;
     for h in ha_hooks {
         h.shutdown().await;
     }
+    ha_sub.stop_embedded().await;
     Ok(())
 }
 
@@ -896,11 +896,13 @@ async fn run() -> std::io::Result<()> {
     network_worker.shutdown();
     shared_zap.stop();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
+    // First and outside the budget below: an engine this node holds the lease
+    // for is fenced before anything that could use up the time.
+    for h in ha_hooks {
+        h.shutdown().await;
+    }
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
         engine.unload().await;
-        for h in ha_hooks {
-            h.shutdown().await;
-        }
         ha_sub.stop_embedded().await;
         table.stop_all().await;
         if let Some(ec) = embedded_chain {
