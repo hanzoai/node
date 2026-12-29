@@ -2937,3 +2937,77 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         b.stop().await;
     }
 }
+
+#[test]
+fn stale_handoffs_cannot_depose_a_writer_after_a_long_quiet_period() {
+    let lease = Duration::from_secs(30);
+    let start = Instant::now();
+    let mut writer = Serving::default();
+    // A burst then two widely spaced observations once counted as thirteen
+    // consecutive failures and immediately imposed two eight-lease pauses.
+    for _ in 0..11 {
+        assert!(writer.failed(start, lease).is_none());
+    }
+    for elapsed in [53_864, 54_125] {
+        assert!(writer.failed(start + Duration::from_secs(elapsed), lease).is_none());
+        assert!(writer.until().is_none());
+    }
+    let fresh = start + Duration::from_secs(54_125);
+    assert_eq!(writer.failed(fresh + lease, lease), Some((lease, 2, lease)));
+}
+
+#[test]
+fn backoff_counts_fresh_failure_windows_and_never_concurrent_callers() {
+    let lease = Duration::from_millis(300);
+    let mut now = Instant::now();
+    let mut writer = Serving::default();
+    for factor in [1, 2, 4, 8, 8] {
+        for _ in 0..128 {
+            assert!(writer.failed(now, lease).is_none());
+        }
+        assert!(writer.failed(now + lease - Duration::from_millis(1), lease).is_none());
+        assert!(writer.until().is_none());
+        now += lease;
+        let pause = lease * factor;
+        assert_eq!(writer.failed(now, lease), Some((pause, 130, lease)));
+        let end = now + pause;
+        for _ in 0..128 {
+            assert!(writer.failed(end - Duration::from_millis(1), lease).is_none());
+            assert_eq!(writer.until(), Some(end));
+        }
+        now = end;
+    }
+    // A quiet interval following a long pause also clears the backoff level.
+    now += lease * 2 + Duration::from_millis(1);
+    assert!(writer.failed(now, lease).is_none());
+    let elapsed = Duration::from_millis(350);
+    assert_eq!(writer.failed(now + elapsed, lease), Some((lease, 2, elapsed)));
+}
+
+#[tokio::test]
+async fn late_handoffs_and_commits_respect_explicit_step_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    let now = Instant::now();
+    let end = now + Duration::from_secs(240);
+    {
+        let mut serving = b.serving.lock().unwrap();
+        let writer = serving.entry("n1".into()).or_default();
+        *writer = Serving::PassedOver { until: end, level: 3 };
+        writer.step_down_until(now + Duration::from_secs(15));
+    }
+    b.depose("n1");
+    b.served("n1");
+    {
+        let mut serving = b.serving.lock().unwrap();
+        let writer = serving.get_mut("n1").unwrap();
+        assert_eq!(writer.until(), Some(end));
+        let lease = Duration::from_secs(30);
+        assert!(writer.failed(end, lease).is_none());
+        assert_eq!(writer.failed(end + lease, lease), Some((lease, 2, lease)));
+    }
+    // An ordinary failure-based pause still clears on success.
+    b.served("n1");
+    assert!(b.serving.lock().unwrap().is_empty());
+    StorageBackend::stop(&b).await;
+}

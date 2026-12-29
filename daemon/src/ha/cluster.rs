@@ -79,12 +79,51 @@ struct GroupSlot {
     tx: oneshot::Sender<GroupResult>,
 }
 
-/// A member's run of writes that did not commit: how many, since when, and
-/// until when it is passed over for the role.
-struct Serving {
-    failures: u32,
-    since: Instant,
-    until: Option<Instant>,
+/// Local writer selection only. Count backoff by completed failure windows,
+/// never by the number of callers that failed together.
+#[derive(Default)]
+enum Serving {
+    #[default]
+    Ready,
+    Failing { since: Instant, last: Instant, count: u32, level: u32 },
+    PassedOver { until: Instant, level: u32 },
+    SteppedDown { until: Instant },
+}
+
+impl Serving {
+    fn until(&self) -> Option<Instant> {
+        match *self {
+            Self::PassedOver { until, .. } | Self::SteppedDown { until } => Some(until),
+            _ => None,
+        }
+    }
+
+    fn step_down_until(&mut self, deadline: Instant) {
+        let until = self.until().map_or(deadline, |existing| existing.max(deadline));
+        *self = Self::SteppedDown { until };
+    }
+
+    fn failed(&mut self, now: Instant, lease: Duration) -> Option<(Duration, u32, Duration)> {
+        // Allow a writer a full lease plus scheduling/transport slack between
+        // observations. Time spent deliberately paused isn't idle time.
+        let gap = lease.saturating_mul(2);
+        let (since, count, level) = match *self {
+            Self::PassedOver { until, .. } | Self::SteppedDown { until } if now < until => return None,
+            Self::PassedOver { until, level } if now.duration_since(until) <= gap => (now, 1, level),
+            Self::Failing { since, last, count, level } if now.duration_since(last) <= gap => {
+                (since, count.saturating_add(1), level)
+            }
+            _ => (now, 1, 0),
+        };
+        let elapsed = now.duration_since(since);
+        if count < 2 || elapsed < lease {
+            *self = Self::Failing { since, last: now, count, level };
+            return None;
+        }
+        let pause = lease * (1 << level);
+        *self = Self::PassedOver { until: now + pause, level: (level + 1).min(3) };
+        Some((pause, count, elapsed))
+    }
 }
 
 /// Takes a write back out of the queue if its caller goes away before a batch
@@ -2084,7 +2123,7 @@ impl QuasarBackend {
         }
         let ok: Vec<String> = ids
             .iter()
-            .filter(|id| serving.get(*id).and_then(|s| s.until).is_none_or(|u| now >= u))
+            .filter(|id| serving.get(*id).and_then(Serving::until).is_none_or(|u| now >= u))
             .filter(|id| moved[*id].1.is_none_or(|t| now.duration_since(t) <= self.cfg.lease_timeout))
             .cloned()
             .collect();
@@ -2100,39 +2139,27 @@ impl QuasarBackend {
     /// be heard but cannot commit (a half-open link, a stalled disk) must not
     /// hold the group by being alive and lowest-id. A shorter run is a change
     /// of writer, which members see at different moments, and is left to
-    /// settle. The pause starts at a lease timeout and doubles with each
-    /// further failure up to eight, so a member that stays broken is tried
-    /// less often. Its next success restores it.
+    /// settle. Consecutive sustained runs pause the member for one, two,
+    /// four, then at most eight lease timeouts. Success resets the run.
     fn depose(&self, id: &str) {
-        let now = Instant::now();
-        let mut m = self.serving.lock().unwrap();
-        let e = m.entry(id.to_string()).or_insert(Serving {
-            failures: 0,
-            since: now,
-            until: None,
-        });
-        if e.failures == 0 {
-            e.since = now;
-        }
-        e.failures = e.failures.saturating_add(1);
-        if e.failures >= 2
-            && now.duration_since(e.since) >= self.cfg.lease_timeout
-            && e.until.is_none_or(|u| now >= u)
-        {
-            let pause = self.cfg.lease_timeout * (1 << (e.failures - 2).min(3));
-            e.until = Some(now + pause);
+        let event = {
+            let mut serving = self.serving.lock().unwrap();
+            serving.entry(id.to_string()).or_default().failed(Instant::now(), self.cfg.lease_timeout)
+        };
+        if let Some((pause, count, elapsed)) = event {
             eprintln!(
                 "quasar {}: {id} passed over as writer for {:?}: {} writes in {:?} did not commit",
-                self.cfg.node_id,
-                pause,
-                e.failures,
-                now.duration_since(e.since)
+                self.cfg.node_id, pause, count, elapsed
             );
         }
     }
 
     fn served(&self, id: &str) {
-        self.serving.lock().unwrap().remove(id);
+        let mut serving = self.serving.lock().unwrap();
+        // A late commit restores health, but cannot undo an explicit handoff.
+        if !matches!(serving.get(id), Some(Serving::SteppedDown { until }) if *until > Instant::now()) {
+            serving.remove(id);
+        }
     }
 
     /// Records why this node could not become a synced writer, so the reason is
@@ -5321,12 +5348,7 @@ impl StorageBackend for Arc<QuasarBackend> {
         let now = Instant::now();
         {
             let mut m = self.serving.lock().unwrap();
-            let e = m.entry(self.cfg.node_id.clone()).or_insert(Serving {
-                failures: 0,
-                since: now,
-                until: None,
-            });
-            e.until = Some(now + pause);
+            m.entry(self.cfg.node_id.clone()).or_default().step_down_until(now + pause);
         }
         {
             let mut st = self.state.write().unwrap();
