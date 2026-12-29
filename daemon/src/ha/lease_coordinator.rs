@@ -799,6 +799,28 @@ pub struct Decision {
     pub detail: String,
 }
 
+impl Decision {
+    /// The last completed step may predate a blocked probe or hook. The
+    /// status endpoint must never extend the validity of its cached grant.
+    /// Keep the observed lease for diagnosis without changing the elector.
+    fn status_at(mut self, now: SystemTime) -> Self {
+        if self.authorized || self.outcome == Outcome::Follower {
+            match &self.lease {
+                Some(lease) if !lease.is_expired(now) => {}
+                lease => {
+                    self.authorized = false;
+                    self.outcome = if lease.as_ref().and_then(HaWriterLease::expiry).is_some() {
+                        Outcome::Expired
+                    } else {
+                        Outcome::InvalidGrant
+                    };
+                }
+            }
+        }
+        self
+    }
+}
+
 pub(crate) type Verifier = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Verdict> + Send>> + Send + Sync>;
 
 struct ElectorState {
@@ -1774,7 +1796,9 @@ impl LeaseCoordinatorHandle {
 
     /// The decisions of the latest step, for `/v1/ha` status.
     pub fn decisions(&self) -> Vec<Decision> {
-        self.last.lock().unwrap().iter().flatten().cloned().collect()
+        let last = self.last.lock().unwrap().clone();
+        let now = SystemTime::now();
+        last.into_iter().flatten().map(|d| d.status_at(now)).collect()
     }
 
     /// `POST /v1/ha/grant`: `None` when this node does not serve `service`.
@@ -2369,6 +2393,46 @@ mod tests {
             now - Duration::from_secs((-secs_from_now) as u64)
         };
         system_time_to_rfc3339(t)
+    }
+
+    #[test]
+    fn cached_status_drops_writer_authority_at_expiry_without_touching_the_elector() {
+        let expiry = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let mut step = Decision {
+            service: "pg",
+            outcome: Outcome::Renewed,
+            authorized: true,
+            lease: Some(HaWriterLease {
+                key: CANONICAL_PG_WRITER_KEY.into(),
+                node: "a".into(),
+                addr: A_PG.into(),
+                ip: String::new(),
+                epoch: 293,
+                ttl_seconds: 30,
+                expires_at: system_time_to_rfc3339(expiry),
+                updated_at: system_time_to_rfc3339(expiry - Duration::from_secs(30)),
+            }),
+            detail: String::new(),
+        };
+        assert!(step.clone().status_at(expiry - Duration::from_nanos(1)).authorized);
+        let stale = step.clone().status_at(expiry);
+        assert!(!stale.authorized);
+        assert_eq!(stale.outcome, Outcome::Expired);
+        assert_eq!(stale.lease.unwrap().epoch, 293);
+        assert!(step.authorized);
+        step.authorized = false;
+        step.outcome = Outcome::Follower;
+        assert_eq!(step.clone().status_at(expiry).outcome, Outcome::Expired);
+        step.outcome = Outcome::Withheld;
+        assert_eq!(step.clone().status_at(expiry).outcome, Outcome::Withheld);
+        step.outcome = Outcome::Held;
+        step.authorized = true;
+        step.lease.as_mut().unwrap().expires_at = "invalid".into();
+        assert_eq!(step.clone().status_at(expiry).outcome, Outcome::InvalidGrant);
+        step.lease = None;
+        let missing = step.status_at(expiry);
+        assert_eq!(missing.outcome, Outcome::InvalidGrant);
+        assert!(!missing.authorized);
     }
 
     async fn seed(store: &Arc<dyn StorageBackend>, node: &str, addr: &str, epoch: u64, expires: String) {
