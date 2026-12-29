@@ -208,7 +208,14 @@ pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| HookError::Engine("no replication offset".into()))?;
     let linked = get("master_link_status").map(|v| v == "up");
-    Ok(Reading { role, position: off, timeline: None, linked })
+    // The engine does not reload its offset from an AOF. A restarted replica
+    // says 1 until it links, and a restarted primary says 0 until a replica
+    // attaches: neither says anything about the data it holds.
+    let unknown = match role {
+        Role::Primary => off == 0,
+        Role::Replica => linked != Some(true) && off <= 1,
+    };
+    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked })
 }
 
 impl Backend for KvBackend {
@@ -422,10 +429,15 @@ pub(crate) mod tests {
     #[test]
     fn info_parses_role_and_offset() {
         let read = |t: &str| parse_info(t).map(|r| (r.role, r.position, r.linked)).unwrap();
-        assert_eq!(read("role:master\r\nmaster_repl_offset:42\r\n"), (Role::Primary, 42, None));
+        // Restarted on an AOF: no offset to report.
+        assert_eq!(read("role:slave\r\nmaster_link_status:down\r\nslave_repl_offset:1\r\n"), (Role::Replica, None, Some(false)));
+        assert_eq!(read("role:master\r\nmaster_repl_offset:0\r\n"), (Role::Primary, None, None));
+        // A link that is down with a restored offset is a real position.
+        assert_eq!(read("role:slave\r\nmaster_link_status:down\r\nslave_repl_offset:40\r\n").1, Some(40));
+        assert_eq!(read("role:master\r\nmaster_repl_offset:42\r\n"), (Role::Primary, Some(42), None));
         assert_eq!(
             read("role:slave\r\nmaster_link_status:up\r\nmaster_repl_offset:1\r\nslave_repl_offset:40\r\n"),
-            (Role::Replica, 40, Some(true))
+            (Role::Replica, Some(40), Some(true))
         );
         assert!(parse_info("role:weird\r\n").is_err());
     }
@@ -480,7 +492,7 @@ pub(crate) mod tests {
 
         // 1. role_position over Pure-PQ ZAP
         let r = backend.role_position().await.unwrap();
-        assert_eq!((r.role, r.position, r.timeline), (Role::Replica, 512, None));
+        assert_eq!((r.role, r.position, r.timeline), (Role::Replica, Some(512), None));
 
         // 2. promote -> REPLICAOF NO ONE + durability floor + epoch fence key
         let call = Call {

@@ -29,6 +29,8 @@ pub(crate) struct Eng {
     pub(crate) position_hangs: bool,
     /// A replica's link to its writer is down.
     pub(crate) link_down: bool,
+    /// The engine cannot say how far its data goes.
+    pub(crate) no_position: bool,
     /// Members the last promote was told it was decided without.
     pub(crate) unread: Vec<String>,
     pub(crate) promotes: Vec<u64>,
@@ -101,7 +103,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             200,
                             serde_json::json!({
                                 "role": if e.primary { "primary" } else { "replica" },
-                                "position": e.position,
+                                "position": (!e.no_position).then_some(e.position),
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
                                 "reseeded": true,
