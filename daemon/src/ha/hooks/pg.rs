@@ -231,10 +231,18 @@ pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Role, WAL position, WAL timeline, and whether the hook's role is a superuser. A standby is ranked by what it
+/// has flushed, received or replayed: it may have acknowledged a commit it has not applied yet.
+const POSITION: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
+    THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END \
+    - '0/0'::pg_lsn)::numeric::text, \
+    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    current_setting('is_superuser')";
+
 /// What the hook runs to read role, WAL position, WAL timeline, backup label, and whether its role is a superuser
 /// in a single round trip (reducing PQ TLS handshakes and PG session count when `reseed_above` is set).
 const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-    THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
+    THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
     hanzo_ha.backup_label_timeline(), \
     current_setting('is_superuser')";
@@ -284,15 +292,7 @@ impl<S: Sql> Backend for PgBackend<S> {
         Box::pin(async move {
             // The timeline is the newest one any WAL segment on disk carries: the
             // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
-            let r = self
-                .sql
-                .rows(
-                    "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
-                     current_setting('is_superuser')",
-                )
-                .await?;
+            let r = self.sql.rows(POSITION).await?;
             let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
             unprivileged(row.get(3).map(String::as_str))?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
@@ -661,6 +661,14 @@ pub(crate) mod tests {
     /// The statements of provision.sql, comments removed.
     fn provisioned() -> String {
         PROVISION.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A standby that acknowledged a commit has flushed it, replayed or not.
+    #[test]
+    fn a_standby_is_ranked_by_the_wal_it_has_flushed() {
+        for sql in [POSITION, POSITION_WITH_BACKUP] {
+            assert!(sql.contains("THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE"), "{sql}");
+        }
     }
 
     #[test]
