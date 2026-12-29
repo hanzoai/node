@@ -7,9 +7,9 @@
 /// What `systemctl --user show hanzo-node` says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unit {
-    /// Not loaded, inactive or failed: nothing runs.
+    /// Not found or confirmed inactive and dead.
     Absent,
-    /// Active, starting or restarting. `digest` is the configuration it was started with.
+    /// Active and running with a main process. `digest` is the configuration it was started with.
     Running { digest: Option<String> },
     /// On its way down: its guest is stopping.
     Stopping,
@@ -25,32 +25,57 @@ impl Unit {
     }
 }
 
-/// The unit from the output of `systemctl --user show --property=LoadState,ActiveState,Description`.
-/// The digest is the `digest=` word of the description that `unit_args` wrote.
-pub fn parse_show(text: &str) -> Result<Unit, String> {
+/// A failed lookup can still have partial output. Never infer absence from
+/// it or include untrusted unit descriptions in errors returned to callers.
+pub fn from_show(code: i32, out: &[u8]) -> Result<Unit, String> {
+    if code != 0 {
+        return Err(format!("systemctl show exited {code}"));
+    }
+    parse_show(std::str::from_utf8(out).map_err(|_| "invalid systemctl show output")?)
+}
+
+/// Interpret a single successful systemctl show result. The main PID is
+/// evidence of a running service, never an identifier for adopting a process.
+/// Treat ambiguous ownership as a refusal, not a reason to launch another VM.
+fn parse_show(text: &str) -> Result<Unit, String> {
     let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+        let mut values = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+        let value = values.next();
+        if values.next().is_some() {
+            return Err(format!("systemctl repeated {name}"));
+        }
+        Ok(value)
     };
-    let load = field("LoadState").ok_or("systemctl gave no LoadState")?;
-    let active = field("ActiveState").ok_or("systemctl gave no ActiveState")?;
-    if load == "not-found" && active == "inactive" {
-        return Ok(Unit::Absent);
-    }
-    if load != "loaded" {
-        return Err(format!("uncertain hanzo-node state: {load}/{active}"));
-    }
-    match active {
-        "inactive" | "failed" => Ok(Unit::Absent),
-        "active" | "activating" | "reloading" => {
-            let digest = field("Description")
-                .and_then(|d| d.split_whitespace().find_map(|w| w.strip_prefix("digest=")))
-                .filter(|d| !d.is_empty())
-                .map(str::to_string);
+    let load = field("LoadState")?.ok_or("systemctl gave no LoadState")?;
+    let active = field("ActiveState")?.ok_or("systemctl gave no ActiveState")?;
+    let sub = field("SubState")?;
+    let pid = field("MainPID")?;
+    let description = field("Description")?;
+    match (load, active, sub, pid) {
+        // No service properties may be available for a unit that was never loaded.
+        ("not-found", "inactive", None | Some("dead"), None | Some("0"))
+        | ("loaded", "inactive", Some("dead"), Some("0")) => Ok(Unit::Absent),
+        ("loaded", "deactivating", _, _) => Ok(Unit::Stopping),
+        ("loaded", "active", Some("running"), Some(pid))
+            if pid.as_bytes().iter().all(u8::is_ascii_digit)
+                && pid.parse::<i32>().is_ok_and(|p| p > 1) =>
+        {
+            let mut words = description
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|w| w.strip_prefix("digest="));
+            let digest = words.next().filter(|d| !d.is_empty()).map(str::to_owned);
+            if words.next().is_some() {
+                return Err("hanzo-node has multiple configuration digests".into());
+            }
             Ok(Unit::Running { digest })
         }
-        "deactivating" => Ok(Unit::Stopping),
-        other => Err(format!("systemctl gave ActiveState {other:?}")),
+        _ => Err(
+            "uncertain hanzo-node state; expected active/running with a main PID or inactive/dead"
+                .into(),
+        ),
     }
 }
 
@@ -97,6 +122,19 @@ pub fn decide(unit: &Unit, wanted: &str, ask: Ask) -> Act {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_lookups_cannot_authorize_a_new_owner() {
+        let missing = b"LoadState=not-found\nActiveState=inactive\n";
+        assert_eq!(from_show(0, missing), Ok(Unit::Absent));
+        for exit in [-1, 1, 4] {
+            assert!(from_show(exit, missing).is_err());
+        }
+        assert!(from_show(
+            0,
+            b"LoadState=not-found\nActiveState=inactive\nDescription=\xff"
+        )
+        .is_err());
+    }
 
     fn running(d: Option<&str>) -> Unit {
         Unit::Running {
@@ -153,72 +191,67 @@ mod tests {
 
     #[test]
     fn systemctl_output_is_read_strictly() {
-        let show = |load: &str, active: &str, desc: &str| {
-            format!("LoadState={load}\nActiveState={active}\nDescription={desc}\n")
-        };
+        for absent in [
+            "LoadState=not-found\nActiveState=inactive\n",
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n",
+            "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n",
+        ] {
+            assert_eq!(parse_show(absent), Ok(Unit::Absent));
+        }
+        for invalid in [
+            "",
+            "LoadState=loaded\n",
+            "LoadStateX=loaded\nActiveState=active\n",
+            "LoadState=not-found\nActiveState=active\n",
+            "LoadState=not-found\nActiveState=inactive\nMainPID=123\n",
+            "LoadState=not-found\nActiveState=inactive\nSubState=running\n",
+            "LoadState=error\nActiveState=inactive\n",
+            "LoadState=loaded\nActiveState=inactive\n",
+            "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=123\n",
+            "LoadState=loaded\nActiveState=inactive\nSubState=running\nMainPID=0\n",
+            "LoadState=loaded\nActiveState=failed\nSubState=failed\nMainPID=0\n",
+            "LoadState=loaded\nActiveState=activating\nSubState=auto-restart\nMainPID=0\n",
+            "LoadState=loaded\nActiveState=reloading\nSubState=reload\nMainPID=123\n",
+            "LoadState=loaded\nActiveState=mystery\nSubState=running\nMainPID=123\n",
+            "LoadState=loaded\nActiveState=active\nSubState=exited\nMainPID=0\n",
+            "LoadState=loaded\nActiveState=active\nMainPID=123\n",
+        ] {
+            assert!(parse_show(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(
-            parse_show(&show("not-found", "inactive", "hanzo-node.service")),
-            Ok(Unit::Absent)
-        );
-        assert_eq!(
-            parse_show(&show("loaded", "inactive", "x")),
-            Ok(Unit::Absent)
-        );
-        assert_eq!(parse_show(&show("loaded", "failed", "x")), Ok(Unit::Absent));
-        assert_eq!(
-            parse_show(&show("loaded", "active", "hanzo-node digest=abc")),
-            Ok(running(Some("abc")))
-        );
-        assert_eq!(
-            parse_show(&show("loaded", "activating", "hanzo-node digest=abc")),
-            Ok(running(Some("abc")))
-        );
-        assert_eq!(
-            parse_show(&show("loaded", "reloading", "hanzo-node digest=abc")),
-            Ok(running(Some("abc")))
-        );
-        assert_eq!(
-            parse_show(&show("loaded", "active", "hanzo-node.service")),
-            Ok(running(None))
-        );
-        assert_eq!(
-            parse_show(&show("loaded", "active", "hanzo-node digest=")),
-            Ok(running(None))
-        );
-        assert_eq!(
-            parse_show(&show("loaded", "deactivating", "hanzo-node digest=abc")),
+            parse_show("LoadState=loaded\nActiveState=deactivating\n"),
             Ok(Unit::Stopping)
         );
-        assert!(parse_show(&show("loaded", "mystery", "x")).is_err());
-        assert!(parse_show(&show("not-found", "active", "x")).is_err());
-        assert!(parse_show(&show("error", "inactive", "x")).is_err());
-        assert!(parse_show("").is_err());
-        assert!(parse_show("LoadState=loaded\n").is_err());
-        // A field is a name and an equals sign, not a prefix of another name.
-        assert!(parse_show("LoadStateX=loaded\nActiveState=active\n").is_err());
     }
 
     #[test]
-    fn the_description_unit_args_wrote_is_what_is_read_back() {
-        let d = tempfile::tempdir().unwrap();
-        let cfg = super::super::config::tests::config(d.path());
-        let digest = cfg.digest();
-        let args = super::super::render::unit_args(
-            &cfg,
-            &digest,
-            std::path::Path::new("/v"),
-            std::path::Path::new("/s"),
-        );
-        let desc = args
-            .iter()
-            .find_map(|a| a.strip_prefix("--description="))
-            .unwrap();
-        let text = format!("LoadState=loaded\nActiveState=active\nDescription={desc}\n");
-        assert_eq!(
-            parse_show(&text),
-            Ok(Unit::Running {
-                digest: Some(digest)
-            })
-        );
+    fn only_one_consistent_running_service_can_be_adopted() {
+        let base = "LoadState=loaded\nActiveState=active\nSubState=running\n";
+        let show = format!("{base}MainPID=123\nDescription=hanzo-node digest=abc\n");
+        assert_eq!(parse_show(&show), Ok(running(Some("abc"))));
+        for desc in ["hanzo-node.service", "hanzo-node digest="] {
+            let unknown = format!("{base}MainPID=123\nDescription={desc}\n");
+            assert_eq!(parse_show(&unknown), Ok(running(None)));
+        }
+        assert!(parse_show(base).is_err());
+        for pid in ["", "0", "1", "-2", "+123", "123x", "2147483648"] {
+            assert!(
+                parse_show(&format!("{base}MainPID={pid}\n")).is_err(),
+                "{pid}"
+            );
+        }
+        for duplicate in [
+            "MainPID=123",
+            "LoadState=loaded",
+            "ActiveState=inactive",
+            "SubState=dead",
+            "Description=other",
+        ] {
+            assert!(
+                parse_show(&format!("{show}{duplicate}\n")).is_err(),
+                "{duplicate}"
+            );
+        }
+        assert!(parse_show(&show.replace("digest=abc", "digest=abc digest=abc")).is_err());
     }
 }

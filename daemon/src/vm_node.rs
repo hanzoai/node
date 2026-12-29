@@ -262,17 +262,11 @@ impl VmNode {
     async fn unit(&self) -> Result<Unit, Refusal> {
         let ran = self
             .systemctl(
-                &["show", UNIT, "--property=LoadState,ActiveState,Description"],
+                &["show", UNIT, "--property=LoadState,ActiveState,SubState,MainPID,Description"],
                 Duration::from_secs(10),
             )
             .await?;
-        if ran.code != 0 {
-            return Err((
-                503u16,
-                format!("systemctl exited {}: {}", ran.code, run::gist(&ran.err)),
-            ));
-        }
-        unit::parse_show(&String::from_utf8_lossy(&ran.out)).map_err(|e| (503u16, e))
+        unit::from_show(ran.code, &ran.out).map_err(|e| (503u16, e))
     }
 
     /// The node object `name`, or `None` when the cluster has no such node.
@@ -712,6 +706,59 @@ pub(crate) mod tests {
 
     const SECRET: &str = "test-placeholder-token";
 
+    #[test]
+    fn the_description_unit_args_wrote_is_what_is_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = test_config(d.path());
+        let digest = cfg.digest();
+        let args = render::unit_args(
+            &cfg,
+            &digest,
+            std::path::Path::new("/v"),
+            std::path::Path::new("/s"),
+        );
+        let desc = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--description="))
+            .unwrap();
+        let text = format!("LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=123\nDescription={desc}\n");
+        assert_eq!(
+            unit::from_show(0, text.as_bytes()),
+            Ok(Unit::Running {
+                digest: Some(digest)
+            })
+        );
+    }
+
+    fn unit_show(state: &str, digest: &str) -> String {
+        let service = match state {
+            "active" => "SubState=running\nMainPID=123",
+            "inactive" => "SubState=dead\nMainPID=0",
+            "activating" => "SubState=auto-restart\nMainPID=0",
+            "failed" => "SubState=failed\nMainPID=0",
+            _ => "SubState=stop\nMainPID=123",
+        };
+        format!("LoadState=loaded\nActiveState={state}\n{service}\nDescription=hanzo-node digest={digest}\n")
+    }
+
+    #[tokio::test]
+    async fn ambiguous_units_prevent_adoption_and_replacement() {
+        for state in ["activating", "failed", "reloading"] {
+            let r = rig();
+            running(&r, &r.cfg.digest());
+            r.world.lock().unwrap().unit = state.into();
+            r.node.boot(true).await;
+            assert_eq!(r.node.status().await["unit"], "unknown");
+            assert_eq!(r.node.up("tester", true).await.unwrap_err().0, 503);
+            assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
+            assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+            assert_eq!(count(&r, Tool::Kubectl, ""), 0);
+            assert_eq!(count(&r, Tool::Hanzo, ""), 0);
+            assert!(!r.node.watching.load(Ordering::SeqCst));
+            assert!(!r.node.state().root.exists());
+        }
+    }
+
     /// A node VM with no `node.vm` section whose unit is in `unit` state, and the list of every
     /// command it runs.
     pub(crate) fn recorded(
@@ -721,9 +768,7 @@ pub(crate) mod tests {
     ) -> (Arc<VmNode>, Arc<StdMutex<Vec<Cmd>>>) {
         let (run, seen) = scripted(move |cmd| {
             let out = match (cmd.tool, cmd.args.get(1).map(String::as_str)) {
-                (Tool::Systemctl, Some("show")) => format!(
-                    "LoadState=loaded\nActiveState={unit}\nDescription=hanzo-node digest=x\n"
-                ),
+                (Tool::Systemctl, Some("show")) => unit_show(unit, "x"),
                 _ => String::new(),
             };
             Ok(Ran {
@@ -802,7 +847,7 @@ pub(crate) mod tests {
                 Tool::Systemctl if cmd.args.get(1).map(String::as_str) == Some("show") => {
                     let text = match w.unit.as_str() {
                         "not-found" => "LoadState=not-found\nActiveState=inactive\nDescription=hanzo-node.service\n".to_string(),
-                        state => format!("LoadState=loaded\nActiveState={state}\nDescription=hanzo-node digest={}\n", w.digest_of_unit),
+                        state => unit_show(state, &w.digest_of_unit),
                     };
                     ok(text)
                 }
@@ -1017,7 +1062,7 @@ pub(crate) mod tests {
         assert!(calls.iter().all(|(_, a)| !a.contains("s3cr3t")));
         assert_eq!(
             calls.first().unwrap().1,
-            "--user show hanzo-node --property=LoadState,ActiveState,Description"
+            "--user show hanzo-node --property=LoadState,ActiveState,SubState,MainPID,Description"
         );
         // The status says what is wanted.
         let status = r.node.status().await;
