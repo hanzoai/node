@@ -819,6 +819,7 @@ struct ForgetsTheReply {
     inner: Arc<dyn StorageBackend>,
     lands: bool,
     fired: std::sync::atomic::AtomicBool,
+    hold_reads: Option<Arc<Notify>>,
 }
 
 #[async_trait::async_trait]
@@ -838,6 +839,11 @@ impl StorageBackend for ForgetsTheReply {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Option<crate::ha::backend::KeyValue>), BackendError> {
+        if let Some(gate) = &self.hold_reads {
+            if key == CANONICAL_PG_WRITER_KEY && self.fired.load(Ordering::SeqCst) {
+                gate.notified().await;
+            }
+        }
         self.inner.get(key, revision, keys_only).await
     }
     async fn list(
@@ -848,6 +854,11 @@ impl StorageBackend for ForgetsTheReply {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Vec<crate::ha::backend::KeyValue>), BackendError> {
+        if let Some(gate) = &self.hold_reads {
+            if key == positions_prefix(CANONICAL_PG_WRITER_KEY) {
+                gate.notified().await;
+            }
+        }
         self.inner.list(key, end, limit, revision, keys_only).await
     }
     async fn count(&self, key: &str, end: &str, revision: i64) -> Result<(i64, i64), BackendError> {
@@ -913,6 +924,7 @@ async fn a_takeover_whose_reply_was_lost_is_still_a_won_takeover() {
         inner: Arc::clone(&t.store),
         lands: true,
         fired: std::sync::atomic::AtomicBool::new(false),
+        hold_reads: None,
     });
     let store: Arc<dyn StorageBackend> = lossy.clone();
 
@@ -934,6 +946,7 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
         inner: Arc::clone(&t.store),
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(false),
+        hold_reads: None,
     });
     let store: Arc<dyn StorageBackend> = lossy.clone();
 
@@ -954,6 +967,7 @@ async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
         inner: Arc::clone(&t.store),
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(true),
+        hold_reads: None,
     });
     t.a.eng.lock().unwrap().primary = false;
     let d = t.a.elector.reconcile(&store, t0 + s(5)).await;
@@ -964,4 +978,85 @@ async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
     assert_eq!(entries[0].action, "withheld");
     assert_eq!(entries[0].quorum_term, before.term);
     assert_eq!(entries[0].quorum_revision, before.current_revision);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_quorum_reads_release_the_elector_and_bound_outstanding_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = single(dir.path()).await;
+    let gate = Arc::new(Notify::new());
+    let blocked: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&inner),
+        lands: true,
+        fired: AtomicBool::new(true),
+        hold_reads: Some(Arc::clone(&gate)),
+    });
+    let a = local("a", &pg_service("a").addr, true, Verdict::Primary);
+    let mut policy = a.elector.current_policy();
+    policy.renew_interval_ms = 500;
+    a.elector.apply_policy(&policy);
+    let now = SystemTime::now();
+    let started = Instant::now();
+    let d = a.elector.reconcile(&blocked, now).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false));
+    assert!(d.detail.contains("lease-read: quorum read timed out"), "{d:?}");
+    assert_eq!(started.elapsed(), Duration::from_millis(500));
+    assert_eq!(a.elector.read_slots.available_permits(), 1);
+    assert!(a.elector.state.try_lock().is_ok());
+    let d = a.elector.grant(&blocked, now).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false));
+    assert_eq!(a.elector.read_slots.available_permits(), 0);
+    let d = a.elector.reconcile(&blocked, now).await;
+    assert!(d.detail.contains("prior quorum reads still running"), "{d:?}");
+    assert!(!d.authorized);
+    assert_eq!(started.elapsed(), s(1));
+    gate.notify_waiters();
+    let permits = tokio::time::timeout(s(1), a.elector.read_slots.acquire_many(2)).await.unwrap().unwrap();
+    drop(permits);
+    assert!(inner.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.is_none());
+    assert_eq!(a.elector.reconcile(&inner, now).await.outcome, Outcome::NoGrant);
+
+    let held = a.elector.state.lock().await;
+    let d = a.elector.reconcile(&inner, now).await;
+    assert!(!d.authorized && d.detail.contains("state lock timed out"), "{d:?}");
+    drop(held);
+    let err = a.elector.read_positions(&blocked, now, s(30)).await.unwrap_err();
+    assert!(err.to_string().contains("positions-read: quorum read timed out"));
+    gate.notify_waiters();
+    let _done = tokio::time::timeout(s(1), a.elector.read_slots.acquire_many(2)).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_late_readback_never_authorizes_or_replays_a_committed_renewal() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = single(dir.path()).await;
+    let a = local("a", &pg_service("a").addr, true, Verdict::Primary);
+    let mut policy = a.elector.current_policy();
+    policy.renew_interval_ms = 500;
+    a.elector.apply_policy(&policy);
+    let t0 = SystemTime::now();
+    assert!(a.elector.grant(&inner, t0).await.authorized);
+    let gate = Arc::new(Notify::new());
+    let lossy: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&inner),
+        lands: true,
+        fired: AtomicBool::new(false),
+        hold_reads: Some(Arc::clone(&gate)),
+    });
+    let at = t0 + s(2);
+    let d = tokio::time::timeout(s(3), a.elector.reconcile(&lossy, at)).await.unwrap();
+    assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false), "{d:?}");
+    assert!(d.detail.contains("outcome unknown"), "{d:?}");
+    let committed = inner.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap();
+    let lease: HaWriterLease = serde_json::from_slice(&committed.value).unwrap();
+    assert_eq!(lease.epoch, 1);
+    assert!(parse_rfc3339_utc(&lease.updated_at).unwrap() >= at);
+    assert_eq!(a.elector.read_slots.available_permits(), 1);
+    // A fresh tick can still read the committed lease while the old reply stalls.
+    let d = a.elector.reconcile(&inner, at).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Held, true), "{d:?}");
+    gate.notify_waiters();
+    let _done = tokio::time::timeout(s(1), a.elector.read_slots.acquire_many(2)).await.unwrap().unwrap();
+    let after = inner.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap();
+    assert_eq!(after.mod_revision, committed.mod_revision);
 }

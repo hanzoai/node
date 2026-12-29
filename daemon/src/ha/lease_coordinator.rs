@@ -49,7 +49,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard, Notify, Semaphore};
 use tokio::time::Instant;
 
 pub const CANONICAL_PG_WRITER_KEY: &str = "/hanzo/ha/pg/writer";
@@ -861,6 +861,9 @@ pub struct Elector {
     policy: StdMutex<RuntimePolicy>,
     verify: Verifier,
     promotion: Promotion,
+    // One outstanding quorum read may finish replica repair in the background.
+    // Allow a fresh read on the next tick, but cap detached work per service.
+    read_slots: Arc<Semaphore>,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -897,6 +900,7 @@ impl Elector {
             policy: StdMutex::new(runtime),
             verify,
             promotion: cfg.promotion.clone(),
+            read_slots: Arc::new(Semaphore::new(2)),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -1035,8 +1039,67 @@ impl Elector {
         }
     }
 
-    async fn read(&self, backend: &Arc<dyn StorageBackend>) -> Result<Read, BackendError> {
-        let (_, kv) = backend.get(self.service.key, 0, false).await?;
+    fn read_deadline(&self) -> Instant {
+        let interval = self.runtime_policy().renew_interval;
+        Instant::now() + interval.min(Duration::from_secs(DEFAULT_RENEW_INTERVAL_SECS))
+    }
+
+    /// The linearizable read path may pull and durably install a missing range.
+    /// Stop waiting after one renewal interval without dropping that work in
+    /// the middle. Only the storage read is spawned. A late result has no path
+    /// to the elector state, lease CAS or engine hook.
+    async fn quorum_read<T: Send + 'static>(
+        &self,
+        phase: &'static str,
+        deadline: Instant,
+        read: impl Future<Output = Result<T, BackendError>> + Send + 'static,
+    ) -> Result<T, BackendError> {
+        let began = Instant::now();
+        let timed_out = || {
+            self.report_phase(phase, "quorum read timed out", began);
+            BackendError::Internal(format!("{phase}: quorum read timed out"))
+        };
+        if began >= deadline {
+            return Err(timed_out());
+        }
+        let slot = Arc::clone(&self.read_slots).try_acquire_owned()
+            .map_err(|_| BackendError::Internal(format!("{phase}: prior quorum reads still running")))?;
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            if Instant::now() >= deadline {
+                return Err(BackendError::Internal(format!("{phase}: missed read deadline")));
+            }
+            read.await
+        });
+        match tokio::time::timeout_at(deadline, task).await {
+            Ok(Ok(answer)) if Instant::now() < deadline => answer,
+            Ok(Err(_)) => Err(BackendError::Internal(format!("{phase}: quorum read task failed"))),
+            _ => Err(timed_out()),
+        }
+    }
+
+    async fn read_locked(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Result<(MutexGuard<'_, ElectorState>, Read), BackendError> {
+        let deadline = self.read_deadline();
+        let state = tokio::time::timeout_at(deadline, self.state.lock()).await
+            .map_err(|_| BackendError::Internal("elector state lock timed out".into()))?;
+        let record = self.read(backend, deadline, "lease-read").await?;
+        Ok((state, record))
+    }
+
+    async fn read(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        deadline: Instant,
+        phase: &'static str,
+    ) -> Result<Read, BackendError> {
+        let backend = Arc::clone(backend);
+        let key = self.service.key;
+        let (_, kv) = self.quorum_read(phase, deadline, async move {
+            backend.get(key, 0, false).await
+        }).await?;
         let Some(kv) = kv else {
             return Ok(Read::Absent);
         };
@@ -1051,7 +1114,7 @@ impl Elector {
         if lease.node.trim().is_empty() || lease.epoch == 0 {
             return Ok(Read::Invalid("lease has no holder or epoch 0".into()));
         }
-        if parse_rfc3339_utc(&lease.expires_at).is_none() {
+        if lease.expiry().is_none() {
             return Ok(Read::Invalid(format!("expires_at {:?}", lease.expires_at)));
         }
         Ok(Read::Valid(rev, lease))
@@ -1098,7 +1161,7 @@ impl Elector {
         // read back before anything is decided: if it is the lease just
         // written, the swap was won.
         let result = match result {
-            Err(BackendError::OutcomeUnknown(why)) => match self.read(backend).await {
+            Err(BackendError::OutcomeUnknown(why)) => match self.read(backend, self.read_deadline(), "lease-readback").await {
                 Ok(Read::Valid(landed, lease)) if lease == next => Ok(Some(landed)),
                 _ => Err(BackendError::OutcomeUnknown(why)),
             },
@@ -1240,8 +1303,13 @@ impl Elector {
         now: SystemTime,
         lease_ttl: Duration,
     ) -> Result<Vec<(PositionRecord, bool)>, BackendError> {
+        let began = Instant::now();
         let prefix = positions_prefix(self.service.key);
-        let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
+        let backend = Arc::clone(backend);
+        let (_, kvs) = self.quorum_read("positions-read", self.read_deadline(), async move {
+            backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await
+        }).await?;
+        let now = now + began.elapsed();
         Ok(kvs
             .into_iter()
             .filter_map(|kv| serde_json::from_slice::<PositionRecord>(&kv.value).ok())
@@ -1331,7 +1399,7 @@ impl Elector {
         now: SystemTime,
         policy: RuntimePolicy,
     ) -> Decision {
-        let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+        let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
         if now < expires + policy.renew_interval {
             return self.decide(
                 Outcome::Expired,
@@ -1390,17 +1458,15 @@ impl Elector {
     ) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
-        let mut st = self.state.lock().await;
-        let reading = Instant::now();
-        let (rev, lease) = match self.read(backend).await {
+        let (mut st, record) = match self.read_locked(backend).await {
+            Ok(value) => value,
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("lease read: {e}")),
-            Ok(Read::Absent) => return self.decide(Outcome::NoGrant, None, String::new()),
-            Ok(Read::Invalid(why)) => return self.decide(Outcome::InvalidGrant, None, why),
-            Ok(Read::Valid(rev, lease)) => (rev, lease),
         };
-        if reading.elapsed() >= policy.renew_interval {
-            self.report_phase("lease-read", "slow quorum read", reading);
-        }
+        let (rev, lease) = match record {
+            Read::Absent => return self.decide(Outcome::NoGrant, None, String::new()),
+            Read::Invalid(why) => return self.decide(Outcome::InvalidGrant, None, why),
+            Read::Valid(rev, lease) => (rev, lease),
+        };
         if lease.epoch < st.high_water {
             let detail = format!("epoch {} below high water {}", lease.epoch, st.high_water);
             return self.decide(Outcome::StaleRead, Some(lease), detail);
@@ -1412,7 +1478,7 @@ impl Elector {
             if !mine {
                 return self.decide(Outcome::Follower, Some(lease), String::new());
             }
-            let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+            let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
             let verifying = Instant::now();
@@ -1637,8 +1703,7 @@ impl Elector {
         let policy = self.runtime_policy();
         let began = Instant::now();
         let clock = || now + began.elapsed();
-        let mut st = self.state.lock().await;
-        let current = match self.read(backend).await {
+        let (mut st, current) = match self.read_locked(backend).await {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
         };
@@ -1679,7 +1744,7 @@ impl Elector {
                             detail,
                         };
                     }
-                    let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+                    let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
                     let left = expires.duration_since(clock()).unwrap_or_default();
                     let verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
                     if verdict != Verdict::Primary {
@@ -1904,7 +1969,12 @@ impl HaWriterLease {
     }
 
     pub(super) fn expiry(&self) -> Option<SystemTime> {
-        parse_rfc3339_utc(&self.expires_at)
+        // Older members fence and consider a takeover on the whole second.
+        // Preserve that conservative boundary during mixed-version operation.
+        // Renewal scheduling uses the full updated_at precision independently.
+        let raw = parse_rfc3339_utc(&self.expires_at)?;
+        let seconds = raw.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
     }
 
     pub fn is_expired(&self, now: SystemTime) -> bool {
@@ -1916,22 +1986,46 @@ impl HaWriterLease {
 }
 
 fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
-    let s = s.trim();
-    if s.len() < 20 || !s.ends_with('Z') {
-        return None;
+    let s = s.trim().strip_suffix('Z')?;
+    let base = s.get(..19)?.as_bytes();
+    for (i, &b) in base.iter().enumerate() {
+        let valid = match i {
+            4 | 7 => b == b'-',
+            10 => b == b'T',
+            13 | 16 => b == b':',
+            _ => b.is_ascii_digit(),
+        };
+        if !valid {
+            return None;
+        }
     }
+    let nanos = if s.len() == 19 {
+        0
+    } else {
+        let fraction = s.get(19..)?.strip_prefix('.')?;
+        if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        fraction.parse::<u32>().ok()? * 10u32.pow(9 - fraction.len() as u32)
+    };
     let y: i64 = s.get(0..4)?.parse().ok()?;
     let m: u32 = s.get(5..7)?.parse().ok()?;
     let d: u32 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
     let hh: i64 = s.get(11..13)?.parse().ok()?;
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
     let days = days_from_civil(y, m, d);
+    if hh > 23 || mm > 59 || ss > 59 || civil_from_days(days) != (y, m, d) {
+        return None;
+    }
     let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
     if secs < 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    UNIX_EPOCH.checked_add(Duration::new(secs as u64, nanos))
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -1982,7 +2076,33 @@ mod tests {
     #[test]
     fn rfc3339_roundtrip() {
         let ts = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
-        assert_eq!(parse_rfc3339_utc(&system_time_to_rfc3339(ts)), Some(ts));
+        for nanos in [0, 1, 1_000, 100_000_000, 751_003_401, 999_999_999] {
+            let t = ts + Duration::from_nanos(nanos);
+            assert_eq!(parse_rfc3339_utc(&system_time_to_rfc3339(t)), Some(t));
+        }
+        for malformed in [
+            "2026-01-02T03:04:05.Z", "2026-01-02T03:04:05.1234567890Z",
+            "2026-01-02T03:04:05junkZ", "2026-01-02T03:04:05.+3Z",
+            "2026-02-29T03:04:05Z", "2026-00-00T00:00:00Z", "2026-01-02T24:00:00Z",
+        ] {
+            assert!(parse_rfc3339_utc(malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn fractional_update_times_do_not_delay_legacy_fencing() {
+        let end = UNIX_EPOCH + Duration::from_secs(1_797_026_400);
+        let updated = end - Duration::from_millis(29_100);
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let lease = a.elector.mint(4, updated, Duration::from_secs(30));
+        assert_eq!(lease.expiry(), Some(end));
+        assert!(lease.is_expired(end));
+        let mut step = a.elector.decide(Outcome::Held, Some(lease), String::new());
+        step.authorized = true;
+        assert_eq!(
+            step.next_delay(updated + Duration::from_millis(50), Duration::ZERO, Duration::from_millis(500)),
+            Duration::from_millis(450),
+        );
     }
 
     // ---- configuration ------------------------------------------------------

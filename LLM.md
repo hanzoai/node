@@ -693,6 +693,12 @@ A member acknowledges nothing it has not first made durable.
 
 ## A promote swap with an unknown outcome (`daemon/src/ha/lease_coordinator.rs`)
 
+Lease reads share one renewal interval with acquisition of the elector lock, capped at five seconds.
+Position reads and readbacks each have the same bound. At most two backend reads per elector may
+finish replica repair after the waiter leaves. A late answer cannot grant authority or start a swap.
+The deadline never cancels or retries a lease write. Renewal timing uses the exact fractional UTC
+timestamp. Expiry still rounds down to the whole second so older peers fence at the same instant.
+
 A lease swap whose outcome is unknown (`BackendError::OutcomeUnknown`) reads the lease back and counts as
 won when the record is the one written (`Elector::swap`); any other read leaves the takeover unclaimed.
 
