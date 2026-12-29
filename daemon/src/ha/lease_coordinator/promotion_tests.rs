@@ -820,6 +820,25 @@ struct ForgetsTheReply {
     lands: bool,
     fired: std::sync::atomic::AtomicBool,
     hold_reads: Option<Arc<Notify>>,
+    hold_position: Option<Arc<PositionGate>>,
+}
+
+#[derive(Default)]
+struct PositionGate {
+    read: bool,
+    attempts: std::sync::atomic::AtomicUsize,
+    release: Notify,
+}
+
+impl ForgetsTheReply {
+    async fn wait_position(&self, key: &str, read: bool) {
+        if let Some(gate) = &self.hold_position {
+            if gate.read == read && key.starts_with(&positions_prefix(CANONICAL_PG_WRITER_KEY)) {
+                gate.attempts.fetch_add(1, Ordering::SeqCst);
+                gate.release.notified().await;
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -839,6 +858,7 @@ impl StorageBackend for ForgetsTheReply {
         revision: i64,
         keys_only: bool,
     ) -> Result<(i64, Option<crate::ha::backend::KeyValue>), BackendError> {
+        self.wait_position(key, true).await;
         if let Some(gate) = &self.hold_reads {
             if key == CANONICAL_PG_WRITER_KEY && self.fired.load(Ordering::SeqCst) {
                 gate.notified().await;
@@ -865,6 +885,7 @@ impl StorageBackend for ForgetsTheReply {
         self.inner.count(key, end, revision).await
     }
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
+        self.wait_position(key, false).await;
         self.inner.create(key, value, lease).await
     }
     async fn update(
@@ -874,6 +895,7 @@ impl StorageBackend for ForgetsTheReply {
         revision: i64,
         lease: i64,
     ) -> Result<(i64, Option<crate::ha::backend::KeyValue>, bool), BackendError> {
+        self.wait_position(key, false).await;
         if key == CANONICAL_PG_WRITER_KEY && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
             if self.lands {
                 self.inner.update(key, value, revision, lease).await?;
@@ -925,6 +947,7 @@ async fn a_takeover_whose_reply_was_lost_is_still_a_won_takeover() {
         lands: true,
         fired: std::sync::atomic::AtomicBool::new(false),
         hold_reads: None,
+        hold_position: None,
     });
     let store: Arc<dyn StorageBackend> = lossy.clone();
 
@@ -947,6 +970,7 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(false),
         hold_reads: None,
+        hold_position: None,
     });
     let store: Arc<dyn StorageBackend> = lossy.clone();
 
@@ -968,6 +992,7 @@ async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(true),
         hold_reads: None,
+        hold_position: None,
     });
     t.a.eng.lock().unwrap().primary = false;
     let d = t.a.elector.reconcile(&store, t0 + s(5)).await;
@@ -990,6 +1015,7 @@ async fn slow_quorum_reads_release_the_elector_and_bound_outstanding_work() {
         lands: true,
         fired: AtomicBool::new(true),
         hold_reads: Some(Arc::clone(&gate)),
+        hold_position: None,
     });
     let a = local("a", &pg_service("a").addr, true, Verdict::Primary);
     let mut policy = a.elector.current_policy();
@@ -1042,6 +1068,7 @@ async fn a_late_readback_never_authorizes_or_replays_a_committed_renewal() {
         lands: true,
         fired: AtomicBool::new(false),
         hold_reads: Some(Arc::clone(&gate)),
+        hold_position: None,
     });
     let at = t0 + s(2);
     let d = tokio::time::timeout(s(3), a.elector.reconcile(&lossy, at)).await.unwrap();
@@ -1059,4 +1086,50 @@ async fn a_late_readback_never_authorizes_or_replays_a_committed_renewal() {
     let _done = tokio::time::timeout(s(1), a.elector.read_slots.acquire_many(2)).await.unwrap().unwrap();
     let after = inner.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap();
     assert_eq!(after.mod_revision, committed.mod_revision);
+}
+
+#[tokio::test]
+async fn expired_publication_wait_preserves_one_storage_operation_without_late_authority() {
+    // A delayed read must never start a write. An already dispatched create
+    // or update completes once, retaining the original observation time.
+    for (read, seed) in [(true, false), (false, false), (false, true)] {
+        let (t, t0) = trio((100, 99, 98)).await;
+        let el = &t.b.elector;
+        let mut policy = el.current_policy();
+        policy.renew_interval_ms = 500;
+        el.apply_policy(&policy);
+        if seed {
+            assert_eq!(el.reconcile(&t.store, t0).await.outcome, Outcome::Follower);
+        }
+        let gate = Arc::new(PositionGate { read, ..Default::default() });
+        let store: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+            inner: Arc::clone(&t.store),
+            lands: true,
+            fired: AtomicBool::new(true),
+            hold_reads: None,
+            hold_position: Some(Arc::clone(&gate)),
+        });
+        let original = lease_of(&t.store).await;
+        let at = t0 + s(1);
+        for tick in [at, at + s(1)] {
+            let step = tokio::time::timeout(s(3), el.reconcile(&store, tick)).await.unwrap();
+            assert_eq!((step.outcome, step.authorized), (Outcome::Follower, false));
+            assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(el.position_slot.available_permits(), 0);
+        }
+        gate.release.notify_one();
+        let permit = tokio::time::timeout(s(2), el.position_slot.acquire()).await.unwrap().unwrap();
+        drop(permit);
+        let positions = el.read_positions(&t.store, at + s(40), s(30)).await.unwrap();
+        if read {
+            assert!(positions.is_empty());
+        } else {
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].0.updated_at, system_time_to_rfc3339(at));
+            assert!(!positions[0].1, "the late write must already be stale");
+        }
+        assert_eq!(lease_of(&t.store).await, original);
+        assert!(t.b.eng.lock().unwrap().promotes.is_empty());
+        assert!(t.b.eng.lock().unwrap().keepalives.is_empty());
+    }
 }

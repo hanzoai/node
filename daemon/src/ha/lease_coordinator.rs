@@ -864,6 +864,8 @@ pub struct Elector {
     // One outstanding quorum read may finish replica repair in the background.
     // Allow a fresh read on the next tick, but cap detached work per service.
     read_slots: Arc<Semaphore>,
+    // At most one advisory storage operation per service can outlive its waiter.
+    position_slot: Arc<Semaphore>,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -901,6 +903,7 @@ impl Elector {
             verify,
             promotion: cfg.promotion.clone(),
             read_slots: Arc::new(Semaphore::new(2)),
+            position_slot: Arc::new(Semaphore::new(1)),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -1209,7 +1212,9 @@ impl Elector {
             // quorum read and CAS. A late write retains its original timestamp.
             let budget = (policy.renew_interval / 2).min(Duration::from_secs(2));
             let mut phase = "position-hook";
-            if tokio::time::timeout(budget, self.publish_position(backend, hook, now, &mut phase)).await.is_err() {
+            let deadline = start + budget;
+            let publication = self.publish_position(backend, hook, now, deadline, &mut phase);
+            if tokio::time::timeout_at(deadline, publication).await.is_err() {
                 self.report_phase(phase, "publication timed out", start);
             }
         }
@@ -1256,11 +1261,41 @@ impl Elector {
         );
     }
 
+    /// A storage read can start durable replica repair, and a CAS can own a
+    /// whole group commit. Dropping the publication wait must not cancel either.
+    /// Only this one storage operation survives a timeout. The caller must get
+    /// the permit back before it can start another phase.
+    async fn position_io<T: Send + 'static>(
+        slot: tokio::sync::OwnedSemaphorePermit,
+        deadline: Instant,
+        op: impl Future<Output = Result<T, BackendError>> + Send + 'static,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, T), BackendError> {
+        tokio::spawn(async move {
+            if Instant::now() >= deadline {
+                return Err(BackendError::Internal("missed position deadline".into()));
+            }
+            let result = op.await?;
+            Ok((slot, result))
+        })
+        .await
+        .map_err(|_| BackendError::Internal("position storage task failed".into()))?
+    }
+
     /// Writes this node's engine position into the quorum, where every member
     /// reads it before deciding who may promote. A hook that does not answer
     /// publishes nothing, so the record goes stale and this node is passed over.
-    async fn publish_position(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, now: SystemTime, phase: &mut &'static str) {
+    async fn publish_position(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        now: SystemTime,
+        deadline: Instant,
+        phase: &mut &'static str,
+    ) {
         let began = Instant::now();
+        let Ok(slot) = Arc::clone(&self.position_slot).try_acquire_owned() else {
+            return self.report_phase("position-busy", "prior publication still running", began);
+        };
         let p = match hook.position().await {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
@@ -1280,18 +1315,25 @@ impl Elector {
             return self.report_phase("position-encode", "serialization failed", began);
         };
         *phase = "position-read";
-        let existing = match backend.get(&key, 0, false).await {
-            Ok((_, kv)) => kv,
+        let reader = Arc::clone(backend);
+        let read_key = key.clone();
+        let (slot, (_, existing)) = match Self::position_io(slot, deadline, async move {
+            reader.get(&read_key, 0, false).await
+        }).await {
+            Ok(result) => result,
             Err(e) => return self.report_phase(phase, &e.to_string(), began),
         };
         *phase = "position-write";
-        let result = match existing {
-            None => backend.create(&key, value, 0).await.map(|_| true),
-            Some(kv) => backend.update(&key, value, kv.mod_revision, 0).await.map(|(_, _, ok)| ok),
-        };
+        let writer = Arc::clone(backend);
+        let result = Self::position_io(slot, deadline, async move {
+            match existing {
+                None => writer.create(&key, value, 0).await.map(|_| true),
+                Some(kv) => writer.update(&key, value, kv.mod_revision, 0).await.map(|(_, _, ok)| ok),
+            }
+        }).await;
         match result {
-            Ok(true) => {}
-            Ok(false) => self.report_phase(phase, "revision changed", began),
+            Ok((_, true)) => {}
+            Ok((_, false)) => self.report_phase(phase, "revision changed", began),
             Err(e) => self.report_phase(phase, &e.to_string(), began),
         }
     }
