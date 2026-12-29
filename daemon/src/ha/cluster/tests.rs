@@ -2741,3 +2741,104 @@ async fn read_index_saturated_quorum_times_out_without_dial_or_probe_queue() {
     }
     b.stop().await;
 }
+
+#[tokio::test]
+async fn forward_admission_timeout_sends_nothing_and_does_not_depose() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.rpc_timeout = Duration::from_millis(100);
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    let _held = b
+        .forward_slots
+        .try_acquire_many(MAX_FORWARD_WRITES as u32)
+        .unwrap();
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    let result = tokio::time::timeout(Duration::from_secs(1), b.create("/busy", vec![1], 0))
+        .await
+        .expect("local contention triggered retries");
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+    assert!(b.serving.lock().unwrap().is_empty());
+    assert_eq!(b.cluster_role().1, "n0");
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn forward_admission_rechecks_writer_before_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = QuasarBackend::open_with_overrides(cfg(dir.path(), "n1"), HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    b.ingest_heartbeat(beat("n2", 0)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    let held = b
+        .forward_slots
+        .try_acquire_many(MAX_FORWARD_WRITES as u32)
+        .unwrap();
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    let mut pending = std::pin::pin!(b.create("/changed", vec![1], 0));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    b.state.write().unwrap().alive.remove("n0");
+    assert_eq!(b.cluster_role().1, "n1");
+    drop(held);
+    assert!(matches!(pending.await, Err(BackendError::NoLeader)));
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+    assert!(b.serving.lock().unwrap().is_empty());
+    assert_eq!(b.forward_slots.available_permits(), MAX_FORWARD_WRITES);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn forward_admission_releases_after_a_lost_reply_without_retrying() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.peers[0].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    let held = b
+        .forward_slots
+        .try_acquire_many(MAX_FORWARD_WRITES as u32)
+        .unwrap();
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    let mut pending = std::pin::pin!(b.create("/once", vec![1], 0));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    drop(held);
+    let receive = async {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let (frame, _) = read_frame_async(&mut sock).await.unwrap().unwrap();
+        assert_eq!(frame.msg_type, MSG_FORWARD_WRITE_REQ);
+        assert_eq!(
+            decode_forward_write_req(&frame.payload).unwrap().key,
+            "/once"
+        );
+        drop(sock);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(pending, receive)
+    })
+    .await
+    .expect("handoff waited for a second reply");
+    assert!(matches!(result, Err(BackendError::OutcomeUnknown(_))));
+    assert_eq!(
+        b.transport.req_seq.load(Ordering::Relaxed),
+        seq.wrapping_add(1)
+    );
+    assert_eq!(b.forward_slots.available_permits(), MAX_FORWARD_WRITES);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+    b.stop().await;
+}

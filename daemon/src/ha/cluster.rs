@@ -109,6 +109,7 @@ const PEER_POOL_SIZE: usize = 32;
 // accumulate a socket (and a Pure-PQ handshake) per read that already won
 // quorum elsewhere. Read admission never consumes the append permit.
 const READ_INDEX_PER_PEER: usize = 8;
+const MAX_FORWARD_WRITES: usize = 32;
 
 struct PeerLimits {
     append: Arc<Semaphore>,
@@ -1334,6 +1335,7 @@ pub struct QuasarBackend {
     pull_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
     peer_limits: StdRwLock<HashMap<String, PeerLimits>>,
+    forward_slots: Semaphore,
     closed: AtomicBool,
     /// Set when this member's own storage failed. A halted member sends no
     /// heartbeat, answers no peer, claims no quorum and is nobody's writer;
@@ -1478,6 +1480,7 @@ impl QuasarBackend {
             pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_limits: StdRwLock::new(peer_limits),
+            forward_slots: Semaphore::new(MAX_FORWARD_WRITES),
             closed: AtomicBool::new(false),
             halted: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
@@ -3553,7 +3556,33 @@ impl QuasarBackend {
         writer_addr: &str,
         req: ForwardWriteReq,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
-        let handed = self.hand_to_writer(writer_addr, req).await;
+        // There is one elected writer. Bound all handoffs together, even
+        // across a change of writer, without borrowing a replication slot.
+        // Local contention is not evidence against a peer: fail before the
+        // deposing/retry path, while the request is still certainly unsent.
+        let budget = self.cfg.rpc_timeout;
+        let (permit, remaining) = match self.forward_slots.try_acquire() {
+            Ok(permit) => (permit, budget),
+            Err(_) => {
+                let started = tokio::time::Instant::now();
+                let (quorum, writer, addr, term, _) = self.cluster_role();
+                if !quorum || writer == self.cfg.node_id || addr != writer_addr {
+                    return Err(BackendError::NoLeader);
+                }
+                let wait = (budget / 4).min(Duration::from_millis(250));
+                let permit = tokio::time::timeout_at(started + wait, self.forward_slots.acquire())
+                    .await
+                    .map_err(|_| BackendError::NoLeader)?
+                    .map_err(|_| BackendError::NoLeader)?;
+                let (quorum, current, addr, current_term, _) = self.cluster_role();
+                let elapsed = started.elapsed();
+                if !quorum || current != writer || addr != writer_addr || current_term != term || elapsed >= wait {
+                    return Err(BackendError::NoLeader);
+                }
+                (permit, budget.saturating_sub(elapsed))
+            }
+        };
+        let handed = self.hand_to_writer(writer_addr, req, permit, remaining).await;
         if let Some(writer) = self.peers().into_iter().find(|p| p.addr == writer_addr) {
             match &handed {
                 Ok(Some(_)) => self.served(&writer.id),
@@ -3567,17 +3596,21 @@ impl QuasarBackend {
         &self,
         writer_addr: &str,
         req: ForwardWriteReq,
+        permit: tokio::sync::SemaphorePermit<'_>,
+        timeout: Duration,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
-        let frame = match self
+        let result = self
             .transport
             .call_once(
                 writer_addr,
                 MSG_FORWARD_WRITE_REQ,
                 encode_forward_write_req(&req),
-                self.cfg.rpc_timeout,
+                timeout,
             )
-            .await
-        {
+            .await;
+        // Catch-up can wait on a snapshot. It owns a separate gate.
+        drop(permit);
+        let frame = match result {
             Ok(f) => f,
             Err(CallFail {
                 fate: Fate::NotSent,
