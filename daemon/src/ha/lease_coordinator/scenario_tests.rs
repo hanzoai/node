@@ -3,7 +3,7 @@
 
 //! What happens when one server fails or stops, and when two steps meet.
 
-use super::promotion_tests::{lease_of, s, trio};
+use super::promotion_tests::{lease_of, s, trio, Node, Trio};
 use super::*;
 use crate::ha::backend::{BatchOp, KeyValue};
 use crate::ha::promoter::unfenced_prefix;
@@ -109,4 +109,124 @@ async fn a_record_written_between_the_check_and_the_swap_ends_the_lease_just_won
     assert!(lease_of(&t.store).await.is_expired(late), "nothing is left to renew");
     let d = t.b.elector.reconcile(&t.store, late + s(5)).await;
     assert!(!d.authorized && t.b.eng.lock().unwrap().promotes.is_empty(), "{d:?}");
+}
+
+/// The lease (30 s), its grace and two steps.
+const BOUND: u64 = 45;
+
+/// Every engine's durability floor is on, as a promotion leaves it.
+async fn floored() -> (Trio, SystemTime) {
+    let (t, t0) = trio((100, 100, 100)).await;
+    for n in [&t.a, &t.b, &t.c] {
+        n.eng.lock().unwrap().floor = true;
+    }
+    // The first step promotes a at the lease epoch; the next one reads its floor.
+    for at in [1, 2] {
+        assert!(t.a.elector.reconcile(&t.store, t0 + s(at)).await.authorized);
+    }
+    (t, t0)
+}
+
+/// Steps `live` every five seconds until one of `writers` is writable.
+async fn writes_within(t: &Trio, live: &[&Node], writers: &[&Node], t0: SystemTime, from: u64) -> Option<u64> {
+    for at in (from..from + BOUND).step_by(5) {
+        for n in live {
+            n.elector.reconcile(&t.store, t0 + s(at)).await;
+        }
+        if writers.iter().any(|n| n.eng.lock().unwrap().writable()) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+async fn recorded(t: &Trio, member: &str) -> bool {
+    t.store.get(&marker(member), 0, false).await.unwrap().1.is_some()
+}
+
+async fn ledger(store: &Arc<dyn StorageBackend>) -> String {
+    serde_json::to_string(&StateLedger::list(store, 1, 0).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_primary_server_that_is_gone_fails_over_within_the_bound() {
+    let (t, t0) = floored().await;
+    let at = writes_within(&t, &[&t.b, &t.c], &[&t.b], t0, 6).await;
+    assert!(at.is_some_and(|at| at <= BOUND), "{at:?}");
+    assert!(!recorded(&t, "a").await);
+}
+
+#[tokio::test]
+async fn a_record_left_by_a_server_that_is_gone_is_passed_once_the_others_detach() {
+    let (t, t0) = floored().await;
+    // a's last step could not renew its engine, and then its server was lost.
+    t.a.eng.lock().unwrap().hook_down = true;
+    t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+    assert!(recorded(&t, "a").await);
+    let at = writes_within(&t, &[&t.b, &t.c], &[&t.b], t0, 11).await;
+    assert!(at.is_some_and(|at| at <= 6 + BOUND), "{at:?}");
+    assert!(t.c.eng.lock().unwrap().detached || t.c.eng.lock().unwrap().demote_follows.last() == Some(&Some("192.0.2.2:5432".into())));
+    assert!(ledger(&t.store).await.contains("passed the unfenced record of a"), "the loss is on record");
+}
+
+#[tokio::test]
+async fn a_crashed_engine_fails_over_once_the_others_have_detached() {
+    let (t, t0) = floored().await;
+    t.a.eng.lock().unwrap().unreachable = true;
+    let at = writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b], t0, 6).await;
+    assert!(at.is_some_and(|at| at <= BOUND), "{at:?}");
+    assert_eq!(lease_of(&t.store).await.node, "b");
+}
+
+#[tokio::test]
+async fn a_crashed_engine_halts_while_the_proof_cannot_be_had() {
+    // The floor was off.
+    let (t, t0) = floored().await;
+    t.a.eng.lock().unwrap().floor = false;
+    t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    t.a.eng.lock().unwrap().unreachable = true;
+    assert_eq!(writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b, &t.c], t0, 6).await, None);
+    assert!(!t.b.eng.lock().unwrap().detached, "nothing to detach for");
+
+    // The floor was on, and a member will not detach.
+    let (t, t0) = floored().await;
+    t.c.eng.lock().unwrap().cannot_detach = true;
+    t.a.eng.lock().unwrap().unreachable = true;
+    assert_eq!(writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b, &t.c], t0, 6).await, None);
+    let d = t.b.elector.reconcile(&t.store, t0 + s(55)).await;
+    assert!(d.detail.contains("c not shown to have detached"), "{d:?}");
+
+    // The floor was on, and a member is not there to say.
+    let (t, t0) = floored().await;
+    t.a.eng.lock().unwrap().unreachable = true;
+    assert_eq!(writes_within(&t, &[&t.a, &t.b], &[&t.b], t0, 6).await, None);
+}
+
+#[tokio::test]
+async fn a_demote_that_answers_502_holds_elections_until_the_proof_or_a_confirmed_fence() {
+    for fence_took in [true, false] {
+        let (t, t0) = floored().await;
+        {
+            let mut a = t.a.eng.lock().unwrap();
+            a.demote_502_fenced = fence_took;
+            a.demote_502_unfenced = !fence_took;
+            a.misconfigured = false;
+            a.ready = true;
+        }
+        // Its probe fails, so it withholds and demotes.
+        t.a.eng.lock().unwrap().unreachable = false;
+        t.a.eng.lock().unwrap().primary = false;
+        t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+        assert!(recorded(&t, "a").await, "not confirmed, so recorded: took={fence_took}");
+        // Confirmed on a later step: the record goes, and is not written again.
+        {
+            let mut a = t.a.eng.lock().unwrap();
+            (a.demote_502_fenced, a.demote_502_unfenced) = (false, false);
+        }
+        t.a.elector.reconcile(&t.store, t0 + s(11)).await;
+        assert!(!recorded(&t, "a").await);
+        t.a.eng.lock().unwrap().unreachable = true;
+        t.a.elector.reconcile(&t.store, t0 + s(16)).await;
+        assert!(!recorded(&t, "a").await, "a confirmed fence is not recorded as unconfirmed again");
+    }
 }

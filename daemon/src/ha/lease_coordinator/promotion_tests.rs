@@ -39,6 +39,18 @@ pub(crate) struct Eng {
     pub(crate) link_down: bool,
     /// The engine cannot say how far its data goes.
     pub(crate) no_position: bool,
+    /// The engine's durability floor is on.
+    pub(crate) floor: bool,
+    /// A replica told to follow no writer.
+    pub(crate) detached: bool,
+    /// Refuses to detach.
+    pub(crate) cannot_detach: bool,
+    /// A demote fences the engine and then answers 502.
+    pub(crate) demote_502_fenced: bool,
+    /// A demote answers 502 and fences nothing.
+    pub(crate) demote_502_unfenced: bool,
+    /// The engine is gone: the probe gets no answer and the hook reaches nothing.
+    pub(crate) unreachable: bool,
     /// Members the last promote was told it was decided without.
     pub(crate) unread: Vec<String>,
     pub(crate) promotes: Vec<u64>,
@@ -108,7 +120,13 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 }
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
-                    if e.hook_down || (line.starts_with("GET /position") && e.position_down) {
+                    let demote = line.starts_with("POST /demote");
+                    let detach = body["detach"].as_bool() == Some(true);
+                    let refused = e.unreachable
+                        || e.hook_down
+                        || (line.starts_with("GET /position") && e.position_down)
+                        || (demote && (e.demote_502_unfenced || (detach && e.cannot_detach)));
+                    if refused {
                         (502, serde_json::json!({ "error": "kv: AUTH refused" }).to_string())
                     } else if line.starts_with("GET /position") {
                         (
@@ -119,7 +137,9 @@ pub(crate) async fn serve(eng: Shared) -> String {
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
                                 "reseeded": true,
-                                "linked": (!e.primary).then_some(!e.link_down),
+                                "linked": (!e.primary).then_some(!e.link_down && !e.detached),
+                                "floor": e.floor,
+                                "detached": e.detached,
                             })
                             .to_string(),
                         )
@@ -143,7 +163,12 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         e.fenced_epoch = e.fenced_epoch.max(epoch);
                         e.demotes.push(epoch);
                         e.demote_follows.push(body["follow"].as_str().map(String::from));
-                        (200, "{}".into())
+                        e.detached = detach || (e.detached && body["follow"].is_null());
+                        if e.demote_502_fenced {
+                            (502, String::new())
+                        } else {
+                            (200, "{}".into())
+                        }
                     } else if line.starts_with("POST /keepalive") {
                         if epoch < e.fenced_epoch || epoch > e.promoted_epoch {
                             (409, String::new())
@@ -217,6 +242,7 @@ pub(super) async fn node(id: &str, dir: &std::path::Path, primary: bool, positio
     let verify: Verifier = Arc::new(move || {
         let e = cell.lock().unwrap();
         let v = match (e.misconfigured, e.primary) {
+            _ if e.unreachable => Verdict::Unreachable,
             (true, _) => Verdict::Misconfigured,
             (false, true) => Verdict::Primary,
             (false, false) => Verdict::NotPrimary,

@@ -826,6 +826,7 @@ pub struct Elector {
     policy: StdMutex<RuntimePolicy>,
     verify: Verifier,
     promotion: Promotion,
+    engine: StdMutex<Engine>,
     /// The lease record's revision, and when this node first saw it by its own clock.
     watched: StdMutex<(i64, SystemTime)>,
     /// Highest epoch observed and last ledgered transition; held across a whole
@@ -864,6 +865,7 @@ impl Elector {
             policy: StdMutex::new(runtime),
             verify,
             promotion: cfg.promotion.clone(),
+            engine: StdMutex::default(),
             watched: StdMutex::new((0, UNIX_EPOCH)),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
@@ -1076,20 +1078,30 @@ impl Elector {
         match result {
             Ok(Some(committed_rev)) => {
                 state.high_water = state.high_water.max(next.epoch);
+                let mut passed = Vec::new();
                 if matches!(won, Outcome::TookOver | Outcome::Reacquired | Outcome::Granted) && self.hook().is_some() {
-                    if let Some(why) = self.unfenced_elsewhere(backend).await {
-                        return self.give_back(backend, now, committed_rev, next, won, why).await;
+                    match self.blocked_after_swap(backend, now, rev, &next).await {
+                        Ok(members) => passed = members,
+                        Err(why) => return self.give_back(backend, now, committed_rev, next, won, why).await,
                     }
                 }
-                let detail = match &state.unread {
+                let mut detail = match &state.unread {
                     (epoch, unread) if *epoch == next.epoch && !unread.is_empty() => {
                         format!("unread: {}", unread.join(", "))
                     }
                     _ => String::new(),
                 };
-                if !detail.is_empty() {
+                if !passed.is_empty() {
+                    let lost = format!(
+                        "passed the unfenced record of {}: what it acknowledged and had not replicated is lost",
+                        passed.join(", ")
+                    );
+                    eprintln!("hanzod ha {}: epoch {} {lost}", self.service.name, next.epoch);
+                    detail = if detail.is_empty() { lost } else { format!("{detail}; {lost}") };
+                }
+                if let Some(unread) = detail.strip_prefix("unread: ") {
                     eprintln!(
-                        "hanzod ha {}: epoch {} is decided WITHOUT the position of some members: {detail}",
+                        "hanzod ha {}: epoch {} is decided WITHOUT the position of some members: {unread}",
                         self.service.name, next.epoch
                     );
                 }
@@ -1129,7 +1141,10 @@ impl Elector {
         };
         let began = Instant::now();
         let clock = move || now + began.elapsed();
-        self.mark_lapse(backend, now, policy.renew_interval).await;
+        let lapsed = self.mark_lapse(backend, now, policy.renew_interval).await;
+        if let Some(lease) = lapsed.filter(|_| policy.takeover && policy.fencing) {
+            self.detach_for_election(backend, &hook, &lease).await;
+        }
         self.publish_position(backend, &hook, now).await;
         let mut d = self.reconcile_core(backend, now, policy).await;
         // A holder that is not authorized has lost its lease, whatever the
@@ -1183,14 +1198,14 @@ impl Elector {
                 "waiting out the old holder's fencing grace".into(),
             );
         }
-        if let Some(why) = self.unfenced_elsewhere(backend).await {
-            return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
-        }
         let records = match self.read_positions(backend, now, Some(rev), policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
         let active_members = self.active_members(backend);
+        if let Err(why) = self.unfenced_elsewhere(backend, &active_members, &records).await {
+            return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
+        }
         if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &active_members, &records) {
             crate::proc::rate_limited_eprintln(
                 "ha.promote.ineligible",
@@ -1209,6 +1224,7 @@ impl Elector {
             return won;
         }
         let (name, key) = (self.service.name, self.service.key);
+        self.opening(true);
         let ttl = (sent + policy.lease_ttl).duration_since(now).unwrap_or_default();
         let failure = match hook.promote_unread(name, epoch, &self.node_id, key, &unread, ttl).await {
             Err(e) => Some(format!("promote failed: {e}")),
@@ -1551,7 +1567,10 @@ impl Elector {
         };
         // Not even an operator's grant makes a writer beside one that was not
         // confirmed fenced: the record is deleted first.
-        if let Some(why) = self.unfenced_elsewhere(backend).await {
+        let members = self.active_members(backend);
+        self.mark_lapse(backend, clock(), policy.renew_interval).await;
+        let records = self.read_positions(backend, clock(), rev, policy.lease_ttl).await.unwrap_or_default();
+        if let Err(why) = self.unfenced_elsewhere(backend, &members, &records).await {
             return self.decide(Outcome::Refused, None, why);
         }
         let sent = clock();
@@ -1566,9 +1585,6 @@ impl Elector {
         // The operator decides; what was not read is recorded all the same.
         st.unread = (epoch, Vec::new());
         if self.hook().is_some() {
-            let members = self.active_members(backend);
-            self.mark_lapse(backend, now, policy.renew_interval).await;
-            let records = self.read_positions(backend, now, rev, policy.lease_ttl).await.unwrap_or_default();
             st.unread.1 = unread_among(&members, &records);
             st.unread.1.retain(|m| m != &self.node_id);
         }
@@ -1822,6 +1838,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 mod election;
 mod fencing;
+use fencing::Engine;
 #[cfg(test)]
 mod failover_tests;
 #[cfg(test)]

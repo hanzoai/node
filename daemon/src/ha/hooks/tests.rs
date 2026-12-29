@@ -6,7 +6,7 @@ use super::pg::tests as pgt;
 use super::*;
 
 fn call(epoch: u64, holder: &str) -> Call {
-    Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), unread: Vec::new() }
+    Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), unread: Vec::new(), detach: false }
 }
 
 async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {

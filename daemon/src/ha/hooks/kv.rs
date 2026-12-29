@@ -17,6 +17,8 @@ use tokio::net::TcpStream;
 const REFUSE_ALL: &str = "99";
 const FENCE_KEY: &str = "hanzo:fenced_epoch";
 const PROBE_KEY: &str = "hanzo:fence_probe";
+/// Where a detached replica is pointed: a port nothing listens on.
+const NOWHERE: (&str, &str) = ("127.0.0.1", "1");
 
 #[derive(Debug, Clone)]
 pub struct KvBackend {
@@ -186,11 +188,26 @@ impl KvBackend {
     }
 
     async fn info(&self) -> Result<Reading, HookError> {
-        let Resp::Bulk(Some(b)) = self.one(&["INFO", "replication"]).await? else {
+        let cmds = [
+            vec!["INFO", "replication"],
+            vec!["CONFIG", "GET", "min-replicas-to-write"],
+            vec!["CONFIG", "GET", "min-replicas-max-lag"],
+        ];
+        let mut replies = self.run(&cmds).await?.into_iter();
+        let Some(Resp::Bulk(Some(b))) = replies.next() else {
             return Err(HookError::Engine("INFO replication: bad reply".into()));
         };
-        parse_info(&String::from_utf8_lossy(&b))
+        // The floor needs both settings above zero; one that cannot be read is off.
+        let floor = replies.len() == 2 && replies.all(|r| above_zero(&r));
+        Ok(Reading { floor, ..parse_info(&String::from_utf8_lossy(&b))? })
     }
+}
+
+/// Whether a `CONFIG GET` reply holds a number above zero.
+fn above_zero(reply: &Resp) -> bool {
+    let Resp::Array(v) = reply else { return false };
+    let Some(Resp::Bulk(Some(b))) = v.get(1) else { return false };
+    std::str::from_utf8(b).ok().and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > 0)
 }
 
 pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
@@ -215,7 +232,8 @@ pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
         Role::Primary => off == 0,
         Role::Replica => linked != Some(true) && off <= 1,
     };
-    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked })
+    let detached = get("master_host").as_deref() == Some(NOWHERE.0) && get("master_port").as_deref() == Some(NOWHERE.1);
+    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked, floor: false, detached })
 }
 
 impl Backend for KvBackend {
@@ -267,6 +285,17 @@ impl Backend for KvBackend {
                 Resp::Array(v) if matches!(v.get(1), Some(Resp::Bulk(Some(b))) if b == self.min_replicas.to_string().as_bytes()) => Ok(()),
                 other => Err(HookError::Engine(format!("durability floor not applied: {other:?}"))),
             }
+        })
+    }
+
+    /// The replica keeps its data and its offset, and its old writer loses it.
+    fn detach(&self) -> BoxFut<'_, Result<(), HookError>> {
+        Box::pin(async move {
+            self.ok(&["REPLICAOF", NOWHERE.0, NOWHERE.1]).await?;
+            if !self.info().await?.detached {
+                return Err(HookError::Engine("still following a writer".into()));
+            }
+            Ok(())
         })
     }
 
@@ -380,8 +409,8 @@ pub(crate) mod tests {
                                 "+OK\r\n".into()
                             }
                             ("CONFIG", "GET") => {
-                                let v = s.min_replicas.to_string();
-                                format!("*2\r\n$21\r\nmin-replicas-to-write\r\n${}\r\n{}\r\n", v.len(), v)
+                                let v = if a[2] == "min-replicas-max-lag" { "10".to_string() } else { s.min_replicas.to_string() };
+                                format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", a[2].len(), a[2], v.len(), v)
                             }
                             ("SET", _) if !s.master => "-READONLY You can't write against a read only replica.\r\n".into(),
                             ("SET", _) if s.min_replicas > 1 => "-NOREPLICAS Not enough good replicas to write.\r\n".into(),
@@ -410,7 +439,9 @@ pub(crate) mod tests {
                                     format!("role:master\r\nmaster_repl_offset:{}\r\n", s.offset)
                                 } else {
                                     let link = if s.link_down { "down" } else { "up" };
-                                    format!("role:slave\r\nmaster_link_status:{link}\r\nslave_repl_offset:{}\r\n", s.offset)
+                                    let to = s.following.as_deref().and_then(|f| f.rsplit_once(':'));
+                                    let to = to.map(|(h, p)| format!("master_host:{h}\r\nmaster_port:{p}\r\n")).unwrap_or_default();
+                                    format!("role:slave\r\n{to}master_link_status:{link}\r\nslave_repl_offset:{}\r\n", s.offset)
                                 };
                                 format!("${}\r\n{}\r\n", t.len(), t)
                             }
@@ -503,6 +534,7 @@ pub(crate) mod tests {
             follow: None,
             ttl_ms: None,
             unread: Vec::new(),
+            detach: false,
         };
         backend.make_writable(&call).await.unwrap();
         {
