@@ -121,8 +121,10 @@ pub struct Position {
     /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linked: Option<bool>,
-    /// A write is acknowledged only with a replica: the engine's durability floor is on.
+    /// The configured durability floor is on: a write is acknowledged only with a replica.
     pub floor: bool,
+    /// The engine reads as fenced: it acknowledges no write.
+    pub sealed: bool,
     /// A replica configured to follow no writer.
     pub detached: bool,
 }
@@ -159,6 +161,7 @@ pub struct Reading {
     /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
     pub linked: Option<bool>,
     pub floor: bool,
+    pub sealed: bool,
     pub detached: bool,
 }
 
@@ -204,11 +207,13 @@ pub struct Hook<B: Backend> {
     until: std::sync::Mutex<Option<Instant>>,
     /// hanzod is stopping: nothing opens the engine again.
     retired: AtomicBool,
+    /// An open began and did not complete: the engine may be writable without its floor.
+    half_open: AtomicBool,
 }
 
 impl<B: Backend> Hook<B> {
     pub fn new(node: impl Into<String>, fence: Fence, backend: B) -> Self {
-        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), seen: AtomicU64::new(0), until: std::sync::Mutex::new(None), retired: AtomicBool::new(false) }
+        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), seen: AtomicU64::new(0), until: std::sync::Mutex::new(None), retired: AtomicBool::new(false), half_open: AtomicBool::new(false) }
     }
 
     /// Start fenced. A hook that has just started knows no lease; the engine is
@@ -292,15 +297,32 @@ impl<B: Backend> Hook<B> {
             drop(_g);
             return self.position().await;
         }
-        if !was_open {
+        if !was_open || self.half_open.load(Ordering::SeqCst) {
             if Instant::now() >= deadline {
                 return Err(HookError::Engine("the keepalive's ttl lapsed before the engine could be opened".into()));
             }
-            self.backend.make_writable(call).await?;
+            self.open(call).await?;
         }
         self.arm(deadline);
         drop(_g);
         self.position().await
+    }
+
+    /// Opens the engine, under the gate. An open that fails part way may leave
+    /// it writable without its floor, so it is fenced again.
+    async fn open(&self, call: &Call) -> Result<(), HookError> {
+        self.half_open.store(true, Ordering::SeqCst);
+        let Err(e) = self.backend.make_writable(call).await else {
+            self.half_open.store(false, Ordering::SeqCst);
+            return Ok(());
+        };
+        let fenced = self.backend.fence_writes().await;
+        if let Err(f) = &fenced {
+            eprintln!("hanzod ha hook: not fenced after a failed open: {}", f.message());
+        }
+        // A fence that did not take is retried by the watchdog, at once.
+        *self.until.lock().unwrap() = fenced.is_err().then(Instant::now);
+        Err(e)
     }
 
     pub async fn position(&self) -> Result<Position, HookError> {
@@ -312,7 +334,7 @@ impl<B: Backend> Hook<B> {
             (self.backend.role_position().await?, true)
         };
         self.observe(reading.timeline);
-        let Reading { role, position, timeline, linked, floor, detached } = reading;
+        let Reading { role, position, timeline, linked, floor, sealed, detached } = reading;
         Ok(Position {
             linked: linked.filter(|_| role == Role::Replica),
             role,
@@ -321,7 +343,8 @@ impl<B: Backend> Hook<B> {
             fenced_epoch: rec.epoch,
             ready: self.ready.load(Ordering::SeqCst),
             reseeded,
-            floor,
+            floor: floor && !self.half_open.load(Ordering::SeqCst),
+            sealed,
             detached: detached && role == Role::Replica,
         })
     }
@@ -443,7 +466,7 @@ impl<B: Backend> Hook<B> {
                 },
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        self.backend.make_writable(call).await?;
+        self.open(call).await?;
         if let Ok(reading) = self.backend.role_position().await {
             self.observe(reading.timeline);
         }
@@ -557,7 +580,7 @@ impl<B: Backend> Api for Hook<B> {
 #[cfg(test)]
 pub(crate) mod fixture {
     pub(crate) use super::pg::tests::{fake, follow, Fake};
-    pub(crate) use super::kv::tests::fake as kv;
+    pub(crate) use super::kv::tests::{fake as kv, FakeKv};
     pub(crate) use super::server::serve_on;
 }
 

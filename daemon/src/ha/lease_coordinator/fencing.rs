@@ -41,7 +41,7 @@ impl Elector {
         engine.floor = p.floor;
         // A primary that would acknowledge a write alone is not the engine
         // that was confirmed fenced.
-        if p.role == "primary" && !p.floor {
+        if p.role == "primary" && !p.floor && !p.sealed {
             engine.fenced = false;
         }
     }

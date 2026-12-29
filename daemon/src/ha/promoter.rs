@@ -69,6 +69,9 @@ pub struct Position {
     /// The engine acknowledges a write only with a replica.
     #[serde(default)]
     pub floor: bool,
+    /// The engine reads as fenced: it acknowledges no write.
+    #[serde(default)]
+    pub sealed: bool,
     /// A replica configured to follow no writer.
     #[serde(default)]
     pub detached: bool,

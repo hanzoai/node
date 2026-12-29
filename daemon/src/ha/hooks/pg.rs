@@ -205,6 +205,12 @@ impl<S: Sql> PgBackend<S> {
         }
     }
 
+    /// Whether the standbys a commit waits for are the configured floor, and
+    /// whether they are the fence.
+    fn floor_of(&self, names: &str) -> (bool, bool) {
+        (!names.is_empty() && names == self.sync_names, names == FENCED_SYNC)
+    }
+
     /// Whether the engine is a standby, and what the session says of its role.
     async fn state(&self) -> Result<(bool, Option<String>), HookError> {
         let r = self.sql.rows(IN_RECOVERY).await?;
@@ -231,14 +237,14 @@ pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Role, WAL position, WAL timeline, whether a commit waits for a standby, whether a standby follows no one,
+/// Role, WAL position, WAL timeline, the standbys a commit waits for (empty when it waits for none), whether a standby follows no one,
 /// and whether the hook's role is a superuser. A standby is ranked by what it
 /// has flushed, received or replayed: it may have acknowledged a commit it has not applied yet.
 const POSITION: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
     THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END \
     - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
-    (current_setting('synchronous_standby_names') <> '' AND current_setting('synchronous_commit') NOT IN ('off', 'local'))::text, \
+    (CASE WHEN current_setting('synchronous_commit') NOT IN ('off', 'local') THEN current_setting('synchronous_standby_names') ELSE '' END), \
     (current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver))::text, \
     current_setting('is_superuser')";
 
@@ -248,7 +254,7 @@ const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN
     THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
     hanzo_ha.backup_label_timeline(), \
-    (current_setting('synchronous_standby_names') <> '' AND current_setting('synchronous_commit') NOT IN ('off', 'local'))::text, \
+    (CASE WHEN current_setting('synchronous_commit') NOT IN ('off', 'local') THEN current_setting('synchronous_standby_names') ELSE '' END), \
     (current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver))::text, \
     current_setting('is_superuser')";
 
@@ -310,8 +316,8 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .ok()
                 .filter(|t| *t > 0)
                 .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
-            let (floor, detached) = (row[3] == "true", row[4] == "true");
-            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, detached })
+            let ((floor, sealed), detached) = (self.floor_of(&row[3]), row[4] == "true");
+            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, sealed, detached })
         })
     }
 
@@ -354,8 +360,8 @@ impl<S: Sql> Backend for PgBackend<S> {
                         .filter(|t| *t > 0)
                         .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
                     let backup = parse_backup_label(&row[3]);
-                    let (floor, detached) = (row[4] == "true", row[5] == "true");
-                    let reading = Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, detached };
+                    let ((floor, sealed), detached) = (self.floor_of(&row[4]), row[5] == "true");
+                    let reading = Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, sealed, detached };
                     Ok((reading, backup))
                 }
                 Err(e) if lacks_the_right(&e) => {
@@ -667,7 +673,7 @@ pub(crate) mod tests {
                 }
                 let su = if is_super(&p) { "on" } else { "off" }.to_string();
                 let set = |k: &str| p.live.get(k).cloned().unwrap_or_default();
-                let floor = (!set("synchronous_standby_names").is_empty()).to_string();
+                let floor = set("synchronous_standby_names");
                 let detached = set("primary_conninfo").is_empty().to_string();
                 if sql == BACKUP_TIMELINE {
                     if p.no_files {
