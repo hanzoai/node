@@ -16,6 +16,7 @@
 
 mod config;
 mod disk;
+mod launcher;
 mod mirror;
 mod probe;
 mod render;
@@ -164,6 +165,7 @@ pub type Sample = Arc<dyn Fn(&Path) -> io::Result<StorageMetrics> + Send + Sync>
 /// what it can hold. The machine's own is `Env::machine`.
 pub struct Env {
     pub run: Runner,
+    pub vm_help: fn(PathBuf) -> crate::table::Fut<'static, io::Result<Vec<u8>>>,
     pub root: PathBuf,
     pub kubeconfig: PathBuf,
     pub host: HostFiles,
@@ -179,6 +181,7 @@ impl Env {
     pub fn machine(kubeconfig: PathBuf) -> Env {
         Env {
             run: run::system(),
+            vm_help: launcher::help,
             root: crate::paths::data().join("node"),
             kubeconfig,
             host: HostFiles::machine(),
@@ -422,10 +425,19 @@ impl VmNode {
         put("config.yaml", &k3s)
     }
 
-    async fn start(self: &Arc<Self>, cfg: &Config) -> Result<(), Refusal> {
+    async fn launcher(&self, cfg: &Config) -> Result<PathBuf, Refusal> {
         let vm =
             (self.env.find)("hanzo-vm").ok_or((404u16, "hanzo-vm is not installed".to_string()))?;
         crate::proc::owned_by_us_alone(&vm).map_err(|e| (403u16, e.to_string()))?;
+        let help = (self.env.vm_help)(vm.clone())
+            .await
+            .map_err(|_| (503u16, "cannot verify hanzo-vm run --help".to_string()))?;
+        launcher::check(&render::vm_args(cfg, &self.state().root), &help)
+            .map_err(|e| (409u16, e))?;
+        Ok(vm)
+    }
+
+    async fn start(self: &Arc<Self>, cfg: &Config, vm: &Path) -> Result<(), Refusal> {
         let mke2fs = (self.env.find)("mke2fs").ok_or((
             404u16,
             "mke2fs is not installed: the data disk cannot be formatted".to_string(),
@@ -446,7 +458,8 @@ impl VmNode {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err((503, e.to_string())),
         }
-        let args = render::unit_args(cfg, &cfg.digest(), &vm, &self.state().root);
+        crate::proc::owned_by_us_alone(vm).map_err(|e| (403u16, e.to_string()))?;
+        let args = render::unit_args(cfg, &cfg.digest(), vm, &self.state().root);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ran = (self.env.run)(run::Cmd::new(
             run::Tool::SystemdRun,
@@ -556,9 +569,6 @@ impl VmNode {
         let _held = self.gate.lock().await;
         let unit = self.unit().await?;
         let act = unit::decide(&unit, &cfg.digest(), ask);
-        if matches!(act, Act::Start | Act::Restart) {
-            self.check_identity(cfg).await?;
-        }
         match act {
             Act::Busy => {
                 return Err((
@@ -568,10 +578,13 @@ impl VmNode {
             }
             Act::Idle | Act::Drift => {}
             Act::Adopt => self.settle(cfg),
-            Act::Start => self.start(cfg).await?,
-            Act::Restart => {
-                self.stop().await?;
-                self.start(cfg).await?;
+            Act::Start | Act::Restart => {
+                self.check_identity(cfg).await?;
+                let vm = self.launcher(cfg).await?;
+                if act == Act::Restart {
+                    self.stop().await?;
+                }
+                self.start(cfg, &vm).await?;
             }
         }
         Ok(act)
@@ -866,6 +879,7 @@ pub(crate) mod tests {
         let c = cfg.clone();
         let vm_path = vm.clone();
         let env = Env {
+            vm_help: |_| Box::pin(async { Ok(launcher::SUPPORTED.to_vec()) }),
             run,
             root: dir.path().join("node"),
             kubeconfig: dir.path().join("kubeconfig"),
@@ -1091,6 +1105,43 @@ pub(crate) mod tests {
         assert_eq!(r.node.status().await["drift"], true);
         assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
         assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+    }
+
+    #[tokio::test]
+    async fn incompatible_launcher_cannot_provision_or_replace_a_guest() {
+        for restart in [false, true] {
+            let mut r = rig();
+            if restart {
+                running(&r, "previous");
+            }
+            Arc::get_mut(&mut r.node).unwrap().env.vm_help =
+                |_| Box::pin(async { Ok(b"--net-tap <IFACE>\n--disk <PATH>".to_vec()) });
+            let (code, why) = r.node.up("tester", restart).await.unwrap_err();
+            assert_eq!(code, 409);
+            assert!(
+                why.contains("--net") && why.contains("--stop-timeout"),
+                "{why}"
+            );
+            assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+            assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
+            assert_eq!(count(&r, Tool::Hanzo, ""), 0);
+            assert!(!r.node.state().root.exists());
+            assert!(!r.cfg.data.path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_launcher_does_not_prevent_adoption_or_allow_restart() {
+        let mut r = rig();
+        Arc::get_mut(&mut r.node).unwrap().env.vm_help =
+            |_| Box::pin(async { Err(io::Error::other("private details")) });
+        running(&r, &r.cfg.digest());
+        assert!(!r.node.up("tester", false).await.unwrap());
+        let (code, why) = r.node.up("tester", true).await.unwrap_err();
+        assert_eq!(code, 503);
+        assert!(!why.contains("private details"));
+        assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+        assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
     }
 
     #[tokio::test]
