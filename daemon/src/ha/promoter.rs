@@ -393,7 +393,8 @@ pub fn majority_quorum(n: usize) -> usize {
 }
 
 /// The first fresh member whose engine is strictly further on than `me`'s, if
-/// any, or that `me` has no fresh position to compare with. Asked of an engine
+/// any, or that `me` has no fresh position of its own or of any other member to
+/// compare with: a member alone takes nothing without an operator. Asked of an engine
 /// that already answers as a primary before it takes a lapsed lease back: a
 /// primary restarted on an old or empty dataset must not become the copy the
 /// others resync from. A stale or superseded primary is not counted.
@@ -407,9 +408,14 @@ pub fn behind(
     let Some((mine, _)) = records.iter().find(|(r, f)| r.node == me && *f) else {
         return Some("no fresh position of this node".into());
     };
-    records
+    let mut others = records
         .iter()
         .filter(|(r, f)| *f && r.node != me && members.contains(&r.node))
+        .peekable();
+    if others.peek().is_none() {
+        return Some("no other member has a fresh position; an operator grants it".into());
+    }
+    others
         .filter(|(r, _)| !(r.role == "primary" && unacknowledged(r, lease_epoch).is_some()))
         .find(|(r, _)| rank(r) > rank(mine))
         .map(|(r, _)| format!("member {} is ahead ({} > {})", r.node, r.position, mine.position))
