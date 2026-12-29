@@ -2621,3 +2621,123 @@ async fn read_index_rejects_a_partial_push_followed_by_a_short_pull() {
     assert_eq!(b.store.current_revision(), 1);
     StorageBackend::stop(&b).await;
 }
+
+#[tokio::test]
+async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast_dir = tempfile::tempdir().unwrap();
+    let fast = QuasarBackend::open_with_overrides(cfg(fast_dir.path(), "n2"), HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&fast);
+    let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers[1].addr = slow.local_addr().unwrap().to_string();
+    c.peers[2].addr = fast.bound_peer_addr().unwrap().to_string();
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    let term = b.state.read().unwrap().term + 1;
+    fast.state.write().unwrap().term = term;
+    let (slow_slots, fast_slots) = {
+        let limits = b.peer_limits.read().unwrap();
+        (limits["n1"].reads.clone(), limits["n2"].reads.clone())
+    };
+
+    // Fill the fast peer's slots too. A transient queue must not fail a read
+    // immediately or consume the separate permit used to send an append.
+    let held = fast_slots
+        .clone()
+        .acquire_many_owned(READ_INDEX_PER_PEER as u32)
+        .await
+        .unwrap();
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..256 {
+        let reader = b.clone();
+        reads.spawn(async move { reader.ensure_linearizable_read().await });
+    }
+    let mut pending = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for _ in 0..READ_INDEX_PER_PEER {
+            let (mut sock, _) = slow.accept().await.unwrap();
+            let (req, _) = read_frame_async(&mut sock).await.unwrap().unwrap();
+            assert_eq!(req.msg_type, MSG_READ_INDEX_REQ);
+            pending.push((sock, req.req_id));
+        }
+        assert!(reads.try_join_next().is_none());
+        assert_eq!(slow_slots.available_permits(), 0);
+        assert_eq!(
+            b.peer_limits.read().unwrap()["n1"]
+                .append
+                .available_permits(),
+            1
+        );
+        drop(held);
+        while let Some(done) = reads.join_next().await {
+            done.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("reads waited for the stalled minority");
+    assert_eq!(b.state.read().unwrap().term, term);
+    assert_eq!(slow_slots.available_permits(), 0);
+    // These reads have already returned. Drain the admitted loser RPCs, and
+    // verify no queued losers can open a socket or retain a permit.
+    for (mut sock, req_id) in pending {
+        let mut answer = fast.handle_read_index();
+        answer.req_id = req_id;
+        write_frame_async(&mut sock, &answer).await.unwrap();
+    }
+    let all = tokio::time::timeout(
+        Duration::from_secs(1),
+        slow_slots.acquire_many(READ_INDEX_PER_PEER as u32),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), slow.accept())
+            .await
+            .is_err()
+    );
+    drop(all);
+    b.stop().await;
+    fast.stop().await;
+}
+
+#[tokio::test]
+async fn read_index_saturated_quorum_times_out_without_dial_or_probe_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.rpc_timeout = Duration::from_millis(40);
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    let mut held = Vec::new();
+    for limits in b.peer_limits.read().unwrap().values() {
+        held.push(
+            limits
+                .reads
+                .clone()
+                .try_acquire_many_owned(READ_INDEX_PER_PEER as u32)
+                .unwrap(),
+        );
+    }
+    let probe = b.probe_mu.lock().await;
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(1), b.ensure_linearizable_read())
+        .await
+        .expect("saturated read enqueued another probe");
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert!(started.elapsed() >= b.cfg.rpc_timeout);
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+    drop(probe);
+    drop(held);
+    for limits in b.peer_limits.read().unwrap().values() {
+        assert_eq!(limits.reads.available_permits(), READ_INDEX_PER_PEER);
+    }
+    b.stop().await;
+}

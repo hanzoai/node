@@ -40,6 +40,7 @@ use crate::ha::zap::{
     MSG_READ_INDEX_RESP, MSG_SNAPSHOT, MSG_SYNC_REQ, MSG_SYNC_RESP, WRITE_OP_BATCH,
     WRITE_OP_COMPACT, WRITE_OP_CREATE, WRITE_OP_DELETE, WRITE_OP_UPDATE,
 };
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use lux_consensus::vote::SignedVote;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -104,6 +105,25 @@ const SYNC_WANT_ACK: u16 = 0x4000;
 const SYNC_ACCEPTED: u16 = 0x8000;
 const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
 const PEER_POOL_SIZE: usize = 32;
+// Idle pooling does not constrain concurrent RPCs. A slow minority must not
+// accumulate a socket (and a Pure-PQ handshake) per read that already won
+// quorum elsewhere. Read admission never consumes the append permit.
+const READ_INDEX_PER_PEER: usize = 8;
+
+struct PeerLimits {
+    append: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+}
+
+impl Default for PeerLimits {
+    fn default() -> Self {
+        Self {
+            append: Arc::new(Semaphore::new(1)),
+            reads: Arc::new(Semaphore::new(READ_INDEX_PER_PEER)),
+        }
+    }
+}
+
 /// Refresh interval for the `:2380` peer source-IP allowlist (loopback is always
 /// allowed without cache lookup).
 const PEER_SOURCE_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -1313,7 +1333,7 @@ pub struct QuasarBackend {
     /// only other pulls ever wait on it.
     pull_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
-    peer_rep_sem: StdRwLock<HashMap<String, Arc<Semaphore>>>,
+    peer_limits: StdRwLock<HashMap<String, PeerLimits>>,
     closed: AtomicBool,
     /// Set when this member's own storage failed. A halted member sends no
     /// heartbeat, answers no peer, claims no quorum and is nobody's writer;
@@ -1389,9 +1409,9 @@ impl QuasarBackend {
         let term = hard.term;
         store.set_term(term);
 
-        let mut peer_rep_sem = HashMap::new();
+        let mut peer_limits = HashMap::new();
         for p in cfg.remote_peers() {
-            peer_rep_sem.insert(p.id, Arc::new(Semaphore::new(1)));
+            peer_limits.insert(p.id, PeerLimits::default());
         }
 
         let mut alive = HashMap::new();
@@ -1457,7 +1477,7 @@ impl QuasarBackend {
             sync_mu: AsyncMutex::new(()),
             pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
-            peer_rep_sem: StdRwLock::new(peer_rep_sem),
+            peer_limits: StdRwLock::new(peer_limits),
             closed: AtomicBool::new(false),
             halted: AtomicBool::new(false),
             stalled: AtomicBool::new(false),
@@ -1728,14 +1748,19 @@ impl QuasarBackend {
         let id_set: HashSet<String> = ids.iter().cloned().collect();
 
         {
-            let mut sems = self.peer_rep_sem.write().unwrap();
+            let mut sems = self.peer_limits.write().unwrap();
             for p in &next.peers {
                 if p.id != self.cfg.node_id {
-                    sems.entry(p.id.clone())
-                        .or_insert_with(|| Arc::new(Semaphore::new(1)));
+                    sems.entry(p.id.clone()).or_default();
                 }
             }
-            sems.retain(|id, _| id_set.contains(id));
+            sems.retain(|id, limits| {
+                if id_set.contains(id) {
+                    return true;
+                }
+                limits.reads.close();
+                false
+            });
         }
         {
             let mut st = self.state.write().unwrap();
@@ -3244,7 +3269,7 @@ impl QuasarBackend {
         records: Vec<WalRecord>,
         timeout: Duration,
     ) -> PeerReply {
-        let sem_opt = self.peer_rep_sem.read().unwrap().get(&peer.id).cloned();
+        let sem_opt = self.peer_limits.read().unwrap().get(&peer.id).map(|p| p.append.clone());
         let _permit = if let Some(ref sem) = sem_opt {
             if self.is_peer_alive(&peer.id) && !self.is_peer_failing(&peer.id) {
                 match tokio::time::timeout(timeout, sem.acquire()).await {
@@ -3395,6 +3420,41 @@ impl QuasarBackend {
         }
     }
 
+    /// Wait in the caller, in FIFO order at each peer. Losing quorum races
+    /// drops queued admissions without spawning a task. Once admitted, let
+    /// the bounded RPC finish even if the caller goes away: aborting after
+    /// TCP connect can strand a half-handshake on the other member.
+    async fn read_index_peer(
+        self: &Arc<Self>,
+        peer: &PeerInfo,
+        deadline: tokio::time::Instant,
+    ) -> Option<(String, i64, u64)> {
+        let slots = self.peer_limits.read().unwrap().get(&peer.id)?.reads.clone();
+        let permit = tokio::time::timeout_at(deadline, slots.acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        let transport = Arc::clone(&self.transport);
+        let addr = peer.addr.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            // A reconnect and the request share what is left after admission.
+            let call = transport.call(&addr, MSG_READ_INDEX_REQ, Vec::new(), remaining);
+            let frame = tokio::time::timeout_at(deadline, call).await.ok()?.ok()?;
+            if frame.msg_type != MSG_READ_INDEX_RESP {
+                return None;
+            }
+            let resp = decode_read_index_resp(&frame.payload).ok()?;
+            resp.ok.then_some((addr, resp.revision, resp.term))
+        })
+        .await
+        .ok()?
+    }
+
     /// Majority read barrier. A read is served only after a quorum (this node
     /// plus `quorum - 1` peers) has answered, and only once the local store has
     /// caught up to the highest revision any of them holds. Every acknowledged
@@ -3421,59 +3481,25 @@ impl QuasarBackend {
             let mut acks = 0usize;
             let mut best: Option<(String, i64)> = None;
             let mut max_term = 0u64;
-            if remotes.len() == 1 {
-                let peer = &remotes[0];
-                if let Ok(f) = self
-                    .transport
-                    .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
-                    .await
-                {
-                    if f.msg_type == MSG_READ_INDEX_RESP {
-                        if let Ok(resp) = decode_read_index_resp(&f.payload) {
-                            if resp.ok {
-                                acks = 1;
-                                max_term = resp.term;
-                                best = Some((peer.addr.clone(), resp.revision));
-                            }
-                        }
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut replies = FuturesUnordered::new();
+            for peer in &remotes {
+                replies.push(self.read_index_peer(peer, deadline));
+            }
+            while let Some(ans) = replies.next().await {
+                if let Some((addr, rev, term)) = ans {
+                    acks += 1;
+                    max_term = max_term.max(term);
+                    if best.as_ref().is_none_or(|(_, r)| rev > *r) {
+                        best = Some((addr, rev));
                     }
-                }
-            } else {
-                let (tx, mut rx) = mpsc::channel::<Option<(String, i64, u64)>>(remotes.len());
-                for peer in remotes.iter().cloned() {
-                    let this = Arc::clone(self);
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let r = this
-                            .transport
-                            .call(&peer.addr, MSG_READ_INDEX_REQ, Vec::new(), timeout)
-                            .await;
-                        let ans = match r {
-                            Ok(f) if f.msg_type == MSG_READ_INDEX_RESP => {
-                                decode_read_index_resp(&f.payload)
-                                    .ok()
-                                    .filter(|resp| resp.ok)
-                                    .map(|resp| (peer.addr.clone(), resp.revision, resp.term))
-                            }
-                            _ => None,
-                        };
-                        let _ = tx.send(ans).await;
-                    });
-                }
-                drop(tx);
-                while let Some(ans) = rx.recv().await {
-                    if let Some((addr, rev, term)) = ans {
-                        acks += 1;
-                        max_term = max_term.max(term);
-                        if best.as_ref().is_none_or(|(_, r)| rev > *r) {
-                            best = Some((addr, rev));
-                        }
-                        if acks >= needed {
-                            break;
-                        }
+                    if acks >= needed {
+                        break;
                     }
                 }
             }
+            // Release queued permits before persisting a term or catching up.
+            drop(replies);
             if acks >= needed {
                 if max_term > 0 {
                     let raised = {
@@ -3494,6 +3520,11 @@ impl QuasarBackend {
                     }
                 }
                 return Ok(());
+            }
+            // A missed deadline is backpressure, not evidence that a peer
+            // failed. Do not queue a synchronous probe per saturated reader.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(BackendError::NoLeader);
             }
             tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
             self.probe_peers().await;
