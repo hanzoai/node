@@ -298,7 +298,7 @@ impl<B: Backend> Hook<B> {
                 holder: call.holder.clone(),
                 reseed_above,
                 fenced_at_unix,
-                unread: Vec::new(),
+                unread: if call.epoch == rec.epoch { rec.unread.clone() } else { Vec::new() },
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         *self.until.lock().unwrap() = None;
@@ -373,7 +373,12 @@ impl<B: Backend> Hook<B> {
                 holder: call.holder.clone(),
                 reseed_above: None,
                 fenced_at_unix: None,
-                unread: call.unread.clone(),
+                // A promote repeated at its epoch does not forget what the first one said.
+                unread: if call.unread.is_empty() && call.epoch == rec.epoch {
+                    rec.unread.clone()
+                } else {
+                    call.unread.clone()
+                },
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         self.backend.make_writable(call).await?;
@@ -609,6 +614,21 @@ mod tests {
         let mut c = call(9, "evo");
         c.follow = Some("192.0.2.57:6380".into());
         assert_eq!(h.demote(&c).await.unwrap().position, None, "the demote still succeeds");
+    }
+
+    #[tokio::test]
+    async fn the_unread_record_survives_a_demote_and_a_repeated_promote_at_its_epoch() {
+        let (h, _st, d) = kv_hook("evo", false, 100).await;
+        let read = || Fence::new(d.path().join("fence")).read().unwrap().unread;
+        let mut c = call(7, "evo");
+        c.unread = vec!["dgx".into()];
+        h.promote(&c).await.unwrap();
+        h.demote(&call(7, "evo")).await.unwrap();
+        assert_eq!(read(), vec!["dgx".to_string()]);
+        h.promote(&call(7, "evo")).await.unwrap();
+        assert_eq!(read(), vec!["dgx".to_string()]);
+        h.demote(&call(8, "van")).await.unwrap();
+        assert!(read().is_empty(), "a newer epoch has its own");
     }
 
     #[tokio::test]
