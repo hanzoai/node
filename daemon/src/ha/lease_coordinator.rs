@@ -41,7 +41,7 @@ use crate::ha::promoter::{
     eligible, loopback_base, positions_prefix, prefix_end, Hook, PositionRecord, Promotion,
 };
 use crate::ha::state_ledger::{
-    canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
+    canonical_service_name, is_reserved_ha_field, LedgerHeadRead, StateLedger, StateLedgerEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -872,6 +872,8 @@ pub struct Elector {
     read_slots: Arc<Semaphore>,
     // At most one advisory storage operation per service can outlive its waiter.
     position_slot: Arc<Semaphore>,
+    // A slow ledger preflight must not consume the next lease read's slot.
+    expiry_slot: Arc<Semaphore>,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -910,6 +912,7 @@ impl Elector {
             promotion: cfg.promotion.clone(),
             read_slots: Arc::new(Semaphore::new(2)),
             position_slot: Arc::new(Semaphore::new(1)),
+            expiry_slot: Arc::new(Semaphore::new(1)),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -983,6 +986,42 @@ impl Elector {
         }
     }
 
+    // The ledger is a report, never a source of lease authority. Expiration
+    // removes the service from the ledger, so an old observation must not
+    // follow a newer grant or a same-epoch renewal. Read the lease AFTER
+    // the head. A concurrent append occupying our chosen height forces a
+    // new check on the next attempt. No mutation runs in the detached task.
+    async fn expiry_head(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        lease: &HaWriterLease,
+        rev: i64,
+        deadline: Instant,
+    ) -> Result<LedgerHeadRead, String> {
+        let store = Arc::clone(backend);
+        let key = self.service.key;
+        let expected = lease.clone();
+        self.read_until(&self.expiry_slot, "expiry-read", deadline, async move {
+            let head = StateLedger::read_head(&store).await.map_err(BackendError::Internal)?;
+            if Instant::now() >= deadline {
+                return Err(BackendError::Internal("expiry head read exceeded deadline".into()));
+            }
+            if let Some(owner) = head.1.as_ref().and_then(|(_, h)| h.services.get(key)) {
+                if owner.epoch != expected.epoch || owner.owner != expected.node {
+                    return Err(BackendError::Internal("expiry no longer matches ledger owner".into()));
+                }
+            }
+            let (_, current) = store.get(key, 0, false).await?;
+            if !current.is_some_and(|kv| {
+                kv.key == key && kv.mod_revision == rev
+                    && serde_json::from_slice::<HaWriterLease>(&kv.value).ok().as_ref() == Some(&expected)
+            }) {
+                return Err(BackendError::Internal("expiry no longer matches lease revision".into()));
+            }
+            Ok(head)
+        }).await.map_err(|e| e.to_string())
+    }
+
     async fn record_ledger_transition(
         &self,
         backend: &Arc<dyn StorageBackend>,
@@ -1022,7 +1061,17 @@ impl Elector {
             },
             detail: detail.to_string(),
         };
-        match timed("ledger", StateLedger::append(backend, entry)).await {
+        let append = async {
+            if outcome == Outcome::Expired {
+                let deadline = self.read_deadline();
+                StateLedger::append_with_head(backend, entry, || {
+                    self.expiry_head(backend, lease, quorum_revision, deadline)
+                }).await
+            } else {
+                StateLedger::append(backend, entry).await
+            }
+        };
+        match timed("ledger", append).await {
             Ok(_) => {
                 state.last_recorded = Some((outcome, lease.epoch));
             }
@@ -1063,6 +1112,16 @@ impl Elector {
         deadline: Instant,
         read: impl Future<Output = Result<T, BackendError>> + Send + 'static,
     ) -> Result<T, BackendError> {
+        self.read_until(&self.read_slots, phase, deadline, read).await
+    }
+
+    async fn read_until<T: Send + 'static>(
+        &self,
+        slots: &Arc<Semaphore>,
+        phase: &'static str,
+        deadline: Instant,
+        read: impl Future<Output = Result<T, BackendError>> + Send + 'static,
+    ) -> Result<T, BackendError> {
         let began = Instant::now();
         let timed_out = || {
             self.report_phase(phase, "quorum read timed out", began);
@@ -1071,7 +1130,7 @@ impl Elector {
         if began >= deadline {
             return Err(timed_out());
         }
-        let slot = Arc::clone(&self.read_slots).try_acquire_owned()
+        let slot = Arc::clone(slots).try_acquire_owned()
             .map_err(|_| BackendError::Internal(format!("{phase}: prior quorum reads still running")))?;
         let task = tokio::spawn(async move {
             let _slot = slot;

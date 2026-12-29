@@ -415,6 +415,8 @@ fn apply_transition(
 /// Immutable Quasar blockchain state ledger backed by `StorageBackend`.
 pub struct StateLedger;
 
+pub(super) type LedgerHeadRead = (i64, Option<(i64, StateLedgerHead)>);
+
 impl StateLedger {
     /// Write a pre-built block with strict create-only semantics.
     /// Existing heights can NEVER be overwritten.
@@ -437,9 +439,9 @@ impl StateLedger {
         }
     }
 
-    async fn read_head(
+    pub(super) async fn read_head(
         backend: &Arc<dyn StorageBackend>,
-    ) -> Result<(i64, Option<(i64, StateLedgerHead)>), String> {
+    ) -> Result<LedgerHeadRead, String> {
         let (cur_rev, kv) = backend
             .get(LEDGER_HEAD_KEY, 0, false)
             .await
@@ -508,8 +510,22 @@ impl StateLedger {
         backend: &Arc<dyn StorageBackend>,
         entry: StateLedgerEntry,
     ) -> Result<StateLedgerBlock, String> {
+        Self::append_with_head(backend, entry, || Self::read_head(backend)).await
+    }
+
+    // An elector reporting expiry must revalidate its observation against
+    // each new head. Only this preflight may time out. Once creation starts,
+    // let the durable mutation and any contested-head repair settle.
+    pub(super) async fn append_with_head<F>(
+        backend: &Arc<dyn StorageBackend>,
+        entry: StateLedgerEntry,
+        read_head: impl Fn() -> F,
+    ) -> Result<StateLedgerBlock, String>
+    where
+        F: std::future::Future<Output = Result<LedgerHeadRead, String>>,
+    {
         for _ in 0..MAX_APPEND_RETRIES {
-            let (cur_rev, head_opt) = Self::read_head(backend).await?;
+            let (cur_rev, head_opt) = read_head().await?;
             let (head_rev, prev_height, prev_hash, mut services) = match head_opt {
                 None => (None, 0u64, GENESIS_PREV_HASH.to_string(), BTreeMap::new()),
                 Some((rev, head)) => (Some(rev), head.height, head.head_hash, head.services),

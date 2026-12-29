@@ -822,11 +822,13 @@ struct ForgetsTheReply {
     lands: bool,
     fired: std::sync::atomic::AtomicBool,
     hold_reads: Option<Arc<Notify>>,
-    hold_position: Option<Arc<PositionGate>>,
+    hold_ledger: Option<Arc<StorageGate>>,
+    hold_position: Option<Arc<StorageGate>>,
 }
 
 #[derive(Default)]
-struct PositionGate {
+struct StorageGate {
+    entered: Notify,
     read: bool,
     attempts: std::sync::atomic::AtomicUsize,
     release: Notify,
@@ -861,6 +863,12 @@ impl StorageBackend for ForgetsTheReply {
         keys_only: bool,
     ) -> Result<(i64, Option<crate::ha::backend::KeyValue>), BackendError> {
         self.wait_position(key, true).await;
+        if key == crate::ha::state_ledger::LEDGER_HEAD_KEY {
+            if let Some(gate) = self.hold_ledger.as_ref().filter(|g| g.read) {
+                gate.attempts.fetch_add(1, Ordering::SeqCst);
+                gate.release.notified().await;
+            }
+        }
         if let Some(gate) = &self.hold_reads {
             if key == CANONICAL_PG_WRITER_KEY && self.fired.load(Ordering::SeqCst) {
                 gate.notified().await;
@@ -889,6 +897,13 @@ impl StorageBackend for ForgetsTheReply {
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
         self.wait_position(key, false).await;
         let revision = self.inner.create(key, value, lease).await?;
+        if key.starts_with(crate::ha::state_ledger::LEDGER_BLOCKS_PREFIX) {
+            if let Some(gate) = self.hold_ledger.as_ref().filter(|g| !g.read) {
+                gate.entered.notify_one();
+                gate.attempts.fetch_add(1, Ordering::SeqCst);
+                gate.release.notified().await;
+            }
+        }
         if key == CANONICAL_PG_WRITER_KEY {
             if let Some(delay) = self.write_reply_delay {
                 tokio::time::sleep(delay).await;
@@ -962,6 +977,7 @@ async fn a_takeover_whose_reply_was_lost_is_still_a_won_takeover() {
         lands: true,
         fired: std::sync::atomic::AtomicBool::new(false),
         hold_reads: None,
+        hold_ledger: None,
         hold_position: None,
     });
     let store: Arc<dyn StorageBackend> = lossy.clone();
@@ -986,6 +1002,7 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(false),
         hold_reads: None,
+        hold_ledger: None,
         hold_position: None,
     });
     let store: Arc<dyn StorageBackend> = lossy.clone();
@@ -1009,6 +1026,7 @@ async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(true),
         hold_reads: None,
+        hold_ledger: None,
         hold_position: None,
     });
     t.a.eng.lock().unwrap().primary = false;
@@ -1033,6 +1051,7 @@ async fn slow_quorum_reads_release_the_elector_and_bound_outstanding_work() {
         lands: true,
         fired: AtomicBool::new(true),
         hold_reads: Some(Arc::clone(&gate)),
+        hold_ledger: None,
         hold_position: None,
     });
     let a = local("a", &pg_service("a").addr, true, Verdict::Primary);
@@ -1083,6 +1102,7 @@ async fn a_late_grant_reply_retains_the_committed_epoch_without_authority() {
         lands: true,
         fired: AtomicBool::new(false),
         hold_reads: None,
+        hold_ledger: None,
         hold_position: None,
     });
     let now = SystemTime::now();
@@ -1115,6 +1135,7 @@ async fn a_late_readback_never_authorizes_or_replays_a_committed_renewal() {
         lands: true,
         fired: AtomicBool::new(false),
         hold_reads: Some(Arc::clone(&gate)),
+        hold_ledger: None,
         hold_position: None,
     });
     let at = t0 + s(2);
@@ -1148,13 +1169,14 @@ async fn expired_publication_wait_preserves_one_storage_operation_without_late_a
         if seed {
             assert_eq!(el.reconcile(&t.store, t0).await.outcome, Outcome::Follower);
         }
-        let gate = Arc::new(PositionGate { read, ..Default::default() });
+        let gate = Arc::new(StorageGate { read, ..Default::default() });
         let store: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
             write_reply_delay: None,
             inner: Arc::clone(&t.store),
             lands: true,
             fired: AtomicBool::new(true),
             hold_reads: None,
+            hold_ledger: None,
             hold_position: Some(Arc::clone(&gate)),
         });
         let original = lease_of(&t.store).await;
@@ -1197,6 +1219,7 @@ async fn slow_committed_cas_is_attributed_without_extending_or_replaying_it() {
         lands: true,
         fired: AtomicBool::new(true),
         hold_reads: None,
+        hold_ledger: None,
         hold_position: None,
     });
     let before = inner.current_revision().await.unwrap();
@@ -1209,4 +1232,118 @@ async fn slow_committed_cas_is_attributed_without_extending_or_replaying_it() {
     let lease: HaWriterLease = serde_json::from_slice(&committed.value).unwrap();
     assert_eq!(lease.epoch, 1);
     assert!(lease.is_expired(at + delay));
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_ledger_read_cannot_strand_the_elector_after_quorum_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = single(dir.path()).await;
+    let first = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let follower = local("b", &pg_service("b").addr, false, Verdict::NotPrimary);
+    let next = local("c", &pg_service("c").addr, false, Verdict::Primary);
+    let at = SystemTime::now();
+    let grant = first.elector.grant(&store, at).await;
+    assert!(grant.authorized);
+    let expired = grant.lease.unwrap();
+    let rev = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap().mod_revision;
+    let gate = Arc::new(StorageGate { read: true, ..Default::default() });
+    let blocked: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&store),
+        write_reply_delay: None,
+        lands: true,
+        fired: AtomicBool::new(true),
+        hold_reads: None,
+        hold_ledger: Some(Arc::clone(&gate)),
+        hold_position: None,
+    });
+    // The original append waited directly for this exact quorum read under
+    // the elector lock. Keep it pending throughout an entire sync transfer.
+    let original = StateLedger::read_head(&blocked);
+    tokio::pin!(original);
+    assert!(futures_util::poll!(&mut original).is_pending());
+    let e = &follower.elector;
+    let now = at + s(30);
+    let began = Instant::now();
+    let decision = tokio::time::timeout(s(6), e.reconcile(&blocked, now)).await.unwrap();
+    assert_eq!((decision.outcome, decision.authorized), (Outcome::Expired, false));
+    assert_eq!(began.elapsed(), s(4));
+    assert_eq!(e.expiry_slot.available_permits(), 0);
+    assert_eq!(e.read_slots.available_permits(), 2);
+    assert!(e.state.try_lock().unwrap().last_recorded.is_none());
+    for _ in 0..3 {
+        let d = e.reconcile(&blocked, now).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false));
+    }
+    tokio::time::advance(s(180)).await;
+    assert!(futures_util::poll!(&mut original).is_pending());
+    let recovered = now + s(184);
+    let fresh = next.elector.grant(&store, recovered).await;
+    assert!(fresh.authorized);
+    let observed = e.reconcile(&blocked, recovered + s(1)).await;
+    assert_eq!((observed.outcome, observed.authorized), (Outcome::Follower, false));
+    assert_eq!(observed.lease, fresh.lease);
+    assert_eq!(gate.attempts.load(Ordering::SeqCst), 2); // control + one bounded read
+    gate.release.notify_waiters();
+    original.await.unwrap();
+    drop(tokio::time::timeout(s(1), e.expiry_slot.acquire()).await.unwrap().unwrap());
+    // Even a fresh attempt to append the stale expiration cannot remove
+    // the new owner's service from the immutable ledger.
+    assert!(e.expiry_head(&store, &expired, rev, e.read_deadline()).await.unwrap_err()
+        .contains("ledger owner"));
+    let state = StateLedger::current_state(&store).await.unwrap();
+    assert_eq!(state.height, 2);
+    assert_eq!(state.services[CANONICAL_PG_WRITER_KEY].owner, "c");
+    assert_eq!(StateLedger::verify(&store).await.unwrap().verified_blocks, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_read_rejects_a_same_epoch_renewal_without_a_new_ledger_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = single(dir.path()).await;
+    let writer = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let t0 = SystemTime::now();
+    let old = writer.elector.grant(&store, t0).await.lease.unwrap();
+    let rev = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap().mod_revision;
+    let renewed = writer.elector.reconcile(&store, t0 + s(6)).await;
+    assert_eq!(renewed.outcome, Outcome::Renewed);
+    assert_eq!(renewed.lease.unwrap().epoch, old.epoch);
+    let e = &writer.elector;
+    assert!(e.expiry_head(&store, &old, rev, e.read_deadline()).await.unwrap_err()
+        .contains("lease revision"));
+    assert_eq!(StateLedger::verify(&store).await.unwrap().verified_blocks, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_deadline_does_not_cancel_a_committed_block_awaiting_its_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = single(dir.path()).await;
+    let writer = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let follower = local("b", &pg_service("b").addr, false, Verdict::NotPrimary);
+    let t0 = SystemTime::now();
+    assert!(writer.elector.grant(&store, t0).await.authorized);
+    let gate = Arc::new(StorageGate::default());
+    let slow: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&store),
+        write_reply_delay: None,
+        lands: true,
+        fired: AtomicBool::new(true),
+        hold_reads: None,
+        hold_ledger: Some(Arc::clone(&gate)),
+        hold_position: None,
+    });
+    let step = follower.elector.reconcile(&slow, t0 + s(30));
+    tokio::pin!(step);
+    tokio::select! {
+        _ = gate.entered.notified() => {}
+        d = &mut step => panic!("expiry returned before a durable write: {d:?}"),
+    }
+    tokio::time::advance(s(20)).await;
+    assert!(futures_util::poll!(&mut step).is_pending());
+    assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(StateLedger::current_state(&store).await.unwrap().height, 1);
+    gate.release.notify_one();
+    let d = step.await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false));
+    assert_eq!(StateLedger::verify(&store).await.unwrap().verified_blocks, 2);
+    assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
 }
