@@ -282,7 +282,7 @@ impl Elector {
                     // nobody to follow: it is pointed at the holder again, which
                     // an engine already following it answers without starting
                     // over.
-                    Ok(p) if p.fenced_epoch < lease.epoch || p.linked == Some(false) => false,
+                    Ok(p) if p.fenced_epoch < lease.epoch || p.linked == Some(false) || p.detached => false,
                     // A replica at this epoch takes no writes.
                     Ok(_) => return self.release_elections(backend).await,
                     // What it is cannot be read: it is told to stop all the same.

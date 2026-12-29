@@ -473,3 +473,15 @@ async fn a_detached_kv_replica_keeps_its_offset_and_the_old_writer_loses_it() {
     kv.follow("192.0.2.2:6380").await.unwrap();
     assert!(!kv.role_position().await.unwrap().detached);
 }
+
+#[tokio::test]
+async fn a_detached_standby_is_pointed_at_the_holder_again() {
+    let (t, t0, _dir) = pg_trio().await;
+    t.c.elector.reconcile(&t.store, t0 + s(3)).await;
+    let hook = t.c.elector.hook().expect("hooked");
+    hook.detach("pg", 5, "a", CANONICAL_PG_WRITER_KEY).await.unwrap();
+    assert!(hook.position().await.unwrap().detached);
+    // The lease it was detached under still stands: postgres reports no link state.
+    t.c.elector.reconcile(&t.store, t0 + s(4)).await;
+    assert!(t.c.pg.0.lock().unwrap().live["primary_conninfo"].contains("192.0.2.1"));
+}
