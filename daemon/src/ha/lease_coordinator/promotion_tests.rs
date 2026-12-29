@@ -286,7 +286,8 @@ async fn stalled_position_publication_is_bounded_and_charged_to_renewal() {
     policy.renew_interval_ms = 500;
     el.apply_policy(&policy);
     t.a.eng.lock().unwrap().position_delay = Some(s(6));
-    let d = tokio::time::timeout(s(2), el.reconcile(&t.store, t0 + s(1))).await.unwrap();
+    let (d, wait) = tokio::time::timeout(s(2), latency::measure(el.reconcile(&t.store, t0 + s(1)))).await.unwrap();
+    assert_eq!(wait.unwrap().phase, "position-hook");
     assert_eq!(d.outcome, Outcome::Renewed, "{d:?}");
     let lease = lease_of(&t.store).await;
     let expiry = lease.expiry().unwrap();
@@ -817,7 +818,7 @@ async fn a_probe_that_works_again_restarts_the_hold() {
 /// does otherwise.
 struct ForgetsTheReply {
     inner: Arc<dyn StorageBackend>,
-    grant_reply_delay: Option<Duration>,
+    write_reply_delay: Option<Duration>,
     lands: bool,
     fired: std::sync::atomic::AtomicBool,
     hold_reads: Option<Arc<Notify>>,
@@ -889,7 +890,7 @@ impl StorageBackend for ForgetsTheReply {
         self.wait_position(key, false).await;
         let revision = self.inner.create(key, value, lease).await?;
         if key == CANONICAL_PG_WRITER_KEY {
-            if let Some(delay) = self.grant_reply_delay {
+            if let Some(delay) = self.write_reply_delay {
                 tokio::time::sleep(delay).await;
             }
         }
@@ -909,7 +910,13 @@ impl StorageBackend for ForgetsTheReply {
             }
             return Err(BackendError::OutcomeUnknown("reply lost".into()));
         }
-        self.inner.update(key, value, revision, lease).await
+        let answer = self.inner.update(key, value, revision, lease).await;
+        if key == CANONICAL_PG_WRITER_KEY {
+            if let Some(delay) = self.write_reply_delay {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        answer
     }
     async fn delete(
         &self,
@@ -950,7 +957,7 @@ async fn a_takeover_whose_reply_was_lost_is_still_a_won_takeover() {
     let late = t0 + s(40);
     t.c.elector.reconcile(&t.store, late).await;
     let lossy = Arc::new(ForgetsTheReply {
-        grant_reply_delay: None,
+        write_reply_delay: None,
         inner: Arc::clone(&t.store),
         lands: true,
         fired: std::sync::atomic::AtomicBool::new(false),
@@ -974,7 +981,7 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
     let late = t0 + s(40);
     t.c.elector.reconcile(&t.store, late).await;
     let lossy = Arc::new(ForgetsTheReply {
-        grant_reply_delay: None,
+        write_reply_delay: None,
         inner: Arc::clone(&t.store),
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(false),
@@ -997,7 +1004,7 @@ async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
     assert_eq!(t.store.ledger_position(), (before.term, before.current_revision));
     assert_eq!(t.store.members(), before.members);
     let store: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
-        grant_reply_delay: None,
+        write_reply_delay: None,
         inner: Arc::clone(&t.store),
         lands: false,
         fired: std::sync::atomic::AtomicBool::new(true),
@@ -1021,7 +1028,7 @@ async fn slow_quorum_reads_release_the_elector_and_bound_outstanding_work() {
     let inner = single(dir.path()).await;
     let gate = Arc::new(Notify::new());
     let blocked: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
-        grant_reply_delay: None,
+        write_reply_delay: None,
         inner: Arc::clone(&inner),
         lands: true,
         fired: AtomicBool::new(true),
@@ -1034,7 +1041,8 @@ async fn slow_quorum_reads_release_the_elector_and_bound_outstanding_work() {
     a.elector.apply_policy(&policy);
     let now = SystemTime::now();
     let started = Instant::now();
-    let d = a.elector.reconcile(&blocked, now).await;
+    let (d, wait) = latency::measure(a.elector.reconcile(&blocked, now)).await;
+    assert_eq!(wait.unwrap(), latency::Wait { phase: "lease-read", elapsed: Duration::from_millis(500) });
     assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false));
     assert!(d.detail.contains("lease-read: quorum read timed out"), "{d:?}");
     assert_eq!(started.elapsed(), Duration::from_millis(500));
@@ -1070,7 +1078,7 @@ async fn a_late_grant_reply_retains_the_committed_epoch_without_authority() {
     let a = local("a", &pg_service("a").addr, false, Verdict::Primary);
     let ttl = a.elector.runtime_policy().lease_ttl;
     let delayed: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
-        grant_reply_delay: Some(ttl),
+        write_reply_delay: Some(ttl),
         inner: Arc::clone(&inner),
         lands: true,
         fired: AtomicBool::new(false),
@@ -1078,7 +1086,8 @@ async fn a_late_grant_reply_retains_the_committed_epoch_without_authority() {
         hold_position: None,
     });
     let now = SystemTime::now();
-    let d = a.elector.grant(&delayed, now).await;
+    let (d, wait) = latency::measure(a.elector.grant(&delayed, now)).await;
+    assert_eq!(wait.unwrap(), latency::Wait { phase: "lease-create", elapsed: ttl });
     assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false), "{d:?}");
     let kv = inner.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap();
     let lease: HaWriterLease = serde_json::from_slice(&kv.value).unwrap();
@@ -1101,7 +1110,7 @@ async fn a_late_readback_never_authorizes_or_replays_a_committed_renewal() {
     assert!(a.elector.grant(&inner, t0).await.authorized);
     let gate = Arc::new(Notify::new());
     let lossy: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
-        grant_reply_delay: None,
+        write_reply_delay: None,
         inner: Arc::clone(&inner),
         lands: true,
         fired: AtomicBool::new(false),
@@ -1141,7 +1150,7 @@ async fn expired_publication_wait_preserves_one_storage_operation_without_late_a
         }
         let gate = Arc::new(PositionGate { read, ..Default::default() });
         let store: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
-            grant_reply_delay: None,
+            write_reply_delay: None,
             inner: Arc::clone(&t.store),
             lands: true,
             fired: AtomicBool::new(true),
@@ -1171,4 +1180,33 @@ async fn expired_publication_wait_preserves_one_storage_operation_without_late_a
         assert!(t.b.eng.lock().unwrap().promotes.is_empty());
         assert!(t.b.eng.lock().unwrap().keepalives.is_empty());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_committed_cas_is_attributed_without_extending_or_replaying_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let inner = single(dir.path()).await;
+    let a = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let now = SystemTime::now();
+    assert!(a.elector.grant(&inner, now).await.authorized);
+    let ttl = a.elector.runtime_policy().lease_ttl;
+    let delay = ttl + s(30);
+    let delayed: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+        write_reply_delay: Some(delay),
+        inner: Arc::clone(&inner),
+        lands: true,
+        fired: AtomicBool::new(true),
+        hold_reads: None,
+        hold_position: None,
+    });
+    let before = inner.current_revision().await.unwrap();
+    let at = now + a.elector.runtime_policy().renew_interval;
+    let (decision, wait) = latency::measure(a.elector.reconcile(&delayed, at)).await;
+    assert_eq!(wait.unwrap(), latency::Wait { phase: "lease-cas", elapsed: delay });
+    assert_eq!((decision.authorized, decision.outcome), (false, Outcome::Expired));
+    let committed = inner.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap();
+    assert_eq!(committed.mod_revision, before + 1);
+    let lease: HaWriterLease = serde_json::from_slice(&committed.value).unwrap();
+    assert_eq!(lease.epoch, 1);
+    assert!(lease.is_expired(at + delay));
 }

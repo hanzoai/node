@@ -32,6 +32,9 @@
 //! promote the new one, let the lease expire, then grant on the new primary.
 //! Takeover is off by default.
 
+mod latency;
+use latency::timed;
+
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::hooks::writer_addr;
 use crate::ha::promoter::{
@@ -1019,7 +1022,7 @@ impl Elector {
             },
             detail: detail.to_string(),
         };
-        match StateLedger::append(backend, entry).await {
+        match timed("ledger", StateLedger::append(backend, entry)).await {
             Ok(_) => {
                 state.last_recorded = Some((outcome, lease.epoch));
             }
@@ -1077,7 +1080,7 @@ impl Elector {
             }
             read.await
         });
-        match tokio::time::timeout_at(deadline, task).await {
+        match timed(phase, tokio::time::timeout_at(deadline, task)).await {
             Ok(Ok(answer)) if Instant::now() < deadline => answer,
             Ok(Err(_)) => Err(BackendError::Internal(format!("{phase}: quorum read task failed"))),
             _ => Err(timed_out()),
@@ -1089,7 +1092,7 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
     ) -> Result<(MutexGuard<'_, ElectorState>, Read), BackendError> {
         let deadline = self.read_deadline();
-        let state = tokio::time::timeout_at(deadline, self.state.lock()).await
+        let state = timed("state-lock", tokio::time::timeout_at(deadline, self.state.lock())).await
             .map_err(|_| BackendError::Internal("elector state lock timed out".into()))?;
         let record = self.read(backend, deadline, "lease-read").await?;
         Ok((state, record))
@@ -1153,13 +1156,12 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("marshal: {e}")),
         };
         let result = match rev {
-            None => match backend.create(self.service.key, payload, 0).await {
+            None => match timed("lease-create", backend.create(self.service.key, payload, 0)).await {
                 Ok(new_rev) => Ok(Some(new_rev)),
                 Err(BackendError::KeyExists) => Ok(None),
                 Err(e) => Err(e),
             },
-            Some(rev) => backend
-                .update(self.service.key, payload, rev, 0)
+            Some(rev) => timed("lease-cas", backend.update(self.service.key, payload, rev, 0))
                 .await
                 .map(|(new_rev, _, ok)| if ok { Some(new_rev) } else { None }),
         };
@@ -1299,7 +1301,7 @@ impl Elector {
         let Ok(slot) = Arc::clone(&self.position_slot).try_acquire_owned() else {
             return self.report_phase("position-busy", "prior publication still running", began);
         };
-        let p = match hook.position().await {
+        let p = match timed("position-hook", hook.position()).await {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
         };
@@ -1320,20 +1322,20 @@ impl Elector {
         *phase = "position-read";
         let reader = Arc::clone(backend);
         let read_key = key.clone();
-        let (slot, (_, existing)) = match Self::position_io(slot, deadline, async move {
+        let (slot, (_, existing)) = match timed(*phase, Self::position_io(slot, deadline, async move {
             reader.get(&read_key, 0, false).await
-        }).await {
+        })).await {
             Ok(result) => result,
             Err(e) => return self.report_phase(phase, &e.to_string(), began),
         };
         *phase = "position-write";
         let writer = Arc::clone(backend);
-        let result = Self::position_io(slot, deadline, async move {
+        let result = timed(*phase, Self::position_io(slot, deadline, async move {
             match existing {
                 None => writer.create(&key, value, 0).await.map(|_| true),
                 Some(kv) => writer.update(&key, value, kv.mod_revision, 0).await.map(|(_, _, ok)| ok),
             }
-        }).await;
+        })).await;
         match result {
             Ok((_, true)) => {}
             Ok((_, false)) => self.report_phase(phase, "revision changed", began),
@@ -1386,16 +1388,16 @@ impl Elector {
                 let start = Instant::now();
                 let left = || lease_ttl.saturating_sub(start.elapsed());
                 let ka = || hook.notify_holder(name, lease, key, left(), false);
-                match ka().await {
+                match timed("keepalive-hook", ka()).await {
                     Ok(()) => {}
                     // The lease is this node's at an epoch the engine has not
                     // yet been promoted at (a re-acquisition, or an engine that
                     // was already primary): promote at the lease epoch, which
                     // is idempotent for the holder, then keep alive.
                     Err(crate::ha::promoter::HookError::Stale) => {
-                        match hook.notify_holder(name, lease, key, left(), true).await {
+                        match timed("promote-hook", hook.notify_holder(name, lease, key, left(), true)).await {
                             Ok(()) => {
-                                if let Err(e) = ka().await {
+                                if let Err(e) = timed("keepalive-hook", ka()).await {
                                     self.hook_failed("keepalive", &e);
                                 }
                             }
@@ -1406,16 +1408,16 @@ impl Elector {
                 }
             }
             Outcome::Withheld => {
-                if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, None).await {
+                if let Err(e) = timed("demote-hook", hook.demote(name, lease.epoch, &lease.node, key, None)).await {
                     self.hook_failed("demote", &e);
                 }
             }
-            Outcome::Follower => match hook.position().await {
+            Outcome::Follower => match timed("position-hook", hook.position()).await {
                 Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch => {
                     let follow_addr = lease.effective_addr(self.service.default_port);
                     let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
                         .then_some(follow_addr.as_str());
-                    if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, follow).await {
+                    if let Err(e) = timed("demote-hook", hook.demote(name, lease.epoch, &lease.node, key, follow)).await {
                         self.hook_failed("demote", &e);
                     }
                 }
@@ -1479,7 +1481,7 @@ impl Elector {
         }
         let (name, key) = (self.service.name, self.service.key);
         let Some(committed) = won.lease.as_ref() else { return won };
-        let failure = match hook.notify_holder(name, committed, key, policy.lease_ttl, true).await {
+        let failure = match timed("promote-hook", hook.notify_holder(name, committed, key, policy.lease_ttl, true)).await {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
                 Some("the engine is not primary after promote".to_string())
@@ -1527,7 +1529,7 @@ impl Elector {
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
             let verifying = Instant::now();
-            let mut verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
+            let mut verdict = timed("writer-probe", self.verified(left.saturating_sub(COMMIT_MARGIN))).await;
             if verifying.elapsed() >= policy.renew_interval || verdict == Verdict::Unreachable {
                 self.report_phase("writer-probe", &format!("{verdict:?}"), verifying);
             }
@@ -1540,19 +1542,19 @@ impl Elector {
                 && clock() + COMMIT_MARGIN < expires
             {
                 if let Some(hook) = self.hook() {
-                    if let Ok(pos) = hook.position().await {
+                    if let Ok(pos) = timed("position-hook", hook.position()).await {
                         if pos.role == "primary" && pos.fenced_epoch == lease.epoch {
-                            if hook
+                            if timed("keepalive-hook", hook
                                 .notify_holder(
                                     self.service.name, &lease, self.service.key,
                                     policy.lease_ttl.min(expires.duration_since(clock()).unwrap_or_default()),
                                     false,
-                                )
+                                ))
                                 .await
                                 .is_ok()
                             {
                                 let left2 = expires.duration_since(clock()).unwrap_or_default();
-                                verdict = self.verified(left2.saturating_sub(COMMIT_MARGIN)).await;
+                                verdict = timed("writer-probe", self.verified(left2.saturating_sub(COMMIT_MARGIN))).await;
                             }
                         }
                     }
@@ -1574,7 +1576,7 @@ impl Elector {
                     }
                 };
                 if let Some(hook) = self.hook().filter(|_| now.duration_since(since).unwrap_or_default() < BLIND_HOLD) {
-                    refusal = match hook.position().await {
+                    refusal = match timed("position-hook", hook.position()).await {
                         Ok(p) if p.role == "primary" && p.ready && p.fenced_epoch == lease.epoch => None,
                         Ok(p) => Some(format!(
                             "the local writer's probe is misconfigured and its hook reports {} at epoch {}, not a primary at epoch {}; letting the lease expire",
@@ -1690,7 +1692,7 @@ impl Elector {
         }
 
         let sent = clock();
-        let verdict = self.verify_local().await;
+        let verdict = timed("writer-probe", self.verify_local()).await;
         let now = clock();
         if verdict == Verdict::Misconfigured {
             // Not a primary, and not shown to be anything else: no lease is taken.
@@ -1816,7 +1818,7 @@ impl Elector {
             }
         };
         let sent = clock();
-        let verdict = self.verify_local().await;
+        let verdict = timed("writer-probe", self.verify_local()).await;
         let now = clock();
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
@@ -1867,15 +1869,26 @@ impl LeaseCoordinatorHandle {
                 Arc::clone(&last),
             );
             ha_handle.spawn(async move {
+                let mut scheduled = None;
                 while !s.load(Ordering::Acquire) {
                     let began = Instant::now();
                     let every = elector.runtime_policy().renew_interval;
                     let start = SystemTime::now();
-                    let step = elector.reconcile(&b, start).await;
-                    let delay = step.next_delay(start, began.elapsed(), every);
+                    let (step, wait) = latency::measure(elector.reconcile(&b, start)).await;
+                    let elapsed = began.elapsed();
+                    let delay = step.next_delay(start, elapsed, every);
                     l.lock().unwrap()[slot] = Some(step);
+                    let sleep = tokio::time::sleep(delay);
+                    if let Some(summary) = latency::slow_step(began, scheduled, elapsed, every, wait) {
+                        let name = elector.service.name;
+                        crate::proc::rate_limited_eprintln(
+                            &format!("ha.{name}.renewal-latency"),
+                            &format!("hanzod ha {name} phase=renewal-latency {summary}"),
+                        );
+                    }
+                    scheduled = Some(sleep.deadline());
                     tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
+                        _ = sleep => {}
                         _ = n.notified() => {}
                     }
                 }
