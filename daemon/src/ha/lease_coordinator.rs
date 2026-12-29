@@ -1578,7 +1578,11 @@ pub struct LeaseCoordinatorHandle {
     electors: Vec<Arc<Elector>>,
     backend: Arc<dyn StorageBackend>,
     last: Arc<StdMutex<Vec<Option<Decision>>>>,
+    loops: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
+
+/// How long an orderly stop waits for the steps under way before it cuts them.
+const HALT_WAIT: Duration = Duration::from_secs(12);
 
 impl LeaseCoordinatorHandle {
     pub fn start(
@@ -1586,15 +1590,15 @@ impl LeaseCoordinatorHandle {
         backend: Arc<dyn StorageBackend>,
         ha_handle: &tokio::runtime::Handle,
     ) -> Self {
-        let electors: Vec<Arc<Elector>> = cfg
-            .services
-            .iter()
-            .cloned()
-            .map(|s| Arc::new(Elector::new(&cfg, s)))
-            .collect();
+        let electors = cfg.services.iter().cloned().map(|s| Arc::new(Elector::new(&cfg, s))).collect();
+        Self::run(electors, backend, ha_handle)
+    }
+
+    fn run(electors: Vec<Arc<Elector>>, backend: Arc<dyn StorageBackend>, ha_handle: &tokio::runtime::Handle) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         let last = Arc::new(StdMutex::new(vec![None; electors.len()]));
+        let mut loops = Vec::new();
         for (slot, elector) in electors.iter().cloned().enumerate() {
             let (s, n, b, l) = (
                 Arc::clone(&shutdown),
@@ -1602,18 +1606,25 @@ impl LeaseCoordinatorHandle {
                 Arc::clone(&backend),
                 Arc::clone(&last),
             );
-            ha_handle.spawn(async move {
+            loops.push(ha_handle.spawn(async move {
                 while !s.load(Ordering::Acquire) {
                     let began = Instant::now();
                     let every = elector.runtime_policy().renew_interval;
                     let step = elector.reconcile(&b, SystemTime::now()).await;
                     l.lock().unwrap()[slot] = Some(step);
+                    // Registered before the flag is read, so a stop is not slept through.
+                    let woken = n.notified();
+                    tokio::pin!(woken);
+                    woken.as_mut().enable();
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
                     tokio::select! {
                         _ = tokio::time::sleep(every.saturating_sub(began.elapsed())) => {}
-                        _ = n.notified() => {}
+                        _ = woken => {}
                     }
                 }
-            });
+            }));
         }
         Self {
             shutdown,
@@ -1621,6 +1632,7 @@ impl LeaseCoordinatorHandle {
             electors,
             backend,
             last,
+            loops: StdMutex::new(loops),
         }
     }
 
@@ -1683,6 +1695,19 @@ impl LeaseCoordinatorHandle {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.notify.notify_waiters();
+    }
+
+    /// Stops stepping, and returns once no step is running.
+    pub async fn halt(&self) {
+        self.stop();
+        let loops = std::mem::take(&mut *self.loops.lock().unwrap());
+        let until = Instant::now() + HALT_WAIT;
+        for mut step in loops {
+            if tokio::time::timeout_at(until, &mut step).await.is_err() {
+                step.abort();
+                let _ = step.await;
+            }
+        }
     }
 }
 
