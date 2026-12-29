@@ -1145,6 +1145,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn managed_unit_survives_daemon_reconstruction_in_manual_mode() {
+        let mut r = rig();
+        let digest = r.cfg.digest();
+        r.cfg.autostart = false;
+        assert_eq!(digest, r.cfg.digest());
+        let cfg = r.cfg.clone();
+        let env = &mut Arc::get_mut(&mut r.node).unwrap().env;
+        env.load = Arc::new(move || Ok(Some(cfg.clone())));
+        env.find = Arc::new(|_| panic!("adoption should never launch a guest"));
+
+        // A first join needs an unused name. A previous owner's Ready Node
+        // alone cannot qualify a new unit, even with a matching internal IP.
+        let n = vm_node_object(true);
+        r.world.lock().unwrap().node = Some(n.clone());
+        assert_eq!(r.node.up("tester", false).await.unwrap_err().0, 409);
+        let st = r.node.state();
+        assert!(!st.root.exists());
+
+        // Existing independent unit after a completed join. Run the boot
+        // path twice with fresh daemon-local state and the same user manager.
+        st.create().unwrap();
+        std::fs::write(&r.cfg.data.path, b"fixture").unwrap();
+        std::fs::write(st.out().join("boot-id"), BOOT_ID).unwrap();
+        let (marker, _) = r.node.current_guest(&r.cfg, &n).unwrap();
+        std::fs::write(st.joined(), &marker).unwrap();
+        running(&r, &digest);
+        for _ in 0..2 {
+            let VmNode { ledger, env, .. } = Arc::try_unwrap(r.node).ok().unwrap();
+            r.node = VmNode::new(ledger, env);
+            // settle() completes interrupted post-join cleanup on adoption.
+            std::fs::write(st.k3s(), "node-name: box-vm\ntoken-file: /fixture\n").unwrap();
+            r.node.boot(true).await;
+            assert_eq!(r.node.permit_direct().await.unwrap_err().0, 409);
+            r.node.check_identity(&r.cfg).await.unwrap();
+            assert_eq!(std::fs::read_to_string(st.joined()).unwrap(), marker);
+            assert_eq!(st.boot_id().unwrap(), BOOT_ID);
+            assert_eq!(std::fs::read_to_string(st.k3s()).unwrap(), "node-name: box-vm\n");
+            assert!(!r.node.watching.load(Ordering::SeqCst));
+        }
+        // Transient user units can disappear on manager restart. A daemon
+        // replacement in manual mode must leave that condition for review.
+        r.world.lock().unwrap().unit = "not-found".into();
+        r.node.boot(true).await;
+        assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+        assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
+        assert_eq!(count(&r, Tool::Hanzo, ""), 0);
+    }
+
+    #[tokio::test]
     async fn only_a_request_restarts_a_guest() {
         let r = rig();
         running(&r, "not-this-one");
