@@ -583,6 +583,8 @@ pub(crate) mod tests {
         pub down: bool,
         /// A role or database sets `synchronous_commit` for itself.
         pub role_override: bool,
+        /// The engine is lost to the probe and the hook the moment a probe finds it open.
+        pub lost_once_open: bool,
         /// The writer probe gets no answer; the hook still reaches the engine.
         pub probe_down: bool,
         pub pending: Vec<(String, Option<String>)>,
