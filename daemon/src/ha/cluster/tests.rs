@@ -2518,3 +2518,43 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
         b.stop().await;
     });
 }
+
+#[tokio::test]
+async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    let held = b.write_mu.lock().await;
+    for applied in [Some(true), Some(false), None] {
+        let cas = b.grouped(GroupOp::Update {
+            key: "/hanzo/ha/kv/master".into(),
+            value: b"renewal".to_vec(),
+            revision: 7,
+            lease: 0,
+        });
+        tokio::pin!(cas);
+        // Poll until queued without dropping the caller or releasing the lock.
+        tokio::select! {
+            biased;
+            result = &mut cas => panic!("answered before batch: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        let slot = b.group.lock().unwrap().pop().expect("renewal not queued");
+        // Another batch has answered this operation (or lost its response).
+        // Further work by the writer must not hold up this lease decision.
+        if let Some(ok) = applied {
+            slot.tx.send(Ok(GroupOut::Changed(8, None, ok))).unwrap();
+        } else {
+            drop(slot);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), cas)
+            .await
+            .expect("already answered CAS waited on the writer");
+        match applied {
+            Some(ok) => assert!(matches!(result, Ok(GroupOut::Changed(8, None, value)) if value == ok)),
+            None => assert!(matches!(result, Err(BackendError::OutcomeUnknown(_)))),
+        }
+        assert!(b.group.lock().unwrap().is_empty());
+    }
+    drop(held);
+    StorageBackend::stop(&b).await;
+}

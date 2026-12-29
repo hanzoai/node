@@ -3530,7 +3530,17 @@ impl QuasarBackend {
         let id = self.group_seq.fetch_add(1, Ordering::Relaxed);
         self.group.lock().unwrap().push(GroupSlot { id, op, tx });
         let queued = Queued { queue: &self.group, id };
-        let _wg = self.write_mu.lock().await;
+        // Another batch can take this operation while we wait. Its reply is
+        // final; waiting for unrelated writes to release the mutex can time
+        // out an already committed lease renewal. Keep the guard for callers
+        // cancelled before their operation is taken.
+        let _wg = tokio::select! {
+            biased;
+            answer = &mut rx => return answer.unwrap_or_else(|_| {
+                Err(BackendError::OutcomeUnknown("group commit abandoned".into()))
+            }),
+            guard = self.write_mu.lock() => guard,
+        };
         loop {
             match rx.try_recv() {
                 Ok(done) => return done,
