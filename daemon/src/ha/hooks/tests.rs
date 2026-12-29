@@ -41,7 +41,7 @@ async fn kv_demote_refuses_writes_and_a_stale_promote_cannot_undo_it() {
     let (h, st, _d) = kv_hook("dgx", true, 500).await;
     let mut c = call(9, "evo");
     c.follow = Some("192.0.2.57:6380".into());
-    let p = h.demote(&c).await.unwrap();
+    let p = h.demote(&c).await.unwrap().expect("read back");
     assert_eq!(p.fenced_epoch, 9);
     {
         let s = st.lock().unwrap();
@@ -157,7 +157,7 @@ async fn a_restarted_kv_replica_reports_no_position_and_still_follows() {
     assert!(!serde_json::to_string(&p).unwrap().contains("\"position\""));
     let mut c = call(9, "evo");
     c.follow = Some("192.0.2.57:6380".into());
-    assert_eq!(h.demote(&c).await.unwrap().position, None, "the demote still succeeds");
+    assert_eq!(h.demote(&c).await.unwrap().expect("read back").position, None, "the demote still succeeds");
 }
 
 #[tokio::test]
@@ -232,10 +232,11 @@ async fn a_pg_role_that_is_a_superuser_is_fenced_at_start_on_a_lapsed_lease_and_
     assert!(s.live["synchronous_standby_names"].contains("hanzo_fenced"));
     drop(s);
 
-    // A demote fences and persists the new epoch; its answer is an error because the position cannot be read.
+    // A demote fences and persists the new epoch, and says so although the position cannot be read after it.
     let (h, f, d) = pg_hook("dgx", false, 9000);
     f.0.lock().unwrap().superuser = true;
-    assert_eq!(h.demote(&call(13, "evo")).await.unwrap_err().status(), 502);
+    assert_eq!(h.demote(&call(13, "evo")).await, Ok(None));
+    assert_eq!(h.position().await.unwrap_err().status(), 502);
     assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
     assert_eq!(Fence::new(d.path().join("fence")).read().unwrap().epoch, 13);
     assert_eq!(mark(&d), Some(UNPROVABLE), "an engine that cannot be read is marked with a timeline nothing exceeds");

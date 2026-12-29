@@ -312,13 +312,15 @@ impl<B: Backend> Hook<B> {
         })
     }
 
-    pub async fn demote(&self, call: &Call) -> Result<Position, HookError> {
+    /// Answers whether the fence took. The engine is read back afterwards where
+    /// it can be, and a read that fails says nothing against the fence.
+    pub async fn demote(&self, call: &Call) -> Result<Option<Position>, HookError> {
         let _g = self.gate.lock().await;
         self.ready.store(false, Ordering::SeqCst);
         let r = self.demote_locked(call).await;
         self.ready.store(true, Ordering::SeqCst);
         r?;
-        self.position().await
+        Ok(self.position().await.ok())
     }
 
     async fn demote_locked(&self, call: &Call) -> Result<(), HookError> {
@@ -497,7 +499,7 @@ fn evaluate_reseeded(
 pub trait Api: Send + Sync {
     fn init(&self) -> BoxFut<'_, Result<(), HookError>>;
     fn position(&self) -> BoxFut<'_, Result<Position, HookError>>;
-    fn demote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
+    fn demote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Option<Position>, HookError>>;
     fn promote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
     fn keepalive<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>>;
     fn watchdog(&self) -> BoxFut<'_, Result<bool, HookError>>;
@@ -511,7 +513,7 @@ impl<B: Backend> Api for Hook<B> {
     fn position(&self) -> BoxFut<'_, Result<Position, HookError>> {
         Box::pin(Hook::position(self))
     }
-    fn demote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>> {
+    fn demote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Option<Position>, HookError>> {
         Box::pin(Hook::demote(self, c))
     }
     fn promote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Position, HookError>> {
