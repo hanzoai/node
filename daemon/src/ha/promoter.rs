@@ -90,6 +90,18 @@ struct Call<'a> {
     ttl_ms: Option<u64>,
 }
 
+/// What a hook that refused said, so the log names the cause (an unreachable
+/// engine, a refused password) and not only the status.
+fn answered(path: &str, code: u16, body: &[u8]) -> HookError {
+    let reason = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(|s| s.chars().take(200).collect::<String>()));
+    HookError::Failed(match reason {
+        Some(r) => format!("hook {path} answered {code}: {r}"),
+        None => format!("hook {path} answered {code}"),
+    })
+}
+
 /// A local hook is the only kind there is: a hook that names another host
 /// would let a lease grant reach across the network. Accepts native
 /// `zap+unix:///abs/path/to/hook.sock` and legacy loopback `http://127.0.0.1:<port>`.
@@ -184,7 +196,7 @@ impl Hook {
                 200 => String::from_utf8(resp.payload)
                     .map_err(|e| HookError::Failed(format!("hook {path}: utf8: {e}"))),
                 409 => Err(HookError::Stale),
-                c => Err(HookError::Failed(format!("hook {path} answered {c}"))),
+                c => Err(answered(path, c, &resp.payload)),
             }
         };
         tokio::time::timeout(timeout, fut)
@@ -227,7 +239,9 @@ impl Hook {
             match res {
                 Ok(r) => r.into_string().map_err(|e| HookError::Failed(e.to_string())),
                 Err(ureq::Error::Status(409, _)) => Err(HookError::Stale),
-                Err(ureq::Error::Status(c, _)) => Err(HookError::Failed(format!("hook {path} answered {c}"))),
+                Err(ureq::Error::Status(c, r)) => {
+                    Err(answered(path, c, r.into_string().unwrap_or_default().as_bytes()))
+                }
                 Err(e) => Err(HookError::Failed(format!("hook {path}: {e}"))),
             }
         })
