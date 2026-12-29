@@ -918,10 +918,12 @@ impl SyncCore {
                 *self.published.lock().unwrap() = Some(id.to_string());
                 return;
             }
-            Ok((code, _)) => format!("HTTP {code}"),
-            Err(e) => e,
+            failure => publication_failure(failure),
         };
-        crate::proc::rate_limited_eprintln("sync.publish", &format!("hanzod sync: publishing {name}: {why}"));
+        crate::proc::rate_limited_eprintln(
+            "sync.publish",
+            &format!("hanzod sync: publishing computer service: {why}"),
+        );
     }
 
     /// Name `link` on the mesh card and keep it in the settings document when what
@@ -1605,6 +1607,44 @@ fn post_heartbeat(
     }
 }
 
+/// Render only the HTTP status and fixed categories. Even a Cloud problem
+/// document can quote an upstream denial, and transport errors can include
+/// the endpoint. Neither the name from the device response nor any incoming
+/// text belongs in this diagnostic. The classification never controls a retry.
+#[cfg(unix)]
+fn publication_failure(outcome: Result<(u16, Value), String>) -> String {
+    let Ok((status, body)) = outcome else {
+        return "transport_error".to_string();
+    };
+    let code = body.get("code").and_then(Value::as_str);
+    let detail = body.get("detail").and_then(Value::as_str);
+    // The Cloud error handler emits an RFC 9457 document. Do not attribute
+    // a denial to one layer when a proxy supplied a different status.
+    let category = match (status, body.get("status").and_then(Value::as_u64), code) {
+        (403, Some(403), Some("key_not_tenant")) => "code=key_not_tenant",
+        (403, Some(403), Some("key_foreign_user")) => "code=key_foreign_user",
+        (403, Some(403), Some("key_org_not_open")) => "code=key_org_not_open",
+        (403, Some(403), Some("forbidden")) => match detail {
+            Some("publishing a service is for an admin of the org or its own machine client") => {
+                "code=forbidden reason=steward_required"
+            }
+            Some("an org scope is required") => "code=forbidden reason=org_required",
+            Some("this API key may only read network; edit its permissions to write") => {
+                "code=forbidden reason=network_read_only"
+            }
+            Some("this API key may not reach network; edit its permissions to allow it") => {
+                "code=forbidden reason=network_not_allowed"
+            }
+            Some(msg) if msg.starts_with("zt: upstream 403: ") => {
+                "code=forbidden reason=zt_upstream"
+            }
+            _ => "code=forbidden reason=unknown",
+        },
+        _ => "code=unknown",
+    };
+    format!("HTTP {status} {category}")
+}
+
 /// Schedule a graceful self-reload after `hanzod` replaces its own binary.
 /// Under systemd (`INVOCATION_ID` present) on Unix, sends `SIGTERM` to self so
 /// `hanzod`'s signal handler flushes Quasar WAL and drains sockets cleanly before
@@ -2053,6 +2093,62 @@ pub(crate) mod tests {
         for (line, prefix) in sent.iter().zip(expected) {
             assert!(line.starts_with(prefix), "{sent:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_diagnostics_never_echo_the_response() {
+        let report = |code: &str, detail: &str| {
+            publication_failure(Ok((
+                403,
+                json!({
+                    "status": 403, "code": code, "detail": detail, "extra": "private"
+                }),
+            )))
+        };
+        for (detail, reason) in [
+            (
+                "publishing a service is for an admin of the org or its own machine client",
+                "steward_required",
+            ),
+            ("an org scope is required", "org_required"),
+            (
+                "this API key may only read network; edit its permissions to write",
+                "network_read_only",
+            ),
+            (
+                "this API key may not reach network; edit its permissions to allow it",
+                "network_not_allowed",
+            ),
+            ("zt: upstream 403: private\nextra line", "zt_upstream"),
+            ("prefix zt: upstream 403: private", "unknown"),
+            ("an org scope is required\nprivate", "unknown"),
+        ] {
+            assert_eq!(
+                report("forbidden", detail),
+                format!("HTTP 403 code=forbidden reason={reason}")
+            );
+        }
+        for code in ["key_not_tenant", "key_foreign_user", "key_org_not_open"] {
+            assert_eq!(report(code, "private"), format!("HTTP 403 code={code}"));
+        }
+        assert_eq!(
+            report("forbidden\nprivate", "private"),
+            "HTTP 403 code=unknown"
+        );
+        let body = json!({"status":403,"code":"key_not_tenant","detail":"private"});
+        assert_eq!(
+            publication_failure(Ok((502, body))),
+            "HTTP 502 code=unknown"
+        );
+        assert_eq!(
+            publication_failure(Ok((403, json!({"raw":"private"})))),
+            "HTTP 403 code=unknown"
+        );
+        assert_eq!(
+            publication_failure(Err("private".into())),
+            "transport_error"
+        );
     }
 
     #[test]
