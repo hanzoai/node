@@ -5224,6 +5224,16 @@ impl StorageBackend for Arc<QuasarBackend> {
         self.cluster_role().0
     }
 
+    fn members(&self) -> Vec<String> {
+        self.member_ids()
+    }
+
+    fn ledger_position(&self) -> (u64, i64) {
+        // Use the same term as status() without measuring journal disk space
+        // on the async worker before a fence or keepalive.
+        (self.cluster_role().3, self.store.current_revision())
+    }
+
     fn status(&self) -> BackendStatus {
         let (has_quorum, writer_id, _, term, alive_peers) = self.cluster_role();
         let (_, current_revision, _, compact_revision) = self.store.meta();

@@ -951,7 +951,7 @@ impl Elector {
         {
             return;
         }
-        let bstat = backend.status();
+        let (term, current_revision) = backend.ledger_position();
         let entry = StateLedgerEntry {
             timestamp_ms: now
                 .duration_since(UNIX_EPOCH)
@@ -964,11 +964,11 @@ impl Elector {
             epoch: lease.epoch,
             owner: lease.node.clone(),
             addr: lease.effective_addr(self.service.default_port),
-            quorum_term: bstat.term,
+            quorum_term: term,
             quorum_revision: if quorum_revision > 0 {
                 quorum_revision
             } else {
-                bstat.current_revision
+                current_revision
             },
             detail: detail.to_string(),
         };

@@ -523,17 +523,16 @@ impl StateLedger {
             } else {
                 entry.timestamp_ms
             };
-            let bstat = backend.status();
-            let quorum_term = if entry.quorum_term == 0 {
-                bstat.term
-            } else {
-                entry.quorum_term
-            };
-            let quorum_revision = if entry.quorum_revision == 0 {
-                cur_rev.max(bstat.current_revision)
-            } else {
-                entry.quorum_revision
-            };
+            let (mut quorum_term, mut quorum_revision) = (entry.quorum_term, entry.quorum_revision);
+            if quorum_term == 0 || quorum_revision == 0 {
+                let (term, revision) = backend.ledger_position();
+                if quorum_term == 0 {
+                    quorum_term = term;
+                }
+                if quorum_revision == 0 {
+                    quorum_revision = cur_rev.max(revision);
+                }
+            }
 
             apply_transition(
                 &mut services,

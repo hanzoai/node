@@ -852,8 +852,14 @@ impl StorageBackend for ForgetsTheReply {
     async fn db_size(&self) -> Result<i64, BackendError> {
         self.inner.db_size().await
     }
+    fn members(&self) -> Vec<String> {
+        self.inner.members()
+    }
+    fn ledger_position(&self) -> (u64, i64) {
+        self.inner.ledger_position()
+    }
     fn status(&self) -> crate::ha::backend::BackendStatus {
-        self.inner.status()
+        panic!("lease transitions must not measure journal size")
     }
 }
 
@@ -895,4 +901,26 @@ async fn a_takeover_whose_write_did_not_land_is_not_claimed() {
     assert_eq!((d.outcome, d.authorized), (Outcome::QuorumLost, false), "{d:?}");
     assert_eq!(lease_of(&t.store).await.epoch, 5, "the lease moved without the write");
     assert!(t.b.eng.lock().unwrap().promotes.is_empty(), "an engine was promoted without the lease");
+}
+
+#[tokio::test]
+async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    let before = t.store.status();
+    assert_eq!(t.store.ledger_position(), (before.term, before.current_revision));
+    assert_eq!(t.store.members(), before.members);
+    let store: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+        inner: Arc::clone(&t.store),
+        lands: false,
+        fired: std::sync::atomic::AtomicBool::new(true),
+    });
+    t.a.eng.lock().unwrap().primary = false;
+    let d = t.a.elector.reconcile(&store, t0 + s(5)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5]);
+    let entries = StateLedger::list(&store, 1, 10).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, "withheld");
+    assert_eq!(entries[0].quorum_term, before.term);
+    assert_eq!(entries[0].quorum_revision, before.current_revision);
 }

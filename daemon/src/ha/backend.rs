@@ -266,6 +266,12 @@ pub trait StorageBackend: Send + Sync {
     fn has_quorum(&self) -> bool {
         self.status().has_quorum
     }
+    /// Term and current revision for the transition ledger. As in status(),
+    /// these local observations do not establish quorum or grant a lease.
+    fn ledger_position(&self) -> (u64, i64) {
+        let status = self.status();
+        (status.term, status.current_revision)
+    }
     fn status(&self) -> BackendStatus;
 }
 
