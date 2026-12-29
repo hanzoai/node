@@ -100,3 +100,20 @@ async fn a_follower_whose_link_is_down_is_pointed_at_the_holder_again() {
     assert_eq!(b.demotes.len(), before + 1);
     assert_eq!(b.demote_follows.last().cloned(), Some(Some("192.0.2.1:5432".to_string())));
 }
+
+#[tokio::test]
+async fn a_copy_that_cannot_say_its_position_is_unread_not_behind() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    t.a.elector.reconcile(&t.store, t0 + s(1)).await;
+    let key = format!("{}a", positions_prefix(CANONICAL_PG_WRITER_KEY));
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_some());
+    // a restarts and cannot say how far its data goes.
+    t.a.eng.lock().unwrap().no_position = true;
+    t.a.elector.reconcile(&t.store, t0 + s(2)).await;
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_none(), "its earlier record does not stand in");
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+    assert_eq!(t.b.eng.lock().unwrap().unread, vec!["a".to_string()]);
+}

@@ -106,7 +106,8 @@ pub const DEFAULT_TTL_MS: u64 = 30_000;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Position {
     pub role: Role,
-    pub position: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<u64>,
     /// The engine's history, which a promotion forks; `None` for an engine without one.
     pub timeline: Option<u64>,
     pub fenced_epoch: u64,
@@ -143,7 +144,9 @@ fn unix_now_secs() -> Option<u64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reading {
     pub role: Role,
-    pub position: u64,
+    /// `None` when the engine cannot say how far its data goes, which is
+    /// unread to every member, never a small number.
+    pub position: Option<u64>,
     /// The engine's history, which a promotion forks; `None` for an engine without one.
     pub timeline: Option<u64>,
     /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
@@ -522,12 +525,12 @@ mod tests {
     async fn kv_demote_refuses_writes_and_a_stale_promote_cannot_undo_it() {
         let (h, st, _d) = kv_hook("dgx", true, 500).await;
         let mut c = call(9, "evo");
-        c.follow = Some("10.0.0.57:6380".into());
+        c.follow = Some("192.0.2.57:6380".into());
         let p = h.demote(&c).await.unwrap();
         assert_eq!(p.fenced_epoch, 9);
         {
             let s = st.lock().unwrap();
-            assert_eq!(s.following.as_deref(), Some("10.0.0.57:6380"));
+            assert_eq!(s.following.as_deref(), Some("192.0.2.57:6380"));
         }
         // The old writer's own stale epoch cannot reopen the engine.
         assert_eq!(h.promote(&call(8, "dgx")).await.unwrap_err().status(), 409);
@@ -597,10 +600,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restarted_kv_replica_reports_no_position_and_still_follows() {
+        let (h, st, _d) = kv_hook("van", false, 1).await;
+        st.lock().unwrap().link_down = true;
+        let p = h.position().await.unwrap();
+        assert_eq!((p.role, p.position, p.linked), (Role::Replica, None, Some(false)));
+        assert!(!serde_json::to_string(&p).unwrap().contains("\"position\""));
+        let mut c = call(9, "evo");
+        c.follow = Some("192.0.2.57:6380".into());
+        assert_eq!(h.demote(&c).await.unwrap().position, None, "the demote still succeeds");
+    }
+
+    #[tokio::test]
     async fn position_reports_offset_role_and_fence() {
         let (h, _st, _d) = kv_hook("van", false, 12345).await;
         let p = h.position().await.unwrap();
-        assert_eq!((p.role, p.position, p.fenced_epoch), (Role::Replica, 12345, 0));
+        assert_eq!((p.role, p.position, p.fenced_epoch), (Role::Replica, Some(12345), 0));
     }
 
     fn pg_hook(node: &str, recovery: bool, lsn: u64) -> (Hook<PgBackend<pgt::Fake>>, pgt::Fake, tempfile::TempDir) {
@@ -681,9 +696,9 @@ mod tests {
     async fn pg_standby_repoints_without_a_restart_and_a_primary_does_not() {
         let (h, f, _d) = pg_hook("van", true, 100);
         let mut c = call(14, "evo");
-        c.follow = Some("10.0.0.57:5432".into());
+        c.follow = Some("192.0.2.57:5432".into());
         h.demote(&c).await.unwrap();
-        assert!(f.0.lock().unwrap().live["primary_conninfo"].contains("hostaddr='10.0.0.57' port='5432'"));
+        assert!(f.0.lock().unwrap().live["primary_conninfo"].contains("hostaddr='192.0.2.57' port='5432'"));
         let (h2, _f2, _d2) = pg_hook("dgx", false, 100);
         assert_eq!(h2.demote(&c).await.unwrap_err().status(), 501);
     }
@@ -692,7 +707,7 @@ mod tests {
     async fn pg_position_is_the_lsn_and_the_timeline() {
         let (h, _f, _d) = pg_hook("evo", true, 77);
         let p = h.position().await.unwrap();
-        assert_eq!((p.role, p.position, p.timeline, p.reseeded), (Role::Replica, 77, Some(1), true));
+        assert_eq!((p.role, p.position, p.timeline, p.reseeded), (Role::Replica, Some(77), Some(1), true));
     }
 
     fn mark(d: &tempfile::TempDir) -> Option<u64> {

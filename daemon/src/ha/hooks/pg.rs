@@ -305,7 +305,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .ok()
                 .filter(|t| *t > 0)
                 .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
-            Ok(Reading { role, position: pos, timeline: Some(timeline), linked: None })
+            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None })
         })
     }
 
@@ -348,7 +348,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                         .filter(|t| *t > 0)
                         .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
                     let backup = parse_backup_label(&row[3]);
-                    Ok((Reading { role, position: pos, timeline: Some(timeline), linked: None }, backup))
+                    Ok((Reading { role, position: Some(pos), timeline: Some(timeline), linked: None }, backup))
                 }
                 Err(e) if lacks_the_right(&e) => {
                     Ok((self.role_position().await?, Err(e)))

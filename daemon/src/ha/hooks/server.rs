@@ -1214,7 +1214,7 @@ mod tests {
         };
         let pos = client.position().await.unwrap();
         assert_eq!(pos.role, "replica");
-        assert_eq!(pos.position, 314);
+        assert_eq!(pos.position, Some(314));
         assert!(pos.ready);
 
         // Promote -> primary at epoch 5, idempotent, keepalive, stale 409 rejected.
@@ -1345,7 +1345,7 @@ mod tests {
             token_file: tok.clone(),
         };
         let pos = client.position().await.unwrap();
-        assert_eq!((pos.role.as_str(), pos.position, pos.ready), ("replica", 901, true));
+        assert_eq!((pos.role.as_str(), pos.position, pos.ready), ("replica", Some(901), true));
 
         // Promote -> REPLICAOF NO ONE over Pure-PQ binary ZAP
         client.promote("kv", 10, "dgx", "/hanzo/ha/kv/master").await.unwrap();

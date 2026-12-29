@@ -1164,10 +1164,17 @@ impl Elector {
             Err(e) => return self.hook_failed("position", &e),
         };
         let key = format!("{}{}", positions_prefix(self.service.key), self.node_id);
+        // No position is unread: the record from before must not stand in for it.
+        let Some(position) = p.position else {
+            if let Ok((_, Some(kv))) = backend.get(&key, 0, false).await {
+                let _ = backend.delete(&key, kv.mod_revision).await;
+            }
+            return;
+        };
         let rec = PositionRecord {
             node: self.node_id.clone(),
             role: p.role,
-            position: p.position,
+            position,
             timeline: p.timeline,
             fenced_epoch: p.fenced_epoch,
             ready: p.ready,

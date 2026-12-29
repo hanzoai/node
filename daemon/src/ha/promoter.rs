@@ -50,7 +50,9 @@ pub struct Promotion {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Position {
     pub role: String,
-    pub position: u64,
+    /// Absent when the engine cannot say how far its data goes.
+    #[serde(default)]
+    pub position: Option<u64>,
     #[serde(default)]
     pub timeline: Option<u64>,
     #[serde(default)]
