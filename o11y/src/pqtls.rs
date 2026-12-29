@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Fail-closed Pure-PQ TLS 1.3 mTLS client connector (`ML-KEM-1024` + FIPS 204 `ML-DSA`).
+//! Fail-closed Pure-PQ TLS 1.3 mTLS client connector (`ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`).
 //!
 //! Zero classical key exchange, zero P-256/RSA/Ed25519 leaf certificates, and zero
 //! silent plaintext fallback.
@@ -85,7 +85,8 @@ fn env_non_empty(k: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
+/// Signature verification algorithms restricted strictly to FIPS 204 `ML-DSA-65` and `ML-DSA-87`.
+pub fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
     static CACHED: OnceLock<WebPkiSupportedAlgorithms> = OnceLock::new();
     *CACHED.get_or_init(|| {
         let base = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
@@ -96,9 +97,7 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
             .filter(|(scheme, _)| {
                 matches!(
                     *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
+                    SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87
                 )
             })
             .collect();
@@ -115,17 +114,24 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
     })
 }
 
-/// `aws-lc-rs` crypto provider restricted to TLS 1.3 + `ML-KEM-1024` + FIPS 204 `ML-DSA`.
-pub fn build_pure_pq_crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
+/// The `aws-lc-rs` crypto provider restricted to TLS 1.3 + `ML-KEM-1024` key exchange only.
+pub fn mlkem1024_provider() -> CryptoProvider {
+    CryptoProvider {
         cipher_suites: vec![
             rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
             rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
             rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
         ],
         kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
-        signature_verification_algorithms: pure_pq_mldsa_sig_algs(),
         ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// `aws-lc-rs` crypto provider restricted to TLS 1.3 + `ML-KEM-1024` + FIPS 204 `ML-DSA-65/87`.
+pub fn build_pure_pq_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        signature_verification_algorithms: pure_pq_mldsa_sig_algs(),
+        ..mlkem1024_provider()
     })
 }
 
@@ -141,24 +147,24 @@ fn parse_certs_pem(pem_bytes: &[u8], label: &str) -> Result<Vec<CertificateDer<'
     Ok(out)
 }
 
-fn verify_local_key_is_mldsa(
+/// Verifies a local TLS private key uses FIPS 204 `ML-DSA-65` or `ML-DSA-87`.
+pub fn verify_local_key_is_mldsa(
     provider: &CryptoProvider,
     key: &PrivateKeyDer<'_>,
+    context: &str,
 ) -> Result<(), String> {
     let signing = provider
         .key_provider
         .load_private_key(key.clone_key())
-        .map_err(|e| format!("o11y PQ TLS: load client key: {e}"))?;
+        .map_err(|e| format!("{context}: load private key: {e}"))?;
     let pq_schemes = [
         SignatureScheme::ML_DSA_65,
         SignatureScheme::ML_DSA_87,
-        SignatureScheme::ML_DSA_44,
     ];
     if signing.choose_scheme(&pq_schemes).is_none() {
-        return Err(
-            "o11y PQ TLS requires a FIPS 204 ML-DSA-65/87/44 client key (classical keys are forbidden)"
-                .into(),
-        );
+        return Err(format!(
+            "{context} requires a FIPS 204 ML-DSA-65/87 private key (classical and ML-DSA-44 keys are forbidden)"
+        ));
     }
     Ok(())
 }
@@ -181,7 +187,7 @@ pub fn build_pure_pq_client_connector(
     let client_key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("o11y PQ TLS: parse client key: {e}"))?;
 
-    verify_local_key_is_mldsa(&provider, &client_key)?;
+    verify_local_key_is_mldsa(&provider, &client_key, "o11y PQ TLS")?;
 
     let mut roots = RootCertStore::empty();
     for c in ca_certs {
@@ -235,11 +241,9 @@ mod tests {
             assert!(
                 matches!(
                     *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
+                    SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87
                 ),
-                "unexpected classical scheme: {scheme:?}"
+                "unexpected signature scheme (only ML-DSA-65/87 permitted): {scheme:?}"
             );
         }
     }

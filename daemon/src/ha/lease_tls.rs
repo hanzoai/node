@@ -5,7 +5,7 @@
 //! non-`hostNetwork` cluster pods (`s3`, `git`, `edge`, `zt`).
 //!
 //! Security boundary:
-//!   - Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65/87/44`),
+//!   - Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65/87`),
 //!     client certificate mandatory (`require_client_cert = true`).
 //!   - Serves ONLY `/v1/ha/health`, `GET /v1/ha/leases`, `POST /v1/ha/leases/create`,
 //!     and `POST /v1/ha/leases/cas` scoped strictly to `/hanzo/ha/*` keys.

@@ -21,9 +21,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use blst::min_pk::SecretKey as BlsSecretKey;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Seed, Signature, SigningKey, VerifyingKey};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
@@ -906,57 +905,8 @@ impl QuasarZapTlsConfig {
     }
 }
 
-fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
-    static CACHED: OnceLock<WebPkiSupportedAlgorithms> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let base = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
-        let pq_mapping: Vec<_> = base
-            .mapping
-            .iter()
-            .copied()
-            .filter(|(scheme, _)| {
-                matches!(
-                    *scheme,
-                    SignatureScheme::ML_DSA_44
-                        | SignatureScheme::ML_DSA_65
-                        | SignatureScheme::ML_DSA_87
-                )
-            })
-            .collect();
-        let mut pq_all = Vec::new();
-        for (_, algs) in &pq_mapping {
-            for alg in *algs {
-                pq_all.push(*alg);
-            }
-        }
-        WebPkiSupportedAlgorithms {
-            all: Box::leak(pq_all.into_boxed_slice()),
-            mapping: Box::leak(pq_mapping.into_boxed_slice()),
-        }
-    })
-}
-
-/// The aws-lc-rs provider narrowed to the one key exchange group this daemon offers or
-/// accepts: ML-KEM-1024. No hybrid and no classical group is reachable through it.
-pub fn mlkem1024_provider() -> CryptoProvider {
-    CryptoProvider {
-        cipher_suites: vec![
-            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        ],
-        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM1024],
-        ..rustls::crypto::aws_lc_rs::default_provider()
-    }
-}
-
-/// ML-KEM-1024 key exchange and ML-DSA peer signatures only.
-pub fn build_pure_pq_crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(CryptoProvider {
-        signature_verification_algorithms: pure_pq_mldsa_sig_algs(),
-        ..mlkem1024_provider()
-    })
-}
+pub use hanzo_o11y::pqtls::{build_pure_pq_crypto_provider, mlkem1024_provider};
+use hanzo_o11y::pqtls::verify_local_key_is_mldsa;
 
 fn load_pem_bytes(
     inline: &Option<String>,
@@ -991,26 +941,7 @@ fn parse_key_from_pem(pem_bytes: &[u8], label: &str) -> Result<PrivateKeyDer<'st
         .map_err(|e| format!("quasar-zap TLS: parse {label} private key: {e}"))
 }
 
-fn verify_local_key_is_mldsa(provider: &CryptoProvider, key: &PrivateKeyDer<'_>) -> Result<(), String> {
-    let signing = provider
-        .key_provider
-        .load_private_key(key.clone_key())
-        .map_err(|e| format!("quasar-zap TLS: load private key: {e}"))?;
-    let pq_schemes = [
-        SignatureScheme::ML_DSA_65,
-        SignatureScheme::ML_DSA_87,
-        SignatureScheme::ML_DSA_44,
-    ];
-    if signing.choose_scheme(&pq_schemes).is_none() {
-        return Err(
-            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65/87/44 private key (classical P-256/RSA/Ed25519 keys are forbidden)"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87/44`).
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65/87`).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
     let provider = build_pure_pq_crypto_provider();
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
@@ -1018,7 +949,7 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
     let certs = parse_certs_from_pem(&cert_bytes, "server")?;
     let key = parse_key_from_pem(&key_bytes, "server")?;
 
-    verify_local_key_is_mldsa(&provider, &key)?;
+    verify_local_key_is_mldsa(&provider, &key, "quasar-zap pure-PQ TLS")?;
 
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -1074,7 +1005,7 @@ pub fn build_pure_pq_client_connector(
         let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "client private key")?;
         let certs = parse_certs_from_pem(&cert_bytes, "client")?;
         let key = parse_key_from_pem(&key_bytes, "client")?;
-        verify_local_key_is_mldsa(&provider, &key)?;
+        verify_local_key_is_mldsa(&provider, &key, "quasar-zap pure-PQ client TLS")?;
         builder
             .with_client_auth_cert(certs, key)
             .map_err(|e| format!("quasar-zap client TLS: client cert/key rejected: {e}"))?
@@ -5072,7 +5003,7 @@ pub(crate) mod tests {
             for c in parse_certs_from_pem(pki.ca_cert_pem.as_bytes(), "ca").unwrap() {
                 roots.add(c).unwrap();
             }
-            let provider = Arc::new(CryptoProvider {
+            let provider = Arc::new(rustls::crypto::CryptoProvider {
                 kx_groups: vec![group],
                 ..rustls::crypto::aws_lc_rs::default_provider()
             });

@@ -137,7 +137,7 @@ impl Membership {
     }
 }
 
-/// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87/44`) settings
+/// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87`) settings
 /// for the `:2380` Quasar consensus peer mesh. When enabled, BOTH inbound
 /// `:2380` listeners and outbound peer dials enforce Pure-PQ mTLS 1.3 with
 /// mandatory peer client certificates and zero plaintext fallback.
