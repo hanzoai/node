@@ -304,7 +304,10 @@ impl Elector {
         let began = Instant::now();
         let p = match hook.position().await {
             Ok(p) => p,
-            Err(e) => return self.hook_failed("position", &e),
+            Err(e) => {
+                self.unread_position();
+                return self.hook_failed("position", &e);
+            }
         };
         // Not known to be on until the members are read: a publication cut
         // short here must not leave an earlier answer standing.

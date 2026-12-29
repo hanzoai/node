@@ -233,6 +233,38 @@ async fn a_crashed_engine_halts_while_the_proof_cannot_be_had() {
     assert_eq!(writes_within(&t, &[&t.a, &t.b], &[&t.b], t0, 6).await, None);
 }
 
+/// The floor is turned off and the position reads stop arriving while the probe
+/// still passes; then hanzod loses the engine and its clients do not.
+#[tokio::test]
+async fn a_floor_not_read_in_the_step_counts_as_off() {
+    // The reading is cut off by the publication budget, or errors; the engine
+    // is alive, or does not answer the probe either. A keepalive may fail too.
+    for (cut_off, probe_passes, keepalive_fails) in
+        [(true, true, false), (true, true, true), (false, true, false), (true, false, false)]
+    {
+        let case = format!("cut_off={cut_off} probe_passes={probe_passes} keepalive_fails={keepalive_fails}");
+        let (t, t0) = floored().await;
+        {
+            let mut a = t.a.eng.lock().unwrap();
+            a.floor = false;
+            a.position_down = !cut_off;
+            // Past the 2 s publication budget.
+            a.position_delay = if cut_off { s(3) } else { s(0) };
+            a.keepalive_down = keepalive_fails;
+            a.unreachable = !probe_passes;
+        }
+        t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+        // Lost to hanzod: it answers no more, quickly.
+        {
+            let mut a = t.a.eng.lock().unwrap();
+            a.unreachable = true;
+            a.position_delay = s(0);
+        }
+        assert!(acknowledges(&t.a, [&t.b, &t.c]), "{case}: a still takes writes");
+        assert_eq!(writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b, &t.c], t0, 11).await, None, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_demote_that_answers_502_holds_elections_until_the_proof_or_a_confirmed_fence() {
     for fence_took in [true, false] {

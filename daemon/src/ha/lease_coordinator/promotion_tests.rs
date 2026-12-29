@@ -41,6 +41,8 @@ pub(crate) struct Eng {
     pub(crate) no_position: bool,
     /// The engine's durability floor is on.
     pub(crate) floor: bool,
+    /// The hook answers 502 to a keepalive only.
+    pub(crate) keepalive_down: bool,
     /// A replica told to follow no writer.
     pub(crate) detached: bool,
     /// Refuses to detach.
@@ -127,6 +129,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                     let refused = e.unreachable
                         || e.hook_down
                         || (line.starts_with("GET /position") && e.position_down)
+                        || (line.starts_with("POST /keepalive") && e.keepalive_down)
                         || (demote && (e.demote_502_unfenced || (detach && e.cannot_detach)));
                     if refused {
                         (502, serde_json::json!({ "error": "kv: AUTH refused" }).to_string())

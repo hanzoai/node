@@ -28,8 +28,14 @@ struct Unfenced {
 /// What this node knows of its own engine.
 #[derive(Debug, Default)]
 pub(super) struct Engine {
-    /// The floor as last read.
+    /// The floor as last read, while nothing has shown the engine alive since.
     floor: bool,
+    /// This step's position reading: `Some(false)` when the hook answered with
+    /// an error, `None` when the reading was cut off or not made.
+    read: Option<bool>,
+    /// Whether this step's probe found the engine writable, or could not
+    /// tell what answered; `None` when no probe ran.
+    writable: Option<bool>,
     /// A fence was confirmed and nothing has opened the engine since.
     fenced: bool,
 }
@@ -39,10 +45,63 @@ impl Elector {
         format!("{}{}", unfenced_prefix(self.service.key), self.node_id)
     }
 
+    /// A step begins: nothing has been heard from the engine yet.
+    pub(super) fn listening(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        (engine.read, engine.writable) = (None, None);
+    }
+
+    /// The position could not be read: the hook answered with an error.
+    pub(super) fn unread_position(&self) {
+        self.engine.lock().unwrap().read = Some(false);
+    }
+
+    /// The floor counts only as this step read it. The one reading carried over
+    /// is for an engine nothing shows to be writing: the hook answered that it
+    /// cannot read it, and the probe got no answer or found no writer. A step
+    /// that was cut off, or that found the engine writable and did not read it,
+    /// forgets the floor until it is read again.
+    pub(super) fn settle_floor(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        let lost = engine.read == Some(false) && engine.writable == Some(false);
+        engine.floor &= engine.read == Some(true) || lost;
+    }
+
+    /// Verify the local service once, retrying once after 250ms on a transient
+    /// `Verdict::Unreachable` (e.g. brief CPU/IO stall under load).
+    /// NEVER retries `Verdict::NotPrimary` or `Verdict::Misconfigured`: another
+    /// look at the same certificate sees the same thing.
+    pub(super) async fn verify_local(&self) -> Verdict {
+        let verdict = match (self.verify)().await {
+            Verdict::Unreachable => {
+                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
+                (self.verify)().await
+            }
+            answer => answer,
+        };
+        self.probed(verdict);
+        verdict
+    }
+
+    /// [`Self::verify_local`], retry included, waiting no longer than `budget`.
+    pub(super) async fn verified(&self, budget: Duration) -> Verdict {
+        tokio::time::timeout(budget, self.verify_local()).await.unwrap_or_else(|_| {
+            self.probed(Verdict::Unreachable);
+            Verdict::Unreachable
+        })
+    }
+
+    fn probed(&self, verdict: Verdict) {
+        let mut engine = self.engine.lock().unwrap();
+        let writes = matches!(verdict, Verdict::Primary | Verdict::Misconfigured);
+        engine.writable = Some(engine.writable == Some(true) || writes);
+    }
+
     /// `floor` is the engine's own, and nobody but members can satisfy it.
     pub(super) fn observed(&self, p: &Position, floor: bool) {
         let mut engine = self.engine.lock().unwrap();
         engine.floor = floor;
+        engine.read = Some(true);
         // A primary that would acknowledge a write alone is not the engine
         // that was confirmed fenced.
         if p.role == "primary" && !p.floor && !p.sealed {

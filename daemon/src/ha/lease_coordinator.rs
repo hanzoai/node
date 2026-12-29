@@ -964,29 +964,6 @@ impl Elector {
         }
     }
 
-    /// Verify the local service once, retrying once after 250ms on a transient
-    /// `Verdict::Unreachable` (e.g. brief CPU/IO stall under load).
-    /// NEVER retries `Verdict::NotPrimary` or `Verdict::Misconfigured`.
-    async fn verify_local(&self) -> Verdict {
-        match (self.verify)().await {
-            Verdict::Primary => Verdict::Primary,
-            Verdict::NotPrimary => Verdict::NotPrimary,
-            // Another look at the same certificate sees the same thing.
-            Verdict::Misconfigured => Verdict::Misconfigured,
-            Verdict::Unreachable => {
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-                (self.verify)().await
-            }
-        }
-    }
-
-    /// [`Self::verify_local`], retry included, waiting no longer than `budget`.
-    async fn verified(&self, budget: Duration) -> Verdict {
-        tokio::time::timeout(budget, self.verify_local())
-            .await
-            .unwrap_or(Verdict::Unreachable)
-    }
-
     fn ledger_action(outcome: Outcome) -> Option<&'static str> {
         match outcome {
             Outcome::Granted => Some("grant"),
@@ -1272,6 +1249,7 @@ impl Elector {
         let start = Instant::now();
         let clock = move || now + start.elapsed();
         let hook = self.hook();
+        self.listening();
         if let Some(hook) = &hook {
             // Position is advisory, but election must still use only fresh records.
             // Keep publication ahead of eligibility, with one budget across hook,
@@ -1295,6 +1273,7 @@ impl Elector {
         }
         let core = Instant::now();
         let mut d = self.reconcile_core(backend, clock(), policy).await;
+        self.settle_floor();
         if matches!(d.outcome, Outcome::QuorumLost | Outcome::Lost | Outcome::Withheld)
             || core.elapsed() >= policy.renew_interval
         {
