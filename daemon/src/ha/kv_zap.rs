@@ -1061,6 +1061,7 @@ pub(crate) mod tests {
                 key: "/hanzo/ha/kv/master".into(),
                 ttl_ms: Some(5000),
                 follow: None,
+                unread: Vec::new(),
             };
             backend.make_writable(&call).await.expect("promotion");
             backend.fence_writes().await.expect("fencing after promotion");
