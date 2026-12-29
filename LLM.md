@@ -406,29 +406,46 @@ power needs no fence.
 ### The unfenced record
 
 A node that cannot show its engine is fenced writes `/hanzo/ha/<service>/unfenced/<node>`, with whether
-the engine's durability floor was on (Postgres: `synchronous_standby_names` set and `synchronous_commit`
-not `local` or `off`; KV: `min-replicas-to-write` and `min-replicas-max-lag` above zero). The node removes
-it when its engine confirms a fence or a keepalive. Another member is elected past it only when the floor
-was on and every other member is a primary or a replica told to follow no one (Postgres
-`primary_conninfo = ''`, KV `REPLICAOF 127.0.0.1 1`). The new lease points them at the new writer.
+the engine's durability floor was on and when it was written. The node writes it again on every step and
+removes it when its engine confirms a fence or a keepalive. Another member is elected past it only when
+the floor was on, the record is no older than one lease, and every other member is a primary or a replica
+told to follow no one (Postgres `primary_conninfo = ''`, KV `REPLICAOF 127.0.0.1 1`). The new lease
+points them at the new writer. A record whose writer is gone ages out and halts.
 
-The proof rests on these, which hanzod does not check:
+The floor is on only when the engine holds the configured one and only members can satisfy it:
 
-- only members are synchronous standbys or KV replicas of the writer (`ANY 1 (*)` counts any standby);
-- no application session sets `synchronous_commit = local` or `off`;
+- Postgres: `synchronous_standby_names` is the hook's configured value (`HANZO_HA_PG_SYNC_NAMES`, or what
+  the replication slots give), every name in it is a member id (never `*`, which is the default with fewer
+  than two slots), `synchronous_commit` is not `off` or `local`, and no role or database sets it
+  (`pg_db_role_setting`);
+- KV: `min-replicas-to-write` is `HANZO_HA_KV_MIN_REPLICAS`, `min-replicas-max-lag` is 1 to 10, and the
+  writer feeds no more replicas than there are members publishing that they are attached.
+
+An open that fails part way (promote or reopen) fences the engine again, and reads as no floor until an
+open completes.
+
+The proof still rests on these, which hanzod does not check:
+
+- member ids are the standbys' `application_name`s;
+- no application session sets `synchronous_commit = local` or `off` for itself;
 - the KV server's config file sets `min-replicas-to-write 1`, so a restarted engine keeps the floor
-  (`CONFIG SET` does not survive a restart).
+  (`CONFIG SET` does not survive a restart);
+- a replica that detached stays detached. A KV pod that restarts follows whatever its start script says,
+  and its last record may say detached for up to one lease.
 
 KV replication is asynchronous. "Cannot acknowledge writes" means `min-replicas-to-write` with every
 replica detached. Writes acknowledged before that and not yet replicated are lost; a replica cut off
 without closing its link is still counted by the old master for `min-replicas-max-lag` (10 s). The ledger
 entry of such an election says `passed the unfenced record of <node>`.
 
+A lease won and then found beside a record, or one whose records could not be read, is given back: the
+previous holder is its holder again, expired, at the new epoch, and its engine counts as ahead.
+
 ### What halts, and what to do
 
 | Halts when | Prove | Do |
 | --- | --- | --- |
-| A record stands and the floor was off or unknown | that node's engine takes no write: its server is off, or its database pod is stopped and cannot be restarted | delete the record |
+| A record stands and the floor was off or unknown, or the record is older than a lease | that node's engine takes no write: its server is off, or its database pod is stopped and cannot be restarted | delete the record |
 | A record stands and a member has not detached (down, hook not answering, or no follow conninfo) | bring that member back; otherwise the same proof as above | delete the record only with that proof |
 | A hung hanzod | the same | stop it (`ha-fence` then runs), or power the server off |
 | Every KV copy came back as a replica | which copy is fullest | `REPLICAOF NO ONE` on it, then `POST /v1/ha/grant` on its node |
@@ -442,16 +459,42 @@ For the KV copies, a refused grant and the log of an ineligible member list each
 copy shown as `none` restarted and has not linked, so it reports no offset: compare `DBSIZE` and the
 files on disk. hanzod does not choose.
 
-### Rolling upgrade from a hanzod without this
+### Availability this costs
 
-- The old binary stops a lease holder without fencing its engine. Restart it within 25 s, or fence the
-  engine first (the new binary's `hanzod ha-fence`, run with the unit's environment once the old process
-  has stopped).
-- Old nodes ignore unfenced records and write no lapse mark. Upgrade every member before relying on either.
-- Old nodes rank Postgres standbys by replayed WAL, new ones by received WAL, so they can disagree on the
-  best member until all are upgraded.
-- Old hooks report neither the floor nor `detached`, so no record is passed while one member is old, and a
-  record written by an old hanzod reads as floor unknown.
+- A holder's orderly restart stops writes for as long as it takes. hanzod has no command that moves an
+  unexpired lease and a grant never preempts, so plan the pause. A restart longer than the lease fails over.
+- A Postgres crash halts for an operator when the floor is off or was never read, or when
+  `HANZO_HA_PG_FOLLOW_CONNINFO` is not set (no standby can detach).
+- So does any crash while the floor names `*` or a non-member, a `synchronous_commit` override exists, the
+  KV writer feeds a replica that is no member, or its lag bound is above 10 s.
+
+### Upgrade from main
+
+The unsafe step: the old holder closes its hooks and may then spend up to 90 s stopping with its engine open.
+
+1. On every node install the binary and the unit's `ExecStopPost`, then `systemctl daemon-reload`.
+2. On every node send `takeover=false` for `pg` and `kv` (`PUT /v1/ha/config/<service>`): it applies only
+   on the node it is sent to.
+3. Restart the nodes, the lease holders last.
+4. Restore `takeover` on every node. A lapsed Postgres stays read-only until then.
+
+Until every node is upgraded: old nodes ignore unfenced records and write no lapse mark, rank Postgres
+standbys by replayed WAL, and their hooks report neither the floor nor `detached`.
+
+### Rehearse on a real three-node cluster before production
+
+Keep a client writing directly to the old engine throughout, and record what it is acknowledged.
+
+| Do | Expect |
+| --- | --- |
+| Block hanzod to engine traffic on the holder | no acknowledgement from the old writer after the new one's first |
+| Repeat with `synchronous_commit` off, then with an extra standby | both halt |
+| Stall Postgres, release it for one step, stall it again | an unfenced record exists; one writer at most |
+| `kill -9` hanzod with its restart disabled | the engine is fenced within seconds; one writer after about 50 s |
+| Pause the engine's VM for 60 s | nothing is acknowledged when it wakes |
+| Restart a detached KV pod in the middle of an election | one writer |
+| Reboot all three | Postgres returns by itself; KV refuses a grant and says what to do |
+| Upgrade from main as above | one writer throughout |
 
 ## HA Postgres sessions
 
