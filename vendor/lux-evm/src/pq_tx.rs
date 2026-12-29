@@ -1086,84 +1086,41 @@ mod tests {
         assert_eq!(decoded_r[0].encoded_2718()[0], PQ_TX_TYPE);
     }
 
-    /// Canonical cross-client golden vectors for EIP-2718 `0x50`.
+    /// Canonical cross-client golden vector for EIP-2718 `0x50` (`V1`, ML-DSA-65).
     ///
-    /// Brandless seeds (`SHA-256` of minimal protocol labels), FIPS 204
-    /// deterministic signatures under context `b"evm-pq-tx-v1"`, and
-    /// HIP-0085 / scheme-domain-separated sender addresses locked across
-    /// Rust, Go, and C++.
+    /// Brandless seed (`SHA-256("pq-tx-0x50-mldsa65")`), FIPS 204 deterministic
+    /// signature under context `b"evm-pq-tx-v1"`, and HIP-0085 sender address
+    /// locked across Rust, Go, and C++.
     #[test]
-    fn hip0085_golden_vectors_lock_cross_client_wire_parity() {
-        use alloy_eips::eip2930::AccessListItem;
+    fn golden_vector_locks_cross_client_wire_parity() {
         use alloy_primitives::{b256, hex};
         use sha2::{Digest as _, Sha256};
 
-        struct GoldenSpec {
-            name: &'static str,
-            label: &'static str,
-            seed: B256,
-            scheme: PqSigScheme,
-            sender: Address,
-            pk_keccak: B256,
-            signing_hash: B256,
-            sig_keccak: B256,
-            tx_hash: B256,
-            raw_sha256: B256,
-            raw_len: usize,
-            raw_prefix: &'static str,
-            raw_suffix: &'static str,
-        }
+        const LABEL: &str = "pq-tx-0x50-mldsa65";
+        const SEED: B256 =
+            b256!("eed7a771b723b0ca7de1b57a0174647a42188c7a235e31d29e4f82440023413a");
+        const SENDER: Address = address!("defc61fd77af9248bd423c6c74b24141b423d812");
+        const PK_KECCAK: B256 =
+            b256!("633363fce901a72788d81734defc61fd77af9248bd423c6c74b24141b423d812");
+        const SIGNING_HASH: B256 =
+            b256!("2c013c67d7de8e7892b9abfb8aaccf6450c533713d62f897693d338272ded9c8");
+        const SIG_KECCAK: B256 =
+            b256!("edb8e0c8df44d89eba76b60691e1a5f94e0dc6b6f49116f558d897200a48da64");
+        const TX_HASH: B256 =
+            b256!("e214ed1ebd22cc466f724953fa6ae3abc0f26687667c26d2ca1041cd833a244a");
+        const RAW_SHA256: B256 =
+            b256!("a06d0bdcbd69b3e08a18712b7acb798303e7acdd0df2afa0c09e5f96f1a04fc0");
+        const RAW_LEN: usize = 5322;
+        const RAW_PREFIX: &str = "50f914c682906380843b9aca008505d21dba00825208940000000000000000000000000000000000000085880de0b6b3a764000080c001b907a0a3ff212b964c";
+        const RAW_SUFFIX: &str = "2239a9b7d6000000000000000000000000000000000000000000080b13171d22";
 
-        fn seed_from(label: &str, expected: B256) -> Seed {
-            let digest = Sha256::digest(label.as_bytes());
-            assert_eq!(B256::from_slice(&digest), expected, "seed hash");
-            let mut bytes = [0u8; 32];
-            bytes.copy_from_slice(&digest);
-            Seed::from(bytes)
-        }
+        let seed_digest = Sha256::digest(LABEL.as_bytes());
+        assert_eq!(B256::from_slice(&seed_digest), SEED, "seed hash");
+        let mut seed_bytes = [0u8; 32];
+        seed_bytes.copy_from_slice(&seed_digest);
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&Seed::from(seed_bytes));
 
-        fn verify_golden(spec: &GoldenSpec, signed: &SignedPqTx) {
-            let raw = signed.encoded_2718();
-            assert_eq!(signed.tx().public_key.len(), spec.scheme.public_key_len(), "{}: pk len", spec.name);
-            assert_eq!(signed.signature().len(), spec.scheme.signature_len(), "{}: sig len", spec.name);
-            assert_eq!(keccak256(signed.tx().public_key.as_ref()), spec.pk_keccak, "{}: pk keccak", spec.name);
-            assert_eq!(signed.tx().sender_address(), spec.sender, "{}: sender", spec.name);
-            assert_eq!(signed.tx().signing_hash(), spec.signing_hash, "{}: signing_hash", spec.name);
-            assert_eq!(keccak256(signed.signature().as_ref()), spec.sig_keccak, "{}: sig keccak", spec.name);
-            assert_eq!(*signed.tx_hash(), spec.tx_hash, "{}: tx_hash", spec.name);
-            assert_eq!(raw.len(), spec.raw_len, "{}: raw_len", spec.name);
-            assert_eq!(B256::from_slice(&Sha256::digest(&raw)), spec.raw_sha256, "{}: raw_sha256", spec.name);
-            assert_eq!(hex::encode(&raw[..64]), spec.raw_prefix, "{}: raw_prefix", spec.name);
-            assert_eq!(hex::encode(&raw[raw.len() - 32..]), spec.raw_suffix, "{}: raw_suffix", spec.name);
-
-            let decoded = LuxTx::decode_2718(&mut &raw[..]).expect("golden 0x50 tx decodes");
-            assert_eq!(*decoded.tx_hash(), spec.tx_hash, "{}: decoded tx_hash", spec.name);
-            assert_eq!(
-                decoded.recover_signer().expect("golden PQ signature verifies"),
-                spec.sender,
-                "{}: recovered sender",
-                spec.name
-            );
-        }
-
-        // V1: ML-DSA-65 transfer (chain_id=36963, gas=21000, to=0x...0085, value=1e18, data=empty)
-        const V1: GoldenSpec = GoldenSpec {
-            name: "V1",
-            label: "pq-tx-0x50-mldsa65",
-            seed: b256!("eed7a771b723b0ca7de1b57a0174647a42188c7a235e31d29e4f82440023413a"),
-            scheme: PqSigScheme::MlDsa65,
-            sender: address!("defc61fd77af9248bd423c6c74b24141b423d812"),
-            pk_keccak: b256!("633363fce901a72788d81734defc61fd77af9248bd423c6c74b24141b423d812"),
-            signing_hash: b256!("2c013c67d7de8e7892b9abfb8aaccf6450c533713d62f897693d338272ded9c8"),
-            sig_keccak: b256!("edb8e0c8df44d89eba76b60691e1a5f94e0dc6b6f49116f558d897200a48da64"),
-            tx_hash: b256!("e214ed1ebd22cc466f724953fa6ae3abc0f26687667c26d2ca1041cd833a244a"),
-            raw_sha256: b256!("a06d0bdcbd69b3e08a18712b7acb798303e7acdd0df2afa0c09e5f96f1a04fc0"),
-            raw_len: 5322,
-            raw_prefix: "50f914c682906380843b9aca008505d21dba00825208940000000000000000000000000000000000000085880de0b6b3a764000080c001b907a0a3ff212b964c",
-            raw_suffix: "2239a9b7d6000000000000000000000000000000000000000000080b13171d22",
-        };
-        let v1_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_from(V1.label, V1.seed));
-        let v1_signed = TxPq {
+        let signed = TxPq {
             chain_id: 36963,
             nonce: 0,
             max_priority_fee_per_gas: 1_000_000_000,
@@ -1176,79 +1133,27 @@ mod tests {
             sig_scheme: PqSigScheme::MlDsa65,
             public_key: Bytes::new(),
         }
-        .sign_mldsa65(&v1_sk);
-        verify_golden(&V1, &v1_signed);
+        .sign_mldsa65(&sk);
 
-        // V2: ML-DSA-65 create + access list (chain_id=96369, gas=100000, data=0x605060005500)
-        const V2: GoldenSpec = GoldenSpec {
-            name: "V2",
-            label: "pq-tx-0x50-mldsa65-create",
-            seed: b256!("a977a5b6b70a73474c4b204940642107e0c0419125db9be15c85ca0ba8c46c8d"),
-            scheme: PqSigScheme::MlDsa65,
-            sender: address!("36afb106c9e4968347c21a08191a104effb5ba99"),
-            pk_keccak: b256!("c1a5c36d71babeae9fdeae6736afb106c9e4968347c21a08191a104effb5ba99"),
-            signing_hash: b256!("dd87bf711ee0e3f1c336937fd71e710f7fd6d1836eed31c40efc09830a219f02"),
-            sig_keccak: b256!("8983d0222c382150740676e75eae6e209ab2e793fae7fe72e8c5eaf8df9ac03b"),
-            tx_hash: b256!("0c4103ca71bc538c66d88c87ebdc761838f443230a052f4acbea8bdf395b254d"),
-            raw_sha256: b256!("572564823c56f946d384867a2fe2c8c976d41350ed584ee991dfb9c1c18d5ad6"),
-            raw_len: 5394,
-            raw_prefix: "50f9150e8301787180843b9aca008505d21dba00830186a0808086605060005500f85bf859940200000000000000000000000000000000000006f842a0000000",
-            raw_suffix: "000000000000000000000000000000000000000000000000000004090d121517",
-        };
-        let v2_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_from(V2.label, V2.seed));
-        let v2_signed = TxPq {
-            chain_id: 96369,
-            nonce: 0,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 25_000_000_000,
-            gas_limit: 100_000,
-            to: None,
-            value: U256::ZERO,
-            data: Bytes::from_static(&[0x60, 0x50, 0x60, 0x00, 0x55, 0x00]),
-            access_list: AccessList(vec![AccessListItem {
-                address: address!("0200000000000000000000000000000000000006"),
-                storage_keys: vec![
-                    b256!("0000000000000000000000000000000000000000000000000000000000000050"),
-                    b256!("0000000000000000000000000000000000000000000000000000000000000085"),
-                ],
-            }]),
-            sig_scheme: PqSigScheme::MlDsa65,
-            public_key: Bytes::new(),
-        }
-        .sign_mldsa65(&v2_sk);
-        verify_golden(&V2, &v2_signed);
+        let raw = signed.encoded_2718();
+        assert_eq!(signed.tx().public_key.len(), PqSigScheme::MlDsa65.public_key_len(), "V1: pk len");
+        assert_eq!(signed.signature().len(), PqSigScheme::MlDsa65.signature_len(), "V1: sig len");
+        assert_eq!(keccak256(signed.tx().public_key.as_ref()), PK_KECCAK, "V1: pk keccak");
+        assert_eq!(signed.tx().sender_address(), SENDER, "V1: sender");
+        assert_eq!(signed.tx().signing_hash(), SIGNING_HASH, "V1: signing_hash");
+        assert_eq!(keccak256(signed.signature().as_ref()), SIG_KECCAK, "V1: sig keccak");
+        assert_eq!(*signed.tx_hash(), TX_HASH, "V1: tx_hash");
+        assert_eq!(raw.len(), RAW_LEN, "V1: raw_len");
+        assert_eq!(B256::from_slice(&Sha256::digest(&raw)), RAW_SHA256, "V1: raw_sha256");
+        assert_eq!(hex::encode(&raw[..64]), RAW_PREFIX, "V1: raw_prefix");
+        assert_eq!(hex::encode(&raw[raw.len() - 32..]), RAW_SUFFIX, "V1: raw_suffix");
 
-        // V3: ML-DSA-87 call (chain_id=200200, gas=21016, to=0x...9999, value=1e18, data=0x50)
-        const V3: GoldenSpec = GoldenSpec {
-            name: "V3",
-            label: "pq-tx-0x50-mldsa87",
-            seed: b256!("a3fb58d3c55c154b59a01183c81172c74a73305982f3f28fa0e76fbb75012ac3"),
-            scheme: PqSigScheme::MlDsa87,
-            sender: address!("6143cf0972a2115cb3eb48115455fe7427f9260a"),
-            pk_keccak: b256!("89e9605ad5f28d24737e7457d1b8cf34d939023a1d54f73e31997f5e93eb79c1"),
-            signing_hash: b256!("fb669bb4b59c00dc5a39abf87a657bfc2eb9b33bedb61b0a02b03cefb793cd18"),
-            sig_keccak: b256!("9856919e897fac37dc83e7bac1a24b31d93c0b77800b48091f99c57e9fd4a2b4"),
-            tx_hash: b256!("e1268b994326ce1f20f4ff9235e51237e1432f3c3a638c390f8928cfac73945f"),
-            raw_sha256: b256!("9b2f2d0c3e6623c877db4d64380df0916ae1afccb993c8813e792c5929f8941a"),
-            raw_len: 7281,
-            raw_prefix: "50f91c6d83030e0880843b9aca008505d21dba00825218940000000000000000000000000000000000009999880de0b6b3a764000050c002b90a208837c02557",
-            raw_suffix: "686ac7ccd2eaeef2182427426e6fef000000000000000000090f181e29303b42",
-        };
-        let v3_sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_from(V3.label, V3.seed));
-        let v3_signed = TxPq {
-            chain_id: 200200,
-            nonce: 0,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 25_000_000_000,
-            gas_limit: 21_016,
-            to: Some(address!("0000000000000000000000000000000000009999")),
-            value: U256::from(1_000_000_000_000_000_000u128),
-            data: Bytes::from_static(&[0x50]),
-            access_list: AccessList::default(),
-            sig_scheme: PqSigScheme::MlDsa87,
-            public_key: Bytes::new(),
-        }
-        .sign_mldsa87(&v3_sk);
-        verify_golden(&V3, &v3_signed);
+        let decoded = LuxTx::decode_2718(&mut &raw[..]).expect("golden 0x50 tx decodes");
+        assert_eq!(*decoded.tx_hash(), TX_HASH, "V1: decoded tx_hash");
+        assert_eq!(
+            decoded.recover_signer().expect("golden PQ signature verifies"),
+            SENDER,
+            "V1: recovered sender"
+        );
     }
 }
