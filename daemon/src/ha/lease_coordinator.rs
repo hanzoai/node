@@ -800,6 +800,21 @@ pub struct Decision {
 }
 
 impl Decision {
+    /// A faster advisory position read can put this tick just before
+    /// updated_at + interval. Wake at that boundary instead of losing a
+    /// whole interval. Charge all work, including fencing, to the delay.
+    fn next_delay(&self, start: SystemTime, elapsed: Duration, interval: Duration) -> Duration {
+        let age = if self.authorized && self.outcome == Outcome::Held {
+            self.lease.as_ref()
+                .and_then(|l| parse_rfc3339_utc(&l.updated_at))
+                .and_then(|updated| start.duration_since(updated).ok())
+                .unwrap_or_default()
+        } else {
+            Duration::ZERO
+        };
+        interval.saturating_sub(age).saturating_sub(elapsed)
+    }
+
     /// The last completed step may predate a blocked probe or hook. The
     /// status endpoint must never extend the validity of its cached grant.
     /// Keep the observed lease for diagnosis without changing the elector.
@@ -1447,13 +1462,7 @@ impl Elector {
                         now
                     }
                 };
-                let held = now.duration_since(since).unwrap_or_default();
-                if held >= BLIND_HOLD {
-                    refusal = Some(format!(
-                        "the local writer's probe has been misconfigured for {}s, longer than the lease is held unverified; letting the lease expire",
-                        held.as_secs()
-                    ));
-                } else if let Some(hook) = self.hook() {
+                if let Some(hook) = self.hook().filter(|_| now.duration_since(since).unwrap_or_default() < BLIND_HOLD) {
                     refusal = match hook.position().await {
                         Ok(p) if p.role == "primary" && p.ready && p.fenced_epoch == lease.epoch => None,
                         Ok(p) => Some(format!(
@@ -1464,6 +1473,14 @@ impl Elector {
                             "the local writer's probe is misconfigured and its hook cannot confirm the engine ({e}); letting the lease expire"
                         )),
                     };
+                }
+                // A position reply cannot extend the unverified hold.
+                let held = clock().duration_since(since).unwrap_or_default();
+                if held >= BLIND_HOLD {
+                    refusal = Some(format!(
+                        "the local writer's probe has been misconfigured for {}s, longer than the lease is held unverified; letting the lease expire",
+                        held.as_secs()
+                    ));
                 }
                 match &refusal {
                     Some(why) => {
@@ -1735,10 +1752,12 @@ impl LeaseCoordinatorHandle {
                 while !s.load(Ordering::Acquire) {
                     let began = Instant::now();
                     let every = elector.runtime_policy().renew_interval;
-                    let step = elector.reconcile(&b, SystemTime::now()).await;
+                    let start = SystemTime::now();
+                    let step = elector.reconcile(&b, start).await;
+                    let delay = step.next_delay(start, began.elapsed(), every);
                     l.lock().unwrap()[slot] = Some(step);
                     tokio::select! {
-                        _ = tokio::time::sleep(every.saturating_sub(began.elapsed())) => {}
+                        _ = tokio::time::sleep(delay) => {}
                         _ = n.notified() => {}
                     }
                 }

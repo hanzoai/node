@@ -254,6 +254,31 @@ fn s(n: u64) -> Duration {
 }
 
 #[tokio::test]
+async fn an_early_writer_tick_waits_only_until_the_original_renewal_boundary() {
+    let (t, _) = trio((100, 100, 99)).await;
+    let el = &t.a.elector;
+    let lease = lease_of(&t.store).await;
+    let sent = parse_rfc3339_utc(&lease.updated_at).unwrap();
+    // The previous position publication consumed 2s before the writer probe.
+    // A fast follow-up at the normal 5s cadence finds a lease only 3s old.
+    let start = sent + s(3);
+    let mut held = el.reconcile(&t.store, start).await;
+    assert_eq!(held.outcome, Outcome::Held);
+    assert_eq!(lease_of(&t.store).await, lease);
+    let work = Duration::from_millis(500);
+    let delay = held.next_delay(start, work, s(5));
+    assert_eq!(work + delay, s(2));
+    assert_eq!(held.next_delay(start, s(3), s(5)), Duration::ZERO);
+    assert_eq!(held.next_delay(sent - s(1), work, s(5)), s(5) - work);
+    let renewed = el.reconcile(&t.store, start + work + delay).await;
+    assert_eq!(renewed.outcome, Outcome::Renewed);
+    assert_eq!(lease_of(&t.store).await.epoch, lease.epoch);
+    assert_eq!(renewed.next_delay(start, work, s(5)), s(5) - work);
+    held.authorized = false;
+    assert_eq!(held.next_delay(start, work, s(5)), s(5) - work);
+}
+
+#[tokio::test]
 async fn stalled_position_publication_is_bounded_and_charged_to_renewal() {
     let (t, t0) = trio((100, 100, 99)).await;
     let el = &t.a.elector;
@@ -711,6 +736,22 @@ async fn blind_holder() -> (Trio, SystemTime) {
     assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized, "healthy first");
     t.a.eng.lock().unwrap().misconfigured = true;
     (t, t0)
+}
+
+#[tokio::test]
+async fn a_position_reply_crossing_the_blind_hold_deadline_cannot_renew() {
+    let (t, t0) = blind_holder().await;
+    let el = &t.a.elector;
+    let before = lease_of(&t.store).await;
+    let now = t0 + s(6);
+    let since = now - BLIND_HOLD + Duration::from_millis(100);
+    el.state.lock().await.blind_since = Some((before.epoch, since));
+    t.a.eng.lock().unwrap().position_delay = Some(Duration::from_millis(200));
+    // Enter after advisory publication so only the confirmation is delayed.
+    let d = el.reconcile_core(&t.store, now, el.runtime_policy()).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("longer than the lease is held unverified"));
+    assert_eq!(lease_of(&t.store).await, before);
 }
 
 #[tokio::test]
