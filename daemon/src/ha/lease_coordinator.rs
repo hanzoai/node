@@ -1217,6 +1217,9 @@ impl Elector {
             );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
+        if let Some(why) = self.reporting_soon(&active_members, &records, now, policy.renew_interval) {
+            return self.decide(Outcome::Expired, Some(lease), why);
+        }
         let unread = unread_among(&active_members, &records);
         let epoch = lease.epoch.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
