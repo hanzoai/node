@@ -485,3 +485,25 @@ async fn a_detached_standby_is_pointed_at_the_holder_again() {
     t.c.elector.reconcile(&t.store, t0 + s(4)).await;
     assert!(t.c.pg.0.lock().unwrap().live["primary_conninfo"].contains("192.0.2.1"));
 }
+
+#[tokio::test]
+async fn an_engine_reopened_after_a_confirmed_fence_is_recorded_again() {
+    let (t, t0, _dir) = pg_trio().await;
+    t.a.pg.0.lock().unwrap().probe_down = true;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+    assert_eq!(d.outcome, Outcome::Withheld, "{d:?}");
+    assert!(!writable(&t.a), "the fence is confirmed");
+    t.a.pg.0.lock().unwrap().probe_down = false;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(11)).await;
+    assert!(d.authorized && writable(&t.a), "reopened: {d:?}");
+    // Now neither the probe nor the demote gets an answer.
+    t.a.pg.0.lock().unwrap().down = true;
+    for at in (16..=BOUND + 16).step_by(5) {
+        for n in [&t.a, &t.b, &t.c] {
+            n.elector.reconcile(&t.store, t0 + s(at)).await;
+        }
+    }
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
+    assert!(!writable(&t.b) && !writable(&t.c));
+    assert_eq!(lease_of(&t.store).await.node, "a");
+}

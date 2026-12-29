@@ -46,12 +46,13 @@ impl Elector {
         }
     }
 
-    /// Before the engine is asked to open. A promotion rewrites the floor, so
-    /// until it is read again it is not known to be on.
-    pub(super) fn opening(&self, promoting: bool) {
+    /// Before the engine is asked to open. `rewrites` says the engine is
+    /// opened from fenced or promoted, which rewrites the floor: until it is
+    /// read again it is not known to be on.
+    pub(super) fn opening(&self, rewrites: bool) {
         let mut engine = self.engine.lock().unwrap();
         engine.fenced = false;
-        engine.floor &= !promoting;
+        engine.floor &= !rewrites;
     }
 
     /// Records that this node's engine may be writable beyond the lease's reach.

@@ -565,6 +565,8 @@ pub(crate) mod tests {
         pub drop_error: Option<String>,
         /// The server does not answer.
         pub down: bool,
+        /// The writer probe gets no answer; the hook still reaches the engine.
+        pub probe_down: bool,
         pub pending: Vec<(String, Option<String>)>,
         pub live: std::collections::HashMap<String, String>,
         pub log: Vec<String>,
