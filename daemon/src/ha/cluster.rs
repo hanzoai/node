@@ -58,6 +58,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
 
+mod read_latency;
+use read_latency::ReadLatency;
+
 pub const HEALTH_KEY: &str = "/registry/health";
 pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
 /// Consensus-replicated live Quasar cluster membership (`Vec<PeerInfo>` JSON).
@@ -3440,10 +3443,12 @@ impl QuasarBackend {
         self: &Arc<Self>,
         peer: &PeerInfo,
         deadline: tokio::time::Instant,
+        timing: &ReadLatency,
     ) -> Option<(String, i64, u64)> {
         let slots = self.peer_limits.read().unwrap().get(&peer.id)?.reads.clone();
         let permit = tokio::time::timeout_at(deadline, slots.acquire_owned())
             .await
+            .inspect_err(|_| timing.admission_expired())
             .ok()?
             .ok()?;
         let transport = Arc::clone(&self.transport);
@@ -3489,14 +3494,16 @@ impl QuasarBackend {
             return Err(BackendError::NoLeader);
         }
         let timeout = self.cfg.rpc_timeout.min(Duration::from_secs(2));
+        let mut timing = ReadLatency::new(tokio::time::Instant::now(), timeout, needed);
         for _ in 0..4 {
             let mut acks = 0usize;
             let mut best: Option<(String, i64)> = None;
             let mut max_term = 0u64;
-            let deadline = tokio::time::Instant::now() + timeout;
+            let started = tokio::time::Instant::now();
+            let deadline = started + timeout;
             let mut replies = FuturesUnordered::new();
             for peer in &remotes {
-                replies.push(self.read_index_peer(peer, deadline));
+                replies.push(self.read_index_peer(peer, deadline, &timing));
             }
             while let Some(ans) = replies.next().await {
                 if let Some((addr, rev, term)) = ans {
@@ -3512,6 +3519,7 @@ impl QuasarBackend {
             }
             // Release queued permits before persisting a term or catching up.
             drop(replies);
+            timing.round(started, timeout, acks);
             if acks >= needed {
                 if max_term > 0 {
                     let raised = {
@@ -3528,19 +3536,28 @@ impl QuasarBackend {
                 }
                 if let Some((addr, rev)) = best {
                     if rev > self.store.current_revision() {
-                        self.catch_up_read(&addr, rev).await?;
+                        let pulling = tokio::time::Instant::now();
+                        let result = self.catch_up_read(&addr, rev).await;
+                        timing.caught_up(pulling);
+                        timing.report(result.is_ok());
+                        return result;
                     }
                 }
+                timing.report(true);
                 return Ok(());
             }
             // A missed deadline is backpressure, not evidence that a peer
             // failed. Do not queue a synchronous probe per saturated reader.
             if tokio::time::Instant::now() >= deadline {
+                timing.report(false);
                 return Err(BackendError::NoLeader);
             }
             tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
+            let probing = tokio::time::Instant::now();
             self.probe_peers().await;
+            timing.probed(probing);
         }
+        timing.report(false);
         Err(BackendError::NoLeader)
     }
 
