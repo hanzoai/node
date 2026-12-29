@@ -20,6 +20,9 @@ struct Unfenced {
     epoch: u64,
     #[serde(default)]
     floor: bool,
+    /// When its writer last wrote it.
+    #[serde(default)]
+    at: String,
 }
 
 /// What this node knows of its own engine.
@@ -36,9 +39,10 @@ impl Elector {
         format!("{}{}", unfenced_prefix(self.service.key), self.node_id)
     }
 
-    pub(super) fn observed(&self, p: &Position) {
+    /// `floor` is the engine's own, and nobody but members can satisfy it.
+    pub(super) fn observed(&self, p: &Position, floor: bool) {
         let mut engine = self.engine.lock().unwrap();
-        engine.floor = p.floor;
+        engine.floor = floor;
         // A primary that would acknowledge a write alone is not the engine
         // that was confirmed fenced.
         if p.role == "primary" && !p.floor && !p.sealed {
@@ -57,19 +61,18 @@ impl Elector {
 
     /// Records that this node's engine may be writable beyond the lease's reach.
     /// Never for an engine whose fence is confirmed.
-    async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64) {
+    async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64, now: SystemTime) {
         let record = {
             let engine = self.engine.lock().unwrap();
             if engine.fenced {
                 return;
             }
-            Unfenced { epoch, floor: engine.floor }
+            Unfenced { epoch, floor: engine.floor, at: system_time_to_rfc3339(now) }
         };
         let (key, value) = (self.unfenced_key(), serde_json::to_vec(&record).unwrap_or_default());
         let written = match backend.get(&key, 0, false).await {
             Ok((_, None)) => backend.create(&key, value, 0).await.map(|_| ()),
-            Ok((_, Some(kv))) if kv.value != value => backend.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
-            Ok(_) => Ok(()),
+            Ok((_, Some(kv))) => backend.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
             Err(e) => Err(e),
         };
         match written {
@@ -88,8 +91,14 @@ impl Elector {
         }
     }
 
-    /// Other members' records, as `(member, key, floor was on)`.
-    async fn records_elsewhere(&self, backend: &Arc<dyn StorageBackend>) -> Result<Vec<(String, String, bool)>, BackendError> {
+    /// Other members' records, as `(member, key, floor was on)`. A record its
+    /// writer has not renewed for a lease says nothing of the floor any more.
+    async fn records_elsewhere(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        now: SystemTime,
+        ttl: Duration,
+    ) -> Result<Vec<(String, String, bool)>, BackendError> {
         let prefix = unfenced_prefix(self.service.key);
         let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
         let own = self.unfenced_key();
@@ -97,14 +106,18 @@ impl Elector {
             .into_iter()
             .filter(|kv| kv.key != own)
             .map(|kv| {
-                let floor = serde_json::from_slice::<Unfenced>(&kv.value).is_ok_and(|u| u.floor);
+                let floor = serde_json::from_slice::<Unfenced>(&kv.value).is_ok_and(|u| {
+                    u.floor
+                        && parse_rfc3339_utc(&u.at)
+                            .is_some_and(|t| now.duration_since(t).unwrap_or_default() <= ttl)
+                });
                 (kv.key.strip_prefix(&prefix).unwrap_or(&kv.key).to_string(), kv.key.clone(), floor)
             })
             .collect())
     }
 
-    pub(super) async fn floored_elsewhere(&self, backend: &Arc<dyn StorageBackend>) -> bool {
-        self.records_elsewhere(backend).await.is_ok_and(|r| r.iter().any(|(_, _, floor)| *floor))
+    pub(super) async fn floored_elsewhere(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime, ttl: Duration) -> bool {
+        self.records_elsewhere(backend, now, ttl).await.is_ok_and(|r| r.iter().any(|(_, _, floor)| *floor))
     }
 
     /// Why no one else may be elected: another member's engine was not
@@ -117,13 +130,15 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         members: &[String],
         positions: &[(PositionRecord, bool)],
+        now: SystemTime,
+        ttl: Duration,
     ) -> Result<Vec<String>, String> {
         let mut passed = Vec::new();
-        for (member, key, floor) in self.records_elsewhere(backend).await.map_err(|e| e.to_string())? {
+        for (member, key, floor) in self.records_elsewhere(backend, now, ttl).await.map_err(|e| e.to_string())? {
             let held = format!("member {member}'s engine was not confirmed fenced");
             if !floor {
                 return Err(format!(
-                    "{held} and its durability floor is not known to have been on; once it is proven stopped, delete {key}"
+                    "{held} and its durability floor is not known to have been on within the last lease; once it is proven stopped, delete {key}"
                 ));
             }
             let attached: Vec<&str> = members
@@ -177,10 +192,11 @@ impl Elector {
         holder: &str,
         follow: Option<&str>,
         writer: bool,
+        now: SystemTime,
     ) -> bool {
         let (name, key) = (self.service.name, self.service.key);
         if writer {
-            self.hold_elections(backend, epoch).await;
+            self.hold_elections(backend, epoch, now).await;
         }
         let mut done = hook.demote(name, epoch, holder, key, follow).await;
         // A Postgres primary is fenced and then refuses to follow: the fence
@@ -244,7 +260,7 @@ impl Elector {
                 let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
                 let left = || expires.duration_since(clock()).unwrap_or_default();
                 if left().is_zero() {
-                    self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true).await;
+                    self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true, clock()).await;
                     return;
                 }
                 self.opening(false);
@@ -266,12 +282,12 @@ impl Elector {
                     Ok(()) => self.release_elections(backend).await,
                     Err((what, e)) => {
                         self.hook_failed(what, &e);
-                        self.hold_elections(backend, lease.epoch).await;
+                        self.hold_elections(backend, lease.epoch, clock()).await;
                     }
                 }
             }
             Outcome::Withheld => {
-                self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true).await;
+                self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true, clock()).await;
             }
             Outcome::Follower => {
                 let follow_addr = lease.effective_addr(self.service.default_port);
@@ -292,14 +308,14 @@ impl Elector {
                         false
                     }
                 };
-                self.demote_confirmed(backend, hook, lease.epoch, &lease.node, follow, writer).await;
+                self.demote_confirmed(backend, hook, lease.epoch, &lease.node, follow, writer, clock()).await;
             }
             // A step that says nothing about this engine, taken by a node whose
             // engine is not confirmed fenced: it is told to fence again, and a
             // fence that takes ends the record.
             _ => {
                 if matches!(backend.get(&self.unfenced_key(), 0, true).await, Ok((_, Some(_)))) {
-                    self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, false).await;
+                    self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, false, clock()).await;
                 }
             }
         }

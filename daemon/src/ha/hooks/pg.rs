@@ -233,6 +233,12 @@ fn lacks_the_right(e: &HookError) -> bool {
     matches!(e, HookError::Engine(m) if m.ends_with("(SQLSTATE 42883)") || m.ends_with("(SQLSTATE 42501)"))
 }
 
+/// The names in a `synchronous_standby_names` value: `[FIRST | ANY] n (a, "b")` or `a, b`.
+fn standby_names(value: &str) -> Vec<String> {
+    let list = value.split_once('(').map_or(value, |(_, rest)| rest.trim_end().trim_end_matches(')'));
+    list.split(',').map(|n| n.trim().trim_matches('"').to_string()).filter(|n| !n.is_empty()).collect()
+}
+
 pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -244,7 +250,9 @@ const POSITION: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_re
     THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END \
     - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
-    (CASE WHEN current_setting('synchronous_commit') NOT IN ('off', 'local') THEN current_setting('synchronous_standby_names') ELSE '' END), \
+    (CASE WHEN current_setting('synchronous_commit') NOT IN ('off', 'local') \
+    AND NOT EXISTS (SELECT FROM pg_db_role_setting, unnest(setconfig) AS s WHERE s LIKE 'synchronous_commit=%') \
+    THEN current_setting('synchronous_standby_names') ELSE '' END), \
     (current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver))::text, \
     current_setting('is_superuser')";
 
@@ -254,7 +262,9 @@ const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN
     THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
     hanzo_ha.backup_label_timeline(), \
-    (CASE WHEN current_setting('synchronous_commit') NOT IN ('off', 'local') THEN current_setting('synchronous_standby_names') ELSE '' END), \
+    (CASE WHEN current_setting('synchronous_commit') NOT IN ('off', 'local') \
+    AND NOT EXISTS (SELECT FROM pg_db_role_setting, unnest(setconfig) AS s WHERE s LIKE 'synchronous_commit=%') \
+    THEN current_setting('synchronous_standby_names') ELSE '' END), \
     (current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver))::text, \
     current_setting('is_superuser')";
 
@@ -317,7 +327,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .filter(|t| *t > 0)
                 .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
             let ((floor, sealed), detached) = (self.floor_of(&row[3]), row[4] == "true");
-            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, sealed, detached })
+            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, sealed, detached, standbys: standby_names(&row[3]), replicas: 0 })
         })
     }
 
@@ -361,7 +371,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                         .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
                     let backup = parse_backup_label(&row[3]);
                     let ((floor, sealed), detached) = (self.floor_of(&row[4]), row[5] == "true");
-                    let reading = Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, sealed, detached };
+                    let reading = Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, sealed, detached, standbys: standby_names(&row[4]), replicas: 0 };
                     Ok((reading, backup))
                 }
                 Err(e) if lacks_the_right(&e) => {
@@ -571,6 +581,8 @@ pub(crate) mod tests {
         pub drop_error: Option<String>,
         /// The server does not answer.
         pub down: bool,
+        /// A role or database sets `synchronous_commit` for itself.
+        pub role_override: bool,
         /// The writer probe gets no answer; the hook still reaches the engine.
         pub probe_down: bool,
         pub pending: Vec<(String, Option<String>)>,
@@ -673,7 +685,8 @@ pub(crate) mod tests {
                 }
                 let su = if is_super(&p) { "on" } else { "off" }.to_string();
                 let set = |k: &str| p.live.get(k).cloned().unwrap_or_default();
-                let floor = set("synchronous_standby_names");
+                let overridden = p.role_override && sql.contains("pg_db_role_setting");
+                let floor = if overridden { String::new() } else { set("synchronous_standby_names") };
                 let detached = set("primary_conninfo").is_empty().to_string();
                 if sql == BACKUP_TIMELINE {
                     if p.no_files {
@@ -703,6 +716,18 @@ pub(crate) mod tests {
     /// The statements of provision.sql, comments removed.
     fn provisioned() -> String {
         PROVISION.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_standbys_a_commit_waits_for_are_read_out_of_the_setting() {
+        assert_eq!(standby_names("ANY 1 (*)"), ["*"]);
+        assert_eq!(standby_names("FIRST 2 (dgx, \"evo\",van)"), ["dgx", "evo", "van"]);
+        assert_eq!(standby_names("evo, van"), ["evo", "van"]);
+        assert_eq!(standby_names("2 (evo, van)"), ["evo", "van"]);
+        assert!(standby_names("").is_empty());
+        for sql in [POSITION, POSITION_WITH_BACKUP] {
+            assert!(sql.contains("pg_db_role_setting, unnest(setconfig) AS s WHERE s LIKE 'synchronous_commit=%'"), "{sql}");
+        }
     }
 
     /// A standby that acknowledged a commit has flushed it, replayed or not.

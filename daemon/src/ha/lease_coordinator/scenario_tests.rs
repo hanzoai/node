@@ -3,7 +3,7 @@
 
 //! What happens when one server fails or stops, and when two steps meet.
 
-use super::promotion_tests::{kv_node, lease_of, pg_node, pg_node_on, s, seed_lease, trio, watch, Node, PgNode, Trio};
+use super::promotion_tests::{kv_node, lease_of, pg_node, pg_node_naming, pg_node_on, s, seed_lease, trio, watch, Node, PgNode, Trio};
 use super::*;
 use crate::ha::backend::{BatchOp, KeyValue};
 use crate::ha::promoter::unfenced_prefix;
@@ -157,16 +157,15 @@ async fn a_primary_server_that_is_gone_fails_over_within_the_bound() {
 }
 
 #[tokio::test]
-async fn a_record_left_by_a_server_that_is_gone_is_passed_once_the_others_detach() {
+async fn a_record_its_writer_stopped_renewing_for_a_lease_halts_the_election() {
     let (t, t0) = floored().await;
     // a's last step could not renew its engine, and then its server was lost.
     t.a.eng.lock().unwrap().hook_down = true;
     t.a.elector.reconcile(&t.store, t0 + s(6)).await;
     assert!(recorded(&t, "a").await);
-    let at = writes_within(&t, &[&t.b, &t.c], &[&t.b], t0, 11).await;
-    assert!(at.is_some_and(|at| at <= 6 + BOUND), "{at:?}");
-    assert!(t.c.eng.lock().unwrap().detached || t.c.eng.lock().unwrap().demote_follows.last() == Some(&Some("192.0.2.2:5432".into())));
-    assert!(ledger(&t.store).await.contains("passed the unfenced record of a"), "the loss is on record");
+    assert_eq!(writes_within(&t, &[&t.b, &t.c], &[&t.b, &t.c], t0, 11).await, None);
+    let d = t.b.elector.reconcile(&t.store, t0 + s(60)).await;
+    assert!(d.detail.contains("within the last lease"), "{d:?}");
 }
 
 #[tokio::test]
@@ -176,6 +175,7 @@ async fn a_crashed_engine_fails_over_once_the_others_have_detached() {
     let at = writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b], t0, 6).await;
     assert!(at.is_some_and(|at| at <= BOUND), "{at:?}");
     assert_eq!(lease_of(&t.store).await.node, "b");
+    assert!(ledger(&t.store).await.contains("passed the unfenced record of a"), "the loss is on record");
 }
 
 #[tokio::test]
@@ -279,7 +279,7 @@ async fn published(t: &Trio, at: SystemTime) {
     }
     for n in [&t.a, &t.b, &t.c] {
         let hook = n.elector.hook().expect("hooked");
-        n.elector.publish_position(&t.store, &hook, at).await;
+        n.elector.publish_position(&t.store, &hook, at, s(30)).await;
     }
 }
 
@@ -426,25 +426,33 @@ async fn clocks_three_seconds_apart_neither_count_an_early_position_nor_stop_the
     assert!(t.c.eng.lock().unwrap().writable() && !t.b.eng.lock().unwrap().writable(), "at +{at}s");
 }
 
-struct PgTrio {
+pub(super) struct PgTrio {
     _qdir: tempfile::TempDir,
-    store: Arc<dyn StorageBackend>,
-    a: PgNode,
-    b: PgNode,
-    c: PgNode,
+    pub(super) store: Arc<dyn StorageBackend>,
+    pub(super) a: PgNode,
+    pub(super) b: PgNode,
+    pub(super) c: PgNode,
 }
 
-fn writable(n: &PgNode) -> bool {
+pub(super) fn writable(n: &PgNode) -> bool {
     let p = n.pg.0.lock().unwrap();
     !p.down && !p.recovery && p.live["default_transaction_read_only"] == "off"
 }
 
 /// Real hooks over fake engines; a is the writer, its floor read.
 async fn pg_trio() -> (PgTrio, SystemTime, tempfile::TempDir) {
+    pg_trio_of("ANY 1 (a, b, c)", false).await
+}
+
+/// [`pg_trio`] with what `a` names as its floor, and whether a role there
+/// overrides `synchronous_commit`.
+pub(super) async fn pg_trio_of(names: &str, role_override: bool) -> (PgTrio, SystemTime, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let qdir = tempfile::tempdir().unwrap();
     let store = super::tests::single(qdir.path()).await;
-    let a = pg_node("a", dir.path(), false, 100).await;
+    let engine = crate::ha::hooks::fixture::fake(false, 100);
+    engine.0.lock().unwrap().role_override = role_override;
+    let a = pg_node_naming(engine, "a", dir.path(), names).await;
     let b = pg_node("b", dir.path(), true, 100).await;
     let c = pg_node("c", dir.path(), true, 100).await;
     let t0 = SystemTime::now();

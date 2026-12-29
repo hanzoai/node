@@ -127,6 +127,10 @@ pub struct Position {
     pub sealed: bool,
     /// A replica configured to follow no writer.
     pub detached: bool,
+    /// The standby names a commit waits for, where the engine names them.
+    pub standbys: Vec<String>,
+    /// How many replicas are attached, where the engine only counts them.
+    pub replicas: u64,
 }
 
 /// Source metadata read from `backup_label.old` on a Postgres volume.
@@ -150,7 +154,7 @@ fn unix_now_secs() -> Option<u64> {
 }
 
 /// What one reading of the engine says, all of it from the same reply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
     pub role: Role,
     /// `None` when the engine cannot say how far its data goes, which is
@@ -163,6 +167,8 @@ pub struct Reading {
     pub floor: bool,
     pub sealed: bool,
     pub detached: bool,
+    pub standbys: Vec<String>,
+    pub replicas: u64,
 }
 
 /// The engine-specific primitives. Each verifies its own effect before returning.
@@ -329,12 +335,13 @@ impl<B: Backend> Hook<B> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
         let (reading, reseeded) = if rec.reseed_above.is_some() {
             let (reading, backup) = self.backend.role_position_and_backup().await?;
-            (reading, evaluate_reseeded(&rec, reading.role, reading.timeline, backup))
+            let reseeded = evaluate_reseeded(&rec, reading.role, reading.timeline, backup);
+            (reading, reseeded)
         } else {
             (self.backend.role_position().await?, true)
         };
         self.observe(reading.timeline);
-        let Reading { role, position, timeline, linked, floor, sealed, detached } = reading;
+        let Reading { role, position, timeline, linked, floor, sealed, detached, standbys, replicas } = reading;
         Ok(Position {
             linked: linked.filter(|_| role == Role::Replica),
             role,
@@ -346,6 +353,8 @@ impl<B: Backend> Hook<B> {
             floor: floor && !self.half_open.load(Ordering::SeqCst),
             sealed,
             detached: detached && role == Role::Replica,
+            standbys,
+            replicas,
         })
     }
 
