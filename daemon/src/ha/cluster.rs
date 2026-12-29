@@ -1814,10 +1814,13 @@ impl QuasarBackend {
             st.peer_fail.retain(|id, _| id_set.contains(id));
             st.peer_fail_streak.retain(|id, _| id_set.contains(id));
             st.peer_next_probe.retain(|id, _| id_set.contains(id));
-        }
-        *self.membership.write().unwrap() = next;
-        if rev > 0 {
-            self.membership_rev.store(rev, Ordering::Release);
+            // Publish the view and invalidate the writer's synchronization
+            // together. A probe in the old membership cannot certify this one.
+            *self.membership.write().unwrap() = next;
+            if rev > 0 {
+                self.membership_rev.store(rev, Ordering::Release);
+            }
+            st.writer_synced_term = 0;
         }
         (ids, quorum)
     }
@@ -2060,6 +2063,29 @@ impl QuasarBackend {
     /// meantime the claim fails and the caller starts over.
     async fn claim_term(&self, term: u64) -> Result<u64, BackendError> {
         let promise = self.promise().await?;
+        self.claim_locked(promise, term).await
+    }
+
+    fn selected_writer(&self, membership: i64) -> bool {
+        let (quorum, writer, ..) = self.cluster_role();
+        quorum && writer == self.cfg.node_id && self.is_member(&self.cfg.node_id)
+            && membership == self.membership_rev.load(Ordering::Acquire)
+    }
+
+    async fn claim_selected_term(&self, term: u64, membership: i64) -> Result<u64, BackendError> {
+        if self.bft.is_some() {
+            return self.claim_term(term).await;
+        }
+        // A queued request can outlive the writer selection that admitted it.
+        // Check again after waiting behind any previous durable promise.
+        let promise = self.promise().await?;
+        if !self.selected_writer(membership) {
+            return Err(BackendError::NoLeader);
+        }
+        self.claim_locked(promise, term).await
+    }
+
+    async fn claim_locked(&self, promise: OwnedMutexGuard<()>, term: u64) -> Result<u64, BackendError> {
         if term <= self.state.read().unwrap().term {
             return Err(BackendError::NoLeader);
         }
@@ -2367,7 +2393,13 @@ impl QuasarBackend {
     }
 
     pub async fn probe_peers(self: &Arc<Self>) {
-        let _probe_guard = self.probe_mu.lock().await;
+        self.probe_round(false).await;
+    }
+
+    // A writer runs its own mandatory catch-up against the refreshed view.
+    async fn probe_round(self: &Arc<Self>, writer_sync: bool) {
+        let probe_guard = self.probe_mu.lock().await;
+        let membership = self.membership_rev.load(Ordering::Acquire);
         if self.closed.load(Ordering::Acquire) || self.halted() {
             return;
         }
@@ -2512,15 +2544,37 @@ impl QuasarBackend {
         if let Some(t) = raised_term {
             // The claim is on disk before any append carries the term. If it
             // fails, `ensure_writer_synced` claims again before the next write.
-            if self.claim_term(t).await.is_ok() {
+            if (!writer_sync || self.bft.is_some())
+                && self.claim_selected_term(t, membership).await.is_ok()
+            {
                 self.state.write().unwrap().writer_synced_term = 0;
             }
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            let _ = self
-                .catch_up_from(&bp.addr, bp.revision, force_snap)
-                .await;
+            if self.bft.is_some() || force_snap {
+                // Keep certified and conflicting-tail reconciliation serialized.
+                let _ = self.catch_up_from(&bp.addr, bp.revision, force_snap).await;
+            } else if !writer_sync && !bp.addr.is_empty() {
+                // Term processing is complete. An acknowledged snapshot may
+                // still take minutes. Do not block fresh heartbeat rounds or
+                // queue another advisory transfer behind an existing pull.
+                drop(probe_guard);
+                if let Ok(guard) = self.pull_mu.try_lock() {
+                    let started = Instant::now();
+                    let result = self.pull_locked(guard, &bp.addr, bp.revision, false).await;
+                    if started.elapsed() >= Duration::from_secs(1) {
+                        crate::proc::rate_limited_eprintln(
+                            "quasar.probe.pull",
+                            &format!(
+                                "quasar phase=probe-pull elapsed_ms={} target={} applied={} ok={}",
+                                started.elapsed().as_millis(), bp.revision,
+                                self.store.current_revision(), result.is_ok()
+                            ),
+                        );
+                    }
+                }
+            }
         }
         // A follower with overdue leases sleeps until the existing consensus
         // round reports this replica as a writer with quorum.
@@ -2829,14 +2883,23 @@ impl QuasarBackend {
     }
 
     async fn ensure_writer_synced(self: &Arc<Self>) -> Result<u64, BackendError> {
+        let membership = self.membership_rev.load(Ordering::Acquire);
+        if self.bft.is_none() && !self.selected_writer(membership) {
+            return Err(BackendError::NoLeader);
+        }
         {
             let st = self.state.read().unwrap();
-            if st.writer_synced_term != 0 && st.writer_synced_term == st.term {
+            if st.writer_synced_term != 0 && st.writer_synced_term == st.term
+                && (self.bft.is_some() || st.voted_for == self.cfg.node_id)
+            {
                 return Ok(st.term);
             }
         }
 
-        self.probe_peers().await;
+        self.probe_round(true).await;
+        if self.bft.is_none() && !self.selected_writer(membership) {
+            return Err(BackendError::NoLeader);
+        }
 
         let (alive_count, max_term, best_peer) = {
             let st = self.state.read().unwrap();
@@ -2884,7 +2947,7 @@ impl QuasarBackend {
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            if let Err(e) = self.catch_up_from(&bp.addr, bp.revision, force_snap).await {
+            if let Err(e) = self.sync_writer_tail(&bp, force_snap).await {
                 self.note_sync(Some(format!(
                     "cannot become writer: catch-up from {} (revision {}, local {}) failed: {e}",
                     bp.id,
@@ -2894,13 +2957,45 @@ impl QuasarBackend {
                 return Err(e);
             }
         }
+        // A transfer can span a membership change or a new promise. Do not
+        // cache the old round's result for a different view.
+        let new_term = self.claim_selected_term(self.next_term(max_term), membership).await?;
+        if self.bft.is_none() && !self.selected_writer(membership) {
+            return Err(BackendError::NoLeader);
+        }
+        {
+            let mut st = self.state.write().unwrap();
+            if st.term != new_term || st.voted_for != self.cfg.node_id
+                || membership != self.membership_rev.load(Ordering::Acquire)
+            {
+                return Err(BackendError::NoLeader);
+            }
+            st.writer_synced_term = new_term;
+        }
         self.note_sync(None);
-
-        // Every term this node writes under is on disk before an append
-        // carries it.
-        let new_term = self.claim_term(self.next_term(max_term)).await?;
-        self.state.write().unwrap().writer_synced_term = new_term;
         Ok(new_term)
+    }
+
+    async fn sync_writer_tail(&self, peer: &PeerState, force: bool) -> Result<(), BackendError> {
+        if self.bft.is_some() {
+            return self.catch_up_from(&peer.addr, peer.revision, force).await;
+        }
+        // A writer holds write_mu. Only bound admission, never cancel a
+        // started pull or durable apply. On contention a new round must
+        // re-evaluate the tail and quorum before any record is prepared.
+        let budget = self.cfg.rpc_timeout.min(Duration::from_secs(2));
+        let guard = tokio::time::timeout(budget, self.pull_mu.lock()).await
+            .map_err(|_| BackendError::NoLeader)?;
+        if self.peer_addr(&peer.id).as_deref() != Some(peer.addr.as_str()) {
+            return Err(BackendError::NoLeader);
+        }
+        self.pull_locked(guard, &peer.addr, peer.revision, force).await?;
+        let (_, applied, term, _) = self.store.meta();
+        // A well-formed reply can still contain only a prefix.
+        if applied < peer.revision || (applied == peer.revision && term != peer.last_entry_term) {
+            return Err(BackendError::NoLeader);
+        }
+        Ok(())
     }
 
     async fn catch_up_bft_from(

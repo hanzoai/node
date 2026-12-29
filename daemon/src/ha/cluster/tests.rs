@@ -3011,3 +3011,162 @@ async fn late_handoffs_and_commits_respect_explicit_step_down() {
     assert!(b.serving.lock().unwrap().is_empty());
     StorageBackend::stop(&b).await;
 }
+
+#[tokio::test]
+async fn an_acknowledged_advisory_pull_cannot_block_heartbeats_or_a_fully_caught_up_writer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers.truncate(2);
+    c.peers[1].addr = listener.local_addr().unwrap().to_string();
+    c.rpc_timeout = Duration::from_millis(500);
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    let ready = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let pulls = Arc::new(AtomicU32::new(0));
+    let server = tokio::spawn({
+        let (ready, finish, pulls) = (ready.clone(), finish.clone(), pulls.clone());
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (ready, finish, pulls) = (ready.clone(), finish.clone(), pulls.clone());
+                tasks.spawn(async move {
+                    while let Ok(Some((mut frame, _))) = read_frame_async(&mut socket).await {
+                        match frame.msg_type {
+                            MSG_HEARTBEAT_REQ => {
+                                frame.msg_type = MSG_HEARTBEAT_RESP;
+                                frame.payload = encode_heartbeat(&beat("n1", 1));
+                            }
+                            MSG_SYNC_REQ => {
+                                pulls.fetch_add(1, Ordering::SeqCst);
+                                frame.flags = SYNC_ACCEPTED;
+                                frame.payload.clear();
+                                write_frame_async(&mut socket, &frame).await.unwrap();
+                                ready.notify_one();
+                                finish.notified().await;
+                                frame.flags = 0;
+                                frame.msg_type = MSG_SYNC_RESP;
+                                frame.payload = encode_sync_resp(&SyncResp {
+                                    term: 1,
+                                    compact_revision: 0,
+                                    current_revision: 1,
+                                    is_snapshot: false,
+                                    snapshot: None,
+                                    entries: vec![],
+                                });
+                            }
+                            _ => return,
+                        }
+                        if write_frame_async(&mut socket, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let slow = tokio::spawn({
+        let b = b.clone();
+        async move { b.probe_peers().await }
+    });
+    let limit = Duration::from_secs(3);
+    tokio::time::timeout(limit, ready.notified()).await.unwrap();
+    assert!(b.pull_mu.try_lock().is_err());
+    assert!(b.probe_mu.try_lock().is_ok(), "probe gate held across sync");
+    tokio::time::timeout(limit, b.probe_peers()).await.unwrap();
+    let before = b.store.meta().0;
+    let result = tokio::time::timeout(limit, b.ensure_writer_synced()).await.unwrap();
+    assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    assert_eq!(b.store.meta().0, before, "writer claimed a term while behind");
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    let rec = entry(&b, 1, "/pushed", "fresh");
+    assert!(append(&b, "n1", before + 1, vec![rec]).await.ok);
+    let term = tokio::time::timeout(limit, b.ensure_writer_synced()).await.unwrap().unwrap();
+    assert!(term > before);
+    assert_eq!(b.store.current_revision(), 1);
+    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    assert!(!slow.is_finished());
+    finish.notify_one();
+    tokio::time::timeout(limit, slow).await.unwrap().unwrap();
+    assert!(b.pull_mu.try_lock().is_ok());
+    server.abort();
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_writer_rejects_a_sync_reply_short_of_the_advertised_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers.truncate(2);
+    c.peers[1].addr = sync_peer(SyncResp {
+        term: 1,
+        compact_revision: 0,
+        current_revision: 0,
+        is_snapshot: false,
+        snapshot: None,
+        entries: vec![],
+    }).await;
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    let result = b.ensure_writer_synced().await;
+    assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    assert_eq!(b.store.current_revision(), 0);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_changed_membership_invalidates_both_cached_and_queued_writer_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 0)).await;
+    let term = b.next_term(1);
+    b.claim_selected_term(term, 0).await.unwrap();
+    b.state.write().unwrap().writer_synced_term = term;
+    let gate = b.promise_mu.lock().await;
+    let pending = b.claim_selected_term(b.next_term(term), 0);
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let mut peers = b.peers();
+    peers.push(peer("n3", "127.0.0.1:1"));
+    peers.push(peer("n4", "127.0.0.1:1"));
+    b.apply_membership_local(peers, 7);
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    assert!(!b.cluster_role().0);
+    drop(gate);
+    assert!(matches!(pending.await, Err(BackendError::NoLeader)));
+    assert_eq!(b.state.read().unwrap().term, term);
+    assert!(matches!(b.ensure_writer_synced().await, Err(BackendError::NoLeader)));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_queued_writer_yields_after_probe_and_the_selected_writer_can_commit() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a = open_node(a_dir.path(), "n0").await;
+    end_loops(&a);
+    let mut config = cfg(b_dir.path(), "n1");
+    config.peers[0].addr = a.bound_peer_addr().unwrap().to_string();
+    let b = QuasarBackend::open(config).await.unwrap();
+    end_loops(&b);
+    let mut peers = a.peers();
+    peers[1].addr = b.bound_peer_addr().unwrap().to_string();
+    a.apply_membership_local(peers, 1);
+    b.ingest_heartbeat(beat("n2", 0)).await;
+    assert_eq!(b.cluster_role().1, "n1");
+    let before = b.state.read().unwrap().term;
+    let result = b.create_inner("/stale", vec![1], 0, false).await;
+    assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    assert_eq!(b.cluster_role().1, "n0");
+    assert_eq!(b.state.read().unwrap().term, before);
+    assert_eq!(b.store.current_revision(), 0);
+    let rev = a.create_inner("/fresh", vec![2], 0, false).await.unwrap();
+    assert_eq!(rev, 1);
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&a).await;
+    StorageBackend::stop(&b).await;
+}
