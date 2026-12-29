@@ -583,9 +583,7 @@ async fn ha_serve_only() -> std::io::Result<()> {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-    for h in ha_hooks {
-        h.shutdown().await;
-    }
+    ha_sub.retire_hooks(ha_hooks).await;
     ha_sub.stop_embedded().await;
     Ok(())
 }
@@ -898,9 +896,7 @@ async fn run() -> std::io::Result<()> {
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
     // First and outside the budget below: an engine this node holds the lease
     // for is fenced before anything that could use up the time.
-    for h in ha_hooks {
-        h.shutdown().await;
-    }
+    ha_sub.retire_hooks(ha_hooks).await;
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
         engine.unload().await;
         ha_sub.stop_embedded().await;

@@ -1478,6 +1478,19 @@ impl Ha {
         })
     }
 
+    /// The first part of an orderly stop. The coordinator stops stepping, and
+    /// only then do the hooks fence and close: a step against a closed hook
+    /// would record a fenced engine as one that was not confirmed fenced.
+    pub async fn retire_hooks(&self, hooks: Vec<hooks::HookHandle>) {
+        let coord = self.coord_ref.lock().unwrap().clone();
+        if let Some(coord) = coord {
+            coord.halt().await;
+        }
+        for hook in hooks {
+            hook.shutdown().await;
+        }
+    }
+
     pub async fn stop_embedded(&self) {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         self.shutdown_notify.notify_waiters();

@@ -373,3 +373,22 @@ async fn a_fast_clock_does_not_make_an_early_position_count() {
     assert!(d.detail.contains("need majority quorum 2"), "{d:?}");
     assert!(t.c.eng.lock().unwrap().promotes.is_empty());
 }
+
+#[tokio::test]
+async fn a_halted_coordinator_has_no_step_left_to_run() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let _ = t0;
+    t.a.eng.lock().unwrap().position_delay = Duration::from_millis(300);
+    let eng = Arc::clone(&t.a.eng);
+    let running = LeaseCoordinatorHandle::run(vec![Arc::new(t.a.elector)], Arc::clone(&t.store), &tokio::runtime::Handle::current());
+    // Halted with the first step inside its position read.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(eng.lock().unwrap().keepalives.is_empty());
+    running.halt().await;
+    assert_eq!(eng.lock().unwrap().keepalives.len(), 1, "the step under way finished");
+    // The hooks close after it: nothing steps against them, so nothing is recorded.
+    eng.lock().unwrap().hook_down = true;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let key = format!("{}a", unfenced_prefix(CANONICAL_PG_WRITER_KEY));
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_none());
+}
