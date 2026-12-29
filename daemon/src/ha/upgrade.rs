@@ -15,7 +15,7 @@
 //!
 //! Safety invariants:
 //! 1. **Quorum gate**: refuses to upgrade when HA quorum is degraded or taking one
-//!    node offline would risk quorum loss (`alive_peers - 1 < quorum` for N >= 3).
+//!    node offline would risk quorum loss (`voters - 1 < quorum` for N >= 2).
 //! 2. **Followers first, leader strictly last**: deterministic roll order sorts
 //!    non-leader followers by `node_id` and places the Quasar writer/leader last.
 //!    The leader never takes its turn until every follower is alive, healthy, and
@@ -281,50 +281,56 @@ pub fn compute_roll_order(members: &[String], leader_id: &str) -> Vec<String> {
     order
 }
 
-/// Returns true when a peer has reported a healthy status whose `binary_sha256`
-/// matches the target artifact SHA-256 required by `plan`.
-fn peer_is_upgraded_and_healthy(
-    peer_id: &str,
+// Quasar can change its membership and quorum at runtime. Liveness alone
+// never adds a voter. Use startup membership only for backends without a list.
+fn rollout_voters(
+    status: &BackendStatus,
+    configured: &[String],
+    quorum: usize,
+    local: &str,
+) -> (Vec<String>, usize) {
+    let (mut voters, threshold) = if status.members.is_empty() {
+        let mut members = configured.to_vec();
+        members.push(local.to_string());
+        (members, quorum)
+    } else {
+        (status.members.clone(), status.quorum)
+    };
+    voters.sort();
+    voters.dedup();
+    let required = threshold.max(crate::ha::promoter::majority_quorum(voters.len()));
+    (voters, required)
+}
+
+// All coordinators since the initial release report plan_id, target and phase.
+// A report acknowledges participation only. It cannot attest a staged TLS mode.
+fn peer_ready(
+    st: &NodeUpgradeStatus,
+    id: &str,
     plan: &ClusterUpgradePlan,
-    local_target: &str,
-    alive_set: &BTreeSet<&str>,
-    node_statuses: &BTreeMap<String, NodeUpgradeStatus>,
+    must_complete: bool,
 ) -> bool {
-    if !alive_set.contains(peer_id) {
+    if st.node_id != id
+        || st.plan_id.as_deref() != Some(plan.id.as_str())
+        || st.last_error.is_some()
+        || !is_valid_sha256(&st.binary_sha256)
+    {
         return false;
     }
-    let Some(st) = node_statuses.get(peer_id) else {
+    let Some(artifact) = st
+        .target
+        .as_ref()
+        .and_then(|t| plan.artifacts.get(&t.trim().to_ascii_lowercase()))
+    else {
         return false;
     };
-    if st.last_error.is_some() {
-        return false;
+    match st.phase.as_str() {
+        "complete" => artifact
+            .sha256
+            .eq_ignore_ascii_case(st.binary_sha256.trim()),
+        "waiting" => !must_complete,
+        _ => false,
     }
-    if matches!(
-        st.phase.as_str(),
-        "error" | "downloading" | "swapping" | "reloading"
-    ) {
-        return false;
-    }
-    let reported_sha = st.binary_sha256.trim().to_ascii_lowercase();
-    if reported_sha.len() != 64 {
-        return false;
-    }
-    if let Some(peer_target) = st.target.as_deref().filter(|t| !t.trim().is_empty()) {
-        return plan
-            .artifacts
-            .get(&peer_target.trim().to_ascii_lowercase())
-            .is_some_and(|art| art.sha256.eq_ignore_ascii_case(&reported_sha));
-    }
-    // Fallback when peer status omitted `target`: match local_target if present,
-    // or any target artifact SHA in the plan (for minimal fixtures).
-    if let Some(art) = plan.artifacts.get(local_target) {
-        if art.sha256.eq_ignore_ascii_case(&reported_sha) {
-            return true;
-        }
-    }
-    plan.artifacts
-        .values()
-        .any(|art| art.sha256.eq_ignore_ascii_case(&reported_sha))
 }
 
 /// Pure, deterministic quorum-gated turn evaluator for Quasar rolling upgrades.
@@ -358,23 +364,9 @@ pub fn evaluate_upgrade_turn(
         return UpgradeTurnDecision::AlreadyUpToDate;
     }
 
-    // Build full cluster member set from configured peers + live peers + self.
-    let mut member_set: BTreeSet<String> = expected_members
-        .iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    for p in &status.alive_peers {
-        if !p.trim().is_empty() {
-            member_set.insert(p.trim().to_string());
-        }
-    }
-    if !local_node_id.trim().is_empty() {
-        member_set.insert(local_node_id.trim().to_string());
-    }
-    let all_members: Vec<String> = member_set.into_iter().collect();
+    let (all_members, effective_quorum) =
+        rollout_voters(status, expected_members, quorum_size, local_node_id);
     let total_members = all_members.len();
-    let effective_quorum = quorum_size.max(1).min(total_members.max(1));
 
     // 1. Quorum & cluster health gate — NEVER roll on a degraded cluster!
     if !status.has_quorum {
@@ -388,25 +380,22 @@ pub fn evaluate_upgrade_turn(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    if alive_set.len() < effective_quorum {
+    if alive_set.len() != total_members
+        || !all_members.iter().any(|id| id == local_node_id)
+        || all_members
+            .iter()
+            .any(|id| !alive_set.contains(id.as_str()))
+        || (total_members > 1 && !all_members.contains(&status.writer_id))
+    {
         return UpgradeTurnDecision::QuorumDegraded {
-            reason: format!(
-                "alive peers ({}) below quorum ({effective_quorum})",
-                alive_set.len()
-            ),
+            reason: "waiting for all Quasar voters and an elected member writer".into(),
         };
     }
-    if total_members >= 3 && alive_set.len().saturating_sub(1) < effective_quorum {
+    if total_members > 1 && total_members - 1 < effective_quorum {
         return UpgradeTurnDecision::QuorumDegraded {
             reason: format!(
-                "cluster degraded ({}/{total_members} alive); taking {local_node_id} offline would risk quorum ({effective_quorum})",
-                alive_set.len()
+                "taking {local_node_id} offline would risk quorum ({effective_quorum})"
             ),
-        };
-    }
-    if total_members > 1 && status.writer_id.trim().is_empty() {
-        return UpgradeTurnDecision::QuorumDegraded {
-            reason: "no active Quasar leader/writer elected".into(),
         };
     }
 
@@ -425,56 +414,34 @@ pub fn evaluate_upgrade_turn(
     let roll_order = compute_roll_order(&all_members, leader_id);
     let is_leader = !leader_id.is_empty() && local_node_id == leader_id;
 
-    if is_leader {
-        let mut pending_peers = Vec::new();
-        for peer_id in &roll_order {
-            if peer_id == local_node_id {
-                continue;
-            }
-            if !peer_is_upgraded_and_healthy(
-                peer_id,
-                plan,
-                &target_key,
-                &alive_set,
-                node_statuses,
-            ) {
-                pending_peers.push(peer_id.clone());
-            }
-        }
-        if !pending_peers.is_empty() {
-            return UpgradeTurnDecision::WaitingForPeersBeforeLeader {
-                pending_peers,
-                roll_order,
-            };
-        }
-        return UpgradeTurnDecision::Proceed {
-            artifact: artifact.clone(),
-            is_leader: true,
-            roll_order,
-        };
-    }
-
-    // Non-leader follower: wait until every earlier follower in roll_order has
-    // completed upgrading and is healthy.
+    let mut preceding = true;
     let mut waiting_on = Vec::new();
-    for peer_id in &roll_order {
-        if peer_id == local_node_id {
-            break;
-        }
-        if !peer_is_upgraded_and_healthy(peer_id, plan, &target_key, &alive_set, node_statuses) {
-            waiting_on.push(peer_id.clone());
+    for id in &roll_order {
+        if id == local_node_id {
+            preceding = false;
+        } else if !node_statuses
+            .get(id)
+            .is_some_and(|st| peer_ready(st, id, plan, preceding))
+        {
+            waiting_on.push(id.clone());
         }
     }
     if !waiting_on.is_empty() {
-        return UpgradeTurnDecision::WaitingForPeer {
-            waiting_on,
-            roll_order,
+        return if is_leader {
+            UpgradeTurnDecision::WaitingForPeersBeforeLeader {
+                pending_peers: waiting_on,
+                roll_order,
+            }
+        } else {
+            UpgradeTurnDecision::WaitingForPeer {
+                waiting_on,
+                roll_order,
+            }
         };
     }
-
     UpgradeTurnDecision::Proceed {
         artifact: artifact.clone(),
-        is_leader: false,
+        is_leader,
         roll_order,
     }
 }
@@ -694,13 +661,23 @@ impl ClusterUpgradeCoordinator {
     pub async fn list_nodes(
         backend: &Arc<dyn StorageBackend>,
     ) -> Result<BTreeMap<String, NodeUpgradeStatus>, BackendError> {
+        Self::nodes_since(backend, 0).await
+    }
+
+    // A plan ID may be reused. Compare committed revisions, not peer clocks.
+    async fn nodes_since(
+        backend: &Arc<dyn StorageBackend>,
+        plan_revision: i64,
+    ) -> Result<BTreeMap<String, NodeUpgradeStatus>, BackendError> {
         let (_, kvs) = backend
             .list(UPGRADE_NODES_PREFIX, UPGRADE_NODES_END, 0, 0, false)
             .await?;
         let mut nodes = BTreeMap::new();
         for kv in kvs {
             if let Ok(st) = serde_json::from_slice::<NodeUpgradeStatus>(&kv.value) {
-                nodes.insert(st.node_id.clone(), st);
+                if kv.mod_revision > plan_revision && kv.key == upgrade_node_key(&st.node_id) {
+                    nodes.insert(st.node_id.clone(), st);
+                }
             }
         }
         Ok(nodes)
@@ -733,24 +710,11 @@ impl ClusterUpgradeCoordinator {
         let target = ops.target();
         let local_version = ops.current_version();
         let local_sha = ops.current_binary_sha256();
-        let plan = Self::read_plan(backend).await?.map(|(_, p)| p);
+        let (revision, plan) = Self::read_plan(backend).await?
+            .map_or((0, None), |(revision, plan)| (revision, Some(plan)));
         let lock = Self::read_lock(backend).await?.map(|(_, l)| l);
-        let nodes = Self::list_nodes(backend).await?;
-
-        let mut member_set: BTreeSet<String> = expected_members
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        for p in &bstat.alive_peers {
-            if !p.trim().is_empty() {
-                member_set.insert(p.trim().to_string());
-            }
-        }
-        if !node_id.is_empty() {
-            member_set.insert(node_id.clone());
-        }
-        let all_members: Vec<String> = member_set.into_iter().collect();
+        let nodes = Self::nodes_since(backend, revision).await?;
+        let (all_members, required_quorum) = rollout_voters(&bstat, expected_members, quorum_size, &node_id);
         let roll_order = compute_roll_order(&all_members, bstat.writer_id.trim());
 
         let local_decision = match &plan {
@@ -777,7 +741,7 @@ impl ClusterUpgradeCoordinator {
             has_quorum: bstat.has_quorum,
             writer_id: bstat.writer_id,
             alive_peers: bstat.alive_peers,
-            required_quorum: quorum_size.max(1),
+            required_quorum,
             roll_order,
             plan,
             lock,
@@ -835,8 +799,8 @@ impl ClusterUpgradeCoordinator {
         if self.reload_triggered.load(Ordering::Acquire) {
             return UpgradeTurnDecision::NoPlan;
         }
-        let plan = match Self::read_plan(&self.backend).await {
-            Ok(Some((_, p))) => p,
+        let (revision, plan) = match Self::read_plan(&self.backend).await {
+            Ok(Some(entry)) => entry,
             Ok(None) => return UpgradeTurnDecision::NoPlan,
             Err(_) => return UpgradeTurnDecision::NoPlan,
         };
@@ -852,7 +816,7 @@ impl ClusterUpgradeCoordinator {
         let local_sha = self.ops.current_binary_sha256();
 
         let lock = Self::read_lock(&self.backend).await.ok().flatten();
-        let nodes = Self::list_nodes(&self.backend).await.unwrap_or_default();
+        let nodes = Self::nodes_since(&self.backend, revision).await.unwrap_or_default();
 
         let decision = evaluate_upgrade_turn(
             &plan,
@@ -1295,6 +1259,121 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_requires_evidence_from_actual_voters() {
+        let old = "0".repeat(64);
+        let new = "1".repeat(64);
+        let plan = make_plan("upg-1", "test", &new, &new);
+        let mut status = make_status("a", "c", true, &["a", "b", "c"]);
+        let peers = status.members.clone();
+        let mut reports = BTreeMap::new();
+        let turn = |s: &BackendStatus, nodes: &BTreeMap<String, NodeUpgradeStatus>| {
+            evaluate_upgrade_turn(&plan, "a", "linux-amd64", &old, s, &peers, 2, nodes, None)
+        };
+        assert!(matches!(
+            turn(&status, &reports),
+            UpgradeTurnDecision::WaitingForPeer { .. }
+        ));
+        for id in ["b", "c"] {
+            reports.insert(
+                id.to_string(),
+                node_st(id, &old, "linux-amd64", id == "c", "waiting", None),
+            );
+        }
+        assert!(matches!(
+            turn(&status, &reports),
+            UpgradeTurnDecision::Proceed { .. }
+        ));
+        // A cached non-voter heartbeat cannot stand in for a missing voter.
+        status.alive_peers[1] = "retired".into();
+        assert!(matches!(
+            turn(&status, &reports),
+            UpgradeTurnDecision::QuorumDegraded { .. }
+        ));
+        status.alive_peers = peers.clone();
+        status.quorum = 3;
+        assert!(matches!(
+            turn(&status, &reports),
+            UpgradeTurnDecision::QuorumDegraded { .. }
+        ));
+        status = make_status("a", "c", true, &["a", "c"]);
+        assert!(matches!(
+            turn(&status, &reports),
+            UpgradeTurnDecision::QuorumDegraded { .. }
+        ));
+        // The non-clustered backend can still update without remote acknowledgements.
+        status = make_status("a", "a", true, &["a"]);
+        status.members.clear();
+        assert!(matches!(
+            evaluate_upgrade_turn(
+                &plan,
+                "a",
+                "linux-amd64",
+                &old,
+                &status,
+                &[],
+                1,
+                &BTreeMap::new(),
+                None
+            ),
+            UpgradeTurnDecision::Proceed { .. }
+        ));
+    }
+
+    #[test]
+    fn completion_requires_the_correct_plan_phase_and_platform_digest() {
+        let new = "a".repeat(64);
+        let plan = make_plan("upg-1", "test", &new, &"b".repeat(64));
+        let mut st = node_st("a", &new, "linux-amd64", false, "complete", None);
+        assert!(peer_ready(&st, "a", &plan, true));
+        assert!(!peer_ready(&st, "b", &plan, true));
+        st.plan_id = Some("previous".into());
+        assert!(!peer_ready(&st, "a", &plan, true));
+        st.plan_id = Some(plan.id.clone());
+        st.phase = "waiting".into();
+        assert!(!peer_ready(&st, "a", &plan, true));
+        st.phase = "complete".into();
+        st.target = Some("linux-arm64".into());
+        assert!(!peer_ready(&st, "a", &plan, true));
+        st.target = None;
+        assert!(!peer_ready(&st, "a", &plan, true));
+    }
+
+    #[tokio::test]
+    async fn reused_plan_requires_a_new_committed_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=a&sync=false",
+            dir.path().join("db").display()
+        );
+        let db =
+            QuasarBackend::open_with_overrides(parse_quasar_dsn(&dsn).unwrap(), Default::default())
+                .await
+                .unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(db);
+        backend.start().await.unwrap();
+        let new = "a".repeat(64);
+        let plan = make_plan("upg-1", "test", &new, &new);
+        let st = node_st("a", &new, "linux-amd64", false, "complete", None);
+        type Coord = ClusterUpgradeCoordinator;
+        Coord::write_plan(&backend, &plan).await.unwrap();
+        Coord::write_node_status(&backend, &st).await.unwrap();
+        let revision = Coord::write_plan(&backend, &plan).await.unwrap();
+        assert!(Coord::nodes_since(&backend, revision)
+            .await
+            .unwrap()
+            .is_empty());
+        Coord::write_node_status(&backend, &st).await.unwrap();
+        assert_eq!(
+            Coord::nodes_since(&backend, revision)
+                .await
+                .unwrap()
+                .get("a"),
+            Some(&st)
+        );
+        backend.stop().await;
+    }
+
+    #[test]
     fn quorum_degraded_refuses_upgrade_when_cluster_lost_peer() {
         let new_sha = "a".repeat(64);
         let old_sha = "b".repeat(64);
@@ -1534,6 +1613,8 @@ mod tests {
             s.node_id = self.node_id.clone();
             s.writer_id = self.writer_id.lock().unwrap().clone();
             s.alive_peers = self.alive_peers.lock().unwrap().clone();
+            s.members = vec!["dgx".into(), "evo".into(), "van".into()];
+            s.quorum = 2;
             s.has_quorum = s.alive_peers.len() >= 2;
             s
         }
