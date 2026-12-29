@@ -141,24 +141,27 @@ fn independent_process_proves_guard_and_exclusive_admission() {
     let (tmp, root) = fixture();
     let cfg = config();
     let s = site(&root, &cfg);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            concat!(
-                module_path!(),
-                "::independent_process_proves_guard_and_exclusive_admission"
-            )
-            .split_once("::")
+    let spawn_observer = || {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::independent_process_proves_guard_and_exclusive_admission"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(CHILD, tmp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
             .unwrap()
-            .1,
-            "--test-threads=1",
-        ])
-        .env_clear()
-        .env(CHILD, tmp.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    };
+    let mut child = spawn_observer();
     let pid = child.id() as i32;
     let pin = s.pinned().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -190,14 +193,47 @@ fn independent_process_proves_guard_and_exclusive_admission() {
         assert!(matches!(s.admit(&m), Err(Denied::Units)));
     }
     m.1 = Some(true);
-    let gate = s.admit(&m).unwrap();
+    let mut gate = s.admit(&m).unwrap();
     assert!(matches!(s.admit(&m), Err(Denied::Busy)));
     m.0.invocation = [2; 16];
     assert_eq!(gate.recheck(&s, &m), Err(Denied::Daemon));
+    assert_eq!(gate.rebind(&s, &m), Err(Denied::Daemon));
     m.0.invocation = [1; 16];
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     assert_eq!(gate.recheck(&s, &m), Err(Denied::Daemon));
+    assert!(matches!(s.admit(&m), Err(Denied::Busy)));
+
+    // Replace only the observer process. Never release or reacquire the
+    // supervisor lock, even when rollback evidence is stale or incomplete.
+    for (i, digest) in s.daemon_sha256.iter().enumerate() {
+        let old = gate.daemon;
+        let mut next = spawn_observer();
+        let pid = next.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while record(&pin.pin, false) != Ok(pid) {
+            assert!(Instant::now() < deadline && next.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        m.0.pid = pid;
+        assert_eq!(gate.rebind(&s, &m), Err(Denied::Daemon));
+        m.0.invocation = [i as u8 + 2; 16];
+        m.0.sha256 = [9; 32];
+        assert_eq!(gate.rebind(&s, &m), Err(Denied::Daemon));
+        m.0.sha256 = *digest;
+        m.1 = Some(false);
+        assert_eq!(gate.rebind(&s, &m), Err(Denied::Units));
+        assert!(gate.daemon == old);
+        m.1 = Some(true);
+        assert!(matches!(s.admit(&m), Err(Denied::Busy)));
+        assert_eq!(gate.recheck(&s, &m), Err(Denied::Daemon));
+        gate.rebind(&s, &m).unwrap();
+        gate.recheck(&s, &m).unwrap();
+        assert!(matches!(s.admit(&m), Err(Denied::Busy)));
+        drop(next.stdin.take());
+        assert!(next.wait().unwrap().success());
+        assert_eq!(gate.recheck(&s, &m), Err(Denied::Daemon));
+    }
     drop(gate);
     assert!(matches!(s.admit(&m), Err(Denied::Daemon)));
 }

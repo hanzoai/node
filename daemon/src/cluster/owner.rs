@@ -5,20 +5,54 @@
 
 use std::ffi::OsStr;
 
+#[cfg(target_os = "linux")]
+const PIN: &str = "/etc/hanzo/k3s-owner.sha256";
+#[cfg(target_os = "linux")]
+const LOCK: &str = "/etc/hanzo/k3s-supervisor.lock";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owner {
     Local,
     External,
     Invalid,
+    #[cfg(target_os = "linux")]
+    Reserved,
 }
 
 impl Owner {
     pub(super) fn from_env() -> Self {
-        Self::parse(
+        let configured = Self::parse(
             std::env::var_os("HANZO_K3S_VM_OWNER").as_deref(),
             std::env::var_os("HANZO_K3S_VM").as_deref(),
             std::env::var_os("HANZO_K3S_VM_ENABLED").as_deref(),
-        )
+        );
+        #[cfg(target_os = "linux")]
+        let configured = configured.with_reservation(std::path::Path::new("/"));
+        configured
+    }
+
+    // This can only deny control. Existence does not prove any external
+    // process is running. A rollback which loses the environment must never
+    // re-enable direct discovery while a supervisor is provisioned.
+    #[cfg(target_os = "linux")]
+    fn with_reservation(self, root: &std::path::Path) -> Self {
+        use std::{fs::symlink_metadata, io::ErrorKind::NotFound};
+        if self != Self::Local {
+            return self;
+        }
+        let dir = root.join("etc/hanzo");
+        match symlink_metadata(dir) {
+            Err(e) if e.kind() == NotFound => return self,
+            Ok(m) if m.is_dir() => {}
+            _ => return Self::Reserved,
+        }
+        for path in [PIN, LOCK] {
+            match symlink_metadata(root.join(&path[1..])) {
+                Err(e) if e.kind() == NotFound => {}
+                _ => return Self::Reserved,
+            }
+        }
+        self
     }
 
     fn parse(mode: Option<&OsStr>, direct: Option<&OsStr>, alias: Option<&OsStr>) -> Self {
@@ -38,6 +72,8 @@ impl Owner {
     pub(super) fn hold(self) -> Option<&'static str> {
         match self {
             Self::Local => None,
+            #[cfg(target_os = "linux")]
+            Self::Reserved => Some("K3s VM ownership reserved or unverifiable; check /etc/hanzo k3s-owner.sha256 and k3s-supervisor.lock before local control"),
             Self::External => Some("external K3s VM owner; local lifecycle control disabled"),
             Self::Invalid => Some("invalid HANZO_K3S_VM_OWNER or conflicting direct VM settings; local lifecycle control disabled"),
         }
@@ -47,6 +83,37 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservation_survives_lost_environment_without_claiming_ownership() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join("etc/hanzo");
+        let local = Owner::parse(None, Some(OsStr::new("1")), None);
+        assert_eq!(local.with_reservation(root), Owner::Local);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(local.with_reservation(root), Owner::Local);
+        for name in [PIN, LOCK] {
+            let file = root.join(&name[1..]);
+            fs::write(&file, []).unwrap();
+            let observed = local.with_reservation(root);
+            assert_eq!(observed, Owner::Reserved);
+            assert!(observed.hold().unwrap().contains("k3s-supervisor.lock"));
+            assert_eq!(Owner::External.with_reservation(root), Owner::External);
+            assert_eq!(Owner::Invalid.with_reservation(root), Owner::Invalid);
+            fs::remove_file(&file).unwrap();
+            symlink("missing", &file).unwrap();
+            assert_eq!(local.with_reservation(root), Owner::Reserved);
+            fs::remove_file(file).unwrap();
+            assert_eq!(observed, Owner::Reserved);
+            assert_eq!(local.with_reservation(root), Owner::Local);
+        }
+        fs::remove_dir(&dir).unwrap();
+        symlink("missing", dir).unwrap();
+        assert_eq!(local.with_reservation(root), Owner::Reserved);
+    }
 
     #[test]
     fn only_absent_owner_allows_local_control() {

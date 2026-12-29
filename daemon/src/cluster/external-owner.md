@@ -15,8 +15,27 @@ Each daemon reads the following process settings once at cluster creation.
 | `HANZO_K3S_VM` | Exactly `0` |
 | `HANZO_K3S_VM_ENABLED` | Absent or exactly `0` |
 
-An absent owner preserves the existing local behavior, including automatic
-discovery. A blank, unknown or conflicting owner profile blocks local
+On Linux, with the owner variable absent, the daemon checks only the
+metadata of the two fixed files below at cluster construction. Either file,
+an ambiguous lookup, or a symlink in place of the Hanzo directory reserves
+control. This prevents a daemon rollback that drops the environment from
+silently resuming direct ownership. A missing directory or a searchable
+directory with neither file preserves local behavior, including automatic
+discovery. Other platforms retain the original environment-only check.
+
+Provision these files **only during a separately approved offline handoff**
+after all local owners and respawn paths have stopped. Both daemon releases
+must see the same immutable directory in their mount namespaces. A daemon
+already running before provisioning cannot detect this reservation.
+A hold is never a reason to delete either file. On an unexpected hold check
+the daemon user's directory search permission, mount view, and both file
+names. Restore the intended external profile if that owner is still needed.
+An approved return to local control must first establish verified clean
+guest shutdown, exclusive resource release, and disabled external launch
+and recovery, then retire both files through the provisioning authority
+while offline. Reconcile the selected profile on the next daemon start.
+
+A blank, unknown or conflicting owner profile blocks local
 control and reports an invalid configuration. The rest of hanzod, including
 lease and fencing work, continues. Setting only `HANZO_K3S_VM=0` does not
 block explicit launches. Keep VM launch settings out of this daemon and
@@ -59,7 +78,7 @@ independent processes, external tools, scripts or another daemon.
 ## Offline ownership rehearsal
 
 The Linux test-only module `owner/proof.rs` exercises a proposed admission
-protocol. No production component reads these files. Run
+protocol. Production checks presence only, never the contents. Run
 `cargo test --locked --offline -j2 -p hanzod --lib cluster::owner::` as an
 unprivileged user. Tests use a private temporary root, synthetic VM inputs
 and manager observations, and a separate process holding real kernel locks.
@@ -93,11 +112,46 @@ supervisor must hold the second flock for its lifetime. Require a trusted
 manager to confirm the same UID, approved executable, active daemon PID,
 invocation and all competing units permanently masked, inactive and dead.
 Missing evidence or disagreement denies admission. Recheck before every
-launch. A daemon change invalidates the old admission for a new launch.
-A running guest must remain with its existing owner during daemon changes.
+launch. A change of daemon invalidates the previous launch evidence. The test
+replaces the observer twice with separate unprivileged child processes.
+The supervisor keeps the same lock and disk descriptors across both changes.
+An offline rebind requires a fresh PID and invocation, repeats every check
+and refuses to substitute a new disk, lock or pin. The child processes
+exercise actual kernel lock ownership. Unit observations and release digests
+are synthetic. No guest runs in this test. A running guest must remain with
+its existing owner during daemon changes.
 
 A real manager adapter, authenticated binary and payload verification,
 same-UID shared memory admission, identity checks for every attachment,
 a pinned existing-only disk open through the VMM and an independent
 shutdown rehearsal remain prerequisites. No approval to launch follows
 from these tests.
+
+## Native boot prerequisites for an independent owner
+
+An external control hold supplies no guest boot configuration. The managed
+`vm_node` path accepts only HTTP(S) IPv4 datastore endpoints in
+`vm_node/config.rs`, seeds six tuning keys in `vm_node/render.rs`, and starts
+K3s in `vm_node/boot.sh`. Do not switch a native deployment to that path.
+Before considering a new owner, independently verify all three transports
+against the approved guest and host binaries in an isolated rehearsal.
+
+* Use the K3s `pkg/datastore/quasarzap` driver with one `zap+pq://` scheme
+  followed by its comma-separated Quasar authorities, authenticated TLS
+  1.3 peer names and a verified trust chain. Prove actual registry progress
+  on the correct Quasar cluster and fail closed on an unavailable endpoint.
+* Prove the guest bootstrap `K3S_BOOTSTRAP_ZAP_SOCKET` on its reserved
+  `vsock://2:PORT` and the matching host `HANZO_HA_BOOTSTRAP_ZAP_SOCKET`
+  forwarding path. The two service identities have separate private
+  `K3S_BOOTSTRAP_ZAP_TLS_DIR` and `HANZO_HA_BOOTSTRAP_ZAP_TLS_DIR`.
+  Verify ML-KEM-1024 and ML-DSA-65 with the native bootstrap implementations
+  in K3s `pkg/cluster/bootstrapzap/tls.go` and node `ha/bootstrap_zap.rs`.
+  Reject hybrid negotiation. Bootstrap alone cannot serve registry traffic.
+* Validate the approved guest-local `zap+unix://` CRI socket and runtime
+  with K3s `pkg/agent/hanzovm`, including image and container operations,
+  accounting, log continuity, mounted data, workload identity and firewall.
+  Repeat after a daemon-only roll and rollback with unchanged guest boot ID,
+  disk identities, independent unit invocation, Node UID and advancing lease.
+
+Keep credentials out of arguments, proof files, seeds, logs and test records.
+Do not migrate a guest with secondary storage using the root-only rehearsal.

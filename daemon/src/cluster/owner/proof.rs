@@ -4,16 +4,13 @@
 //! Linux admission rehearsal. There is deliberately no launch function here.
 //! The trust root is / in the deployment contract and a private tree in tests.
 
-use super::Owner;
+use super::{Owner, LOCK, PIN};
 use crate::system_vm::SystemVmConfig;
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
-
-const PIN: &str = "/etc/hanzo/k3s-owner.sha256";
-const LOCK: &str = "/etc/hanzo/k3s-supervisor.lock";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Denied {
@@ -283,13 +280,30 @@ impl Site<'_> {
 }
 
 impl Admission {
-    fn recheck(&self, site: &Site<'_>, manager: &impl Manager) -> Check<()> {
+    // A daemon-only roll never releases the supervisor lock or repins
+    // disks. A failed renewal leaves the original, stale admission intact.
+    fn rebind(&mut self, site: &Site<'_>, manager: &impl Manager) -> Check<()> {
+        let replacement = manager.running()?;
         require(
-            self.daemon.uid == site.uid
-                && site.daemon_sha256.contains(&self.daemon.sha256)
-                && self.daemon.invocation != [0; 16]
-                && self.daemon.pid > 1
-                && record(&self.profile.pin, false)? == self.daemon.pid,
+            replacement.pid != self.daemon.pid && replacement.invocation != self.daemon.invocation,
+            Denied::Daemon,
+        )?;
+        self.verify(site, manager, replacement)?;
+        self.daemon = replacement;
+        Ok(())
+    }
+
+    fn recheck(&self, site: &Site<'_>, manager: &impl Manager) -> Check<()> {
+        self.verify(site, manager, self.daemon)
+    }
+
+    fn verify(&self, site: &Site<'_>, manager: &impl Manager, daemon: Daemon) -> Check<()> {
+        require(
+            daemon.uid == site.uid
+                && site.daemon_sha256.contains(&daemon.sha256)
+                && daemon.invocation != [0; 16]
+                && daemon.pid > 1
+                && record(&self.profile.pin, false)? == daemon.pid,
             Denied::Daemon,
         )?;
         for user in [false, true] {
@@ -311,8 +325,7 @@ impl Admission {
         same(&fresh.pin, &self.profile.pin)?;
         same(&site.lock()?, &self.lock)?;
         require(
-            manager.running()? == self.daemon
-                && record(&self.profile.pin, false)? == self.daemon.pid,
+            manager.running()? == daemon && record(&self.profile.pin, false)? == daemon.pid,
             Denied::Daemon,
         )
     }
