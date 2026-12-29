@@ -612,6 +612,11 @@ pub(super) async fn pg_node(id: &str, dir: &std::path::Path, recovery: bool, lsn
 /// A hanzod started over an engine that is already there: a new hook and a new
 /// elector, the same data and the same fence file.
 pub(super) async fn pg_node_on(pg: crate::ha::hooks::fixture::Fake, id: &str, dir: &std::path::Path) -> PgNode {
+    pg_node_naming(pg, id, dir, "ANY 1 (a, b, c)").await
+}
+
+/// [`pg_node_on`] whose configured floor names these standbys.
+pub(super) async fn pg_node_naming(pg: crate::ha::hooks::fixture::Fake, id: &str, dir: &std::path::Path, names: &str) -> PgNode {
     use crate::ha::hooks::{fixture, Api, Fence, Hook as Engine, HookBind, HookConfig, PgBackend};
     let token = dir.join(format!("token-{id}"));
     std::fs::write(&token, "t\n").unwrap();
@@ -622,7 +627,7 @@ pub(super) async fn pg_node_on(pg: crate::ha::hooks::fixture::Fake, id: &str, di
         node: id.into(),
         fence_file: dir.join(format!("fence-{id}")),
     };
-    let api: Arc<dyn Api> = Arc::new(Engine::new(id, Fence::new(&hook.fence_file), PgBackend::new(pg.clone(), "ANY 1 (*)", Some(fixture::follow()))));
+    let api: Arc<dyn Api> = Arc::new(Engine::new(id, Fence::new(&hook.fence_file), PgBackend::new(pg.clone(), names, Some(fixture::follow()))));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(fixture::serve_on(l, hook, Arc::clone(&api)));

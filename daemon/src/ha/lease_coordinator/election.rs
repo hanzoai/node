@@ -11,7 +11,7 @@
 //! store's revision, counts.
 
 use super::*;
-use crate::ha::promoter::{behind, positions_prefix, prefix_end};
+use crate::ha::promoter::{behind, positions_prefix, prefix_end, Position};
 
 /// `/hanzo/ha/pg/writer` -> `/hanzo/ha/pg/lapse`.
 fn lapse_key(lease_key: &str) -> String {
@@ -71,14 +71,21 @@ impl Elector {
     ) -> Result<Vec<String>, String> {
         let ttl = Duration::from_secs(won.ttl_seconds);
         let records = self.read_positions(backend, now, replaced, ttl).await.map_err(|e| e.to_string())?;
-        self.unfenced_elsewhere(backend, &self.active_members(backend), &records).await
+        self.unfenced_elsewhere(backend, &self.active_members(backend), &records, now, ttl).await
     }
 
     /// A member's record stands and its engine's floor was on: a replica here is
     /// told to follow no one, so that engine has nobody to acknowledge a write
     /// with. It follows again when a new lease names a writer.
-    pub(super) async fn detach_for_election(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, lease: &HaWriterLease) {
-        if lease.node == self.node_id || !self.floored_elsewhere(backend).await {
+    pub(super) async fn detach_for_election(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        lease: &HaWriterLease,
+        now: SystemTime,
+        ttl: Duration,
+    ) {
+        if lease.node == self.node_id || !self.floored_elsewhere(backend, now, ttl).await {
             return;
         }
         match hook.position().await {
@@ -157,7 +164,7 @@ impl Elector {
             Err(e) => return Err(e.to_string()),
         };
         let members = self.active_members(backend);
-        self.unfenced_elsewhere(backend, &members, &records).await?;
+        self.unfenced_elsewhere(backend, &members, &records, now, policy.lease_ttl).await?;
         if lease.node == self.node_id {
             behind(&self.node_id, lease.epoch, &members, &records).map_or(Ok(()), Err)?;
         } else {
@@ -189,15 +196,42 @@ impl Elector {
             .map(|(r, _)| format!("waiting for member {} to publish since the lease lapsed", r.node))
     }
 
+    /// Whether only members can satisfy the engine's floor: every standby it
+    /// names is one, and it feeds no more replicas than there are members
+    /// publishing that they are attached.
+    async fn only_members(&self, backend: &Arc<dyn StorageBackend>, p: &Position, now: SystemTime, ttl: Duration) -> bool {
+        let members = self.active_members(backend);
+        if !p.standbys.iter().all(|s| members.contains(s)) {
+            return false;
+        }
+        if p.replicas == 0 {
+            return true;
+        }
+        let Ok(records) = self.read_positions(backend, now, None, ttl).await else { return false };
+        let attached = records
+            .iter()
+            .filter(|(r, fresh)| *fresh && r.node != self.node_id && members.contains(&r.node))
+            .filter(|(r, _)| r.role == "replica" && !r.detached && r.linked != Some(false))
+            .count();
+        p.replicas <= attached as u64
+    }
+
     /// Writes this node's engine position into the quorum, where every member
     /// reads it before deciding who may promote. A hook that does not answer
     /// publishes nothing, so the record goes stale and this node is passed over.
-    pub(super) async fn publish_position(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, now: SystemTime) {
+    pub(super) async fn publish_position(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        now: SystemTime,
+        ttl: Duration,
+    ) {
         let p = match hook.position().await {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
         };
-        self.observed(&p);
+        let floor = p.floor && self.only_members(backend, &p, now, ttl).await;
+        self.observed(&p, floor);
         let key = format!("{}{}", positions_prefix(self.service.key), self.node_id);
         // No position is unread: the record from before must not stand in for it.
         let Some(position) = p.position else {
@@ -215,6 +249,7 @@ impl Elector {
             ready: p.ready,
             reseeded: p.reseeded,
             detached: p.detached,
+            linked: p.linked,
             updated_at: system_time_to_rfc3339(now),
         };
         let Ok(value) = serde_json::to_vec(&rec) else { return };

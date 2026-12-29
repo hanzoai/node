@@ -1143,9 +1143,9 @@ impl Elector {
         let clock = move || now + began.elapsed();
         let lapsed = self.mark_lapse(backend, now, policy.renew_interval).await;
         if let Some(lease) = lapsed.filter(|_| policy.takeover && policy.fencing) {
-            self.detach_for_election(backend, &hook, &lease).await;
+            self.detach_for_election(backend, &hook, &lease, now, policy.lease_ttl).await;
         }
-        self.publish_position(backend, &hook, now).await;
+        self.publish_position(backend, &hook, now, policy.lease_ttl).await;
         let mut d = self.reconcile_core(backend, now, policy).await;
         // A holder that is not authorized has lost its lease, whatever the
         // reason: its engine is fenced.
@@ -1203,7 +1203,7 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
         };
         let active_members = self.active_members(backend);
-        if let Err(why) = self.unfenced_elsewhere(backend, &active_members, &records).await {
+        if let Err(why) = self.unfenced_elsewhere(backend, &active_members, &records, now, policy.lease_ttl).await {
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
         if let Err(why) = eligible(&self.node_id, &lease.node, lease.epoch, &active_members, &records) {
@@ -1241,7 +1241,7 @@ impl Elector {
             Ok(()) => None,
         };
         if let Some(detail) = failure {
-            self.demote_confirmed(backend, &hook, epoch, &self.node_id, None, true).await;
+            self.demote_confirmed(backend, &hook, epoch, &self.node_id, None, true, now).await;
             return self.decide(Outcome::Withheld, won.lease, detail);
         }
         won
@@ -1580,7 +1580,7 @@ impl Elector {
         let members = self.active_members(backend);
         self.mark_lapse(backend, clock(), policy.renew_interval).await;
         let records = self.read_positions(backend, clock(), rev, policy.lease_ttl).await.unwrap_or_default();
-        if let Err(why) = self.unfenced_elsewhere(backend, &members, &records).await {
+        if let Err(why) = self.unfenced_elsewhere(backend, &members, &records, clock(), policy.lease_ttl).await {
             return self.decide(Outcome::Refused, None, why);
         }
         let sent = clock();

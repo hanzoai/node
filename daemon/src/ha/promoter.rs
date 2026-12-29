@@ -75,6 +75,12 @@ pub struct Position {
     /// A replica configured to follow no writer.
     #[serde(default)]
     pub detached: bool,
+    /// The standby names a commit waits for.
+    #[serde(default)]
+    pub standbys: Vec<String>,
+    /// Replicas attached, where the engine only counts them.
+    #[serde(default)]
+    pub replicas: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +376,8 @@ pub struct PositionRecord {
     pub reseeded: Option<bool>,
     #[serde(default)]
     pub detached: bool,
+    #[serde(default)]
+    pub linked: Option<bool>,
     pub updated_at: String,
 }
 
@@ -526,6 +534,7 @@ mod tests {
     fn rec(node: &str, position: u64, ready: bool) -> (PositionRecord, bool) {
         (
             PositionRecord {
+                linked: None,
                 node: node.into(),
                 role: "replica".into(),
                 position,

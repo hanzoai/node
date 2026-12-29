@@ -17,6 +17,8 @@ use tokio::net::TcpStream;
 const REFUSE_ALL: &str = "99";
 const FENCE_KEY: &str = "hanzo:fenced_epoch";
 const PROBE_KEY: &str = "hanzo:fence_probe";
+/// The longest a replica may go unheard and the floor still count it.
+const MAX_LAG_SECS: u64 = 10;
 /// Where a detached replica is pointed: a port nothing listens on.
 const NOWHERE: (&str, &str) = ("127.0.0.1", "1");
 
@@ -201,11 +203,19 @@ impl KvBackend {
         // cannot be read is off.
         let write = replies.next().and_then(|r| number(&r));
         let lag = replies.next().and_then(|r| number(&r));
+        let text = String::from_utf8_lossy(&b);
+        let reading = parse_info(&text)?;
+        // A primary that does not say how many replicas it feeds has no floor.
+        let replicas = match reading.role {
+            Role::Primary => field(&text, "connected_slaves").and_then(|v| v.parse::<u64>().ok()),
+            Role::Replica => Some(0),
+        };
         let floor = self.min_replicas > 0
             && write == Some(u64::from(self.min_replicas))
-            && lag.is_some_and(|l| l > 0);
+            && lag.is_some_and(|l| (1..=MAX_LAG_SECS).contains(&l))
+            && replicas.is_some();
         let sealed = write.is_some_and(|w| w.to_string() == REFUSE_ALL);
-        Ok(Reading { floor, sealed, ..parse_info(&String::from_utf8_lossy(&b))? })
+        Ok(Reading { floor, sealed, replicas: replicas.unwrap_or(0), ..reading })
     }
 }
 
@@ -216,10 +226,13 @@ fn number(reply: &Resp) -> Option<u64> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
 
+/// One `INFO` field.
+fn field(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|l| l.strip_prefix(name).and_then(|v| v.strip_prefix(':')).map(|v| v.trim().to_string()))
+}
+
 pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
-    let get = |k: &str| {
-        text.lines().find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(':')).map(|v| v.trim().to_string()))
-    };
+    let get = |k: &str| field(text, k);
     let role = match get("role").as_deref() {
         Some("master") => Role::Primary,
         Some("slave") | Some("replica") => Role::Replica,
@@ -239,7 +252,7 @@ pub(crate) fn parse_info(text: &str) -> Result<Reading, HookError> {
         Role::Replica => linked != Some(true) && off <= 1,
     };
     let detached = get("master_host").as_deref() == Some(NOWHERE.0) && get("master_port").as_deref() == Some(NOWHERE.1);
-    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked, floor: false, sealed: false, detached })
+    Ok(Reading { role, position: (!unknown).then_some(off), timeline: None, linked, floor: false, sealed: false, detached, standbys: Vec::new(), replicas: 0 })
 }
 
 impl Backend for KvBackend {
@@ -388,6 +401,10 @@ pub(crate) mod tests {
         pub infos: u32,
         /// A `SET` of this key never answers.
         pub stalls: Option<&'static str>,
+        /// Replicas attached to this primary.
+        pub replicas: u64,
+        /// `min-replicas-max-lag` when it is not the engine's default of 10.
+        pub max_lag: Option<u64>,
     }
 
     pub async fn fake(master: bool, offset: u64) -> (String, Arc<Mutex<FakeKv>>) {
@@ -422,7 +439,10 @@ pub(crate) mod tests {
                                 "+OK\r\n".into()
                             }
                             ("CONFIG", "GET") => {
-                                let v = if a[2] == "min-replicas-max-lag" { "10".to_string() } else { s.min_replicas.to_string() };
+                                let v = match a[2].as_str() {
+                                    "min-replicas-max-lag" => s.max_lag.unwrap_or(10).to_string(),
+                                    _ => s.min_replicas.to_string(),
+                                };
                                 format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", a[2].len(), a[2], v.len(), v)
                             }
                             ("SET", _) if !s.master => "-READONLY You can't write against a read only replica.\r\n".into(),
@@ -449,7 +469,7 @@ pub(crate) mod tests {
                             ("INFO", _) => {
                                 s.infos += 1;
                                 let t = if s.master {
-                                    format!("role:master\r\nmaster_repl_offset:{}\r\n", s.offset)
+                                    format!("role:master\r\nconnected_slaves:{}\r\nmaster_repl_offset:{}\r\n", s.replicas, s.offset)
                                 } else {
                                     let link = if s.link_down { "down" } else { "up" };
                                     let to = s.following.as_deref().and_then(|f| f.rsplit_once(':'));
