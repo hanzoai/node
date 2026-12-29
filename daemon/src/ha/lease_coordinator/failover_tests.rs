@@ -64,8 +64,10 @@ async fn a_holder_restarted_as_a_primary_on_an_older_copy_does_not_take_its_leas
     t.c.elector.reconcile(&t.store, late).await;
     // b has not published yet in this step; c is ahead of a already.
     let d = t.a.elector.reconcile(&t.store, late).await;
-    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    assert_eq!(d.outcome, Outcome::Withheld, "refused and fenced: {d:?}");
     assert!(d.detail.contains("ahead"), "{d:?}");
+    assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5]);
+    assert!(!t.a.eng.lock().unwrap().primary);
     let d = t.b.elector.reconcile(&t.store, late).await;
     assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
     // a is then fenced and follows b.
@@ -116,4 +118,53 @@ async fn a_copy_that_cannot_say_its_position_is_unread_not_behind() {
     let d = t.b.elector.reconcile(&t.store, late).await;
     assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
     assert_eq!(t.b.eng.lock().unwrap().unread, vec!["a".to_string()]);
+}
+
+#[tokio::test]
+async fn no_one_is_elected_while_a_writable_holder_sits_behind_a_502() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized);
+    // a's hook can no longer reach the engine, which stays writable.
+    t.a.eng.lock().unwrap().hook_down = true;
+    for at in [6, 31, 36, 41, 46, 90] {
+        t.c.elector.reconcile(&t.store, t0 + s(at)).await;
+        let d = t.b.elector.reconcile(&t.store, t0 + s(at)).await;
+        assert!(!d.authorized, "at +{at}s: {d:?}");
+        t.a.elector.reconcile(&t.store, t0 + s(at)).await;
+    }
+    let d = t.b.elector.reconcile(&t.store, t0 + s(91)).await;
+    assert!(d.detail.contains("not confirmed fenced"), "{d:?}");
+    assert!(t.a.eng.lock().unwrap().primary && t.b.eng.lock().unwrap().promotes.is_empty());
+    assert_eq!(lease_of(&t.store).await.epoch, 5);
+    // The hook answers again: a is fenced, and only then may another be elected.
+    t.a.eng.lock().unwrap().hook_down = false;
+    t.a.eng.lock().unwrap().position = 1;
+    t.a.elector.reconcile(&t.store, t0 + s(96)).await;
+    assert!(!t.a.eng.lock().unwrap().primary);
+    t.c.elector.reconcile(&t.store, t0 + s(97)).await;
+    let d = t.b.elector.reconcile(&t.store, t0 + s(97)).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+}
+
+#[tokio::test]
+async fn a_lapsed_holder_whose_position_cannot_be_read_is_fenced() {
+    let (t, t0) = trio((100, 100, 99)).await;
+    t.a.eng.lock().unwrap().position_down = true;
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let d = t.a.elector.reconcile(&t.store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(!t.a.eng.lock().unwrap().primary, "the probe passed and the lease was refused: it is fenced");
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+}
+
+#[tokio::test]
+async fn a_follower_whose_position_cannot_be_read_is_still_demoted() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    t.b.eng.lock().unwrap().primary = true;
+    t.b.eng.lock().unwrap().position_down = true;
+    t.b.elector.reconcile(&t.store, t0 + s(1)).await;
+    let b = t.b.eng.lock().unwrap().clone();
+    assert!(!b.primary && b.demotes == vec![5], "{b:?}");
 }

@@ -25,6 +25,8 @@ pub(crate) struct Eng {
     pub(crate) misconfigured: bool,
     /// The hook cannot read the engine: `/position` answers 503.
     pub(crate) position_down: bool,
+    /// The hook answers 502 to everything, as when it cannot reach the engine.
+    pub(crate) hook_down: bool,
     /// The hook never answers `/position`.
     pub(crate) position_hangs: bool,
     /// A replica's link to its writer is down.
@@ -96,7 +98,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 }
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
-                    if line.starts_with("GET /position") && e.position_down {
+                    if e.hook_down || (line.starts_with("GET /position") && e.position_down) {
                         (502, serde_json::json!({ "error": "kv: AUTH refused" }).to_string())
                     } else if line.starts_with("GET /position") {
                         (

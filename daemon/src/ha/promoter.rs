@@ -355,6 +355,12 @@ pub fn positions_prefix(lease_key: &str) -> String {
     format!("{dir}/position/")
 }
 
+/// `/hanzo/ha/pg/writer` -> `/hanzo/ha/pg/unfenced/`.
+pub fn unfenced_prefix(lease_key: &str) -> String {
+    let dir = lease_key.rsplit_once('/').map(|(d, _)| d).unwrap_or(lease_key);
+    format!("{dir}/unfenced/")
+}
+
 /// The exclusive range end for a prefix scan.
 pub fn prefix_end(prefix: &str) -> String {
     let mut b = prefix.as_bytes().to_vec();
