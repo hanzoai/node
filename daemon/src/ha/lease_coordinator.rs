@@ -34,6 +34,7 @@
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::hooks::writer_addr;
+use crate::ha::host::{pending, DrainOrder, DRAIN_PREFIX};
 use crate::ha::promoter::{eligible, loopback_base, Hook, PositionRecord, Promotion};
 use crate::ha::state_ledger::{
     canonical_service_name, is_reserved_ha_field, StateLedger, StateLedgerEntry,
@@ -859,6 +860,8 @@ struct RuntimePolicy {
     lease_ttl: Duration,
     renew_interval: Duration,
     fencing: bool,
+    /// Ordered by a drain to give the lease up (`ha::host`).
+    yielding: bool,
 }
 
 /// The fenced writer-lease state machine for one service on this node.
@@ -881,6 +884,8 @@ pub struct Elector {
     // and the unfenced records.
     aux_slots: Arc<Semaphore>,
     record_slots: Arc<Semaphore>,
+    /// The drain order last read for this node.
+    order: StdMutex<Option<DrainOrder>>,
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
@@ -910,6 +915,7 @@ impl Elector {
             lease_ttl: cfg.lease_ttl,
             renew_interval: cfg.renew_interval,
             fencing: true,
+            yielding: false,
         };
         Self {
             node_id: cfg.node_id.clone(),
@@ -923,6 +929,7 @@ impl Elector {
             position_slot: Arc::new(Semaphore::new(1)),
             aux_slots: Arc::new(Semaphore::new(2)),
             record_slots: Arc::new(Semaphore::new(2)),
+            order: StdMutex::default(),
             state: AsyncMutex::new(ElectorState {
                 high_water: 0,
                 last_recorded: None,
@@ -1261,7 +1268,7 @@ impl Elector {
     /// With an engine hook configured the step also publishes this node's
     /// position before deciding and fences or keeps alive the engine after.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
-        let policy = self.runtime_policy();
+        let mut policy = self.runtime_policy();
         if !policy.enabled {
             return self.decide(
                 Outcome::Disabled,
@@ -1271,6 +1278,9 @@ impl Elector {
         }
         let start = Instant::now();
         let clock = move || now + start.elapsed();
+        let budget = (policy.renew_interval / 2).min(Duration::from_secs(2));
+        // Without fencing a given-up writer would stay writable beside its successor.
+        policy.yielding = policy.fencing && self.yields(backend, now, start + budget).await;
         let hook = self.hook();
         if let Some(hook) = &hook {
             // Position is advisory, but election must still use only fresh records.
@@ -1278,7 +1288,6 @@ impl Elector {
             // quorum read and CAS. A late write retains its original timestamp.
             // The lapse mark comes first, under the same bound: only a position
             // written after it counts.
-            let budget = (policy.renew_interval / 2).min(Duration::from_secs(2));
             let lapsed = self.mark_lapse(backend, now, policy.renew_interval, start + budget).await;
             if let Some(lease) = lapsed.filter(|_| policy.takeover && policy.fencing) {
                 self.detach_for_election(backend, hook, &lease, clock(), policy.lease_ttl).await;
@@ -1288,7 +1297,7 @@ impl Elector {
             let deadline = began + budget;
             // The record carries the step's own time: a late write never looks newer.
             let publication =
-                self.publish_position(backend, hook, now, policy.lease_ttl, deadline, &mut phase);
+                self.publish_position(backend, hook, now, policy, deadline, &mut phase);
             if tokio::time::timeout_at(deadline, publication).await.is_err() {
                 self.report_phase(phase, "publication timed out", began);
             }
@@ -1327,6 +1336,23 @@ impl Elector {
             d = self.decide(Outcome::Expired, d.lease, "lease expired before completion".into());
         }
         d
+    }
+
+    /// Whether a drain orders this node to give the lease up (`ha::host`). A
+    /// quorum that does not answer in time leaves the last order read standing,
+    /// so a node that has begun to give a writer up does not reopen it.
+    async fn yields(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime, deadline: Instant) -> bool {
+        let (reader, key) = (Arc::clone(backend), format!("{DRAIN_PREFIX}{}", self.node_id));
+        let read = self
+            .bounded(&self.aux_slots, "drain-read", deadline, async move { reader.get(&key, 0, false).await })
+            .await;
+        let mut order = self.order.lock().unwrap();
+        if let Ok((_, kv)) = read {
+            *order = kv.and_then(|kv| serde_json::from_slice(&kv.value).ok());
+        }
+        order
+            .as_ref()
+            .is_some_and(|o| pending(&o.until, now) && o.services.iter().any(|s| s == self.service.name))
     }
 
     fn report_phase(&self, phase: &str, detail: &str, began: Instant) {
@@ -1457,6 +1483,13 @@ impl Elector {
         if !lease.is_expired(clock()) {
             if !mine {
                 return self.decide(Outcome::Follower, Some(lease), String::new());
+            }
+            if policy.yielding {
+                // Withheld: the hook fences the engine and the lease runs out.
+                let detail = "drain: this node gives the lease up".to_string();
+                self.record_ledger_transition(backend, &mut st, clock(), Outcome::Withheld, &lease, rev, &detail)
+                    .await;
+                return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
             let sent = clock();
@@ -1626,6 +1659,10 @@ impl Elector {
                 return Decision { outcome: Outcome::Misconfigured, detail, ..kept };
             }
             return kept;
+        }
+
+        if policy.yielding {
+            return self.decide(Outcome::Expired, Some(lease), "drain: this node does not take the lease".into());
         }
 
         let sent = clock();
@@ -1879,6 +1916,36 @@ impl LeaseCoordinatorHandle {
         }
     }
 
+    /// This daemon's heartbeat for the restart guard, and its start in the
+    /// operator ledger once the quorum answers.
+    pub(crate) fn publish_host(&self, ledger: Arc<crate::ledger::Ledger>, ha_handle: &tokio::runtime::Handle) {
+        let Some(first) = self.electors.first() else { return };
+        let node = first.node_id.clone();
+        let every = first.runtime_policy().renew_interval;
+        let services: Vec<crate::ha::host::Declared> = self
+            .electors
+            .iter()
+            .map(|e| crate::ha::host::Declared {
+                name: e.service.name.into(),
+                key: e.service.key.into(),
+                hooked: e.hook().is_some(),
+            })
+            .collect();
+        let (backend, shutdown) = (Arc::clone(&self.backend), Arc::clone(&self.shutdown));
+        ha_handle.spawn(async move {
+            let started = SystemTime::now();
+            let mut recorded = false;
+            while !shutdown.load(Ordering::Acquire) {
+                let now = SystemTime::now();
+                if crate::ha::host::publish(&backend, &node, &services, started, now).await && !recorded {
+                    crate::ha::host::record_start(&backend, &ledger, &node, now).await;
+                    recorded = true;
+                }
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
     /// Load persisted `/hanzo/ha/config/*` dynamic HA policies from Quasar at boot
     /// and apply them to matching electors immediately.
     pub async fn load_persisted_policies(&self) {
@@ -2040,7 +2107,7 @@ impl HaWriterLease {
     }
 }
 
-fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
     let s = s.trim().strip_suffix('Z')?;
     let base = s.get(..19)?.as_bytes();
     for (i, &b) in base.iter().enumerate() {

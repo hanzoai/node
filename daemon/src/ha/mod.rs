@@ -15,6 +15,7 @@ pub mod cluster;
 pub mod etcd_proto;
 pub mod hardstate;
 pub mod hooks;
+pub mod host;
 pub mod keeper_adapter;
 pub mod keeper_server;
 #[cfg(feature = "k3s-etcd-compat")]
@@ -1362,6 +1363,7 @@ impl Ha {
         });
         if let Some(ref lc) = lease_coord {
             lc.load_persisted_policies().await;
+            lc.publish_host(Arc::clone(&self.ledger), &ha_handle);
         }
         *self.coord_ref.lock().unwrap() = lease_coord.clone();
 
@@ -1961,7 +1963,28 @@ impl Ha {
         }
     }
 
+    /// The keys under `prefix`, for the restart guard.
+    async fn lease_keys_response(&self, prefix: &str) -> Response {
+        if let Err(resp) = Self::validate_lease_key(prefix) {
+            return resp;
+        }
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return Response::error(503, "HA storage backend is not running");
+        };
+        match backend.list(prefix, &promoter::prefix_end(prefix), 0, 0, false).await {
+            Ok((_, kvs)) => {
+                let keys: Vec<String> = kvs.into_iter().map(|kv| kv.key).collect();
+                Response::json(200, &json!({ "keys": keys }))
+            }
+            Err(e) => Response::error(503, &e.to_string()),
+        }
+    }
+
     async fn lease_get_response(&self, target: &str) -> Response {
+        if let Some(prefix) = Self::parse_query_str(target, "prefix") {
+            return self.lease_keys_response(&prefix).await;
+        }
         let Some(key) = Self::parse_query_str(target, "key") else {
             return Response::error(400, "missing required query parameter 'key'");
         };

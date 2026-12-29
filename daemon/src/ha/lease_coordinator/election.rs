@@ -297,7 +297,7 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         hook: &Hook,
         now: SystemTime,
-        ttl: Duration,
+        policy: RuntimePolicy,
         deadline: Instant,
         phase: &mut &'static str,
     ) {
@@ -311,7 +311,7 @@ impl Elector {
         self.observed(&p, false);
         *phase = "position-floor";
         let floor = p.floor
-            && tokio::time::timeout_at(deadline, self.only_members(backend, &p, now, ttl))
+            && tokio::time::timeout_at(deadline, self.only_members(backend, &p, now, policy.lease_ttl))
                 .await
                 .unwrap_or(false);
         self.observed(&p, floor);
@@ -332,6 +332,7 @@ impl Elector {
                     reseeded: p.reseeded,
                     detached: p.detached,
                     linked: p.linked,
+                    draining: policy.yielding,
                     updated_at: system_time_to_rfc3339(now),
                 };
                 let Ok(value) = serde_json::to_vec(&rec) else {

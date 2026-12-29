@@ -310,7 +310,7 @@ async fn published(t: &Trio, at: SystemTime) {
     }
     for n in [&t.a, &t.b, &t.c] {
         let hook = n.elector.hook().expect("hooked");
-        n.elector.publish_position(&t.store, &hook, at, s(30), Instant::now() + s(5), &mut "").await;
+        n.elector.publish_position(&t.store, &hook, at, n.elector.runtime_policy(), Instant::now() + s(5), &mut "").await;
     }
 }
 
@@ -611,7 +611,7 @@ async fn a_lease_given_back_after_a_storage_error_is_the_previous_holders_again(
     for n in [&t.a, &t.c] {
         n.elector.mark_lapse(&t.store, again, s(5), Instant::now() + s(5)).await;
         let hook = n.elector.hook().expect("hooked");
-        n.elector.publish_position(&t.store, &hook, again, s(30), Instant::now() + s(5), &mut "").await;
+        n.elector.publish_position(&t.store, &hook, again, n.elector.runtime_policy(), Instant::now() + s(5), &mut "").await;
     }
     let d = t.b.elector.reconcile(&t.store, again).await;
     assert!(d.detail.contains("member a is ahead"), "{d:?}");

@@ -880,6 +880,11 @@ impl ClusterUpgradeCoordinator {
                     return decision;
                 }
 
+                // One server at a time, guarded restarts included.
+                if crate::ha::host::restart_held_by_other(&self.backend, &node_id, std::time::SystemTime::now()).await {
+                    return decision;
+                }
+
                 // Acquire distributed TTL-leased rolling lock via CAS (create_revision == 0).
                 let lock_ttl = self.cfg.lock_ttl_secs.max(10);
                 let acquired_at_ms = now_timestamp_ms();

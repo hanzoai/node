@@ -421,6 +421,10 @@ pub struct PositionRecord {
     pub detached: bool,
     #[serde(default)]
     pub linked: Option<bool>,
+    /// The member is giving the writer up: it still blocks anyone behind it,
+    /// and no longer anyone level with it.
+    #[serde(default)]
+    pub draining: bool,
     pub updated_at: String,
 }
 
@@ -564,8 +568,10 @@ pub fn eligible(
         if unfit && r.role == "primary" && !own {
             continue;
         }
-        // A member that cannot promote never wins a tie it cannot take.
-        if rank(r) > rank(mine) || (!unfit && rank(r) == rank(mine) && r.node.as_str() < me) {
+        // A member that cannot promote, or is giving the writer up, never wins
+        // a tie it cannot take.
+        let takes_ties = !unfit && !r.draining;
+        if rank(r) > rank(mine) || (takes_ties && rank(r) == rank(mine) && r.node.as_str() < me) {
             let alone = if unfit { "; it cannot promote itself, so an operator decides" } else { "" };
             return Err(format!("member {} is ahead ({} >= {}){alone}", r.node, r.position, mine.position));
         }
@@ -624,6 +630,7 @@ mod tests {
                 ready,
                 reseeded: Some(true),
                 detached: false,
+                draining: false,
                 updated_at: String::new(),
             },
             true,

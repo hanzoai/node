@@ -139,6 +139,31 @@ Both clean, no warnings.
 - `LLM.md` is the one document file. `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`
   are gitignored symlinks to it.
 
+## Restart guard (`hanzod host`, `daemon/src/ha/host/`)
+
+A restart of `hanzo.service` restarts every pod on that server, so it goes through the guard.
+
+    hanzod host restart --check   one line per condition; exit 0 only if safe now
+    sudo hanzod host drain        hand the writer leases to a peer
+    sudo hanzod host restart      check, drain, check, restart, wait to rejoin
+    sudo hanzod host restart --force "<reason>"   platform already down; journalled
+    sudo hanzod host guard        install the drop-in that refuses a plain stop/restart
+
+- Conditions: the others alive with quorum; every daemon's heartbeat seen and no other started
+  within 15 minutes; no writer lease held here (or movable); every replica of a hooked service
+  advanced and reached what the primary held at the first reading; no restart, drain, upgrade,
+  permit or policy hold; no unfenced record of any server; no replica detached or with its link down.
+  What cannot be read fails.
+- Not verified: services without an engine hook (s3, pubsub, git) have no positions.
+- A hand-over pauses writes for about one lease TTL plus a renew interval (~35 s).
+- A `pg` hand-over leaves the old primary needing a re-seed; it needs `--accept pg`.
+- `--accept <service>` takes a named loss; `git` is not coordinated and cannot be moved.
+- Every daemon must run the guard before any check can pass: peers without a host record fail it.
+- The drop-in (`RefuseManualStop=yes`) does not cover `systemctl kill`, signals, crashes, the OOM
+  killer, host shutdown, a rolling upgrade's own exit, or root removing it. Each start is
+  ledgered as `ha.host.restart` (guarded) or `ha.host.start` (not).
+- Records: `/hanzo/ha/host/{node/<id>,drain/<id>,restart}`.
+
 ## GPU queue worker (`hanzod worker`)
 
 One queue: the `gpu` namespace of the cloud workflow engine. A machine is addressed by the
@@ -470,8 +495,9 @@ files on disk. hanzod does not choose.
 
 ### Availability this costs
 
-- A holder's orderly restart stops writes for as long as it takes. hanzod has no command that moves an
-  unexpired lease and a grant never preempts, so plan the pause. A restart longer than the lease fails over.
+- A holder's plain restart stops writes for as long as it takes. `hanzod host restart` drains first: the
+  holder fences its engine and lets the lease run out, and a peer is elected as above, so writes pause for
+  about 40 s and not for the restart. A grant never preempts.
 - A Postgres crash halts for an operator when the floor is off or was never read, or when
   `HANZO_HA_PG_FOLLOW_CONNINFO` is not set (no standby can detach).
 - So does any crash while the floor names `*` or a non-member, a `synchronous_commit` override exists, the

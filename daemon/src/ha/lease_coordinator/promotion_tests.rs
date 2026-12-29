@@ -1286,3 +1286,23 @@ async fn expired_publication_wait_preserves_one_storage_operation_without_late_a
         assert!(t.b.eng.lock().unwrap().keepalives.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_drain_order_stands_while_the_quorum_does_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = single(dir.path()).await;
+    let a = local("a", &pg_service("a").addr, true, Verdict::Primary);
+    let now = SystemTime::now();
+    let key = format!("{}a", crate::ha::host::DRAIN_PREFIX);
+    let order = crate::ha::host::DrainOrder {
+        services: vec!["pg".into()],
+        until: system_time_to_rfc3339(now + s(60)),
+    };
+    let rev = store.create(&key, serde_json::to_vec(&order).unwrap(), 0).await.unwrap();
+    assert!(a.elector.yields(&store, now, Instant::now() + s(2)).await);
+    store.delete(&key, rev).await.unwrap();
+    // A deadline already passed: no answer, so the order read before stands until it lapses.
+    assert!(a.elector.yields(&store, now, Instant::now()).await);
+    assert!(!a.elector.yields(&store, now + s(61), Instant::now()).await);
+    assert!(!a.elector.yields(&store, now, Instant::now() + s(2)).await, "read again: withdrawn");
+}

@@ -566,6 +566,12 @@ fn uninstall_platform(home: &Path, system: bool) -> Result<String, String> {
     } else {
         home.join(".config/systemd/user").join(LINUX_UNIT_NAME)
     };
+    if system && Path::new(crate::ha::host::dropin::PATH).exists() {
+        return Err(format!(
+            "the restart guard is installed: run `hanzod host drain`, then remove {} yourself",
+            crate::ha::host::dropin::PATH
+        ));
+    }
     let scope: &[&str] = if system { &[] } else { &["--user"] };
     let _ = crate::proc::bg_std_cmd("systemctl")
         .args(scope)

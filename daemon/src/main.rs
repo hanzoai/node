@@ -145,6 +145,7 @@ With no command, runs the daemon.
   harden        harden this host
   tap-up        create the network device the cluster VM uses
   si-at-home    contribute this machine
+  host          check, drain and restart this server safely
   install       install the service
   uninstall     remove the service";
 
@@ -168,6 +169,7 @@ enum CliAction {
     HaPreflight(Option<String>),
     HaServe,
     HaFence,
+    Host(Vec<String>),
     Install(Vec<String>),
     Uninstall(Vec<String>),
     Status,
@@ -248,6 +250,7 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
                 arg: a.to_string(),
             },
         },
+        "host" => CliAction::Host(rest.to_vec()),
         "install" => CliAction::Install(rest.to_vec()),
         "uninstall" => CliAction::Uninstall(rest.to_vec()),
         "status" => match rest.first().map(String::as_str) {
@@ -440,6 +443,7 @@ fn main() -> ExitCode {
             };
         }
         CliAction::HaFence => return ha::hooks::run_fence(),
+        CliAction::Host(rest) => return ExitCode::from(ha::host::cli::run(&rest)),
         CliAction::Install(rest) => {
             return ExitCode::from(service::run_install(&rest) as u8);
         }
@@ -926,74 +930,4 @@ async fn run() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod cli_tests {
-    use super::*;
-
-    fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|v| (*v).to_string()).collect()
-    }
-
-    #[test]
-    fn bare_invocation_runs_daemon_and_chain_mode_overrides() {
-        assert_eq!(parse_cli_args(&s(&[]), false), CliAction::RunDaemon);
-        assert_eq!(parse_cli_args(&s(&["--help"]), true), CliAction::ExecChain);
-    }
-
-    #[test]
-    fn help_and_version_flags_never_start_daemon() {
-        for flag in ["--help", "-h", "help"] {
-            assert_eq!(parse_cli_args(&s(&[flag]), false), CliAction::Help);
-        }
-        for flag in ["--version", "-V", "version"] {
-            assert_eq!(parse_cli_args(&s(&[flag]), false), CliAction::Version);
-        }
-    }
-
-    #[test]
-    fn unknown_flags_and_commands_are_rejected() {
-        for bad in ["--no-such-flag", "-x", "devices", "--port=2379"] {
-            assert_eq!(
-                parse_cli_args(&s(&[bad]), false),
-                CliAction::Unknown(bad.to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn resident_subcommands_handle_help_and_refuse_unknown_flags() {
-        for (cmd, expected_help) in [
-            ("ha-serve", HA_SERVE_USAGE),
-            ("worker", WORKER_USAGE),
-            ("status", STATUS_USAGE),
-            ("ha-preflight", HA_PREFLIGHT_USAGE),
-            ("ha-fence", ha::hooks::FENCE_USAGE),
-        ] {
-            for flag in ["--help", "-h", "help"] {
-                assert_eq!(
-                    parse_cli_args(&s(&[cmd, flag]), false),
-                    CliAction::SubcommandHelp(expected_help)
-                );
-            }
-        }
-        for cmd in ["ha-serve", "ha-fence", "worker", "status"] {
-            assert_eq!(
-                parse_cli_args(&s(&[cmd, "--bogus"]), false),
-                CliAction::UnknownSubcommandArg {
-                    cmd,
-                    arg: "--bogus".to_string(),
-                }
-            );
-        }
-        assert_eq!(
-            parse_cli_args(&s(&["ha-preflight", "/etc/unit.conf"]), false),
-            CliAction::HaPreflight(Some("/etc/unit.conf".to_string()))
-        );
-        assert_eq!(
-            parse_cli_args(&s(&["ha-preflight", "/etc/unit.conf", "--extra"]), false),
-            CliAction::UnknownSubcommandArg {
-                cmd: "ha-preflight",
-                arg: "--extra".to_string(),
-            }
-        );
-    }
-}
+mod cli_tests;
