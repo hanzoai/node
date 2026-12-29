@@ -327,3 +327,26 @@ async fn an_old_holder_back_as_a_replica_after_the_lapse_stops_holding_elections
     t.a.elector.reconcile(&t.store, t0 + s(40)).await;
     assert!(t.store.get(&key, 0, false).await.unwrap().1.is_none());
 }
+
+#[tokio::test]
+async fn a_node_holding_elections_fences_again_on_a_step_that_says_nothing_of_its_engine() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized);
+    t.a.eng.lock().unwrap().hook_down = true;
+    t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+    let key = format!("{}a", unfenced_prefix(CANONICAL_PG_WRITER_KEY));
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_some());
+    // b holds a lapsed lease and its engine is down; a is still a primary.
+    let (_, kv) = t.store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
+    let mut lease = lease_of(&t.store).await;
+    (lease.node, lease.epoch) = ("b".into(), 6);
+    let value = serde_json::to_vec(&lease).unwrap();
+    t.store.update(CANONICAL_PG_WRITER_KEY, value, kv.unwrap().mod_revision, 0).await.unwrap();
+    t.a.eng.lock().unwrap().hook_down = false;
+    // Its probe cannot be trusted, so the step decides nothing about it.
+    t.a.eng.lock().unwrap().misconfigured = true;
+    let d = t.a.elector.reconcile(&t.store, t0 + s(40)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Misconfigured, false), "{d:?}");
+    assert!(!t.a.eng.lock().unwrap().primary, "fenced, not waited for");
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_none());
+}
