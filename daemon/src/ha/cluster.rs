@@ -1201,6 +1201,13 @@ enum Grant {
     Stale(u64),
 }
 
+/// Wire bytes for repairing a lagging peer. Send the append only after the
+/// peer has acknowledged the snapshot, if one was required.
+struct PeerRepair {
+    snapshot: Option<Vec<u8>>,
+    append: Vec<u8>,
+}
+
 /// What a peer said to a replicated write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PeerReply {
@@ -3226,6 +3233,28 @@ impl QuasarBackend {
         PeerReply::Unknown
     }
 
+    /// The caller holds the per-peer replication permit. Keep disk hydration
+    /// and encoding of potentially the whole store off the heartbeat runtime.
+    async fn prepare_peer_repair(&self, revision: i64, mut req: AppendReq) -> Option<PeerRepair> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let sync = store.sync_payload(revision, false);
+            let snapshot = if sync.is_snapshot {
+                Some(encode_snapshot_payload(&sync.snapshot?))
+            } else {
+                let mut batch = sync.entries;
+                batch.append(&mut req.records);
+                req.records = batch;
+                req.prev_rev = revision;
+                req.prev_term = 0;
+                None
+            };
+            Some(PeerRepair { snapshot, append: encode_append_req(&req) })
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     /// Goes by a peer's answer to `req`: a peer that lags is brought up to date
     /// and gets the records again. The result speaks for the answered append and
     /// for what is sent from here on, not for an earlier attempt.
@@ -3248,15 +3277,14 @@ impl QuasarBackend {
 
         // The peer lags: bring it up to date, then send the records again. Until
         // the second append leaves, the records are applied nowhere new.
-        let sync_payload = self.store.sync_payload(resp.revision, false);
-        let retry_req = if sync_payload.is_snapshot {
-            let Some(snap) = sync_payload.snapshot else {
-                return PeerReply::Refused;
-            };
+        let Some(repair) = self.prepare_peer_repair(resp.revision, req).await else {
+            return PeerReply::Refused;
+        };
+        if let Some(snapshot) = repair.snapshot {
             let snap_timeout = timeout.max(SNAPSHOT_TRANSFER_TIMEOUT);
             let snap_resp = match self
                 .transport
-                .call(&peer.addr, MSG_SNAPSHOT, encode_snapshot_payload(&snap), snap_timeout)
+                .call(&peer.addr, MSG_SNAPSHOT, snapshot, snap_timeout)
                 .await
             {
                 Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
@@ -3272,21 +3300,10 @@ impl QuasarBackend {
                     PeerReply::Refused
                 };
             }
-            req
-        } else {
-            let mut batch = sync_payload.entries;
-            batch.extend(req.records);
-            AppendReq {
-                writer_id: req.writer_id,
-                term: req.term,
-                prev_rev: resp.revision,
-                prev_term: 0,
-                records: batch,
-            }
-        };
+        }
         match self
             .transport
-            .exchange(&peer.addr, MSG_APPEND_REQ, encode_append_req(&retry_req), timeout, 1)
+            .exchange(&peer.addr, MSG_APPEND_REQ, repair.append, timeout, 1)
             .await
         {
             Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => match decode_append_resp(&a.frame.payload) {

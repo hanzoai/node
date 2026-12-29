@@ -2461,3 +2461,60 @@ fn parse_quasar_dsn_supports_peer_tls_params() {
     assert_eq!(pt.tls.ca_path, Some(PathBuf::from("/etc/ha/ca.pem")));
     assert_eq!(pt.server_name.as_deref(), Some("quasar.hanzo.internal"));
 }
+
+/// A busy disk worker must yield the async worker, and repair must preserve
+/// the original append exactly on snapshot and incremental paths.
+#[test]
+fn peer_repair_yields_and_preserves_wire_bytes() {
+    use std::future::{poll_fn, Future};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n0").await;
+        let log = [tail(1, 1, "/a", "1"), tail(1, 2, "/b", "2"), tail(1, 3, "/c", "3")];
+        b.store.commit_records(&log).unwrap();
+        let (rec, _, _) = b.store.prepare_compact(1, 2).unwrap();
+        b.store.commit_records(&[rec]).unwrap();
+
+        for revision in [0, 2] {
+            let mut req = AppendReq {
+                writer_id: "n0".into(),
+                term: 3,
+                prev_rev: 3,
+                prev_term: 1,
+                records: vec![tail(3, 4, "/d", "4")],
+            };
+            let (started, waiting) = oneshot::channel();
+            let (resume, blocked) = oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.blocking_recv();
+            });
+            waiting.await.unwrap();
+            let mut repair = std::pin::pin!(b.prepare_peer_repair(revision, req.clone()));
+            poll_fn(|cx| {
+                assert!(repair.as_mut().poll(cx).is_pending(), "repair ran inline");
+                Poll::Ready(())
+            }).await;
+            resume.send(()).unwrap();
+            worker.await.unwrap();
+            let repair = repair.await.unwrap();
+            if revision == 0 {
+                let snap = b.store.sync_payload(0, false).snapshot.unwrap();
+                assert_eq!(repair.snapshot.unwrap(), encode_snapshot_payload(&snap));
+            } else {
+                assert!(repair.snapshot.is_none());
+                req.prev_rev = 2;
+                req.prev_term = 0;
+                req.records.insert(0, log[2].clone());
+            }
+            assert_eq!(repair.append, encode_append_req(&req));
+        }
+        b.stop().await;
+    });
+}
