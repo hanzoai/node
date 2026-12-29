@@ -43,11 +43,26 @@ async fn the_holder_writes_again_while_another_members_hook_answers_502() {
 
 #[tokio::test]
 async fn another_member_writes_when_the_holders_hook_answers_502() {
-    let (t, t0) = restarted_holder((100, 100, 99)).await;
-    t.a.eng.lock().unwrap().position_down = true;
+    let (t, t0) = trio((100, 100, 99)).await;
+    for n in [&t.a, &t.b, &t.c] {
+        n.eng.lock().unwrap().floor = true;
+    }
+    for at in [1, 2] {
+        assert!(t.a.elector.reconcile(&t.store, t0 + s(at)).await.authorized);
+    }
+    // a's engine restarts as a replica; its hook cannot read it, and answers 502
+    // to the demote although the fence takes. a keeps stepping throughout.
+    {
+        let mut a = t.a.eng.lock().unwrap();
+        (a.primary, a.position_down, a.demote_502_fenced) = (false, true, true);
+    }
     writer_within(&t, &[&t.a, &t.b, &t.c], t0).await;
     assert_eq!(lease_of(&t.store).await.node, "b");
     assert_eq!(t.b.eng.lock().unwrap().unread, vec!["a".to_string()]);
+    assert!(!t.a.eng.lock().unwrap().demotes.is_empty(), "the demote that answered 502 was made");
+    let key = format!("{}a", unfenced_prefix(CANONICAL_PG_WRITER_KEY));
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_some(), "the record stands and was passed");
+    assert!(ledger(&t.store).await.contains("passed the unfenced record of a"));
 }
 
 #[tokio::test]
@@ -216,40 +231,6 @@ async fn a_holder_takes_its_lapsed_lease_back_beside_one_fresh_member() {
     t.b.elector.reconcile(&t.store, late).await;
     let d = t.a.elector.reconcile(&t.store, late).await;
     assert_eq!(d.outcome, Outcome::Reacquired, "{d:?}");
-}
-
-#[tokio::test]
-async fn two_candidates_stepping_at_once_leave_one_writer() {
-    let (t, t0) = trio((100, 100, 100)).await;
-    let late = t0 + s(40);
-    // a is gone; b and c have both published since the lapse.
-    t.c.elector.reconcile(&t.store, late).await;
-    t.b.elector.reconcile(&t.store, late).await;
-    for at in 1..4 {
-        tokio::join!(
-            t.b.elector.reconcile(&t.store, late + s(at)),
-            t.c.elector.reconcile(&t.store, late + s(at)),
-        );
-        let (b, c) = (t.b.eng.lock().unwrap().primary, t.c.eng.lock().unwrap().primary);
-        assert!(b && !c, "exactly one writer: b={b} c={c}");
-    }
-    assert!(t.c.eng.lock().unwrap().promotes.is_empty());
-    let lease = lease_of(&t.store).await;
-    assert_eq!(lease.node, "b");
-}
-
-#[tokio::test]
-async fn two_primaries_stepping_at_once_on_a_lapsed_lease_leave_one_lease() {
-    let (t, t0) = trio((100, 100, 100)).await;
-    t.b.eng.lock().unwrap().primary = true;
-    let late = t0 + s(40);
-    t.c.elector.reconcile(&t.store, late).await;
-    t.a.elector.reconcile(&t.store, late).await;
-    let (a, b) = tokio::join!(
-        t.a.elector.reconcile(&t.store, late + s(1)),
-        t.b.elector.reconcile(&t.store, late + s(1)),
-    );
-    assert!(!(a.authorized && b.authorized), "{a:?} {b:?}");
 }
 
 async fn ledger(store: &Arc<dyn StorageBackend>) -> String {

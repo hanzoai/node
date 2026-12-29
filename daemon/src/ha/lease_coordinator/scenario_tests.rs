@@ -3,7 +3,7 @@
 
 //! What happens when one server fails or stops, and when two steps meet.
 
-use super::promotion_tests::{kv_node, lease_of, s, trio, Node, Trio};
+use super::promotion_tests::{kv_node, lease_of, pg_node, pg_node_on, s, seed_lease, trio, watch, Node, PgNode, Trio};
 use super::*;
 use crate::ha::backend::{BatchOp, KeyValue};
 use crate::ha::promoter::unfenced_prefix;
@@ -270,4 +270,206 @@ async fn copies_that_all_restarted_as_replicas_wait_for_an_operator_who_is_told_
     nodes[0].eng.lock().unwrap().primary = true;
     let d = nodes[0].elector.grant(&store, t0 + s(42)).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true), "{d:?}");
+}
+
+/// Every member has published since the lapse and none has decided.
+async fn published(t: &Trio, at: SystemTime) {
+    for n in [&t.a, &t.b, &t.c] {
+        n.elector.mark_lapse(&t.store, at, s(5)).await;
+    }
+    for n in [&t.a, &t.b, &t.c] {
+        let hook = n.elector.hook().expect("hooked");
+        n.elector.publish_position(&t.store, &hook, at).await;
+    }
+}
+
+/// Two members step at once, and neither writes the lease before both have
+/// decided to. `stale` is what the second is shown of a member.
+async fn race(t: &Trio, one: &Node, other: &Node, stale: (&'static str, u64), at: SystemTime) -> (Decision, Decision) {
+    let together = Arc::new(tokio::sync::Barrier::new(2));
+    let first: Arc<dyn StorageBackend> = Arc::new(Meddled { together: Some(together.clone()), ..Meddled::over(&t.store) });
+    let second: Arc<dyn StorageBackend> =
+        Arc::new(Meddled { together: Some(together), stale: Some(stale), ..Meddled::over(&t.store) });
+    let both = async { tokio::join!(one.elector.reconcile(&first, at), other.elector.reconcile(&second, at)) };
+    tokio::time::timeout(Duration::from_secs(2), both).await.expect("both decided to take the lease")
+}
+
+#[tokio::test]
+async fn two_candidates_stepping_at_once_leave_one_writer() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let late = t0 + s(40);
+    published(&t, late).await;
+    // a is gone. b wins the tie; c reads an older position of b and sees itself ahead.
+    t.a.eng.lock().unwrap().primary = false;
+    let (b, c) = race(&t, &t.b, &t.c, ("b", 90), late + s(1)).await;
+    let mut outcomes = [b.outcome, c.outcome];
+    outcomes.sort_by_key(|o| *o == Outcome::Lost);
+    assert_eq!(outcomes, [Outcome::TookOver, Outcome::Lost], "{b:?} {c:?}");
+    let writers = [&t.b, &t.c].iter().filter(|n| n.eng.lock().unwrap().writable()).count();
+    let promotes = t.b.eng.lock().unwrap().promotes.len() + t.c.eng.lock().unwrap().promotes.len();
+    assert_eq!((writers, promotes), (1, 1));
+}
+
+#[tokio::test]
+async fn two_primaries_stepping_at_once_on_a_lapsed_lease_leave_one_lease() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    // b is a primary promoted at the lease epoch, as a is.
+    for n in [&t.a, &t.b] {
+        let mut e = n.eng.lock().unwrap();
+        (e.primary, e.fenced_epoch, e.promoted_epoch) = (true, 5, 5);
+    }
+    let late = t0 + s(40);
+    published(&t, late).await;
+    // a takes its lease back while b, shown an older position of a, takes it over.
+    let (a, b) = race(&t, &t.a, &t.b, ("a", 90), late + s(1)).await;
+    assert!(a.authorized != b.authorized, "{a:?} {b:?}");
+    assert!(a.outcome == Outcome::Lost || b.outcome == Outcome::Lost, "{a:?} {b:?}");
+    for n in [&t.a, &t.b] {
+        n.elector.reconcile(&t.store, late + s(6)).await;
+    }
+    let writers = [&t.a, &t.b].iter().filter(|n| n.eng.lock().unwrap().writable()).count();
+    assert_eq!(writers, 1, "the loser is fenced");
+}
+
+#[tokio::test]
+async fn an_orderly_stop_and_start_of_20_s_keeps_the_writer() {
+    let (t, t0, dir) = pg_trio().await;
+    t.a.api.retire().await.unwrap();
+    for at in [6, 11, 16, 21] {
+        t.b.elector.reconcile(&t.store, t0 + s(at)).await;
+        t.c.elector.reconcile(&t.store, t0 + s(at)).await;
+    }
+    let a = pg_node_on(t.a.pg.clone(), "a", dir.path()).await;
+    a.api.init().await.unwrap();
+    let d = a.elector.reconcile(&t.store, t0 + s(22)).await;
+    assert!(d.authorized, "{d:?}");
+    assert!(writable(&a) && !writable(&t.b) && !writable(&t.c));
+    assert_eq!(lease_of(&t.store).await.epoch, 5);
+}
+
+#[tokio::test]
+async fn an_orderly_stop_of_90_s_fails_over_within_the_bound() {
+    let (t, t0, _dir) = pg_trio().await;
+    t.a.api.retire().await.unwrap();
+    let mut at = 6;
+    while at <= BOUND + 6 && !writable(&t.b) {
+        t.b.elector.reconcile(&t.store, t0 + s(at)).await;
+        t.c.elector.reconcile(&t.store, t0 + s(at)).await;
+        at += 5;
+    }
+    assert!(writable(&t.b) && !writable(&t.a) && !writable(&t.c), "at +{at}s");
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_none(), "a fenced engine leaves no record");
+}
+
+#[tokio::test]
+async fn three_servers_restarted_in_the_order_van_evo_dgx_end_with_the_primary_on_dgx() {
+    // a is dgx, b is evo, c is van.
+    let (t, t0, dir) = pg_trio().await;
+    for n in [&t.a, &t.b, &t.c] {
+        n.api.retire().await.unwrap();
+    }
+    let mut nodes = Vec::new();
+    for (id, pg) in [("c", &t.c.pg), ("b", &t.b.pg), ("a", &t.a.pg)] {
+        let n = pg_node_on(pg.clone(), id, dir.path()).await;
+        n.api.init().await.unwrap();
+        nodes.push(n);
+    }
+    let restarted = t0 + s(120);
+    let mut at = 0;
+    while at <= BOUND && !nodes.iter().any(writable) {
+        for n in &nodes {
+            n.elector.reconcile(&t.store, restarted + s(at)).await;
+        }
+        at += 5;
+    }
+    let writers: Vec<bool> = nodes.iter().map(writable).collect();
+    assert_eq!(writers, [false, false, true], "van, evo, dgx at +{at}s");
+}
+
+#[tokio::test]
+async fn a_crashed_pg_engine_fails_over_through_the_real_hooks() {
+    let (t, t0, _dir) = pg_trio().await;
+    t.a.pg.0.lock().unwrap().down = true;
+    let mut at = 6;
+    while at <= BOUND && !writable(&t.b) {
+        for n in [&t.a, &t.b, &t.c] {
+            n.elector.reconcile(&t.store, t0 + s(at)).await;
+        }
+        at += 5;
+    }
+    assert!(writable(&t.b) && !writable(&t.c), "at +{at}s");
+    let log = t.c.pg.0.lock().unwrap().log.clone();
+    assert!(log.iter().any(|q| q == "ALTER SYSTEM SET primary_conninfo = ''"), "c detached: {log:?}");
+    // c then follows b.
+    t.c.elector.reconcile(&t.store, t0 + s(at + 5)).await;
+    assert!(t.c.pg.0.lock().unwrap().live["primary_conninfo"].contains("192.0.2.2"));
+}
+
+#[tokio::test]
+async fn clocks_three_seconds_apart_neither_count_an_early_position_nor_stop_the_election() {
+    let (t, t0) = trio((100, 100, 150)).await;
+    let fast = |at: u64| t0 + s(at) + s(3);
+    let slow = |at: u64| t0 + s(at) - s(3);
+    // b, 3 s fast, publishes at +28: stamped after the lease's end. Then its hook fails.
+    t.b.elector.reconcile(&t.store, fast(28)).await;
+    t.b.eng.lock().unwrap().position_down = true;
+    let d = t.c.elector.reconcile(&t.store, slow(41)).await;
+    assert!(!d.authorized && t.c.eng.lock().unwrap().promotes.is_empty(), "{d:?}");
+    // It answers again, a stays gone, and the furthest copy takes over.
+    t.b.eng.lock().unwrap().position_down = false;
+    let mut at = 41;
+    while at <= BOUND && !t.c.eng.lock().unwrap().writable() {
+        t.b.elector.reconcile(&t.store, fast(at)).await;
+        t.c.elector.reconcile(&t.store, slow(at)).await;
+        at += 2;
+    }
+    assert!(t.c.eng.lock().unwrap().writable() && !t.b.eng.lock().unwrap().writable(), "at +{at}s");
+}
+
+struct PgTrio {
+    _qdir: tempfile::TempDir,
+    store: Arc<dyn StorageBackend>,
+    a: PgNode,
+    b: PgNode,
+    c: PgNode,
+}
+
+fn writable(n: &PgNode) -> bool {
+    let p = n.pg.0.lock().unwrap();
+    !p.down && !p.recovery && p.live["default_transaction_read_only"] == "off"
+}
+
+/// Real hooks over fake engines; a is the writer, its floor read.
+async fn pg_trio() -> (PgTrio, SystemTime, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let store = super::tests::single(qdir.path()).await;
+    let a = pg_node("a", dir.path(), false, 100).await;
+    let b = pg_node("b", dir.path(), true, 100).await;
+    let c = pg_node("c", dir.path(), true, 100).await;
+    let t0 = SystemTime::now();
+    seed_lease(&store, "a", 5, t0).await;
+    for n in [&a, &b, &c] {
+        watch(&n.elector, &store, t0).await;
+    }
+    for at in [1, 2] {
+        assert!(a.elector.reconcile(&store, t0 + s(at)).await.authorized);
+    }
+    (PgTrio { _qdir: qdir, store, a, b, c }, t0, dir)
+}
+
+#[tokio::test]
+async fn a_detached_kv_replica_keeps_its_offset_and_the_old_writer_loses_it() {
+    use crate::ha::hooks::{Backend as _, KvBackend};
+    let (addr, st) = crate::ha::hooks::fixture::kv(false, 77).await;
+    let kv = KvBackend::new(addr, None, 1);
+    let r = kv.role_position().await.unwrap();
+    assert_eq!((r.position, r.floor, r.detached), (Some(77), false, false));
+    st.lock().unwrap().min_replicas = 1;
+    assert!(kv.role_position().await.unwrap().floor);
+    kv.detach().await.unwrap();
+    let r = kv.role_position().await.unwrap();
+    assert_eq!((r.position, r.linked, r.detached), (Some(77), Some(true), true));
+    kv.follow("192.0.2.2:6380").await.unwrap();
+    assert!(!kv.role_position().await.unwrap().detached);
 }
