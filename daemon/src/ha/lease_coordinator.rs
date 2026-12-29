@@ -1006,11 +1006,6 @@ impl Elector {
             if Instant::now() >= deadline {
                 return Err(BackendError::Internal("expiry head read exceeded deadline".into()));
             }
-            if let Some(owner) = head.1.as_ref().and_then(|(_, h)| h.services.get(key)) {
-                if owner.epoch != expected.epoch || owner.owner != expected.node {
-                    return Err(BackendError::Internal("expiry no longer matches ledger owner".into()));
-                }
-            }
             let (_, current) = store.get(key, 0, false).await?;
             if !current.is_some_and(|kv| {
                 kv.key == key && kv.mod_revision == rev

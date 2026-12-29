@@ -1289,7 +1289,7 @@ async fn expired_ledger_read_cannot_strand_the_elector_after_quorum_recovers() {
     // Even a fresh attempt to append the stale expiration cannot remove
     // the new owner's service from the immutable ledger.
     assert!(e.expiry_head(&store, &expired, rev, e.read_deadline()).await.unwrap_err()
-        .contains("ledger owner"));
+        .contains("lease revision"));
     let state = StateLedger::current_state(&store).await.unwrap();
     assert_eq!(state.height, 2);
     assert_eq!(state.services[CANONICAL_PG_WRITER_KEY].owner, "c");
