@@ -138,18 +138,20 @@ impl Hook {
 
         let op = HookOp::from_method_path(method, path)
             .ok_or_else(|| HookError::Failed(format!("unsupported hook call {method} {path}")))?;
-        let token = tokio::fs::read_to_string(&self.token_file)
-            .await
-            .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
-        let body = match call {
-            None if op == HookOp::Position => Vec::new(),
-            Some(c) => wire::encode_call(op, &c).map_err(|e| HookError::Failed(e.to_string()))?,
-            None => return Err(HookError::Failed("missing hook call".into())),
-        };
-        let payload = encode_hook_zap_request(op, &token, &body)
-            .map_err(HookError::Failed)?;
-        let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+        // Credential loading shares the runtime blocking pool with storage.
+        // Charge its queueing delay to the same deadline as the hook RPC.
         let fut = async move {
+            let token = tokio::fs::read_to_string(&self.token_file)
+                .await
+                .map_err(|e| HookError::Failed(format!("hook token: {e}")))?;
+            let body = match call {
+                None if op == HookOp::Position => Vec::new(),
+                Some(c) => wire::encode_call(op, &c).map_err(|e| HookError::Failed(e.to_string()))?,
+                None => return Err(HookError::Failed("missing hook call".into())),
+            };
+            let payload = encode_hook_zap_request(op, &token, &body)
+                .map_err(HookError::Failed)?;
+            let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
             let mut stream = tokio::net::UnixStream::connect(sock_path)
                 .await
                 .map_err(|e| HookError::Failed(format!("hook {path}: zap+unix://{sock_path}: {e}")))?;
@@ -460,6 +462,41 @@ pub fn eligible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn zap_hook_deadline_includes_waiting_for_file_io() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hook = Hook {
+            base: format!("zap+unix://{}/unused.sock", dir.path().display()),
+            token_file: dir.path().join("unused"),
+        };
+        rt.block_on(async {
+            // Keep the sole blocking worker busy so the read cannot even start.
+            let (busy, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                busy.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(3));
+            });
+            started.await.unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                hook.request("GET", "/position", None, Duration::from_millis(50)),
+            ).await;
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(matches!(
+                result,
+                Ok(Err(HookError::Failed(ref msg))) if msg == "hook /position: timed out"
+            ));
+        });
+    }
 
     fn rec(node: &str, position: u64, ready: bool) -> (PositionRecord, bool) {
         (
