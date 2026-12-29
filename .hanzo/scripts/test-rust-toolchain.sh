@@ -44,4 +44,18 @@ if version_rustc=1.89.0 node_rust_toolchain >"$work/result" 2>&1; then
   bad "accepted corrupt download"
 fi
 [[ -f $work/download-attempt && ! -f $work/unpacked ]] || bad "bad verification order"
-echo "Rust version, native and cross libraries, and archive rejection passed"
+# Test a failing compiler and a successful compiler with a broken loader.
+if RUSTC=/bin/false node_rust_link_check 2>/dev/null; then bad "ignored a link error"; fi
+cat >"$work/fake-rustc" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == --crate-name && $2 == node_link_check && $3 == -o && $5 == - ]]
+grep -q '^fn main() {}$'
+printf '#!/usr/bin/env bash\nexit %d\n' "$SMOKE_RESULT" >"$4"
+chmod 700 "$4"
+FAKE
+chmod 700 "$work/fake-rustc"
+if RUSTC="$work/fake-rustc" SMOKE_RESULT=127 node_rust_link_check; then bad "ignored a loader error"; fi
+RUSTC="$work/fake-rustc" SMOKE_RESULT=0 node_rust_link_check || bad "rejected a working host linker"
+if compgen -G "$work/node-link.*" >/dev/null; then bad "left smoke-test files"; fi
+echo "Rust version, native and cross libraries, host linking and archive rejection passed"

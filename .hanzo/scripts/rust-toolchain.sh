@@ -30,23 +30,45 @@ node_rust_unpack() {
 }
 
 # Scratch images with the old Nix compiler keep the GNU loader and libraries
-# in their immutable store. Use that closure for these three tools only.
+# in their immutable store. Keep library lookup local to the unpacked tools.
 node_rust_nix() {
-  local loader gcc_lib z_lib program
+  local loader gcc_lib z_lib program libs tool
   loader=$(gcc -print-file-name="$loader_name") || return 1
   gcc_lib=$(gcc -print-file-name=libgcc_s.so.1) || return 1
   z_lib=$(ldd "$(type -P curl)" | awk '$1=="libz.so.1" {print $3}') || return 1
   [[ $loader == /nix/store/* && -x $loader && $gcc_lib == /nix/store/* &&
      -f $gcc_lib && $z_lib == /nix/store/* && -f $z_lib ]] || return 1
+  libs="$prefix/lib:${loader%/*}:${gcc_lib%/*}:${z_lib%/*}"
   mkdir "$prefix/shims" || return 1
   for program in cargo rustc rustdoc; do
     printf '#!/usr/bin/env bash\nexec %q --library-path %q %q "$@"\n' "$loader" \
-      "$prefix/lib:${loader%/*}:${gcc_lib%/*}:${z_lib%/*}" "$prefix/bin/$program" \
+      "$libs" "$prefix/bin/$program" \
       > "$prefix/shims/$program" || return 1
     chmod 700 "$prefix/shims/$program" || return 1
   done
+  # gcc-ld locates rust-lld beside itself, outside PATH. The loader flags
+  # used to run rustc do not reach this second exec. Wrap the job's private
+  # binary in place and retain argv[0] for LLVM's driver selection.
+  for program in rust-lld rust-objcopy; do
+    tool="$prefix/lib/rustlib/$host/bin/$program"
+    [[ -x $tool && ! -L $tool && ! -e $tool.real ]] || return 1
+    mv -- "$tool" "$tool.real" || return 1
+    printf '#!/usr/bin/env bash\nexec %q --argv0 "$0" --library-path %q %q "$@"\n' \
+      "$loader" "$libs" "$tool.real" >"$tool" || return 1
+    chmod 700 "$tool" || return 1
+  done
   export PATH="$prefix/shims:$PATH"
 }
+
+# Every target builds native host tools first, including cross builds.
+# Verify the actual linker before checkout dependencies start compiling.
+node_rust_link_check() (
+  local work
+  work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/node-link.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  printf '%s\n' 'fn main() {}' | "$RUSTC" --crate-name node_link_check -o "$work/check" - || return 1
+  "$work/check"
+)
 
 node_rust_toolchain() {
   local version=1.100.1 host loader_name target prefix
@@ -77,4 +99,5 @@ node_rust_toolchain() {
   RUSTC=$(type -P rustc) || return 1
   RUSTDOC=$(type -P rustdoc) || return 1
   export RUSTC RUSTDOC CARGO_BUILD_RUSTC="$RUSTC"
+  node_rust_link_check || { echo "::error::Rust host link check failed" >&2; return 1; }
 }
