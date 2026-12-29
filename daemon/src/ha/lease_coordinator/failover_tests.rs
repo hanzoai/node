@@ -181,3 +181,61 @@ async fn a_position_published_before_the_lease_lapsed_does_not_count() {
     assert!(d.detail.contains("need majority quorum 2"), "{d:?}");
     assert!(t.c.eng.lock().unwrap().promotes.is_empty());
 }
+
+#[tokio::test]
+async fn a_member_alone_takes_its_lease_back_only_by_an_operator_grant() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let late = t0 + s(40);
+    let d = t.a.elector.reconcile(&t.store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    assert!(d.detail.contains("no other member"), "{d:?}");
+    assert_eq!(lease_of(&t.store).await.epoch, 5);
+    // A fenced kv engine still answers as a primary, which is what a grant asks.
+    t.a.eng.lock().unwrap().primary = true;
+    let d = t.a.elector.grant(&t.store, late + s(1)).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true), "{d:?}");
+    assert_eq!(lease_of(&t.store).await.epoch, 6);
+}
+
+#[tokio::test]
+async fn a_holder_takes_its_lapsed_lease_back_beside_one_fresh_member() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let late = t0 + s(40);
+    t.b.elector.reconcile(&t.store, late).await;
+    let d = t.a.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::Reacquired, "{d:?}");
+}
+
+#[tokio::test]
+async fn two_candidates_stepping_at_once_leave_one_writer() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let late = t0 + s(40);
+    // a is gone; b and c have both published since the lapse.
+    t.c.elector.reconcile(&t.store, late).await;
+    t.b.elector.reconcile(&t.store, late).await;
+    for at in 1..4 {
+        tokio::join!(
+            t.b.elector.reconcile(&t.store, late + s(at)),
+            t.c.elector.reconcile(&t.store, late + s(at)),
+        );
+        let (b, c) = (t.b.eng.lock().unwrap().primary, t.c.eng.lock().unwrap().primary);
+        assert!(b && !c, "exactly one writer: b={b} c={c}");
+    }
+    assert!(t.c.eng.lock().unwrap().promotes.is_empty());
+    let lease = lease_of(&t.store).await;
+    assert_eq!(lease.node, "b");
+}
+
+#[tokio::test]
+async fn two_primaries_stepping_at_once_on_a_lapsed_lease_leave_one_lease() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    t.b.eng.lock().unwrap().primary = true;
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    t.a.elector.reconcile(&t.store, late).await;
+    let (a, b) = tokio::join!(
+        t.a.elector.reconcile(&t.store, late + s(1)),
+        t.b.elector.reconcile(&t.store, late + s(1)),
+    );
+    assert!(!(a.authorized && b.authorized), "{a:?} {b:?}");
+}
