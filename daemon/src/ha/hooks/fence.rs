@@ -23,6 +23,10 @@ pub struct FenceRecord {
     /// used to verify `pg_rewind` `START TIME` on the restored volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fenced_at_unix: Option<u64>,
+    /// Members whose position the promotion at this epoch was decided without:
+    /// a write only they held is not in this writer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,10 +82,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = Fence::new(d.path().join("fence"));
         assert_eq!(f.read().unwrap().epoch, 0);
-        f.persist(FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None, fenced_at_unix: None }).unwrap();
-        assert!(f.persist(FenceRecord { epoch: 4, holder: "b".into(), reseed_above: None, fenced_at_unix: None }).is_err());
-        assert_eq!(f.read().unwrap(), FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None, fenced_at_unix: None });
-        f.persist(FenceRecord { epoch: 6, holder: "b".into(), reseed_above: Some(1), fenced_at_unix: Some(1_700_000_000) }).unwrap();
+        f.persist(FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None, fenced_at_unix: None, unread: Vec::new() }).unwrap();
+        assert!(f.persist(FenceRecord { epoch: 4, holder: "b".into(), reseed_above: None, fenced_at_unix: None, unread: Vec::new() }).is_err());
+        assert_eq!(f.read().unwrap(), FenceRecord { epoch: 5, holder: "a".into(), reseed_above: None, fenced_at_unix: None, unread: Vec::new() });
+        f.persist(FenceRecord { epoch: 6, holder: "b".into(), reseed_above: Some(1), fenced_at_unix: Some(1_700_000_000), unread: Vec::new() }).unwrap();
         let again = Fence::new(d.path().join("fence")).read().unwrap();
         assert_eq!((again.epoch, again.reseed_above, again.fenced_at_unix), (6, Some(1), Some(1_700_000_000)));
     }

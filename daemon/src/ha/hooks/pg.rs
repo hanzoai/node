@@ -795,6 +795,7 @@ pub(crate) mod tests {
             key: "/hanzo/ha/pg/writer".into(),
             follow: Some("10.0.0.57:5432".into()),
             ttl_ms: Some(30_000),
+            unread: Vec::new(),
         }
     }
 
@@ -1283,6 +1284,7 @@ pub(crate) mod tests {
             key: "/hanzo/ha/pg/writer".into(),
             follow: None,
             ttl_ms: Some(30_000),
+            unread: Vec::new(),
         };
         b.make_writable(&c).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();
