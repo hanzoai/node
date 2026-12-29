@@ -2348,7 +2348,11 @@ mod tests {
 
         let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
         let quasar_addrs = distinct_loopback_addrs(4);
-        let keeper_addrs = distinct_loopback_addrs(4);
+        // Only Quasar peers need stable addresses in the voter configuration.
+        // Each Keeper client uses the live listener's address. Let bind allocate
+        // it atomically, including after recovery, so a concurrent test or a
+        // peer connection can't reuse a released probe port before startup.
+        const KEEPER_LISTEN: &str = "127.0.0.1:0";
         let names = ["zk0", "zk1", "zk2", "zk3"];
         let kps: Vec<ValidatorKeypair> = names
             .iter()
@@ -2409,14 +2413,14 @@ mod tests {
         r3.unwrap();
 
         let mut servers = Vec::new();
-        for i in 0..4 {
-            let ka = KeeperAdapter::start(Arc::clone(&backends[i]) as Arc<dyn StorageBackend>)
+        for backend in &backends {
+            let ka = KeeperAdapter::start(Arc::clone(backend) as Arc<dyn StorageBackend>)
                 .await
                 .unwrap();
             servers.push(
                 KeeperServer::serve_with_reap_interval(
                     ka,
-                    &keeper_addrs[i],
+                    KEEPER_LISTEN,
                     Duration::from_millis(200),
                 )
                 .await
@@ -2493,7 +2497,7 @@ mod tests {
                 .unwrap();
         let recovered_srv0 = KeeperServer::serve_with_reap_interval(
             recovered_ka0,
-            &keeper_addrs[0],
+            KEEPER_LISTEN,
             Duration::from_millis(200),
         )
         .await
