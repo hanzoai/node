@@ -613,3 +613,30 @@ async fn a_job_is_told_its_lease_which_stays_on_hanzods_pid() {
     let pid = format!("\"pid\":{},", std::process::id());
     assert!(said.contains(&pid), "{said}");
 }
+
+#[test]
+fn heartbeat_403_identity_required_is_transient_not_lease_refusal() {
+    let transient = Err(
+        r#"HTTP 403 on /v1/workflow/namespaces/gpu/activities/wf/run/heartbeat: {"error":"identity required","code":403}"#
+            .to_string(),
+    );
+    assert!(
+        matches!(lease::judge(transient), Beat::Failed(_)),
+        "HTTP 403 identity required must be treated as a transient Beat::Failed, not Beat::Refused"
+    );
+
+    let expired = Err(
+        r#"HTTP 403 on /v1/workflow/namespaces/gpu/activities/wf/run/heartbeat: {"error":"token expired","code":403}"#
+            .to_string(),
+    );
+    assert!(matches!(lease::judge(expired), Beat::Failed(_)));
+
+    let genuine = Err(
+        r#"HTTP 403 on /v1/workflow/namespaces/gpu/activities/wf/run/heartbeat: {"error":"forbidden","code":403}"#
+            .to_string(),
+    );
+    assert!(
+        matches!(lease::judge(genuine), Beat::Refused(_)),
+        "genuine HTTP 403 forbidden envelope must remain Beat::Refused"
+    );
+}

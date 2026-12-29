@@ -274,6 +274,12 @@ pub(super) fn judge(answer: Result<Value, String>) -> Beat {
 }
 
 fn refusal(error: &str) -> bool {
+    // Transient identity/token rejections (e.g. HTTP 403 {"error":"identity required","code":403}
+    // during Cloud/IAM pod rollouts) are auth failures to retry within the lease window, not
+    // authoritative lease revocations.
+    if crate::me::is_http_401(error) {
+        return false;
+    }
     let status = error
         .strip_prefix("HTTP ")
         .and_then(|rest| rest.split_whitespace().next())
