@@ -2511,7 +2511,81 @@ impl QuasarBackend {
         if let Some(ref bft) = self.bft {
             return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
         }
-        let _pull = self.pull_mu.lock().await;
+        self.pull_locked(self.pull_mu.lock().await, peer_addr, min_rev, force_snapshot).await
+    }
+
+    // A read-index response can come from any member. The writer we must
+    // still be following is the local durable vote, not necessarily that peer.
+    fn read_follower(&self) -> Option<(String, u64)> {
+        let (quorum, writer, _, term, _) = self.cluster_role();
+        let st = self.state.read().unwrap();
+        (quorum
+            && !self.closed.load(Ordering::Acquire)
+            && writer != self.cfg.node_id
+            && !writer.is_empty()
+            && st.term == term
+            && st.voted_for == writer
+            && (st.current_writer.is_empty() || st.current_writer == writer))
+            .then_some((writer, term))
+    }
+
+    // Only a read with a quorum-established target may finish while another
+    // pull is in flight. Race the mutex acquisition, never a started RPC,
+    // snapshot install or commit. Writer recovery still serializes all pulls.
+    async fn catch_up_read(&self, peer_addr: &str, target: i64) -> Result<(), BackendError> {
+        if self.bft.is_some() || peer_addr.is_empty() {
+            self.catch_up_from(peer_addr, target, false).await?;
+        } else if let Ok(guard) = self.pull_mu.try_lock() {
+            self.pull_locked(guard, peer_addr, target, false).await?;
+        } else if let Some(expected) = self.read_follower() {
+            let start = Instant::now();
+            // Subscribe before sampling the applied revision. Notifications
+            // can coalesce and are only hints, never evidence of freshness.
+            let mut revisions = self.store.subscribe_rev();
+            let guard = tokio::select! {
+                guard = self.pull_mu.lock() => Some(guard),
+                result = async {
+                    while self.store.current_revision() < target {
+                        revisions.changed().await.map_err(|_| BackendError::NoLeader)?;
+                    }
+                    Ok::<_, BackendError>(())
+                } => {
+                    result?;
+                    None
+                }
+            };
+            if start.elapsed() >= Duration::from_secs(1) {
+                crate::proc::rate_limited_eprintln(
+                    "quasar.read.pull_wait",
+                    &format!(
+                        "quasar read pull_wait_ms={} target={} applied={} acquired={}",
+                        start.elapsed().as_millis(), target, self.store.current_revision(), guard.is_some()
+                    ),
+                );
+            }
+            if self.read_follower().as_ref() != Some(&expected) {
+                return Err(BackendError::NoLeader);
+            }
+            if let Some(guard) = guard {
+                self.pull_locked(guard, peer_addr, target, false).await?;
+            }
+        } else {
+            self.catch_up_from(peer_addr, target, false).await?;
+        }
+        // A valid sync response may contain only a prefix of the requested log.
+        if self.store.current_revision() < target || self.halted() || self.closed.load(Ordering::Acquire) {
+            return Err(BackendError::NoLeader);
+        }
+        Ok(())
+    }
+
+    async fn pull_locked(
+        &self,
+        _pull: tokio::sync::MutexGuard<'_, ()>,
+        peer_addr: &str,
+        min_rev: i64,
+        force_snapshot: bool,
+    ) -> Result<(), BackendError> {
         let (_, local_rev, local_last_term, local_compact) = self.store.meta();
         if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
             return Ok(());
@@ -3416,7 +3490,7 @@ impl QuasarBackend {
                 }
                 if let Some((addr, rev)) = best {
                     if rev > self.store.current_revision() {
-                        self.catch_up_from(&addr, rev, false).await?;
+                        self.catch_up_read(&addr, rev).await?;
                     }
                 }
                 return Ok(());

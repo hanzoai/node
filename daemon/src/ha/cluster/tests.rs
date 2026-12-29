@@ -2558,3 +2558,66 @@ async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
     drop(held);
     StorageBackend::stop(&b).await;
 }
+
+#[tokio::test]
+async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    let held = b.pull_mu.lock().await;
+    let read = b.catch_up_read("other-responder", 1);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let rec = entry(&b, 3, "/pushed", "one");
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_secs(1), &mut read).await.unwrap().unwrap();
+    assert_eq!(b.store.current_revision(), 1);
+    assert!(b.pull_mu.try_lock().is_err());
+    drop(held);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn read_index_rejects_a_push_after_a_vote_or_term_change() {
+    for (writer, term) in [("n1", 3), ("n0", 4)] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n2").await;
+        assert!(append(&b, "n0", 3, vec![]).await.ok);
+        let held = b.pull_mu.lock().await;
+        let read = b.catch_up_read("other-responder", 1);
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        let rec = entry(&b, term, "/pushed", "one");
+        assert!(append(&b, writer, term, vec![rec]).await.ok);
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut read).await.unwrap();
+        assert!(matches!(result, Err(BackendError::NoLeader)));
+        drop(held);
+        StorageBackend::stop(&b).await;
+    }
+}
+
+#[tokio::test]
+async fn read_index_rejects_a_partial_push_followed_by_a_short_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    let addr = sync_peer(SyncResp {
+        term: 3,
+        compact_revision: 0,
+        current_revision: 1,
+        is_snapshot: false,
+        snapshot: None,
+        entries: vec![],
+    }).await;
+    let held = b.pull_mu.lock().await;
+    let read = b.catch_up_read(&addr, 2);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let rec = entry(&b, 3, "/pushed", "one");
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    drop(held);
+    assert!(matches!(read.await, Err(BackendError::NoLeader)));
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&b).await;
+}
