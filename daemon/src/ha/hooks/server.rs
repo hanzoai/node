@@ -824,8 +824,9 @@ async fn route(
     api: &dyn Api,
     initialized: &AtomicBool,
 ) -> (u16, Vec<u8>) {
-    let reply = |r: Result<super::Position, HookError>| match r {
-        Ok(p) => (200, serde_json::to_vec(&p).unwrap()),
+    let reply = |r: Result<Option<super::Position>, HookError>| match r {
+        Ok(Some(p)) => (200, serde_json::to_vec(&p).unwrap()),
+        Ok(None) => (200, b"{}".to_vec()),
         Err(e) => (e.status(), err(e.message())),
     };
     match (method, path) {
@@ -836,7 +837,7 @@ async fn route(
                     Err(e) => return (e.status(), err(e.message())),
                 }
             }
-            reply(api.position().await)
+            reply(api.position().await.map(Some))
         }
         ("POST", "/demote") | ("POST", "/promote") | ("POST", "/keepalive") => {
             let call: Call = match serde_json::from_slice(body) {
@@ -855,9 +856,9 @@ async fn route(
                             Err(e) => return (e.status(), err(e.message())),
                         }
                     }
-                    api.keepalive(&call).await
+                    api.keepalive(&call).await.map(Some)
                 }
-                _ => api.promote(&call).await,
+                _ => api.promote(&call).await.map(Some),
             };
             if res.is_ok() {
                 initialized.store(true, Ordering::Release);
