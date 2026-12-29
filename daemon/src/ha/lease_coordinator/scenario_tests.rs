@@ -24,6 +24,8 @@ struct Meddled {
     stale: Option<(&'static str, u64)>,
     /// Once the lease is written, nothing can be listed.
     fails_after_swap: bool,
+    /// A swap of any other record answers that it did not commit.
+    refuses_swaps: bool,
     /// The write of the lease after the first one does not commit.
     loses_hand_back: bool,
     lease_writes: std::sync::atomic::AtomicUsize,
@@ -83,6 +85,9 @@ impl StorageBackend for Meddled {
             if let Some(record) = &self.record {
                 let _ = self.inner().create(record, b"{}".to_vec(), 0).await;
             }
+        }
+        if self.refuses_swaps && key != CANONICAL_PG_WRITER_KEY {
+            return Ok((revision, None, false));
         }
         self.inner().update(key, value, revision, lease).await
     }
@@ -344,6 +349,19 @@ async fn published(t: &Trio, at: SystemTime) {
         let hook = n.elector.hook().expect("hooked");
         n.elector.publish_position(&t.store, &hook, at, s(30), Instant::now() + s(5), &mut "").await;
     }
+}
+
+#[tokio::test]
+async fn a_swap_that_does_not_commit_is_not_reported_as_written() {
+    let (t, _) = trio((100, 100, 100)).await;
+    let key = marker("a");
+    t.store.create(&key, b"old".to_vec(), 0).await.unwrap();
+    let store: Arc<dyn StorageBackend> = Arc::new(Meddled { refuses_swaps: true, ..Meddled::over(&t.store) });
+    let el = &t.a.elector;
+    let slots = Arc::new(Semaphore::new(1));
+    let written = el.put_if_changed(&slots, "test", Instant::now() + s(5), &store, key.clone(), b"new".to_vec()).await;
+    assert!(written.is_err(), "{written:?}");
+    assert_eq!(t.store.get(&key, 0, false).await.unwrap().1.unwrap().value, b"old");
 }
 
 /// Two members step at once, and neither writes the lease before both have

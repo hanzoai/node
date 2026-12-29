@@ -80,7 +80,10 @@ impl Elector {
         self.bounded(slots, phase, deadline, async move {
             match existing {
                 None => writer.create(&key, value, 0).await.map(|_| ()),
-                Some(kv) => writer.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
+                Some(kv) => match writer.update(&key, value, kv.mod_revision, 0).await? {
+                    (_, _, true) => Ok(()),
+                    _ => Err(BackendError::Internal(format!("{key} changed before it could be written"))),
+                },
             }
         })
         .await
