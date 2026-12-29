@@ -940,6 +940,133 @@ pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
 
+    /// Interoperability with the shipping C module, including the actual ACL
+    /// and role probes. This test only binds inside the loopback interface and
+    /// generates isolated ML-DSA identities. No deployed KV or PKI is used.
+    #[tokio::test]
+    #[ignore = "set HANZO_TEST_KV_SERVER and HANZO_TEST_KV_MODULE to local binaries"]
+    async fn native_kv_role_and_position() {
+        use std::process::{Child, Command};
+        struct Service(Child);
+        impl Drop for Service {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let pki = generate_ephemeral_pure_pq_pki("native-kv-role");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("ca.crt"), &pki.ca_cert_pem).unwrap();
+        std::fs::write(root.join("tls.crt"), &pki.server_cert_pem).unwrap();
+        std::fs::write(root.join("tls.key"), &pki.server_key_pem).unwrap();
+        std::fs::write(
+            root.join("users.acl"),
+            "user default off\nuser probe on >local-test-only ~hanzo:* +auth +info +role +ping +config|get +config|set +replicaof +client|kill +set +del\n",
+        )
+        .unwrap();
+        let bind = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        };
+        let addr = bind();
+        let mut server = Service(
+            Command::new(std::env::var("HANZO_TEST_KV_SERVER").unwrap())
+                .env_clear()
+                .env("HANZO_PQ_TLS_DIR", root)
+                .env("HANZO_ZAP_REQUIRE_PQ", "true")
+                .current_dir(root)
+                .args([
+                    "--port",
+                    "0",
+                    "--unixsocket",
+                    "test.sock",
+                    "--save",
+                    "",
+                    "--appendonly",
+                    "no",
+                    "--aclfile",
+                    "users.acl",
+                    "--loadmodule",
+                ])
+                .arg(std::env::var("HANZO_TEST_KV_MODULE").unwrap())
+                .args(["BIND", "127.0.0.1", "PORT", &addr.port().to_string()])
+                .spawn()
+                .unwrap(),
+        );
+        let mut _gateway = None;
+        let target = match std::env::var("HANZO_TEST_KV_GATEWAY") {
+            Ok(path) => {
+                let front = bind();
+                _gateway = Some(Service(
+                    Command::new(path)
+                        .arg("--zap-gateway")
+                        .env_clear()
+                        .env("HANZO_PQ_TLS_DIR", root)
+                        .env("GODEBUG", "tlsauth=pq")
+                        .env("KV_ZAP_PQ_LISTEN", front.to_string())
+                        .env("KV_ZAP_BACKEND_ADDR", addr.to_string())
+                        .current_dir(root)
+                        .spawn()
+                        .unwrap(),
+                ));
+                front
+            }
+            Err(_) => addr,
+        };
+        let cfg = KvZapClientConfig {
+            addr: target.to_string(),
+            server_name: "localhost".into(),
+            tls: QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: true,
+                ca_pem: Some(pki.ca_cert_pem),
+                cert_pem: Some(pki.client_cert_pem),
+                key_pem: Some(pki.client_key_pem),
+                ..Default::default()
+            },
+            db: 0,
+        };
+        for _ in 0..100 {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "KV exited at startup"
+            );
+            if root.join("test.sock").exists() && std::net::TcpStream::connect(target).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let mut session = KvZapSession::connect(&cfg, Duration::from_secs(3)).await.unwrap();
+            session.auth(Some("probe"), "local-test-only").await.expect("KV ACL rejected valid local probe");
+            let (status, role) = session.command("ROLE", &[]).await.unwrap();
+            assert_eq!(parse_role_response(status, &role), Verdict::Primary);
+            let (status, info) = session.command("INFO", &[b"replication"]).await.unwrap();
+            assert_eq!(status, 200);
+            assert!(matches!(info, ZapKvValue::String(s) if String::from_utf8_lossy(&s).contains("master_repl_offset:")));
+            use crate::ha::hooks::{Backend, Call, KvBackend, Role};
+            std::fs::write(root.join("probe.pass"), "local-test-only\n").unwrap();
+            let backend = KvBackend::new(cfg.addr.clone(), Some(root.join("probe.pass")), 1)
+                .with_user(Some("probe".to_string()))
+                .with_zap(cfg.clone());
+            assert_eq!(backend.role_position().await.expect("position").0, Role::Primary);
+            backend.fence_writes().await.expect("fencing");
+            let call = Call {
+                service: "kv".into(),
+                epoch: 77,
+                holder: "loopback".into(),
+                key: "/hanzo/ha/kv/master".into(),
+                ttl_ms: Some(5000),
+                follow: None,
+            };
+            backend.make_writable(&call).await.expect("promotion");
+            backend.fence_writes().await.expect("fencing after promotion");
+        }).await.unwrap();
+    }
+
     #[derive(Default)]
     pub struct MockZapKvState {
         pub master: bool,
