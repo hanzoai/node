@@ -831,6 +831,17 @@ pub(crate) mod tests {
     }
 
     fn rig() -> Rig {
+        // Refusal and adoption tests must not shell out to format a disk.
+        // Give discovery a path so earlier checks still run. Executing it fails.
+        rig_with_formatter(Some(PathBuf::new()))
+    }
+
+    fn disk_rig() -> Rig {
+        let formatter = run::system_bin("mke2fs").expect("VM disk tests require e2fsprogs");
+        rig_with_formatter(Some(formatter))
+    }
+
+    fn rig_with_formatter(formatter: Option<PathBuf>) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = test_config(dir.path());
         cfg.data.size_gb = 1;
@@ -887,7 +898,8 @@ pub(crate) mod tests {
             load: Arc::new(move || Ok(Some(c.clone()))),
             find: Arc::new(move |name| match name {
                 "hanzo-vm" => Some(vm_path.clone()),
-                other => run::system_bin(other),
+                "mke2fs" => formatter.clone(),
+                _ => None,
             }),
             sample: Arc::new(|dir| {
                 Ok(StorageMetrics {
@@ -1011,8 +1023,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn missing_formatter_refuses_before_setup() {
+        let r = rig_with_formatter(None);
+        let (code, why) = r.node.up("tester", false).await.unwrap_err();
+        assert_eq!(code, 404);
+        assert!(why.contains("mke2fs"), "{why}");
+        assert!(!r.cfg.data.path.exists());
+        assert_eq!(count(&r, Tool::Hanzo, ""), 0);
+        assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
+    }
+
+    #[tokio::test]
     async fn a_first_up_makes_everything_and_starts_the_unit() {
-        let r = rig();
+        let r = disk_rig();
         assert!(r.node.up("tester", false).await.unwrap());
         let st = State {
             root: r.dir.path().join("node"),
@@ -1195,7 +1218,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn only_a_request_restarts_a_guest() {
-        let r = rig();
+        let r = disk_rig();
         running(&r, "not-this-one");
         assert!(r.node.up("tester", true).await.unwrap());
         let calls = commands(&r);
@@ -1213,7 +1236,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hanzods_own_start_adopts_reports_or_starts() {
         // A guest that runs the wanted config: adopted.
-        let r = rig();
+        let r = disk_rig();
         running(&r, &r.cfg.digest());
         r.node.boot(true).await;
         assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
@@ -1252,7 +1275,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_node_that_reports_ready_has_joined_and_its_token_is_gone() {
-        let r = rig();
+        let r = disk_rig();
         r.node.up("tester", false).await.unwrap();
         running(&r, &r.cfg.digest());
         r.world.lock().unwrap().node = Some(vm_node_object(false));

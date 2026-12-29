@@ -538,38 +538,77 @@ pub(crate) mod tests {
     #[test]
     fn the_guard_rules_load_into_nft() {
         // `nft -c` parses the ruleset and has the kernel check it without applying it. In a new
-        // user and network namespace the user holds the capability that asks for, so the real
-        // parser and the real kernel judge the golden on any host.
+        // user and network namespace the kernel can do so without host capabilities.
         let d = tempfile::tempdir().unwrap();
         let file = d.path().join("guard.nft");
         let mut cfg = config(d.path());
         cfg.guard.extra = vec!["198.51.100.0/24".parse().unwrap()];
-        std::fs::write(&file, guard_rules(&cfg)).unwrap();
-        let find = |names: &[&str]| {
-            names
-                .iter()
-                .find(|p| Path::new(p).is_file())
-                .map(|p| p.to_string())
-                .expect("the program is installed")
-        };
-        let unshare = find(&["/usr/bin/unshare", "/bin/unshare"]);
-        let nft = find(&["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]);
+        let rules = guard_rules(&cfg);
+        std::fs::write(&file, &rules).unwrap();
+        let unshare = super::super::run::system_bin("unshare").expect("util-linux is installed");
+        let nft = super::super::run::system_bin("nft").expect("nftables is installed");
         let out = crate::proc::bg_std_cmd(unshare)
-            .args(["-Urn", &nft, "-c", "-f"])
+            .env("LC_ALL", "C")
+            .arg("-Urn")
+            .arg(&nft)
+            .args(["-c", "-f"])
             .arg(&file)
             .output()
             .unwrap();
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("unshare:")
-                && (stderr.contains("Operation not permitted")
-                    || stderr.contains("Permission denied"))
+            // User mapping may be refused even if unshare itself succeeded.
+            if (stderr.starts_with("unshare: unshare failed:")
+                || stderr.starts_with("unshare: write failed /proc/self/uid_map:")
+                || stderr.starts_with("unshare: write failed /proc/self/gid_map:")
+                || stderr.starts_with("unshare: write failed /proc/self/setgroups:"))
+                && (stderr.trim_end().ends_with("Operation not permitted")
+                    || stderr.trim_end().ends_with("Permission denied"))
             {
-                eprintln!("skipping nft kernel check under restricted userns: {stderr}");
+                // A sandbox may deny new namespaces. Require the packaged parser
+                // to reach the end of the real rules with no earlier errors.
+                // A deliberate unmatched brace identifies the final parser position.
+                // A generic permission failure or a missing tool cannot pass.
+                eprintln!("user namespaces restricted, validating nft syntax: {stderr}");
+                assert!(parses_to_end(&nft, &file, &rules));
+                assert!(!parses_to_end(
+                    &nft,
+                    &file,
+                    &format!("table inet }}\n{rules}")
+                ));
                 return;
             }
             panic!("{stderr}");
         }
+    }
+
+    fn parses_to_end(nft: &Path, file: &Path, rules: &str) -> bool {
+        let input = format!("{}\n}}\n", rules.trim_end());
+        let marker = format!("{}:{}:", file.display(), input.lines().count());
+        std::fs::write(file, input).unwrap();
+        let out = crate::proc::bg_std_cmd(nft)
+            .env("LC_ALL", "C")
+            .args(["-c", "-f"])
+            .arg(file)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Some versions also attempt cache initialization after parsing.
+        // Only tolerate an explicit netlink denial alongside the required
+        // end marker. An error earlier in the rules must still fail.
+        let mut errors = stderr.lines().filter(|line| {
+            line.contains("Error:")
+                && !matches!(
+                    *line,
+                    "netlink: Error: cache initialization failed: Operation not permitted"
+                        | "netlink: Error: cache initialization failed: Permission denied"
+                )
+        });
+        !out.status.success()
+            && errors.next().is_some_and(|line| {
+                line.starts_with(&marker) && line.contains("Error: syntax error")
+            })
+            && errors.next().is_none()
     }
 
     #[test]

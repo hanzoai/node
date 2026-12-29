@@ -209,6 +209,19 @@ The lifecycle supervisor (`POST /v1/lifecycle/reconcile` and the background 1s t
 
 ## Test
 
+The Linux VM gate requires the runner's packaged `mke2fs` (e2fsprogs),
+`systemctl` (systemd), `nft` (nftables) and `unshare` (util-linux). The
+native runner exposes them in `/bin`. Run `bash .hanzo/scripts/check-vm-tools.sh`
+before the release build. A missing provider requires an updated runner image.
+
+The tests format temporary regular files, inspect the ext4 superblock and
+exercise `systemctl --version` without needing a running service manager.
+They check the firewall rules with `nft -c` inside isolated user and network
+namespaces. When the sandbox denies namespace creation, the real nft parser
+must accept the rules up to an intentional final syntax error and reject
+a malformed control. That verifies syntax only. Kernel validation requires a
+runner that already supports unprivileged user namespaces.
+
 ```
 cargo test --locked -p hanzod -p steward -p zaphttp
 cargo test --release
