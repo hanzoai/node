@@ -21,6 +21,8 @@ pub mod dropin;
 pub mod guard;
 pub mod live;
 pub mod snapshot;
+#[cfg(test)]
+mod tests;
 
 use crate::ha::backend::StorageBackend;
 use crate::ha::lease_coordinator::{parse_rfc3339_utc, system_time_to_rfc3339};
