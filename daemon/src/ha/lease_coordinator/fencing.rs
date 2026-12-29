@@ -337,6 +337,65 @@ impl Elector {
         }
     }
 
+    /// Promotes the local engine under a lease just won, and demotes it again if
+    /// it does not come up as the writer. The caller holds the elector state, so
+    /// no step of this node reads the lease as one whose engine should be open.
+    pub(super) async fn open_won(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        won: Decision,
+        unread: &[String],
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Decision {
+        let Some(committed) = won.lease.clone().filter(|_| won.authorized) else { return won };
+        let (name, key) = (self.service.name, self.service.key);
+        self.opening(true);
+        let failure = match hook.notify_holder(name, &committed, key, ttl, Some(unread)).await {
+            Err(e) => format!("promote failed: {e}"),
+            Ok(()) if self.verify_local().await != Verdict::Primary => "the engine is not primary after promote".into(),
+            Ok(()) => return won,
+        };
+        self.demote_confirmed(backend, hook, committed.epoch, &self.node_id, None, true, now).await;
+        self.decide(Outcome::Withheld, Some(committed), failure)
+    }
+
+    /// Whether a grant may reopen this node's fenced postgres primary: it was the
+    /// last writer and no newer one has superseded it. `Err` says which case this
+    /// is and what the operator does next.
+    pub(super) async fn reopenable(&self, hook: &Hook, last: Option<&HaWriterLease>) -> Result<(), String> {
+        let p = hook
+            .position()
+            .await
+            .map_err(|e| format!("the pg hook does not answer ({e}): restore it, then grant again"))?;
+        if p.role != "primary" {
+            return Err("this engine is a standby, not a primary: grant on the node whose engine is the fenced primary, \
+                        or leave takeover enabled so a standby is promoted"
+                .into());
+        }
+        if p.reseeded != Some(true) {
+            return Err("this primary was superseded: its fence record carries reseed_above at or above its timeline, so \
+                        it lacks what the newer writer wrote. Re-seed it from that writer (pg_basebackup or pg_rewind). \
+                        Only if no other copy was ever writable after it: prove that, stop hanzod, remove reseed_above \
+                        from HANZO_HA_PG_FENCE_FILE, start hanzod and grant again"
+                .into());
+        }
+        if let Some(other) = last.filter(|l| l.node != self.node_id) {
+            return Err(format!(
+                "the lease names {} as the last writer, not this node: grant on {0}. If {0} is lost, prove it takes no \
+                 write and restore this copy from the newest backup or standby",
+                other.node
+            ));
+        }
+        if !p.sealed {
+            return Err("this primary is read-only, but not by hanzod's fence: find who set default_transaction_read_only, \
+                        then ALTER SYSTEM RESET default_transaction_read_only, SELECT pg_reload_conf() and grant again"
+                .into());
+        }
+        Ok(())
+    }
+
     /// Promotes the local engine at the lease's epoch, telling its fence record
     /// whom the decision was made without.
     async fn promote_at(&self, hook: &Hook, lease: &HaWriterLease, ttl: Duration) -> Result<(), HookError> {

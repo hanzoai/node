@@ -1382,24 +1382,7 @@ impl Elector {
         let won = self
             .swap(backend, st, now, Some((rev, lease)), next, Outcome::TookOver)
             .await;
-        if !won.authorized {
-            return won;
-        }
-        let (name, key) = (self.service.name, self.service.key);
-        let Some(committed) = won.lease.as_ref() else { return won };
-        self.opening(true);
-        let failure = match hook.notify_holder(name, committed, key, policy.lease_ttl, Some(&unread)).await {
-            Err(e) => Some(format!("promote failed: {e}")),
-            Ok(()) if self.verify_local().await != Verdict::Primary => {
-                Some("the engine is not primary after promote".to_string())
-            }
-            Ok(()) => None,
-        };
-        if let Some(detail) = failure {
-            self.demote_confirmed(backend, &hook, epoch, &self.node_id, None, true, now).await;
-            return self.decide(Outcome::Withheld, won.lease, detail);
-        }
-        won
+        self.open_won(backend, hook, won, &unread, policy.lease_ttl, now).await
     }
 
     async fn reconcile_core(
@@ -1677,7 +1660,8 @@ impl Elector {
     }
 
     /// Operator grant: creates the lease, or re-grants an expired one, to this
-    /// node. Requires a verified primary; never preempts an unexpired lease.
+    /// node. Requires a verified primary, or the fenced postgres primary that was
+    /// the last writer; never preempts an unexpired lease.
     pub async fn grant(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
         let policy = self.runtime_policy();
         let began = Instant::now();
@@ -1763,7 +1747,14 @@ impl Elector {
         let sent = clock();
         let verdict = self.verify_local().await;
         let now = clock();
-        if verdict != Verdict::Primary {
+        // A primary hanzod itself fenced reads as no primary: it is granted and then
+        // reopened when it was the last writer and nothing superseded it.
+        let hook = self.hook().filter(|_| self.service.name == "pg" && verdict == Verdict::NotPrimary);
+        if let Some(hook) = &hook {
+            if let Err(why) = self.reopenable(hook, prior.as_ref().map(|(_, l)| l)).await {
+                return self.decide(Outcome::Refused, None, format!("local writer is {verdict:?}; {why}"));
+            }
+        } else if verdict != Verdict::Primary {
             let mut detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             if self.service.name == "kv" && verdict == Verdict::NotPrimary && self.hook().is_some() {
                 detail = format!("{detail}. {}", replicas_advice(&members, &records));
@@ -1786,9 +1777,12 @@ impl Elector {
         }
         // Let the CAS and ledger write settle. The committed record is still
         // evidence of the epoch, even if its reply is too late to authorize.
-        self.swap(backend, &mut st, now, prior, next, Outcome::Granted)
-            .await
-            .status_at(clock())
+        let mut won = self.swap(backend, &mut st, now, prior, next, Outcome::Granted).await;
+        if let Some(hook) = &hook {
+            let unread = st.unread.1.clone();
+            won = self.open_won(backend, hook, won, &unread, policy.lease_ttl, clock()).await;
+        }
+        won.status_at(clock())
     }
 }
 

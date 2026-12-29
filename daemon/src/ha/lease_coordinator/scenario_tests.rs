@@ -398,6 +398,48 @@ async fn a_late_delete_does_not_take_the_next_record_with_it() {
     assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
 }
 
+/// a was the only live copy: its hanzod restarted, its lease ran out and no
+/// other member is there to be read, so it stays fenced until an operator grants.
+async fn lone() -> (PgTrio, SystemTime, PgNode, tempfile::TempDir) {
+    let (t, t0, dir) = pg_trio().await;
+    let a = pg_node_on(t.a.pg.clone(), "a", dir.path()).await;
+    a.api.init().await.unwrap();
+    watch(&a.elector, &t.store, t0 + s(3)).await;
+    let d = a.elector.reconcile(&t.store, t0 + s(90)).await;
+    assert!(!d.authorized && !writable(&a), "{d:?}");
+    (t, t0 + s(95), a, dir)
+}
+
+#[tokio::test]
+async fn a_lone_fenced_primary_is_recovered_by_a_grant() {
+    let (t, at, a, _dir) = lone().await;
+    let d = a.elector.grant(&t.store, at).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true), "{d:?}");
+    assert!(writable(&a));
+    let d = a.elector.reconcile(&t.store, at + s(5)).await;
+    assert!(d.authorized && writable(&a), "and it stays the writer: {d:?}");
+}
+
+#[tokio::test]
+async fn a_grant_refuses_a_superseded_primary() {
+    let (t, at, a, _dir) = lone().await;
+    let hook = a.elector.hook().expect("hooked");
+    hook.demote("pg", 7, "b", CANONICAL_PG_WRITER_KEY, None).await.unwrap();
+    let d = a.elector.grant(&t.store, at).await;
+    assert_eq!(d.outcome, Outcome::Refused, "{d:?}");
+    assert!(d.detail.contains("was superseded") && d.detail.contains("Re-seed it"), "{d:?}");
+    assert!(!writable(&a));
+}
+
+#[tokio::test]
+async fn a_grant_refuses_a_standby() {
+    let (t, at, _a, _dir) = lone().await;
+    let d = t.b.elector.grant(&t.store, at).await;
+    assert_eq!(d.outcome, Outcome::Refused, "{d:?}");
+    assert!(d.detail.contains("is a standby, not a primary"), "{d:?}");
+    assert!(t.b.pg.0.lock().unwrap().recovery);
+}
+
 /// Two members step at once, and neither writes the lease before both have
 /// decided to. `stale` is what the second is shown of a member.
 async fn race(t: &Trio, one: &Node, other: &Node, stale: (&'static str, u64), at: SystemTime) -> (Decision, Decision) {
