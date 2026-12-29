@@ -23,13 +23,25 @@ struct Unfenced {
     /// When its writer last wrote it.
     #[serde(default)]
     at: String,
+    /// Which write of its writer this is: no two are the same value, so each
+    /// write moves the record's revision and a delete sent before it misses.
+    #[serde(default)]
+    write: u64,
 }
 
 /// What this node knows of its own engine.
 #[derive(Debug, Default)]
 pub(super) struct Engine {
-    /// The floor as last read.
+    /// The floor as last read, while nothing has shown the engine alive since.
     floor: bool,
+    /// This step's position reading: `Some(false)` when the hook answered with
+    /// an error, `None` when the reading was cut off or not made.
+    read: Option<bool>,
+    /// Whether this step's probe found the engine writable, or could not
+    /// tell what answered; `None` when no probe ran.
+    writable: Option<bool>,
+    /// Unfenced records written so far.
+    writes: u64,
     /// A fence was confirmed and nothing has opened the engine since.
     fenced: bool,
 }
@@ -39,10 +51,63 @@ impl Elector {
         format!("{}{}", unfenced_prefix(self.service.key), self.node_id)
     }
 
+    /// A step begins: nothing has been heard from the engine yet.
+    pub(super) fn listening(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        (engine.read, engine.writable) = (None, None);
+    }
+
+    /// The position could not be read: the hook answered with an error.
+    pub(super) fn unread_position(&self) {
+        self.engine.lock().unwrap().read = Some(false);
+    }
+
+    /// The floor counts only as this step read it. The one reading carried over
+    /// is for an engine nothing shows to be writing: the hook answered that it
+    /// cannot read it, and the probe got no answer or found no writer. A step
+    /// that was cut off, or that found the engine writable and did not read it,
+    /// forgets the floor until it is read again.
+    pub(super) fn settle_floor(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        let lost = engine.read == Some(false) && engine.writable == Some(false);
+        engine.floor &= engine.read == Some(true) || lost;
+    }
+
+    /// Verify the local service once, retrying once after 250ms on a transient
+    /// `Verdict::Unreachable` (e.g. brief CPU/IO stall under load).
+    /// NEVER retries `Verdict::NotPrimary` or `Verdict::Misconfigured`: another
+    /// look at the same certificate sees the same thing.
+    pub(super) async fn verify_local(&self) -> Verdict {
+        let verdict = match (self.verify)().await {
+            Verdict::Unreachable => {
+                tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
+                (self.verify)().await
+            }
+            answer => answer,
+        };
+        self.probed(verdict);
+        verdict
+    }
+
+    /// [`Self::verify_local`], retry included, waiting no longer than `budget`.
+    pub(super) async fn verified(&self, budget: Duration) -> Verdict {
+        tokio::time::timeout(budget, self.verify_local()).await.unwrap_or_else(|_| {
+            self.probed(Verdict::Unreachable);
+            Verdict::Unreachable
+        })
+    }
+
+    fn probed(&self, verdict: Verdict) {
+        let mut engine = self.engine.lock().unwrap();
+        let writes = matches!(verdict, Verdict::Primary | Verdict::Misconfigured);
+        engine.writable = Some(engine.writable == Some(true) || writes);
+    }
+
     /// `floor` is the engine's own, and nobody but members can satisfy it.
     pub(super) fn observed(&self, p: &Position, floor: bool) {
         let mut engine = self.engine.lock().unwrap();
         engine.floor = floor;
+        engine.read = Some(true);
         // A primary that would acknowledge a write alone is not the engine
         // that was confirmed fenced.
         if p.role == "primary" && !p.floor && !p.sealed {
@@ -62,22 +127,31 @@ impl Elector {
     /// Records that this node's engine may be writable beyond the lease's reach.
     /// Never for an engine whose fence is confirmed. A quorum that does not
     /// answer in time does not hold up the fence that follows.
-    async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64, now: SystemTime) {
+    pub(super) async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64, now: SystemTime) {
         let record = {
-            let engine = self.engine.lock().unwrap();
+            let mut engine = self.engine.lock().unwrap();
             if engine.fenced {
                 return;
             }
-            Unfenced { epoch, floor: engine.floor, at: system_time_to_rfc3339(now) }
+            engine.writes += 1;
+            Unfenced { epoch, floor: engine.floor, at: system_time_to_rfc3339(now), write: engine.writes }
         };
         let (key, value) = (self.unfenced_key(), serde_json::to_vec(&record).unwrap_or_default());
-        let slots = &self.record_slots;
-        match self.put_if_changed(slots, "unfenced-write", self.read_deadline(), backend, key, value).await {
-            Ok(()) | Err(BackendError::KeyExists) => {}
-            Err(e) => crate::proc::rate_limited_eprintln(
+        let (slots, deadline) = (&self.record_slots, self.read_deadline());
+        // A delete or a write sent earlier may land between the read and the
+        // swap: it is read again once, inside the same deadline.
+        let mut written = Ok(());
+        for _ in 0..2 {
+            written = self.put_if_changed(slots, "unfenced-write", deadline, backend, key.clone(), value.clone()).await;
+            if written.is_ok() {
+                return;
+            }
+        }
+        if let Err(e) = written {
+            crate::proc::rate_limited_eprintln(
                 "ha.unfenced",
                 &format!("hanzod ha {}: cannot record that this engine is unfenced: {e}", self.service.name),
-            ),
+            );
         }
     }
 
@@ -92,7 +166,7 @@ impl Elector {
     }
 
     /// Removes the record read, at its revision: a later one is not touched.
-    async fn release_elections(&self, backend: &Arc<dyn StorageBackend>) {
+    pub(super) async fn release_elections(&self, backend: &Arc<dyn StorageBackend>) {
         let deadline = self.read_deadline();
         if let Some(rev) = self.own_record(backend, deadline).await {
             let (writer, key) = (Arc::clone(backend), self.unfenced_key());
@@ -261,6 +335,65 @@ impl Elector {
                 false
             }
         }
+    }
+
+    /// Promotes the local engine under a lease just won, and demotes it again if
+    /// it does not come up as the writer. The caller holds the elector state, so
+    /// no step of this node reads the lease as one whose engine should be open.
+    pub(super) async fn open_won(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        hook: &Hook,
+        won: Decision,
+        unread: &[String],
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Decision {
+        let Some(committed) = won.lease.clone().filter(|_| won.authorized) else { return won };
+        let (name, key) = (self.service.name, self.service.key);
+        self.opening(true);
+        let failure = match hook.notify_holder(name, &committed, key, ttl, Some(unread)).await {
+            Err(e) => format!("promote failed: {e}"),
+            Ok(()) if self.verify_local().await != Verdict::Primary => "the engine is not primary after promote".into(),
+            Ok(()) => return won,
+        };
+        self.demote_confirmed(backend, hook, committed.epoch, &self.node_id, None, true, now).await;
+        self.decide(Outcome::Withheld, Some(committed), failure)
+    }
+
+    /// Whether a grant may reopen this node's fenced postgres primary: it was the
+    /// last writer and no newer one has superseded it. `Err` says which case this
+    /// is and what the operator does next.
+    pub(super) async fn reopenable(&self, hook: &Hook, last: Option<&HaWriterLease>) -> Result<(), String> {
+        let p = hook
+            .position()
+            .await
+            .map_err(|e| format!("the pg hook does not answer ({e}): restore it, then grant again"))?;
+        if p.role != "primary" {
+            return Err("this engine is a standby, not a primary: grant on the node whose engine is the fenced primary, \
+                        or leave takeover enabled so a standby is promoted"
+                .into());
+        }
+        if p.reseeded != Some(true) {
+            return Err("this primary was superseded: its fence record carries reseed_above at or above its timeline, so \
+                        it lacks what the newer writer wrote. Re-seed it from that writer (pg_basebackup or pg_rewind). \
+                        Only if no other copy was ever writable after it: prove that, stop hanzod, remove reseed_above \
+                        from HANZO_HA_PG_FENCE_FILE, start hanzod and grant again"
+                .into());
+        }
+        if let Some(other) = last.filter(|l| l.node != self.node_id) {
+            return Err(format!(
+                "the lease names {} as the last writer, not this node: grant on {0}. If {0} is lost, prove it takes no \
+                 write and restore this copy from the newest backup or standby",
+                other.node
+            ));
+        }
+        if !p.sealed {
+            return Err("this primary is read-only, but not by hanzod's fence: find who set default_transaction_read_only, \
+                        then ALTER SYSTEM RESET default_transaction_read_only, SELECT pg_reload_conf() and grant again"
+                .into());
+        }
+        Ok(())
     }
 
     /// Promotes the local engine at the lease's epoch, telling its fence record

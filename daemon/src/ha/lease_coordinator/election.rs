@@ -80,7 +80,10 @@ impl Elector {
         self.bounded(slots, phase, deadline, async move {
             match existing {
                 None => writer.create(&key, value, 0).await.map(|_| ()),
-                Some(kv) => writer.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
+                Some(kv) => match writer.update(&key, value, kv.mod_revision, 0).await? {
+                    (_, _, true) => Ok(()),
+                    _ => Err(BackendError::Internal(format!("{key} changed before it could be written"))),
+                },
             }
         })
         .await
@@ -304,7 +307,10 @@ impl Elector {
         let began = Instant::now();
         let p = match hook.position().await {
             Ok(p) => p,
-            Err(e) => return self.hook_failed("position", &e),
+            Err(e) => {
+                self.unread_position();
+                return self.hook_failed("position", &e);
+            }
         };
         // Not known to be on until the members are read: a publication cut
         // short here must not leave an earlier answer standing.

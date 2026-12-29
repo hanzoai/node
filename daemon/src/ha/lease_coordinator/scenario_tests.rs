@@ -24,6 +24,12 @@ struct Meddled {
     stale: Option<(&'static str, u64)>,
     /// Once the lease is written, nothing can be listed.
     fails_after_swap: bool,
+    /// A delete is held until this is told, and applied then.
+    late_delete: Option<Arc<tokio::sync::Notify>>,
+    /// A delete sent earlier lands just before this key is next swapped.
+    deleted_before_swap: std::sync::atomic::AtomicBool,
+    /// A swap of any other record answers that it did not commit.
+    refuses_swaps: bool,
     /// The write of the lease after the first one does not commit.
     loses_hand_back: bool,
     lease_writes: std::sync::atomic::AtomicUsize,
@@ -84,9 +90,18 @@ impl StorageBackend for Meddled {
                 let _ = self.inner().create(record, b"{}".to_vec(), 0).await;
             }
         }
+        if self.deleted_before_swap.swap(false, Ordering::SeqCst) {
+            self.inner().delete(key, revision).await?;
+        }
+        if self.refuses_swaps && key != CANONICAL_PG_WRITER_KEY {
+            return Ok((revision, None, false));
+        }
         self.inner().update(key, value, revision, lease).await
     }
     async fn delete(&self, key: &str, revision: i64) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        if let Some(held) = &self.late_delete {
+            held.notified().await;
+        }
         self.inner().delete(key, revision).await
     }
     async fn compact(&self, revision: i64) -> Result<i64, BackendError> {
@@ -233,6 +248,38 @@ async fn a_crashed_engine_halts_while_the_proof_cannot_be_had() {
     assert_eq!(writes_within(&t, &[&t.a, &t.b], &[&t.b], t0, 6).await, None);
 }
 
+/// The floor is turned off and the position reads stop arriving while the probe
+/// still passes; then hanzod loses the engine and its clients do not.
+#[tokio::test]
+async fn a_floor_not_read_in_the_step_counts_as_off() {
+    // The reading is cut off by the publication budget, or errors; the engine
+    // is alive, or does not answer the probe either. A keepalive may fail too.
+    for (cut_off, probe_passes, keepalive_fails) in
+        [(true, true, false), (true, true, true), (false, true, false), (true, false, false)]
+    {
+        let case = format!("cut_off={cut_off} probe_passes={probe_passes} keepalive_fails={keepalive_fails}");
+        let (t, t0) = floored().await;
+        {
+            let mut a = t.a.eng.lock().unwrap();
+            a.floor = false;
+            a.position_down = !cut_off;
+            // Past the 2 s publication budget.
+            a.position_delay = if cut_off { s(3) } else { s(0) };
+            a.keepalive_down = keepalive_fails;
+            a.unreachable = !probe_passes;
+        }
+        t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+        // Lost to hanzod: it answers no more, quickly.
+        {
+            let mut a = t.a.eng.lock().unwrap();
+            a.unreachable = true;
+            a.position_delay = s(0);
+        }
+        assert!(acknowledges(&t.a, [&t.b, &t.c]), "{case}: a still takes writes");
+        assert_eq!(writes_within(&t, &[&t.a, &t.b, &t.c], &[&t.b, &t.c], t0, 11).await, None, "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_demote_that_answers_502_holds_elections_until_the_proof_or_a_confirmed_fence() {
     for fence_took in [true, false] {
@@ -312,6 +359,85 @@ async fn published(t: &Trio, at: SystemTime) {
         let hook = n.elector.hook().expect("hooked");
         n.elector.publish_position(&t.store, &hook, at, n.elector.runtime_policy(), Instant::now() + s(5), &mut "").await;
     }
+}
+
+#[tokio::test]
+async fn a_swap_that_does_not_commit_is_not_reported_as_written() {
+    let (t, _) = trio((100, 100, 100)).await;
+    let key = marker("a");
+    t.store.create(&key, b"old".to_vec(), 0).await.unwrap();
+    let store: Arc<dyn StorageBackend> = Arc::new(Meddled { refuses_swaps: true, ..Meddled::over(&t.store) });
+    let el = &t.a.elector;
+    let slots = Arc::new(Semaphore::new(1));
+    let written = el.put_if_changed(&slots, "test", Instant::now() + s(5), &store, key.clone(), b"new".to_vec()).await;
+    assert!(written.is_err(), "{written:?}");
+    assert_eq!(t.store.get(&key, 0, false).await.unwrap().1.unwrap().value, b"old");
+}
+
+#[tokio::test]
+async fn a_late_delete_does_not_take_the_next_record_with_it() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let el = &t.a.elector;
+    let mut policy = el.current_policy();
+    policy.renew_interval_ms = 200;
+    el.apply_policy(&policy);
+    let held = Arc::new(tokio::sync::Notify::new());
+    let store: Arc<dyn StorageBackend> = Arc::new(Meddled { late_delete: Some(held.clone()), ..Meddled::over(&t.store) });
+    // The delete is not waited for; the same instant writes the record again.
+    el.hold_elections(&store, 5, t0).await;
+    el.release_elections(&store).await;
+    el.hold_elections(&store, 5, t0).await;
+    held.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some(), "written, and gone");
+
+    // It lands between the read and the swap instead: the record is created.
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(Meddled { deleted_before_swap: true.into(), ..Meddled::over(&t.store) });
+    el.hold_elections(&store, 5, t0 + s(1)).await;
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
+}
+
+/// a was the only live copy: its hanzod restarted, its lease ran out and no
+/// other member is there to be read, so it stays fenced until an operator grants.
+async fn lone() -> (PgTrio, SystemTime, PgNode, tempfile::TempDir) {
+    let (t, t0, dir) = pg_trio().await;
+    let a = pg_node_on(t.a.pg.clone(), "a", dir.path()).await;
+    a.api.init().await.unwrap();
+    watch(&a.elector, &t.store, t0 + s(3)).await;
+    let d = a.elector.reconcile(&t.store, t0 + s(90)).await;
+    assert!(!d.authorized && !writable(&a), "{d:?}");
+    (t, t0 + s(95), a, dir)
+}
+
+#[tokio::test]
+async fn a_lone_fenced_primary_is_recovered_by_a_grant() {
+    let (t, at, a, _dir) = lone().await;
+    let d = a.elector.grant(&t.store, at).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true), "{d:?}");
+    assert!(writable(&a));
+    let d = a.elector.reconcile(&t.store, at + s(5)).await;
+    assert!(d.authorized && writable(&a), "and it stays the writer: {d:?}");
+}
+
+#[tokio::test]
+async fn a_grant_refuses_a_superseded_primary() {
+    let (t, at, a, _dir) = lone().await;
+    let hook = a.elector.hook().expect("hooked");
+    hook.demote("pg", 7, "b", CANONICAL_PG_WRITER_KEY, None).await.unwrap();
+    let d = a.elector.grant(&t.store, at).await;
+    assert_eq!(d.outcome, Outcome::Refused, "{d:?}");
+    assert!(d.detail.contains("was superseded") && d.detail.contains("Re-seed it"), "{d:?}");
+    assert!(!writable(&a));
+}
+
+#[tokio::test]
+async fn a_grant_refuses_a_standby() {
+    let (t, at, _a, _dir) = lone().await;
+    let d = t.b.elector.grant(&t.store, at).await;
+    assert_eq!(d.outcome, Outcome::Refused, "{d:?}");
+    assert!(d.detail.contains("is a standby, not a primary"), "{d:?}");
+    assert!(t.b.pg.0.lock().unwrap().recovery);
 }
 
 /// Two members step at once, and neither writes the lease before both have

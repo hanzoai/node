@@ -449,6 +449,12 @@ The floor is on only when the engine holds the configured one and only members c
 An open that fails part way (promote or reopen) fences the engine again, and reads as no floor until an
 open completes.
 
+It counts only as the step that records it read it. A position reading cut off by the publication budget, or
+one that fails while the writer probe still finds the engine writable or cannot verify it, turns the floor off
+until it is read again. The one reading carried over is for an engine that is lost: the hook answers that it
+cannot read it, and the probe gets no answer or finds no writer. So an engine that hangs (a paused VM, a
+stalled server) halts instead of failing over.
+
 The proof still rests on these, which hanzod does not check:
 
 - member ids are the standbys' `application_name`s;
@@ -484,6 +490,14 @@ waited is refused.
 | A hung hanzod | the same | stop it (`ha-fence` then runs), or power the server off |
 | Every KV copy came back as a replica | which copy is fullest | `REPLICAOF NO ONE` on it, then `POST /v1/ha/grant` on its node |
 | A Postgres primary was superseded | | re-seed it from the new writer |
+| The only live Postgres copy is a fenced primary and its lease ran out | no newer writer superseded it | `POST /v1/ha/grant` on its node |
+
+A grant reopens a primary hanzod fenced only when the lease names this node (or there is no lease) and its
+fence record carries no `reseed_above`: it takes the lease at a new epoch and promotes the engine. It refuses,
+and says which, when the engine is a standby (grant on the primary's node), when it was superseded (re-seed it;
+only if no other copy was ever writable after it, prove that, stop hanzod, remove `reseed_above` from
+`HANZO_HA_PG_FENCE_FILE`, start and grant), when the lease names another node (grant there), and when it is
+read-only by someone else's hand (reset `default_transaction_read_only`, then grant).
 
 "Unreachable" proves nothing. To delete a record, stop the hanzod that wrote it if it runs (a step would
 write it again), then delete the key through the store's etcd listener (`HANZO_HA_LISTEN_ADDRESS`, with its
