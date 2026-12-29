@@ -123,6 +123,7 @@ KillMode=process\n\
 {sandbox_block}\
 Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
+ExecStopPost=-{exe_str} ha-fence\n\
 Restart=always\n\
 RestartSec=3\n\
 TimeoutStopSec=90\n\
@@ -786,6 +787,7 @@ mod tests {
             false,
         );
         assert!(u.contains("ExecStart=/home/z/.local/bin/hanzod"));
+        assert!(u.contains("ExecStopPost=-/home/z/.local/bin/hanzod ha-fence\n"), "a stopped or killed daemon leaves no open engine");
         assert!(!u.contains("RuntimeDirectory"), "/run/hanzo is the system service's");
         assert!(u.contains("KillMode=process"));
         assert!(u.contains("WantedBy=default.target"));
@@ -805,6 +807,7 @@ mod tests {
         assert!(u.contains("KillMode=process"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert!(u.contains("ExecStart=/usr/local/bin/hanzod"));
+        assert!(u.contains("ExecStopPost=-/usr/local/bin/hanzod ha-fence\n"), "a stopped or killed daemon leaves no open engine");
         assert!(u.contains("User=hanzo"));
         assert!(u.contains("Group=hanzo"));
         assert!(u.contains("SupplementaryGroups=kvm render video"));

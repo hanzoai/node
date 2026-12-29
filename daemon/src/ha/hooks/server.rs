@@ -459,6 +459,35 @@ pub async fn serve(cfg: HookConfig, api: Arc<dyn Api>) -> std::io::Result<()> {
     }
 }
 
+/// How long one engine has to confirm a fence asked from outside the daemon.
+const FENCE_BUDGET: Duration = Duration::from_secs(20);
+
+/// Fences every engine this environment declares a hook for, without the
+/// daemon: what is run once `hanzod` has stopped, however it stopped. It needs
+/// the hooks' own settings and no lease, and says which engines it confirmed.
+pub async fn fence_local(get: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, Result<(), String>)> {
+    let mut out = Vec::new();
+    for svc in ["pg", "kv"] {
+        let cfg = match HookConfig::from_env(svc, get) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => continue,
+            Err(e) => {
+                out.push((svc, Err(e)));
+                continue;
+            }
+        };
+        let fenced = match cfg.build(get) {
+            Err(e) => Err(e),
+            Ok(api) => match tokio::time::timeout(FENCE_BUDGET, api.fence()).await {
+                Ok(r) => r.map_err(|e| e.message().to_string()),
+                Err(_) => Err("timed out".into()),
+            },
+        };
+        out.push((svc, fenced));
+    }
+    out
+}
+
 /// Declare and start every hook the environment names (`HANZO_HA_{KV,PG}_HOOK_URL`).
 /// A hook whose config is invalid or cannot bind fails startup. When the local engine is
 /// not yet reachable at boot (e.g. a containerized database that starts after `hanzod`
@@ -995,10 +1024,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_local_engines_are_fenced_without_a_running_hook() {
+        let d = tempfile::tempdir().unwrap();
+        let (kv_addr, st) = kvt::fake(true, 42).await;
+        let tok = d.path().join("tok").to_string_lossy().into_owned();
+        let fence = d.path().join("fence").to_string_lossy().into_owned();
+        let get = move |k: &str| match k {
+            "HANZO_HA_KV_HOOK_URL" => Some("http://127.0.0.1:0".to_string()),
+            "HANZO_HA_KV_HOOK_TOKEN_FILE" => Some(tok.clone()),
+            "HANZO_HA_NODE_ID" => Some("node-a".into()),
+            "HANZO_HA_KV_FENCE_FILE" => Some(fence.clone()),
+            "HANZO_HA_KV_ADDR" => Some(kv_addr.clone()),
+            _ => None,
+        };
+        assert_eq!(fence_local(&get).await, vec![("kv", Ok(()))]);
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+        // An engine that does not answer is reported, never passed over.
+        let gone = |k: &str| if k == "HANZO_HA_KV_ADDR" { Some("127.0.0.1:1".into()) } else { get(k) };
+        assert!(fence_local(&gone).await[0].1.is_err());
+    }
+
+    #[tokio::test]
     async fn spawn_from_env_is_noop_when_disabled_and_shuts_down_cleanly_when_enabled() {
         // Disabled: no hook env vars -> no-op.
         let empty = |_: &str| None;
         assert!(spawn_from_env(&empty).await.unwrap().is_empty());
+
+        assert!(fence_local(&empty).await.is_empty());
 
         // Blank URL is also treated as disabled.
         let blank = |k: &str| (k == "HANZO_HA_PG_HOOK_URL").then(|| "   ".to_string());

@@ -35,7 +35,7 @@ pub use kv::KvBackend;
 pub use pg::{writer_addr, FollowTemplate, PgBackend, Sql};
 #[allow(unused_imports)]
 pub use server::{
-    decode_hook_zap_request, encode_hook_zap_request, serve, spawn_from_env, HookBind, HookConfig,
+    decode_hook_zap_request, encode_hook_zap_request, fence_local, serve, spawn_from_env, HookBind, HookConfig,
     HookHandle, HookOp, DEFAULT_KV_HOOK_URL, DEFAULT_PG_HOOK_URL, MAX_HOOK_ZAP_PAYLOAD,
 };
 
@@ -514,6 +514,8 @@ fn evaluate_reseeded(
 
 /// What the HTTP surface needs, so one server serves any engine.
 pub trait Api: Send + Sync {
+    /// Refuse every write, whatever the fence record says.
+    fn fence(&self) -> BoxFut<'_, Result<(), HookError>>;
     fn init(&self) -> BoxFut<'_, Result<(), HookError>>;
     fn position(&self) -> BoxFut<'_, Result<Position, HookError>>;
     fn demote<'a>(&'a self, c: &'a Call) -> BoxFut<'a, Result<Option<Position>, HookError>>;
@@ -524,6 +526,9 @@ pub trait Api: Send + Sync {
 }
 
 impl<B: Backend> Api for Hook<B> {
+    fn fence(&self) -> BoxFut<'_, Result<(), HookError>> {
+        self.backend.fence_writes()
+    }
     fn init(&self) -> BoxFut<'_, Result<(), HookError>> {
         Box::pin(Hook::init(self))
     }
