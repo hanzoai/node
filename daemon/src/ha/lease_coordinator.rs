@@ -1646,6 +1646,11 @@ impl Elector {
                 (Some(rev), lease.epoch)
             }
         };
+        // Not even an operator's grant makes a writer beside one that was not
+        // confirmed fenced: the record is deleted first.
+        if let Some(why) = self.unfenced_elsewhere(backend).await {
+            return self.decide(Outcome::Refused, None, why);
+        }
         let sent = clock();
         let verdict = self.verify_local().await;
         let now = clock();
