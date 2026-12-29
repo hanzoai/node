@@ -1302,7 +1302,7 @@ impl GrpcHealthService for KineAdapter {
         &self,
         _req: Request<HealthCheckRequest>,
     ) -> Result<Response<HealthCheckResponse>, Status> {
-        let status = if self.backend.status().has_quorum {
+        let status = if self.backend.has_quorum() {
             HEALTH_SERVING
         } else {
             HEALTH_NOT_SERVING

@@ -262,6 +262,10 @@ pub trait StorageBackend: Send + Sync {
             "dynamic membership reconfiguration not supported by this backend".into(),
         ))
     }
+    /// Probe the same quorum as status() without requiring database size accounting.
+    fn has_quorum(&self) -> bool {
+        self.status().has_quorum
+    }
     fn status(&self) -> BackendStatus;
 }
 

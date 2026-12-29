@@ -5218,6 +5218,12 @@ impl StorageBackend for Arc<QuasarBackend> {
         Ok(self.apply_membership_local(new_peers, rev))
     }
 
+    fn has_quorum(&self) -> bool {
+        // status() also measures db_size under the journal writer mutex. Health
+        // checks run on async workers and need only the same live quorum view.
+        self.cluster_role().0
+    }
+
     fn status(&self) -> BackendStatus {
         let (has_quorum, writer_id, _, term, alive_peers) = self.cluster_role();
         let (_, current_revision, _, compact_revision) = self.store.meta();
