@@ -40,7 +40,8 @@ jobs:
       - name: Tests
         run: |
           set -euo pipefail
-          . .hanzo/scripts/cargo-env.sh
+          bash .hanzo/scripts/test-rust-toolchain.sh
+          . .hanzo/scripts/cargo-env.sh ""
           # Compilation alone proves neither the research security boundary nor the HA proxy invariants.
           cargo test --release --locked -p hanzod --bin hanzod research::tests
           cargo test --release --locked -p hanzod --test usage
