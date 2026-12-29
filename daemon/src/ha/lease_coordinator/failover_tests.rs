@@ -239,3 +239,46 @@ async fn two_primaries_stepping_at_once_on_a_lapsed_lease_leave_one_lease() {
     );
     assert!(!(a.authorized && b.authorized), "{a:?} {b:?}");
 }
+
+async fn ledger(store: &Arc<dyn StorageBackend>) -> String {
+    serde_json::to_string(&StateLedger::list(store, 1, 0).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_holder_taking_its_lease_back_records_whom_it_did_not_read() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    t.c.eng.lock().unwrap().position_down = true;
+    let late = t0 + s(40);
+    t.b.elector.reconcile(&t.store, late).await;
+    let d = t.a.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::Reacquired, "{d:?}");
+    assert_eq!(t.a.eng.lock().unwrap().unread, vec!["c".to_string()]);
+    assert!(ledger(&t.store).await.contains("unread: c"));
+}
+
+#[tokio::test]
+async fn an_unread_member_that_is_ahead_is_named_by_the_promotion_and_the_ledger() {
+    // c is ahead and cannot be read; a's engine restarted as a replica. A
+    // majority decides, and says whom it did not read.
+    let (t, t0) = trio((100, 100, 150)).await;
+    t.a.eng.lock().unwrap().primary = false;
+    t.a.eng.lock().unwrap().position = 90;
+    t.c.eng.lock().unwrap().position_down = true;
+    let late = t0 + s(40);
+    t.a.elector.reconcile(&t.store, late).await;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
+    assert_eq!(t.b.eng.lock().unwrap().unread, vec!["c".to_string()]);
+    assert!(ledger(&t.store).await.contains("unread: c"));
+}
+
+#[tokio::test]
+async fn a_slow_member_that_is_ahead_is_read_and_blocks() {
+    let (t, t0) = trio((100, 100, 150)).await;
+    t.c.eng.lock().unwrap().position_delay = Duration::from_millis(1200);
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let d = t.b.elector.reconcile(&t.store, late).await;
+    assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
+    assert!(d.detail.contains("member c is ahead"), "{d:?}");
+}

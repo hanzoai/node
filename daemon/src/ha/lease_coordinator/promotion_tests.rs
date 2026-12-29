@@ -27,6 +27,8 @@ pub(crate) struct Eng {
     pub(crate) position_down: bool,
     /// The hook answers 502 to everything, as when it cannot reach the engine.
     pub(crate) hook_down: bool,
+    /// How long the hook takes to answer `/position`.
+    pub(crate) position_delay: Duration,
     /// The hook never answers `/position`.
     pub(crate) position_hangs: bool,
     /// A replica's link to its writer is down.
@@ -93,6 +95,10 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 let body: serde_json::Value =
                     serde_json::from_slice(&buf[head_end..]).unwrap_or(serde_json::Value::Null);
                 let epoch = body["epoch"].as_u64().unwrap_or(0);
+                if line.starts_with("GET /position") {
+                    let delay = eng.lock().unwrap().position_delay;
+                    tokio::time::sleep(delay).await;
+                }
                 if line.starts_with("GET /position") && eng.lock().unwrap().position_hangs {
                     std::future::pending::<()>().await;
                 }

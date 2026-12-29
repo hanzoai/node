@@ -806,6 +806,9 @@ struct ElectorState {
     last_recorded: Option<(Outcome, u64)>,
     /// The epoch this node has held with a misconfigured probe, and since when.
     blind_since: Option<(u64, SystemTime)>,
+    /// The epoch this node last decided to take, and the members whose position
+    /// it was decided without.
+    unread: (u64, Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -864,6 +867,7 @@ impl Elector {
                 high_water: 0,
                 last_recorded: None,
                 blind_since: None,
+                unread: Default::default(),
             }),
         }
     }
@@ -1070,7 +1074,19 @@ impl Elector {
         match result {
             Ok(Some(committed_rev)) => {
                 state.high_water = state.high_water.max(next.epoch);
-                self.record_ledger_transition(backend, state, now, won, &next, committed_rev, "")
+                let detail = match &state.unread {
+                    (epoch, unread) if *epoch == next.epoch && !unread.is_empty() => {
+                        format!("unread: {}", unread.join(", "))
+                    }
+                    _ => String::new(),
+                };
+                if !detail.is_empty() {
+                    eprintln!(
+                        "hanzod ha {}: epoch {} is decided WITHOUT the position of some members: {detail}",
+                        self.service.name, next.epoch
+                    );
+                }
+                self.record_ledger_transition(backend, state, now, won, &next, committed_rev, &detail)
                     .await;
                 Decision {
                     service: self.service.name,
@@ -1140,31 +1156,35 @@ impl Elector {
         }
     }
 
-    /// Why an engine that already answers as a primary may not take the lapsed
+    /// Whether an engine that already answers as a primary may take the lapsed
     /// lease: the holder taking its own back must be behind no fresh member, and
-    /// any other node must pass the same test as a promotion.
+    /// any other node must pass the same test as a promotion. `Ok` names the
+    /// members it was decided without, `Err` why it may not.
     async fn unfit_primary(
         &self,
         backend: &Arc<dyn StorageBackend>,
         lease: &HaWriterLease,
         now: SystemTime,
         policy: RuntimePolicy,
-    ) -> Option<String> {
-        self.hook()?;
+    ) -> Result<Vec<String>, String> {
+        if self.hook().is_none() {
+            return Ok(Vec::new());
+        }
         if let Some(why) = self.unfenced_elsewhere(backend).await {
-            return Some(why);
+            return Err(why);
         }
         let lapsed = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
         let records = match self.read_positions(backend, now, lapsed, policy.lease_ttl).await {
             Ok(r) => r,
-            Err(e) => return Some(e.to_string()),
+            Err(e) => return Err(e.to_string()),
         };
         let members = self.active_members(backend);
         if lease.node == self.node_id {
-            behind(&self.node_id, lease.epoch, &members, &records)
+            behind(&self.node_id, lease.epoch, &members, &records).map_or(Ok(()), Err)?;
         } else {
-            eligible(&self.node_id, &lease.node, lease.epoch, &members, &records).err()
+            eligible(&self.node_id, &lease.node, lease.epoch, &members, &records)?;
         }
+        Ok(unread_among(&members, &records))
     }
 
     /// Writes this node's engine position into the quorum, where every member
@@ -1271,25 +1291,15 @@ impl Elector {
             );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
-        let unread: Vec<String> = active_members
-            .iter()
-            .filter(|m| !records.iter().any(|(r, fresh)| *fresh && &r.node == *m))
-            .cloned()
-            .collect();
+        let unread = unread_among(&active_members, &records);
         let epoch = lease.epoch.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
+        st.unread = (epoch, unread.clone());
         let won = self
             .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
             .await;
         if !won.authorized {
             return won;
-        }
-        if !unread.is_empty() {
-            eprintln!(
-                "hanzod ha {}: promoting at epoch {epoch} WITHOUT the position of {}: a majority was read and this node is furthest among it",
-                self.service.name,
-                unread.join(", ")
-            );
         }
         let (name, key) = (self.service.name, self.service.key);
         let failure = match hook.promote_unread(name, epoch, &self.node_id, key, &unread).await {
@@ -1521,18 +1531,23 @@ impl Elector {
             .await;
             return self.decide(Outcome::Expired, Some(lease), detail);
         }
+        let mut unread = Vec::new();
         if mine || policy.takeover {
-            if let Some(why) = self.unfit_primary(backend, &lease, now, policy).await {
-                let detail = format!("the local primary may not take the lease: {why}");
-                crate::proc::rate_limited_eprintln(
-                    "ha.promote.ineligible",
-                    &format!("hanzod ha {}: {detail}", self.service.name),
-                );
-                // Refused while it answers as a primary: it is fenced.
-                return self.decide(Outcome::Withheld, Some(lease), detail);
+            match self.unfit_primary(backend, &lease, now, policy).await {
+                Ok(without) => unread = without,
+                Err(why) => {
+                    let detail = format!("the local primary may not take the lease: {why}");
+                    crate::proc::rate_limited_eprintln(
+                        "ha.promote.ineligible",
+                        &format!("hanzod ha {}: {detail}", self.service.name),
+                    );
+                    // Refused while it answers as a primary: it is fenced.
+                    return self.decide(Outcome::Withheld, Some(lease), detail);
+                }
             }
         }
         let epoch = lease.epoch.max(st.high_water) + 1;
+        st.unread = (epoch, unread);
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
@@ -1563,6 +1578,7 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
         };
+        let mut lapsed = UNIX_EPOCH;
         let (rev, floor) = match current {
             Read::Absent => (None, 0),
             Read::Invalid(why) => {
@@ -1623,6 +1639,7 @@ impl Elector {
                         detail: String::new(),
                     };
                 }
+                lapsed = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
                 (Some(rev), lease.epoch)
             }
         };
@@ -1633,7 +1650,16 @@ impl Elector {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             return self.decide(Outcome::Refused, None, detail);
         }
-        let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
+        let epoch = floor.max(st.high_water) + 1;
+        let next = self.mint(epoch, sent, policy.lease_ttl);
+        // The operator decides; what was not read is recorded all the same.
+        st.unread = (epoch, Vec::new());
+        if self.hook().is_some() {
+            let members = self.active_members(backend);
+            let records = self.read_positions(backend, now, lapsed, policy.lease_ttl).await.unwrap_or_default();
+            st.unread.1 = unread_among(&members, &records);
+            st.unread.1.retain(|m| m != &self.node_id);
+        }
         self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
             .await
     }
@@ -1784,6 +1810,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y, m as u32, d as u32)
+}
+
+/// The members with no position that counts.
+fn unread_among(members: &[String], records: &[(PositionRecord, bool)]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|m| !records.iter().any(|(r, fresh)| *fresh && &r.node == *m))
+        .cloned()
+        .collect()
 }
 
 fn is_zero_u64(v: &u64) -> bool {

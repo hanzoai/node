@@ -92,6 +92,16 @@ impl Elector {
         }
     }
 
+    /// Promotes the local engine at `epoch`, telling its fence record whom the
+    /// decision was made without.
+    async fn promote_at(&self, hook: &Hook, epoch: u64) -> Result<(), HookError> {
+        let unread = match &self.state.lock().await.unread {
+            (at, unread) if *at == epoch => unread.clone(),
+            _ => Vec::new(),
+        };
+        hook.promote_unread(self.service.name, epoch, &self.node_id, self.service.key, &unread).await
+    }
+
     /// What the engine is told after a step: kept alive while this node holds
     /// the lease, demoted the moment it is refused or loses it, and demoted
     /// when a lease held elsewhere finds it still writable, fenced below that
@@ -121,7 +131,7 @@ impl Elector {
                     // yet been promoted at (a re-acquisition, or an engine that
                     // was already primary): promote at the lease epoch, which
                     // is idempotent for the holder, then keep alive.
-                    Err(HookError::Stale) => match hook.promote(name, lease.epoch, &self.node_id, key).await {
+                    Err(HookError::Stale) => match self.promote_at(hook, lease.epoch).await {
                         Ok(()) => ka().await.map_err(|e| ("keepalive", e)),
                         Err(e) => Err(("promote at lease epoch", e)),
                     },
