@@ -974,6 +974,7 @@ pub struct Ha {
     mode: StdMutex<String>,
     last_error: StdMutex<Option<String>>,
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
+    policy_commit: AsyncMutex<()>,
     status_probe: Arc<AsyncMutex<()>>,
     keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
@@ -1018,6 +1019,7 @@ impl Ha {
             mode: StdMutex::new(initial_mode.to_string()),
             last_error: StdMutex::new(config_error),
             backend_ref: StdMutex::new(None),
+            policy_commit: AsyncMutex::new(()),
             status_probe: Arc::new(AsyncMutex::new(())),
             keeper_ref: StdMutex::new(None),
             quasar_zap_ref: StdMutex::new(None),
@@ -2246,6 +2248,14 @@ impl Ha {
         }
     }
 
+    // Keep the established JSON contract. Persisted values are not proof that
+    // this or any other host's elector has adopted them.
+    fn config_view(body: Value, source: &str) -> Response {
+        let mut response = Response::json(200, &body);
+        response.headers.push(("Hanzo-HA-Config-Source".into(), source.into()));
+        response
+    }
+
     async fn config_list_response(&self) -> Response {
         let backend = self.backend_ref.lock().unwrap().clone();
         let Some(backend) = backend else {
@@ -2265,7 +2275,7 @@ impl Ha {
                         services.insert(p.service.clone(), p);
                     }
                 }
-                Response::json(200, &json!({ "services": services }))
+                Self::config_view(json!({ "services": services }), "persisted-with-local-fallback")
             }
             Err(e) => Response::error(503, &e.to_string()),
         }
@@ -2283,7 +2293,7 @@ impl Ha {
         let key = ha_config_key(&service);
         match backend.get(&key, 0, false).await {
             Ok((_, Some(kv))) => match serde_json::from_slice::<ServiceHaPolicy>(&kv.value) {
-                Ok(policy) => Response::json(200, &json!(policy)),
+                Ok(policy) => Self::config_view(json!(policy), "persisted"),
                 Err(e) => Response::error(500, &format!("corrupt HA config: {e}")),
             },
             Ok((_, None)) => {
@@ -2293,7 +2303,7 @@ impl Ha {
                         .into_iter()
                         .find(|p| p.service == service)
                     {
-                        return Response::json(200, &json!(p));
+                        return Self::config_view(json!(p), "local-active");
                     }
                 }
                 Response::error(404, &format!("no HA config for service {service:?}"))
@@ -2332,10 +2342,12 @@ impl Ha {
 
         let key = ha_config_key(&service);
         let (existing_rev, existing_policy) = match backend.get(&key, 0, false).await {
-            Ok((_, Some(kv))) => {
-                let p = serde_json::from_slice::<ServiceHaPolicy>(&kv.value).ok();
-                (Some(kv.mod_revision), p)
-            }
+            Ok((_, Some(kv))) => match serde_json::from_slice::<ServiceHaPolicy>(&kv.value) {
+                Ok(p) if validate_service_name(&p.service).as_deref() == Ok(service.as_str()) => {
+                    (Some(kv.mod_revision), Some(p))
+                }
+                _ => return Response::error(500, "invalid stored HA config"),
+            },
             Ok((_, None)) => (None, None),
             Err(e) => return Response::error(503, &e.to_string()),
         };
@@ -2400,52 +2412,79 @@ impl Ha {
             return Response::error(400, &e);
         }
 
-        let payload = match serde_json::to_vec(&next) {
+        self.commit_policy(&backend, existing_rev, &next).await
+    }
+
+    async fn commit_policy(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        existing_rev: Option<i64>,
+        next: &ServiceHaPolicy,
+    ) -> Response {
+        let service = &next.service;
+        let key = ha_config_key(service);
+        let payload = match serde_json::to_vec(next) {
             Ok(p) => p,
             Err(e) => return Response::error(500, &format!("marshal HA config: {e}")),
         };
-        let save_res = match existing_rev {
-            None => match backend.create(&key, payload.clone(), 0).await {
-                Ok(_) => Ok(()),
-                Err(BackendError::KeyExists) => match backend.get(&key, 0, false).await {
-                    Ok((_, Some(kv))) => backend
-                        .update(&key, payload, kv.mod_revision, 0)
-                        .await
-                        .map(|_| ()),
-                    Ok((_, None)) => Err(BackendError::Internal("config key vanished during retry".into())),
-                    Err(e) => Err(e),
-                },
+        // Serialize local commits through apply. A partial edit must only be
+        // committed against the exact version from which it was constructed.
+        let _commit = self.policy_commit.lock().await;
+        if !self.backend_ref.lock().unwrap().as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)) {
+            return Response::error(503, "HA storage backend changed");
+        }
+        let saved = match existing_rev {
+            None => backend.create(&key, payload, 0).await,
+            Some(rev) => match backend.update(&key, payload, rev, 0).await {
+                Ok((rev, _, true)) => Ok(rev),
+                Ok((_, _, false)) => Err(BackendError::KeyExists),
                 Err(e) => Err(e),
             },
-            Some(rev) => backend
-                .update(&key, payload, rev, 0)
-                .await
-                .and_then(|(_, _, ok)| {
-                    if ok {
-                        Ok(())
-                    } else {
-                        Err(BackendError::Internal(
-                            "concurrent HA config update; retry".into(),
-                        ))
-                    }
-                }),
         };
-        if let Err(e) = save_res {
-            return Response::error(503, &e.to_string());
-        }
-
-        if let Some(coord) = self.coord_ref.lock().unwrap().clone() {
-            coord.apply_policy(&next);
-        }
+        let revision = match saved {
+            Ok(revision) => revision,
+            Err(BackendError::KeyExists) => {
+                return Response::error(503, "concurrent HA config update; re-read before retry");
+            }
+            Err(e) => return Response::error(503, &e.to_string()),
+        };
+        // Account for the commit even if a later write supersedes it before activation.
         self.ledger.record(
-            who,
+            &next.updated_by,
             "ha.config.put",
             &format!(
                 "{service}: enabled={} takeover={} lease_ttl_ms={} renew_interval_ms={} fencing={}",
                 next.enabled, next.takeover, next.lease_ttl_ms, next.renew_interval_ms, next.fencing
             ),
         );
-        Response::json(200, &json!(next))
+        self.activate_committed_policy(backend, revision, next).await
+    }
+
+    async fn activate_committed_policy(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        revision: i64,
+        next: &ServiceHaPolicy,
+    ) -> Response {
+        // Read the current canonical record, never a historical snapshot.
+        let key = ha_config_key(&next.service);
+        let confirmed = match backend.get(&key, 0, false).await {
+            Ok((_, Some(kv))) if kv.mod_revision == revision => {
+                serde_json::from_slice::<ServiceHaPolicy>(&kv.value).ok()
+            }
+            _ => None,
+        };
+        if confirmed.as_ref() != Some(next) {
+            return Response::error(503, "HA config committed but no longer confirmed current");
+        }
+        let current = self.backend_ref.lock().unwrap();
+        if !current.as_ref().is_some_and(|b| Arc::ptr_eq(b, backend)) {
+            return Response::error(503, "HA config committed but backend changed");
+        }
+        if let Some(coord) = self.coord_ref.lock().unwrap().clone() {
+            coord.apply_policy(next);
+        }
+        Self::config_view(json!(next), "persisted")
     }
 
     async fn engines_config_list_response(&self) -> Response {
@@ -3610,6 +3649,75 @@ mod tests {
         assert!(j_pub.get("domains").is_none());
 
         ha.stop_embedded().await;
+    }
+
+    #[tokio::test]
+    async fn ha_config_losing_writes_never_replace_or_activate_a_stale_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = HashMap::from([
+            ("HANZO_HA_NODE_ID".into(), "cfg-node".into()),
+            ("HANZO_HA_KV_ADDR".into(), "192.0.2.10:6380".into()),
+        ]);
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        let dsn = format!("quasar://{}?node-id=cfg-node&sync=false", dir.path().display());
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap());
+        let coord = Arc::new(LeaseCoordinatorHandle::start(
+            cfg.coordinator.clone().unwrap(),
+            backend.clone(),
+            &tokio::runtime::Handle::current(),
+        ));
+        let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
+        *ha.backend_ref.lock().unwrap() = Some(backend.clone());
+        *ha.coord_ref.lock().unwrap() = Some(coord.clone());
+        let source = |r: &Response, v: &str| {
+            assert!(r.headers.contains(&("Hanzo-HA-Config-Source".into(), v.into())));
+        };
+        let key = ha_config_key("kv");
+        source(&ha.config_get_response("redis").await, "local-active");
+
+        // Pause a partial edit just after reading absence. A competing create
+        // wins before this edit can commit. No retries against the new revision.
+        let mut losing = coord.active_policies()[0].clone();
+        losing.lease_ttl_ms = 45_000;
+        losing.updated_by = "stale".into();
+        let first = ha.config_put_response("one", "kv", br#"{"lease_ttl_ms":20000}"#).await;
+        assert_eq!(first.status, 200);
+        let read = || async { backend.get(&key, 0, false).await.unwrap().1.unwrap() };
+        let created = read().await;
+        assert_eq!(ha.commit_policy(&backend, None, &losing).await.status, 503);
+        assert_eq!(read().await, created);
+        assert_eq!(coord.active_policies()[0].lease_ttl_ms, 20_000);
+
+        // Both updates observed the first revision. The stale one loses CAS.
+        let won = ha.config_put_response("two", "valkey", br#"{"lease_ttl_ms":25000}"#).await;
+        assert_eq!(won.status, 200);
+        source(&won, "persisted");
+        let updated = read().await;
+        let stale = ha.commit_policy(&backend, Some(created.mod_revision), &losing).await;
+        assert_eq!(stale.status, 503);
+        assert_eq!(read().await, updated);
+        assert_eq!(coord.active_policies()[0].lease_ttl_ms, 25_000);
+
+        // A delayed acknowledgement of a successful commit cannot apply once
+        // a newer revision is current. An unrelated revision cannot bless a
+        // different policy either.
+        let old = serde_json::from_slice::<ServiceHaPolicy>(&created.value).unwrap();
+        for rev in [created.mod_revision, updated.mod_revision] {
+            assert_eq!(ha.activate_committed_policy(&backend, rev, &old).await.status, 503);
+            assert_eq!(coord.active_policies()[0].lease_ttl_ms, 25_000);
+        }
+
+        // Simulate a remote persistence change. Reading it must not imply
+        // adoption by this host or mutate its live coordinator.
+        let value = serde_json::to_vec(&losing).unwrap();
+        assert!(backend.update(&key, value, updated.mod_revision, 0).await.unwrap().2);
+        let get = ha.config_get_response("kv").await;
+        source(&get, "persisted");
+        assert_eq!(serde_json::from_slice::<ServiceHaPolicy>(&get.body).unwrap(), losing);
+        assert_eq!(coord.active_policies()[0].lease_ttl_ms, 25_000);
+        source(&ha.config_list_response().await, "persisted-with-local-fallback");
+        coord.stop();
     }
 
     #[tokio::test]
