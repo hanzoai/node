@@ -268,7 +268,15 @@ pub(super) async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
     let c = node("c", dir.path(), false, pos.2, true).await;
     let t0 = SystemTime::now();
     seed_lease(&store, "a", 5, t0).await;
+    for n in [&a, &b, &c] {
+        watch(&n.elector, &store, t0).await;
+    }
     (Trio { _dir: dir, _qdir: qdir, store, a, b, c }, t0)
+}
+
+/// What every member of a running cluster has done: seen the lease record.
+pub(super) async fn watch(e: &Elector, store: &Arc<dyn StorageBackend>, at: SystemTime) {
+    e.mark_lapse(store, at, Duration::from_secs(5)).await;
 }
 
 pub(super) fn s(n: u64) -> Duration {
@@ -608,6 +616,9 @@ async fn split() -> Split {
     let c = pg_node("c", dir.path(), true, 100).await;
     let t0 = SystemTime::now();
     seed_lease(&store, "a", 5, t0).await;
+    for n in [&a, &b, &c] {
+        watch(&n.elector, &store, t0).await;
+    }
 
     let d = a.elector.reconcile(&store, t0 + s(1)).await;
     assert!(d.authorized, "{d:?}");
@@ -619,6 +630,7 @@ async fn split() -> Split {
     assert_eq!(d.outcome, Outcome::TookOver, "{d:?}");
     assert_eq!(lease_of(&store).await.epoch, 6);
     b.pg.0.lock().unwrap().lsn = 130;
+    watch(&c.elector, &store, late).await;
 
     let rejoined = late + s(1);
     let d = a.elector.reconcile(&store, rejoined).await;
