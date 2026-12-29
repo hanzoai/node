@@ -160,6 +160,10 @@ impl MChainVm {
         Ok(Self { qchain, committee_provider, state: Mutex::new(st) })
     }
 
+    pub(super) fn hold_validator_writes(&self) {
+        self.state.lock().unwrap().core.validator_hold = true;
+    }
+
     /// Current accepted M-Chain height.
     pub fn height(&self) -> u64 {
         self.state.lock().unwrap().core.tip_height
@@ -388,6 +392,9 @@ impl Vm for MChainVm {
         let Some(action) = method.strip_prefix("mvm.").or_else(|| method.strip_prefix("tvm.")) else {
             return Err(Error::NoMethod(method.to_string()));
         };
+        if action.starts_with("submit") {
+            self.state.lock().unwrap().core.require_writable()?;
+        }
         match action {
             "getHeight" => {
                 let (qh, _, qepoch, _) = self.qchain.tip_snapshot();

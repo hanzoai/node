@@ -1070,7 +1070,7 @@ impl MultiNode {
                 }
             })
         };
-        let native_suite = NativeChainSuite::open(data, qchain.clone(), committee_provider)?;
+        let native_suite = NativeChainSuite::open_validator(data, qchain.clone(), committee_provider)?;
         rpc = native_suite.register_on_rpc(rpc);
         {
             let m = pre_metrics.clone();

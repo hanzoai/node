@@ -803,3 +803,24 @@ fn luxd_binary_multi_publish_and_run_sigterm() {
     let rest: Vec<String> = reader.map_while(Result::ok).collect();
     assert_eq!(rest.last().map(String::as_str), Some("stopping"), "{rest:?}");
 }
+
+#[test]
+fn configured_validator_serves_bridge_reads_but_holds_local_writes() {
+    on_main_stack(|| {
+        let scratch = Scratch::new("bridge-hold");
+        let slots = multi::resolve_slots(&["lux".into()], &["devnet".into()]).unwrap();
+        let nodes = boot_cluster(&scratch.0, 1, &slots, Duration::from_millis(200));
+        let at = nodes[0].rpc();
+        for (alias, read, write) in [
+            ("B", "bvm.getHeight", "bvm.submitLockProof"),
+            ("M", "mvm.getHeight", "mvm.submitSignRequest"),
+            ("T", "tvm.getHeight", "tvm.submitSignRequest"),
+        ] {
+            let path = format!("/v1/chain/{alias}/rpc");
+            let (_, denied) = rpc_call(at, &path, write, json!([]));
+            assert_eq!(denied["error"]["message"], "native bridge writes held pending consensus");
+            let (_, readback) = rpc_call(at, &path, read, json!([]));
+            assert_eq!(readback["result"]["height"], 0);
+        }
+    });
+}

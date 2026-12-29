@@ -1027,3 +1027,97 @@ fn native_bmq_v1_wire_conformance() {
         assert_eq!(status["result"]["completedSignRequests"], 0);
     });
 }
+
+#[test]
+fn validator_holds_local_writes_without_forwarding_or_stalling_q() {
+    on_big_stack(|| {
+        let scratch = Scratch::new("validator-hold");
+        let (q, first, second) = load_golden_qchain();
+        q.accept_qblock(first).unwrap();
+        let mut request = json!([{
+            "protocol":"pulsar65", "requester":"relayer", "messageHash":format!("0x{}", "20".repeat(32)),
+        }]);
+        let mut lock = json!([{
+            "sourceChainId":96369, "destChainId":36963, "token":"LUX",
+            "sender":"0xaaa", "recipient":"0xbbb", "amount":"500", "nonce":1,
+            "lockTxHash":format!("0x{}", "10".repeat(32)),
+        }]);
+        // Create real pre-hold records. Logs are lazy until the first append.
+        {
+            use lux_node::vm::Vm;
+            let fixture = NativeChainSuite::open(&scratch.0, q.clone(), test_committee_provider())
+                .unwrap();
+            fixture.bchain.call("bvm.submitLockProof", &lock).unwrap();
+            fixture.mchain.call("mvm.submitSignRequest", &request).unwrap();
+        }
+        lock[0]["nonce"] = json!(2);
+        request[0]["nonce"] = json!(2);
+        let logs = || {
+            ["bchain", "mchain"].map(|dir| {
+                std::fs::read(scratch.0.join(dir).join("blocks.log")).unwrap()
+            })
+        };
+        let before = logs();
+        let suite = NativeChainSuite::open_validator(&scratch.0, q.clone(), test_committee_provider())
+            .unwrap();
+        // Any forwarded request will leave a queued connection, even if the
+        // archive times out and Rpc::answer falls back to the original error.
+        let archive = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        archive.set_nonblocking(true).unwrap();
+        let server = Rpc::new(1, "test")
+            .with_archive(&format!("http://{}", archive.local_addr().unwrap()))
+            .unwrap();
+        let serving = suite
+            .register_on_rpc(server)
+            .listen("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let at = serving.addr();
+        for (path, method, params) in [
+            ("/v1/chain/B/rpc", "bvm.submitLockProof", lock),
+            ("/ext/bc/b", "bvm.submitMintAttestation", json!([])),
+            ("/v1/bc/m/rpc", "mvm.submitSignRequest", request.clone()),
+            ("/v1/chain/T", "tvm.submitSignRequest", request),
+            ("/v1/chain/t/rpc", "mvm.submitSignResult", json!([])),
+            ("/v1/chain/M/rpc", "tvm.submitSignRequest", json!([])),
+        ] {
+            let (code, response) = rpc(at, path, method, params);
+            assert_eq!(code, 200);
+            assert!(response.get("result").is_none(), "{method}");
+            assert_eq!(response["error"]["code"], -32603, "{method}");
+            assert_eq!(
+                response["error"]["message"],
+                "native bridge writes held pending consensus",
+                "{method}"
+            );
+        }
+        let mixed = json!([
+            {"jsonrpc":"2.0","method":"tvm.submitSignRequest","params":[]},
+            {"jsonrpc":"2.0","method":"mvm.getStatus","id":1},
+            {"jsonrpc":"2.0","method":"mvm.submitSignRequest","params":[],"id":2},
+        ]);
+        let (_, answers) = http(at, "POST", "/v1/chain/T/rpc", &mixed.to_string());
+        assert_eq!(answers.as_array().unwrap().len(), 2);
+        assert_eq!(answers[0]["result"]["totalSignRequests"], 1);
+        assert_eq!(answers[1]["error"]["code"], -32603);
+        assert_eq!(archive.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let (_, accepted) = rpc(at, "/v1/chain/Q", "qvm.submitQBlock", json!([{
+            "wireHex": format!("0x{}", alloy_primitives::hex::encode(second.marshal())),
+        }]));
+        assert_eq!(accepted["result"]["accepted"], true);
+        assert_eq!(q.height(), 2);
+        for (path, method) in [
+            ("/v1/chain/B", "bvm.getStatus"),
+            ("/v1/chain/M", "mvm.getHeight"),
+            ("/v1/chain/T", "tvm.getHeight"),
+        ] {
+            let (_, response) = rpc(at, path, method, json!([]));
+            assert_eq!(response["result"]["height"], 1);
+            assert_eq!(response["result"]["qchainHeight"], 2);
+        }
+        let (_, response) = rpc(at, "/v1/chain/F", "fvm.submitCiphertextTask", json!([{
+            "scheme":"ckks", "operation":"dot", "requester":"client", "ciphertext":"0x0102030405060708",
+        }]));
+        assert_eq!(response["result"]["accepted"], true);
+        assert_eq!(logs(), before);
+    });
+}
