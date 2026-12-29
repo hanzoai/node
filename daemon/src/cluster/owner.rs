@@ -183,3 +183,7 @@ async fn external_owner_blocks_launch_adoption_restart_and_stop_on_both_aliases(
         assert!(!tmp.path().join("system").exists());
     }
 }
+
+// Offline qualification only. No supervisor or service-manager calls in production.
+#[cfg(all(target_os = "linux", test))]
+mod proof;

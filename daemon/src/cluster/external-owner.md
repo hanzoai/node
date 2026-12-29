@@ -55,3 +55,35 @@ independent processes, external tools, scripts or another daemon.
    Losing the owner setting or using an older binary can restore automatic
    launches. Returning to direct ownership requires a separate quiesced
    handoff, confirmed exclusive release and recovery of all committed writes.
+
+## Offline ownership rehearsal
+
+The Linux test-only module `owner/proof.rs` exercises a proposed admission
+protocol. No production component reads these files. Run
+`cargo test --locked --offline -j2 -p hanzod --lib cluster::owner::` as an
+unprivileged user. Tests use a private temporary root, synthetic VM inputs
+and manager observations, and a separate process holding real kernel locks.
+
+The proposed provisioning authority owns a fixed read-only digest file
+`/etc/hanzo/k3s-owner.sha256` and a separate empty read-only
+`/etc/hanzo/k3s-supervisor.lock`. Never replace either inode during operation.
+The digest binds the service UID, VM home, memory ledger path, approved VM
+binary, forward and rollback daemon digests, existing SystemVm arguments and
+boot settings, and existing persistent root device, inode and exact size.
+The pin alone does not verify the binary, guest payload, every mount or disk.
+
+The guarded daemon would hold a nonblocking flock and a PID-visible record
+lock on the pin. Keep this inode dedicated. POSIX record locks are released
+when that process closes **any** descriptor for the same file. An independent
+supervisor must hold the second flock for its lifetime. Require a trusted
+manager to confirm the same UID, approved executable, active daemon PID,
+invocation and all competing units permanently masked, inactive and dead.
+Missing evidence or disagreement denies admission. Recheck before every
+launch. A daemon change invalidates the old admission for a new launch.
+A running guest must remain with its existing owner during daemon changes.
+
+A real manager adapter, authenticated binary and payload verification,
+same-UID shared memory admission, identity checks for every attachment,
+a pinned existing-only disk open through the VMM and an independent
+shutdown rehearsal remain prerequisites. No approval to launch follows
+from these tests.
