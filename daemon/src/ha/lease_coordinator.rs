@@ -1076,6 +1076,11 @@ impl Elector {
         match result {
             Ok(Some(committed_rev)) => {
                 state.high_water = state.high_water.max(next.epoch);
+                if matches!(won, Outcome::TookOver | Outcome::Reacquired | Outcome::Granted) && self.hook().is_some() {
+                    if let Some(why) = self.unfenced_elsewhere(backend).await {
+                        return self.give_back(backend, now, committed_rev, next, won, why).await;
+                    }
+                }
                 let detail = match &state.unread {
                     (epoch, unread) if *epoch == next.epoch && !unread.is_empty() => {
                         format!("unread: {}", unread.join(", "))
@@ -1821,6 +1826,8 @@ mod fencing;
 mod failover_tests;
 #[cfg(test)]
 pub(crate) mod promotion_tests;
+#[cfg(test)]
+mod scenario_tests;
 
 #[cfg(test)]
 mod tests {

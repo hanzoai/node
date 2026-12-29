@@ -55,6 +55,27 @@ impl Elector {
         })
     }
 
+    /// A record that appeared between the check and the swap: the lease just
+    /// won is ended at once, so that nothing renews it or opens an engine on it.
+    pub(super) async fn give_back(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        now: SystemTime,
+        rev: i64,
+        mut lease: HaWriterLease,
+        won: Outcome,
+        why: String,
+    ) -> Decision {
+        lease.expires_at = system_time_to_rfc3339(now);
+        if let Ok(value) = serde_json::to_vec(&lease) {
+            // Should this not commit, the lease lapses by itself: its holder's
+            // engine is fenced by this step either way.
+            let _ = backend.update(self.service.key, value, rev, 0).await;
+        }
+        let outcome = if won == Outcome::Granted { Outcome::Refused } else { Outcome::Withheld };
+        self.decide(outcome, Some(lease), why)
+    }
+
     /// Demotes the engine and says whether it is confirmed fenced. `writer`
     /// means it may be accepting writes, so elections are held from before the
     /// attempt until the fence is confirmed.
