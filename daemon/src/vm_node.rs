@@ -105,6 +105,29 @@ impl State {
         self.config().join("config.yaml")
     }
 
+    fn boot_id(&self) -> io::Result<String> {
+        use std::io::Read;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let f = opts.open(self.out().join("boot-id"))?;
+        let mut id = String::new();
+        if f.metadata()?.is_file() {
+            f.take(38).read_to_string(&mut id)?;
+        }
+        let id = id.trim();
+        if id.len() != 36 || !id.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
+        }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(id.to_string())
+    }
+
     fn create(&self) -> io::Result<()> {
         for dir in [self.root.clone(), self.config(), self.out()] {
             std::fs::create_dir_all(&dir)?;
@@ -213,6 +236,21 @@ impl VmNode {
         (self.env.load)().map_err(|e| (400u16, e))
     }
 
+    /// A previous transient unit can outlive removal of its configuration.
+    /// Do not require a systemd user bus on a purely direct installation.
+    pub(crate) async fn permit_direct(&self) -> Result<(), Refusal> {
+        let cfg = self.config()?;
+        if cfg.as_ref().is_some_and(|c| c.autostart) {
+            return Err((409, "node.vm also requests autostart".into()));
+        }
+        if cfg.is_some() || self.env.root.try_exists().map_err(|e| (503, e.to_string()))? {
+            if self.unit().await? != Unit::Absent {
+                return Err((409, "hanzo-node unit already owns the guest".into()));
+            }
+        }
+        Ok(())
+    }
+
     async fn systemctl(&self, args: &[&str], limit: Duration) -> Result<run::Ran, Refusal> {
         let mut all = vec!["--user"];
         all.extend_from_slice(args);
@@ -242,23 +280,58 @@ impl VmNode {
         let kube = self.env.kubeconfig.display().to_string();
         let cmd = run::Cmd::new(
             run::Tool::Kubectl,
-            &["--kubeconfig", &kube, "get", "node", name, "-o", "json"],
+            &["--kubeconfig", &kube, "get", "node", name, "-o", "json", "--ignore-not-found"],
             Duration::from_secs(10),
         );
         let ran = (self.env.run)(cmd)
             .await
             .map_err(|e| format!("kubectl did not run: {e}"))?;
         if ran.code != 0 {
-            let why = run::gist(&ran.err);
-            return if why.contains("NotFound") {
-                Ok(None)
-            } else {
-                Err(format!("kubectl exited {}: {why}", ran.code))
-            };
+            return Err(format!("kubectl exited {}: {}", ran.code, run::gist(&ran.err)));
+        }
+        if ran.out.is_empty() {
+            return Ok(None);
         }
         serde_json::from_slice(&ran.out)
             .map(Some)
             .map_err(|e| format!("kubectl gave no JSON: {e}"))
+    }
+
+    fn identity(cfg: &Config, node: &Value) -> Option<String> {
+        let uid = node.pointer("/metadata/uid")?.as_str()?;
+        if uid.is_empty() || node.pointer("/metadata/name")?.as_str()? != cfg.name
+            || node.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        let ip = cfg.ip().to_string();
+        let addresses = node.pointer("/status/addresses")?.as_array()?;
+        addresses.iter().any(|a| a["type"] == "InternalIP" && a["address"] == ip)
+            .then(|| json!({"uid": uid, "name": cfg.name, "data": cfg.data.path}).to_string())
+    }
+
+    fn current_guest(&self, cfg: &Config, n: &Value) -> Option<(String, String)> {
+        let id = self.state().boot_id().ok()?;
+        if !ready(n) || n.pointer("/status/nodeInfo/bootID")?.as_str()? != id {
+            return None;
+        }
+        Some((Self::identity(cfg, n)?, id))
+    }
+
+    // Refuse a pre-existing name before allocating a disk or stopping any
+    // owner. A joined node may reuse only its own persisted identity.
+    async fn check_identity(&self, cfg: &Config) -> Result<(), Refusal> {
+        let joined = match std::fs::read_to_string(self.state().joined()) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err((503, e.to_string())),
+        };
+        let node = self.node(&cfg.name).await.map_err(|e| (503, e))?;
+        match (joined, node) {
+            (None, None) => Ok(()),
+            (Some(saved), Some(n)) if cfg.data.path.is_file()
+                && Self::identity(cfg, &n).as_ref() == Some(&saved) => Ok(()),
+            _ => Err((409, "node identity is already in use or cannot be verified".into())),
+        }
     }
 
     /// Everything the guest is given, written under `<data>/node/`. The order puts what can
@@ -371,6 +444,14 @@ impl VmNode {
             )
         })?;
         self.prepare(cfg, &mke2fs, &space).await?;
+        // Allocation can be slow. A different owner may have registered
+        // since the first check, before the disk was prepared.
+        self.check_identity(cfg).await?;
+        match std::fs::remove_file(self.state().out().join("boot-id")) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err((503, e.to_string())),
+        }
         let args = render::unit_args(cfg, &cfg.digest(), &vm, &self.state().root);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ran = (self.env.run)(run::Cmd::new(
@@ -416,7 +497,7 @@ impl VmNode {
                 crate::proc::rate_limited_eprintln("vm_node.release", &format!("vm-node: {e}"));
             }
         } else {
-            self.watch(cfg.name.clone());
+            self.watch(cfg.clone());
         }
     }
 
@@ -434,17 +515,23 @@ impl VmNode {
     /// One bounded task per hanzod: asks whether the node is Ready until it is, or until
     /// patience ends. A node that has not joined by then is still not joined; the next up or the
     /// next start of hanzod watches again.
-    fn watch(self: &Arc<Self>, name: String) {
+    fn watch(self: &Arc<Self>, cfg: Config) {
         if self.watching.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
+            let name = &cfg.name;
             let end = Instant::now() + me.env.patience;
             loop {
-                if matches!(me.node(&name).await, Ok(Some(n)) if ready(&n)) {
+                let current = me.node(name).await.ok().flatten().and_then(|n| me.current_guest(&cfg, &n));
+                if let Some((identity, id)) = current {
                     let _held = me.gate.lock().await;
-                    let marked = write_atomic(&me.state().joined(), b"joined\n", 0o600)
+                    if !matches!(me.unit().await, Ok(Unit::Running { digest: Some(d) }) if d == cfg.digest())
+                        || me.state().boot_id().ok() != Some(id) {
+                        break;
+                    }
+                    let marked = write_atomic(&me.state().joined(), identity.as_bytes(), 0o600)
                         .and_then(|()| me.release());
                     match marked {
                         Ok(()) => {
@@ -475,6 +562,9 @@ impl VmNode {
         let _held = self.gate.lock().await;
         let unit = self.unit().await?;
         let act = unit::decide(&unit, &cfg.digest(), ask);
+        if matches!(act, Act::Start | Act::Restart) {
+            self.check_identity(cfg).await?;
+        }
         match act {
             Act::Busy => {
                 return Err((
@@ -482,8 +572,8 @@ impl VmNode {
                     "the node VM is stopping; try again when it has stopped".into(),
                 ))
             }
-            Act::Idle => {}
-            Act::Adopt | Act::Drift => self.settle(cfg),
+            Act::Idle | Act::Drift => {}
+            Act::Adopt => self.settle(cfg),
             Act::Start => self.start(cfg).await?,
             Act::Restart => {
                 self.stop().await?;
@@ -494,7 +584,7 @@ impl VmNode {
     }
 
     /// hanzod's own start: adopt a guest that runs, start one that should, report the rest.
-    pub async fn boot(self: &Arc<Self>) {
+    pub async fn boot(self: &Arc<Self>, allow_start: bool) {
         let cfg = match self.config() {
             Ok(Some(cfg)) => cfg,
             Ok(None) => return,
@@ -514,7 +604,7 @@ impl VmNode {
                 Ask {
                     explicit: false,
                     restart: false,
-                    autostart: cfg.autostart,
+                    autostart: cfg.autostart && allow_start,
                 },
             )
             .await
@@ -582,6 +672,7 @@ impl VmNode {
             }
         };
         let up = running.is_some();
+        let drift = running.is_some_and(|d| d.as_deref() != Some(wanted.as_str()));
         let api = SocketAddr::new(cfg.ip().into(), API_PORT);
         let (ready_api, node) = if up {
             tokio::join!(probe::ready(api), self.node(&cfg.name))
@@ -592,11 +683,11 @@ impl VmNode {
             "configured": true,
             "unit": unit,
             "digest": wanted,
-            "drift": running.is_some_and(|d| d.as_deref() != Some(wanted.as_str())),
+            "drift": drift,
             "ip": cfg.ip().to_string(),
             "ready_api": ready_api,
             "node_ready": match node {
-                Ok(Some(n)) => json!(ready(&n)),
+                Ok(Some(n)) => json!(!drift && self.current_guest(&cfg, &n).is_some()),
                 Ok(None) => json!(false),
                 Err(_) => Value::Null,
             },
@@ -672,8 +763,13 @@ pub(crate) mod tests {
         })
     }
 
+    const BOOT_ID: &str = "5704293f-e84d-4e43-995a-d5d921fd6f37";
+
     fn vm_node_object(ready: bool) -> Value {
-        json!({"metadata": {"name": "box-vm"}, "status": {"conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]}})
+        json!({"metadata": {"name": "box-vm", "uid": "test-uid"}, "status": {
+            "nodeInfo": {"bootID": BOOT_ID},
+            "addresses": [{"type":"InternalIP","address":"192.0.2.60"}],
+            "conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]}})
     }
 
     fn rig() -> Rig {
@@ -717,14 +813,7 @@ pub(crate) mod tests {
                     match (name.as_str(), &w.node) {
                         ("box", _) => ok(host_node(true).to_string()),
                         ("box-vm", Some(n)) => ok(n.to_string()),
-                        _ => Ok(Ran {
-                            code: 1,
-                            out: vec![],
-                            err: format!(
-                                "Error from server (NotFound): nodes \"{name}\" not found"
-                            )
-                            .into_bytes(),
-                        }),
+                        _ => ok(String::new()),
                     }
                 }
             }
@@ -796,6 +885,70 @@ pub(crate) mod tests {
         assert!(!ready(
             &json!({"status": {"conditions": [{"type": "MemoryPressure", "status": "True"}]}})
         ));
+    }
+
+    #[tokio::test]
+    async fn competing_autostarts_and_leftover_units_are_held() {
+        let mut r = rig();
+        assert_eq!(r.node.permit_direct().await.unwrap_err().0, 409);
+        r.node.boot(false).await;
+        assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
+        assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+        assert!(!r.node.state().root.exists());
+
+        // A direct-only machine needs no user manager. If an independent
+        // guest's state remains, verify ownership even after config removal.
+        Arc::get_mut(&mut r.node).unwrap().env.load = Arc::new(|| Ok(None));
+        let calls = commands(&r);
+        r.node.permit_direct().await.unwrap();
+        assert_eq!(commands(&r), calls);
+        r.node.state().create().unwrap();
+        running(&r, "old");
+        assert_eq!(r.node.permit_direct().await.unwrap_err().0, 409);
+        r.world.lock().unwrap().unit = "deactivating".into();
+        assert_eq!(r.node.permit_direct().await.unwrap_err().0, 409);
+        r.world.lock().unwrap().unit = "not-found".into();
+        r.node.permit_direct().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuse_name_collision_before_stopping_or_allocating() {
+        let r = rig();
+        for ready in [true, false] {
+            r.world.lock().unwrap().node = Some(vm_node_object(ready));
+            assert_eq!(r.node.up("tester", false).await.unwrap_err().0, 409);
+        }
+        running(&r, "another");
+        assert_eq!(r.node.up("tester", true).await.unwrap_err().0, 409);
+        assert_eq!(count(&r, Tool::Systemctl, "stop"), 0);
+        assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
+        assert_eq!(count(&r, Tool::Hanzo, ""), 0);
+        assert!(!r.node.state().joined().exists());
+        assert!(!r.cfg.data.path.exists());
+    }
+
+    #[tokio::test]
+    async fn node_identity_is_bound_to_the_guest_boot_and_persisted_uid() {
+        let r = rig();
+        let state = r.node.state();
+        state.create().unwrap();
+        let n = vm_node_object(true);
+        let mut wrong = n.clone();
+        wrong["status"]["addresses"][0]["address"] = json!("192.0.2.1");
+        assert!(VmNode::identity(&r.cfg, &wrong).is_none());
+        std::fs::write(state.out().join("boot-id"), BOOT_ID.replace('5', "9")).unwrap();
+        assert!(r.node.current_guest(&r.cfg, &n).is_none());
+        std::fs::write(state.out().join("boot-id"), BOOT_ID).unwrap();
+        let (marker, _) = r.node.current_guest(&r.cfg, &n).unwrap();
+        std::fs::write(state.joined(), marker).unwrap();
+        r.world.lock().unwrap().node = Some(n.clone());
+        assert_eq!(r.node.check_identity(&r.cfg).await.unwrap_err().0, 409);
+        std::fs::write(&r.cfg.data.path, b"fake").unwrap();
+        r.node.check_identity(&r.cfg).await.unwrap();
+        let mut replacement = n;
+        replacement["metadata"]["uid"] = json!("different-uid");
+        r.world.lock().unwrap().node = Some(replacement);
+        assert_eq!(r.node.check_identity(&r.cfg).await.unwrap_err().0, 409);
     }
 
     #[tokio::test]
@@ -917,11 +1070,11 @@ pub(crate) mod tests {
         // A guest that runs the wanted config: adopted.
         let r = rig();
         running(&r, &r.cfg.digest());
-        r.node.boot().await;
+        r.node.boot(true).await;
         assert_eq!(count(&r, Tool::SystemdRun, ""), 0);
         // A guest that runs another config: left running, never restarted by hanzod.
         running(&r, "not-this-one");
-        r.node.boot().await;
+        r.node.boot(true).await;
         assert_eq!(
             (
                 count(&r, Tool::SystemdRun, ""),
@@ -931,14 +1084,14 @@ pub(crate) mod tests {
         );
         // Nothing runs and autostart is on: started.
         r.world.lock().unwrap().unit = "not-found".into();
-        r.node.boot().await;
+        r.node.boot(true).await;
         assert_eq!(count(&r, Tool::SystemdRun, ""), 1);
         // Nothing runs and autostart is off: left alone.
         let mut manual = rig();
         manual.cfg.autostart = false;
         let c = manual.cfg.clone();
         Arc::get_mut(&mut manual.node).unwrap().env.load = Arc::new(move || Ok(Some(c.clone())));
-        manual.node.boot().await;
+        manual.node.boot(true).await;
         assert_eq!(count(&manual, Tool::SystemdRun, ""), 0);
         assert!(!manual.dir.path().join("node").join("config").exists());
     }
@@ -955,8 +1108,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_node_that_reports_ready_has_joined_and_its_token_is_gone() {
         let r = rig();
-        r.world.lock().unwrap().node = Some(vm_node_object(false));
         r.node.up("tester", false).await.unwrap();
+        running(&r, &r.cfg.digest());
+        r.world.lock().unwrap().node = Some(vm_node_object(false));
         let st = State {
             root: r.dir.path().join("node"),
         };
@@ -965,6 +1119,10 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(st.token().exists() && !st.joined().exists());
         r.world.lock().unwrap().node = Some(vm_node_object(true));
+        // A stale Ready condition from an earlier guest cannot finish this join.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(st.token().exists() && !st.joined().exists());
+        std::fs::write(st.out().join("boot-id"), BOOT_ID).unwrap();
         for _ in 0..200 {
             if st.joined().exists() {
                 break;
@@ -1018,6 +1176,11 @@ pub(crate) mod tests {
                 out: vec![],
                 err: b"not signed in".to_vec(),
             }),
+            Tool::Kubectl if c.args[4] == "box-vm" => Ok(Ran {
+                code: 0,
+                out: vec![],
+                err: vec![],
+            }),
             Tool::Kubectl => Ok(Ran {
                 code: 0,
                 out: host_node(true).to_string().into_bytes(),
@@ -1068,7 +1231,11 @@ pub(crate) mod tests {
         let after = r.node.status().await;
         assert_eq!(after["unit"], "active");
         assert_eq!(after["drift"], true);
-        assert_eq!(after["node_ready"], true);
+        assert_eq!(after["node_ready"], false);
+        r.node.state().create().unwrap();
+        std::fs::write(r.node.state().out().join("boot-id"), BOOT_ID).unwrap();
+        running(&r, &r.cfg.digest());
+        assert_eq!(r.node.status().await["node_ready"], true);
         // Unconfigured and invalid sections say so.
         let mut off = rig();
         Arc::get_mut(&mut off.node).unwrap().env.load = Arc::new(|| Ok(None));

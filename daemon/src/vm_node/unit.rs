@@ -34,8 +34,11 @@ pub fn parse_show(text: &str) -> Result<Unit, String> {
     };
     let load = field("LoadState").ok_or("systemctl gave no LoadState")?;
     let active = field("ActiveState").ok_or("systemctl gave no ActiveState")?;
-    if load == "not-found" {
+    if load == "not-found" && active == "inactive" {
         return Ok(Unit::Absent);
+    }
+    if load != "loaded" {
+        return Err(format!("uncertain hanzo-node state: {load}/{active}"));
     }
     match active {
         "inactive" | "failed" => Ok(Unit::Absent),
@@ -187,6 +190,8 @@ mod tests {
             Ok(Unit::Stopping)
         );
         assert!(parse_show(&show("loaded", "mystery", "x")).is_err());
+        assert!(parse_show(&show("not-found", "active", "x")).is_err());
+        assert!(parse_show(&show("error", "inactive", "x")).is_err());
         assert!(parse_show("").is_err());
         assert!(parse_show("LoadState=loaded\n").is_err());
         // A field is a name and an equals sign, not a prefix of another name.

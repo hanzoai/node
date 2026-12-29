@@ -48,6 +48,7 @@ pub struct ClusterCore {
     ledger: Arc<Ledger>,
     upstream: Upstream,
     system_vm: Arc<SystemVm>,
+    vm_transition: Mutex<()>,
     k3s_child: Mutex<Option<Child>>,
     tasksd_child: Mutex<Option<Child>>,
     state_label: StdMutex<String>,
@@ -86,6 +87,7 @@ impl ClusterCore {
             ledger,
             upstream,
             system_vm,
+            vm_transition: Mutex::new(()),
             k3s_child: Mutex::new(None),
             tasksd_child: Mutex::new(None),
             state_label: StdMutex::new("stopped".into()),
@@ -98,6 +100,16 @@ impl ClusterCore {
     /// explicitly enabled and explicit (or auto-discovered host) config exists.
     pub async fn autostart_if_enabled(&self) {
         if !self.system_vm.is_enabled() || !self.system_vm.has_explicit_config() {
+            return;
+        }
+        // Serialize both boot paths and explicit requests without holding
+        // the child/status lock across systemd and Kubernetes calls.
+        let _transition = self.vm_transition.lock().await;
+        if self.k3s_child.lock().await.is_some() || self.system_vm.is_active() {
+            return;
+        }
+        if let Err((_, why)) = self.vm.permit_direct().await {
+            self.ledger.record("hanzod", "cluster.up", &format!("direct VM held: {why}"));
             return;
         }
         match self.system_vm.start("hanzod").await {
@@ -113,8 +125,16 @@ impl ClusterCore {
 
     /// Reads the node VM's unit and adopts, starts or reports it, once, at hanzod's start.
     pub fn spawn_vm_node(self: &Arc<Self>) {
-        let vm = self.vm.clone();
-        tokio::spawn(async move { vm.boot().await });
+        let core = Arc::clone(self);
+        tokio::spawn(async move { core.boot_vm_node().await });
+    }
+
+    async fn boot_vm_node(&self) {
+        let _transition = self.vm_transition.lock().await;
+        if self.k3s_child.lock().await.is_none() && !self.system_vm.is_active() {
+            let direct_auto = self.system_vm.is_enabled() && self.system_vm.has_explicit_config();
+            self.vm.boot(!direct_auto).await;
+        }
     }
 
     pub(crate) fn kubeconfig_path() -> PathBuf {
@@ -302,7 +322,13 @@ impl ClusterCore {
     async fn up(self: &Arc<Self>, who: &str, req: ClusterUpReq) -> Response {
         let requested = req.mode.as_deref().unwrap_or("auto");
         if requested == "vm-node" {
-            return match self.vm.up(who, req.restart.unwrap_or(false)).await {
+            let _transition = self.vm_transition.lock().await;
+            if self.system_vm.is_active() || self.k3s_child.lock().await.as_mut()
+                .is_some_and(|child| !matches!(child.try_wait(), Ok(Some(_)))) {
+                return Response::error(409, "another cluster supervisor is active");
+            }
+            let result = self.vm.up(who, req.restart.unwrap_or(false)).await;
+            return match result {
                 Ok(started) => Response::json(if started { 202 } else { 200 }, &self.status().await),
                 Err((code, why)) => Response::error(code, &why),
             };
@@ -313,6 +339,7 @@ impl ClusterCore {
             return Response::json(200, &self.status().await);
         }
 
+        let _transition = self.vm_transition.lock().await;
         let mut k3s_slot = self.k3s_child.lock().await;
         if let Some(cur) = k3s_slot.as_mut() {
             if matches!(cur.try_wait(), Ok(None)) {
@@ -340,6 +367,11 @@ impl ClusterCore {
             other => other,
         };
 
+        if chosen == "vm-k3s" {
+            if let Err((code, why)) = self.vm.permit_direct().await {
+                return Response::error(code, &why);
+            }
+        }
         match chosen {
             "vm-k3s" if self.system_vm.is_enabled() || self.system_vm.has_explicit_config() => {
                 self.system_vm.apply_overrides(req.cpus, req.memory_mb);
@@ -742,7 +774,8 @@ mod tests {
         };
         let svm = SystemVm::with_host(ledger.clone(), cfg, host);
         let upstream: Upstream = Arc::new(StdMutex::new(None));
-        let core = ClusterCore::with_system_vm(ledger, upstream, svm);
+        let (vm, calls) = crate::vm_node::tests::recorded(ledger.clone(), dir.path().join("node"), "inactive");
+        let core = ClusterCore::with_vms(ledger, upstream, svm, vm);
 
         let resp = core
             .up(
@@ -765,6 +798,15 @@ mod tests {
         assert_eq!(st["state"], "ready");
         assert_eq!(st["system_vm"]["ready"], true);
         assert_eq!(st["system_vm"]["cpus"], 4);
+        core.boot_vm_node().await;
+        let conflict = core.up("test", ClusterUpReq {
+            mode: Some("vm-node".into()),
+            restart: Some(true),
+            ..Default::default()
+        }).await;
+        assert_eq!(conflict.status, 409);
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(core.status().await["system_vm"]["pid"], st["system_vm"]["pid"]);
 
         let down_resp = core.down("hanzod").await;
         assert_eq!(down_resp.status, 200);
@@ -802,7 +844,8 @@ mod tests {
             };
             let svm = SystemVm::with_host(ledger.clone(), cfg, host);
             let upstream: Upstream = Arc::new(StdMutex::new(None));
-            ClusterCore::with_system_vm(ledger, upstream, svm)
+            let (vm, _) = crate::vm_node::tests::recorded(ledger.clone(), dir.path().join("node"), "inactive");
+            ClusterCore::with_vms(ledger, upstream, svm, vm)
         };
 
         // Disabled with explicit config must never start.
