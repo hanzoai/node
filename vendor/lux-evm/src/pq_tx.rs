@@ -1086,56 +1086,220 @@ mod tests {
         assert_eq!(decoded_r[0].encoded_2718()[0], PQ_TX_TYPE);
     }
 
-    /// Deterministic cross-client golden vector for EIP-2718 `0x50` (ML-DSA-65).
+    /// Canonical HIP-0085 / LP-4294 cross-client golden vectors for EIP-2718 `0x50`.
     ///
-    /// Locks the canonical wire RLP bytes, `signing_hash`, `tx_hash`, FIPS 204
-    /// context-separated deterministic ML-DSA-65 signature (`b"lux-evm-pq-tx-v1"`),
-    /// and `HIP-0085` 20-byte sender address (`keccak256(pk)[12..32]`) so Go,
-    /// C++, and Rust stay byte-for-byte identical.
+    /// Every seed is a transparent nothing-up-my-sleeve `SHA-256` digest of its
+    /// specification phrase, and every transaction field carries real protocol
+    /// meaning across the Hanzo (`36963`), Lux (`96369`), and Zoo (`200200`)
+    /// mainnets. Locks exact wire RLP bytes, `signing_hash`, `tx_hash`, FIPS 204
+    /// context-separated deterministic signatures (`b"lux-evm-pq-tx-v1"`), and
+    /// HIP-0085 / scheme-domain-separated sender addresses across Rust, Go, and C++.
     #[test]
-    fn mldsa65_golden_vector_locks_cross_client_wire_parity() {
+    fn hip0085_golden_vectors_lock_cross_client_wire_parity() {
+        use alloy_eips::eip2930::AccessListItem;
         use alloy_primitives::{b256, hex};
         use sha2::{Digest as _, Sha256};
 
-        const GOLDEN_SENDER: Address = address!("879d9cb8a08b5ca7fe643de117d9055ddb55df35");
-        const GOLDEN_PK_KECCAK: B256 =
-            b256!("608bbdd69b905d467358c99d879d9cb8a08b5ca7fe643de117d9055ddb55df35");
-        const GOLDEN_SIGNING_HASH: B256 =
-            b256!("715ce1d8166a9a28d5384b78fbbc44b454eb05c3a6681e2a0bfe11a17ea2784c");
-        const GOLDEN_SIG_KECCAK: B256 =
-            b256!("11eeae6c9dc59f20cb37b3c25b389a026e9da8cdb70c29638ea0f551378738c5");
-        const GOLDEN_TX_HASH: B256 =
-            b256!("f2d5060309fcd21b494918eda22def3dff3009fad86d451997c315bb1d479344");
-        const GOLDEN_RAW_SHA256: B256 =
-            b256!("e579d7bd570d993d0fd055643ca24e742f29e3b012067482946f7c5ed860aa18");
-        const GOLDEN_RAW_LEN: usize = 5321;
-        // 0x50 || rlp_list(0x14c5) || chain_id(36963) || nonce(7) || fees || gas || to || value || data || [] || scheme(1) || pk_hdr(1952) || pk[0..7]
-        const GOLDEN_RAW_PREFIX: &str =
-            "50f914c582906307843b9aca008506fc23ac00830186a09400000000000000000000000000000000000000ff8204d284deadbeefc001b907a0b1f7a2c606aef9";
-        const GOLDEN_RAW_SUFFIX: &str =
-            "e8ff192a99f7fd141e4da7bb213ae900000000000000000000000d191f24292c";
+        struct GoldenSpec {
+            name: &'static str,
+            phrase: &'static str,
+            seed: B256,
+            scheme: PqSigScheme,
+            sender: Address,
+            pk_keccak: B256,
+            signing_hash: B256,
+            sig_keccak: B256,
+            tx_hash: B256,
+            raw_sha256: B256,
+            raw_len: usize,
+            raw_prefix: &'static str,
+            raw_suffix: &'static str,
+        }
 
-        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&Seed::from([0x11u8; 32]));
-        let signed = sample_tx(36963, 7).sign_mldsa65(&sk);
-        let raw = signed.encoded_2718();
+        fn seed_from_phrase(phrase: &str, expected: B256) -> Seed {
+            let digest = Sha256::digest(phrase.as_bytes());
+            assert_eq!(B256::from_slice(&digest), expected, "seed phrase hash");
+            let mut bytes = [0u8; 32];
+            bytes.copy_from_slice(&digest);
+            Seed::from(bytes)
+        }
 
-        assert_eq!(signed.tx().public_key.len(), PqSigScheme::MlDsa65.public_key_len());
-        assert_eq!(signed.signature().len(), PqSigScheme::MlDsa65.signature_len());
-        assert_eq!(keccak256(signed.tx().public_key.as_ref()), GOLDEN_PK_KECCAK);
-        assert_eq!(signed.tx().sender_address(), GOLDEN_SENDER);
-        assert_eq!(signed.tx().signing_hash(), GOLDEN_SIGNING_HASH);
-        assert_eq!(keccak256(signed.signature().as_ref()), GOLDEN_SIG_KECCAK);
-        assert_eq!(*signed.tx_hash(), GOLDEN_TX_HASH);
-        assert_eq!(raw.len(), GOLDEN_RAW_LEN);
-        assert_eq!(B256::from_slice(&Sha256::digest(&raw)), GOLDEN_RAW_SHA256);
-        assert_eq!(hex::encode(&raw[..64]), GOLDEN_RAW_PREFIX);
-        assert_eq!(hex::encode(&raw[raw.len() - 32..]), GOLDEN_RAW_SUFFIX);
+        fn verify_golden(spec: &GoldenSpec, signed: &SignedPqTx) {
+            let raw = signed.encoded_2718();
+            assert_eq!(
+                signed.tx().public_key.len(),
+                spec.scheme.public_key_len(),
+                "{}: pk len",
+                spec.name
+            );
+            assert_eq!(
+                signed.signature().len(),
+                spec.scheme.signature_len(),
+                "{}: sig len",
+                spec.name
+            );
+            assert_eq!(
+                keccak256(signed.tx().public_key.as_ref()),
+                spec.pk_keccak,
+                "{}: pk keccak",
+                spec.name
+            );
+            assert_eq!(
+                signed.tx().sender_address(),
+                spec.sender,
+                "{}: sender",
+                spec.name
+            );
+            assert_eq!(
+                signed.tx().signing_hash(),
+                spec.signing_hash,
+                "{}: signing_hash",
+                spec.name
+            );
+            assert_eq!(
+                keccak256(signed.signature().as_ref()),
+                spec.sig_keccak,
+                "{}: sig keccak",
+                spec.name
+            );
+            assert_eq!(*signed.tx_hash(), spec.tx_hash, "{}: tx_hash", spec.name);
+            assert_eq!(raw.len(), spec.raw_len, "{}: raw_len", spec.name);
+            assert_eq!(
+                B256::from_slice(&Sha256::digest(&raw)),
+                spec.raw_sha256,
+                "{}: raw_sha256",
+                spec.name
+            );
+            assert_eq!(
+                hex::encode(&raw[..64]),
+                spec.raw_prefix,
+                "{}: raw_prefix",
+                spec.name
+            );
+            assert_eq!(
+                hex::encode(&raw[raw.len() - 32..]),
+                spec.raw_suffix,
+                "{}: raw_suffix",
+                spec.name
+            );
 
-        let decoded = LuxTx::decode_2718(&mut &raw[..]).expect("golden 0x50 tx decodes");
-        assert_eq!(*decoded.tx_hash(), GOLDEN_TX_HASH);
-        assert_eq!(
-            decoded.recover_signer().expect("golden ML-DSA-65 signature verifies"),
-            GOLDEN_SENDER
-        );
+            let decoded = LuxTx::decode_2718(&mut &raw[..]).expect("golden 0x50 tx decodes");
+            assert_eq!(*decoded.tx_hash(), spec.tx_hash, "{}: decoded tx_hash", spec.name);
+            assert_eq!(
+                decoded
+                    .recover_signer()
+                    .expect("golden PQ signature verifies"),
+                spec.sender,
+                "{}: recovered sender",
+                spec.name
+            );
+        }
+
+        // Vector 1 — Hanzo Mainnet (36963), ML-DSA-65 canonical transfer (1.0 AI -> 0x...0085)
+        const V1: GoldenSpec = GoldenSpec {
+            name: "V1_MLDSA65_HANZO",
+            phrase: "HIP-0085: Hanzo x Lux x Zoo Post-Quantum EVM Transaction (0x50)",
+            seed: b256!("cd59fb536496333281f52bc7e06aae5e4d1332d8fde7ec0b0a2c563f019d0864"),
+            scheme: PqSigScheme::MlDsa65,
+            sender: address!("1a5b9a5372bbeab5b4eacd35e2373c91986653e6"),
+            pk_keccak: b256!("a7e7076a5edb70a7ffcd2a8b1a5b9a5372bbeab5b4eacd35e2373c91986653e6"),
+            signing_hash: b256!("bd0fc58ce8926474141dc36385764b83d584d29dbc9320c450de467621a27e31"),
+            sig_keccak: b256!("ec5c3e1e8b802d1d6f50d390cb796d0a2e2ef8bee93c53df1741b76b5930c2ac"),
+            tx_hash: b256!("21bfdd5129454e8fa2005bf4dad273f008234c34ef66eed329869c621e8bb5de"),
+            raw_sha256: b256!("1f233d216aff67e09590f5d8f513fbe9fa2439ee5be64adf3e1a51cf71a5ec6d"),
+            raw_len: 5352,
+            raw_prefix: "50f914e482906380843b9aca008505d21dba008253e8940000000000000000000000000000000000000085880de0b6b3a76400009e4849502d303038353a2051",
+            raw_suffix: "275fa9b7d3000000000000000000000000000000000000000000040912161d22",
+        };
+        let v1_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_from_phrase(V1.phrase, V1.seed));
+        let v1_signed = TxPq {
+            chain_id: 36963,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 25_000_000_000,
+            gas_limit: 21_480, // exact intrinsic gas: 21_000 + 30 * 16
+            to: Some(address!("0000000000000000000000000000000000000085")),
+            value: U256::from(1_000_000_000_000_000_000u128), // 1.0 AI
+            data: Bytes::from_static(b"HIP-0085: Quantum-Safe Forever"),
+            access_list: AccessList::default(),
+            sig_scheme: PqSigScheme::MlDsa65,
+            public_key: Bytes::new(),
+        }
+        .sign_mldsa65(&v1_sk);
+        verify_golden(&V1, &v1_signed);
+
+        // Vector 2 — Lux Mainnet (96369), ML-DSA-65 contract creation + LP-4090 access list
+        const V2: GoldenSpec = GoldenSpec {
+            name: "V2_MLDSA65_LUX_CREATE",
+            phrase: "HIP-0085: Hanzo x Lux x Zoo Post-Quantum Contract Creation (0x50)",
+            seed: b256!("28f5a39d27dfd33504f8e65025ffe3d7c98c988f9ff90ec478f46d1fbfabfde7"),
+            scheme: PqSigScheme::MlDsa65,
+            sender: address!("b49a4f58d6bff3c2479065f4ea2aacb79d3312c6"),
+            pk_keccak: b256!("c3326d232d69781cb0be8d71b49a4f58d6bff3c2479065f4ea2aacb79d3312c6"),
+            signing_hash: b256!("fd055aa6841b69ba62b7028a218e3364c393094cd1b274d2d4766f19a18ba5af"),
+            sig_keccak: b256!("6c03e2d2cfbc747ba9d4de61db6e770573ce9b1aec506d93fe3324b918afec0e"),
+            tx_hash: b256!("e7a9d98599afcbd1bdbbdf07badc16f98745dd8c866f23225c9d458a28f5f6bc"),
+            raw_sha256: b256!("ec28cab2db64b0c4b8a4dcf4021893257688b2228eb29678cb1593c59a3b0f67"),
+            raw_len: 5394,
+            raw_prefix: "50f9150e8301787180843b9aca008505d21dba00830186a0808086605060005500f85bf859940200000000000000000000000000000000000006f842a0000000",
+            raw_suffix: "3e71759da6bff40000000000000000000000000000000000000004050a141c24",
+        };
+        let v2_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_from_phrase(V2.phrase, V2.seed));
+        let v2_signed = TxPq {
+            chain_id: 96369,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 25_000_000_000,
+            gas_limit: 100_000, // LP-4090 MLDSA65_GAS
+            to: None,
+            value: U256::ZERO,
+            // PUSH1 0x50 PUSH1 0x00 SSTORE STOP
+            data: Bytes::from_static(&[0x60, 0x50, 0x60, 0x00, 0x55, 0x00]),
+            access_list: AccessList(vec![AccessListItem {
+                // LP-4090 canonical ML-DSA Verify precompile
+                address: address!("0200000000000000000000000000000000000006"),
+                storage_keys: vec![
+                    b256!("0000000000000000000000000000000000000000000000000000000000000050"),
+                    b256!("0000000000000000000000000000000000000000000000000000000000000085"),
+                ],
+            }]),
+            sig_scheme: PqSigScheme::MlDsa65,
+            public_key: Bytes::new(),
+        }
+        .sign_mldsa65(&v2_sk);
+        verify_golden(&V2, &v2_signed);
+
+        // Vector 3 — Zoo Mainnet (200200), ML-DSA-87 NIST Level 5 transfer (1.0 ZOO -> LP-9999)
+        const V3: GoldenSpec = GoldenSpec {
+            name: "V3_MLDSA87_ZOO",
+            phrase: "HIP-0085: Hanzo x Lux x Zoo ML-DSA-87 Transaction (0x50)",
+            seed: b256!("b2fbc021c9f9758893096ec28f1c7aa2e0f38337e8c4921e66ec8100b05eb588"),
+            scheme: PqSigScheme::MlDsa87,
+            sender: address!("26e85146893b755f3715f314aef579859461398a"),
+            pk_keccak: b256!("412324c7c1f0ead83b70615471ace48fa89688968a362279e618ea89d0bc0406"),
+            signing_hash: b256!("dbf4d7abbcd247aa5d20a668713116fef22e353b23269588b3b2e29411ba1ef9"),
+            sig_keccak: b256!("feea8ed52fa2471a5c9a8dc77afccc87193f88f51aef4ce9d8d8f7f16e3bc20b"),
+            tx_hash: b256!("3159bc86dba0b31090e4b78d574798d23679c569e6668b2130185a3295e26a69"),
+            raw_sha256: b256!("120e0496cb65f25d5620deb7086f99c987b26a8398b5cb0bb4d788a411d926ff"),
+            raw_len: 7312,
+            raw_prefix: "50f91c8c83030e0880843b9aca008505d21dba008253f8940000000000000000000000000000000000009999880de0b6b3a76400009f4849502d303038353a20",
+            raw_suffix: "d01819283b7cff0000000000000000000000000000000000050f1821262a343a",
+        };
+        let v3_sk = MlDsaSigningKey::<MlDsa87>::from_seed(&seed_from_phrase(V3.phrase, V3.seed));
+        let v3_signed = TxPq {
+            chain_id: 200200,
+            nonce: 0,
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 25_000_000_000,
+            gas_limit: 21_496, // exact intrinsic gas: 21_000 + 31 * 16
+            to: Some(address!("0000000000000000000000000000000000009999")),
+            value: U256::from(1_000_000_000_000_000_000u128), // 1.0 ZOO
+            data: Bytes::from_static(b"HIP-0085: Zoo Open Intelligence"),
+            access_list: AccessList::default(),
+            sig_scheme: PqSigScheme::MlDsa87,
+            public_key: Bytes::new(),
+        }
+        .sign_mldsa87(&v3_sk);
+        verify_golden(&V3, &v3_signed);
     }
 }
