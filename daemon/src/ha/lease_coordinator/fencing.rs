@@ -180,7 +180,16 @@ impl Elector {
                 };
                 self.demote_confirmed(backend, hook, lease.epoch, &lease.node, follow, writer).await;
             }
-            _ => {}
+            // A step that says nothing about this engine, taken by a node that
+            // still holds elections: once its engine answers as a replica it
+            // takes no writes.
+            _ => {
+                if matches!(backend.get(&self.unfenced_key(), 0, true).await, Ok((_, Some(_))))
+                    && hook.position().await.is_ok_and(|p| p.role == "replica")
+                {
+                    self.release_elections(backend).await;
+                }
+            }
         }
     }
 }

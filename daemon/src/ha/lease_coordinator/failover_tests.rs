@@ -6,6 +6,7 @@
 
 use super::promotion_tests::{lease_of, s, trio, Node, Trio};
 use super::*;
+use crate::ha::promoter::unfenced_prefix;
 
 /// The lease (30 s in these tests), its grace and two steps.
 const BOUND: u64 = 45;
@@ -136,6 +137,12 @@ async fn no_one_is_elected_while_a_writable_holder_sits_behind_a_502() {
     assert!(d.detail.contains("not confirmed fenced"), "{d:?}");
     assert!(t.a.eng.lock().unwrap().primary && t.b.eng.lock().unwrap().promotes.is_empty());
     assert_eq!(lease_of(&t.store).await.epoch, 5);
+    // Not by an operator's grant either, until the record is deleted.
+    t.b.eng.lock().unwrap().primary = true;
+    let d = t.b.elector.grant(&t.store, t0 + s(92)).await;
+    assert_eq!(d.outcome, Outcome::Refused, "{d:?}");
+    assert!(d.detail.contains("/hanzo/ha/pg/unfenced/a"), "{d:?}");
+    t.b.eng.lock().unwrap().primary = false;
     // The hook answers again: a is fenced, and only then may another be elected.
     t.a.eng.lock().unwrap().hook_down = false;
     t.a.eng.lock().unwrap().position = 1;
@@ -297,4 +304,26 @@ async fn a_slow_probe_does_not_carry_the_dead_man_switch_past_the_lease() {
     assert_eq!(d.outcome, Outcome::Renewed, "{d:?}");
     let ttl = t.a.eng.lock().unwrap().ttl_ms.expect("kept alive");
     assert!(ttl <= 28_800 && ttl > 20_000, "{ttl}");
+}
+
+#[tokio::test]
+async fn an_old_holder_back_as_a_replica_after_the_lapse_stops_holding_elections() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized);
+    t.a.eng.lock().unwrap().hook_down = true;
+    t.a.elector.reconcile(&t.store, t0 + s(6)).await;
+    let key = format!("{}a", unfenced_prefix(CANONICAL_PG_WRITER_KEY));
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_some());
+    // Another node was named since, and its lease has lapsed too.
+    let (_, kv) = t.store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
+    let mut lease = lease_of(&t.store).await;
+    (lease.node, lease.epoch) = ("b".into(), 6);
+    let value = serde_json::to_vec(&lease).unwrap();
+    t.store.update(CANONICAL_PG_WRITER_KEY, value, kv.unwrap().mod_revision, 0).await.unwrap();
+    {
+        let mut a = t.a.eng.lock().unwrap();
+        (a.hook_down, a.primary, a.position) = (false, false, 1);
+    }
+    t.a.elector.reconcile(&t.store, t0 + s(40)).await;
+    assert!(t.store.get(&key, 0, false).await.unwrap().1.is_none());
 }
