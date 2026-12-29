@@ -27,6 +27,10 @@ pub(crate) struct Eng {
     pub(crate) position_down: bool,
     /// The hook answers 502 to everything, as when it cannot reach the engine.
     pub(crate) hook_down: bool,
+    /// How long the probe of this engine takes.
+    pub(crate) probe_delay: Duration,
+    /// The ttl of the last keepalive or promote.
+    pub(crate) ttl_ms: Option<u64>,
     /// How long the hook takes to answer `/position`.
     pub(crate) position_delay: Duration,
     /// The hook never answers `/position`.
@@ -130,6 +134,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             e.promoted_epoch = epoch;
                             e.promotes.push(epoch);
                             e.unread = serde_json::from_value(body["unread"].clone()).unwrap_or_default();
+                            e.ttl_ms = body["ttl_ms"].as_u64();
                             e.deadline = e.ttl.map(|t| std::time::Instant::now() + t);
                             (200, "{}".into())
                         }
@@ -144,7 +149,8 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             (409, String::new())
                         } else {
                             e.keepalives.push(epoch);
-                            let ms = body["ttl_ms"].as_u64().unwrap_or(0);
+                            e.ttl_ms = body["ttl_ms"].as_u64();
+                            let ms = e.ttl_ms.unwrap_or(0);
                             e.deadline = e.ttl.map(|_| std::time::Instant::now() + Duration::from_millis(ms));
                             (200, "{}".into())
                         }
@@ -215,7 +221,11 @@ pub(super) async fn node(id: &str, dir: &std::path::Path, primary: bool, positio
             (false, true) => Verdict::Primary,
             (false, false) => Verdict::NotPrimary,
         };
-        Box::pin(async move { v })
+        let delay = e.probe_delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            v
+        })
     });
     Node { eng, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
 }
