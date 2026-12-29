@@ -4488,6 +4488,10 @@ pub(crate) mod tests {
 
     /// A CA and the server and client it issued, all ML-DSA-65; a different `tag` is a different CA.
     pub(crate) fn generate_ephemeral_pure_pq_pki(tag: &str) -> EphemeralPurePqPki {
+        generate_named_pure_pq_pki(tag, &["localhost", "hanzod-quasar.hanzo.internal"])
+    }
+
+    pub(crate) fn generate_named_pure_pq_pki(tag: &str, server_names: &[&str]) -> EphemeralPurePqPki {
         let ca_seed: [u8; 32] = Sha256::digest(format!("test-quasar-pq-ca-{tag}").as_bytes()).into();
         let srv_seed: [u8; 32] = Sha256::digest(format!("test-quasar-pq-server-{tag}").as_bytes()).into();
         let cli_seed: [u8; 32] = Sha256::digest(format!("test-quasar-pq-client-{tag}").as_bytes()).into();
@@ -4528,7 +4532,7 @@ pub(crate) mod tests {
             &srv_pub,
             &ca_seed,
             false,
-            &["localhost", "hanzod-quasar.hanzo.internal"],
+            server_names,
         );
         let client_cert_pem = mldsa65_x509_pem(
             3,
