@@ -140,6 +140,7 @@ With no command, runs the daemon.
   chain         run the chain with validator flags
   ha-serve      run the state store only
   ha-preflight  check the state store settings a restart would load
+  ha-fence      stop this machine's database engines from taking writes
   posture       report this host's hardening
   harden        harden this host
   tap-up        create the network device the cluster VM uses
@@ -166,6 +167,7 @@ enum CliAction {
     TapUp(Vec<String>),
     HaPreflight(Option<String>),
     HaServe,
+    HaFence,
     Install(Vec<String>),
     Uninstall(Vec<String>),
     Status,
@@ -185,6 +187,12 @@ const HA_PREFLIGHT_USAGE: &str = "\
 usage: hanzod ha-preflight [unit-file]
 
 Check the HA state store settings a restart would load.";
+
+const HA_FENCE_USAGE: &str = "\
+usage: hanzod ha-fence
+
+Fence the engines this machine's HA hooks name, without a running daemon. Run it
+when hanzod has stopped (the service's ExecStopPost) with the hooks' environment.";
 
 const STATUS_USAGE: &str = "\
 usage: hanzod status
@@ -235,6 +243,14 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
             Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(HA_SERVE_USAGE),
             Some(a) => CliAction::UnknownSubcommandArg {
                 cmd: "ha-serve",
+                arg: a.to_string(),
+            },
+        },
+        "ha-fence" => match rest.first().map(String::as_str) {
+            None => CliAction::HaFence,
+            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(HA_FENCE_USAGE),
+            Some(a) => CliAction::UnknownSubcommandArg {
+                cmd: "ha-fence",
                 arg: a.to_string(),
             },
         },
@@ -428,6 +444,27 @@ fn main() -> ExitCode {
                     ExitCode::from(1)
                 }
             };
+        }
+        CliAction::HaFence => {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("hanzod ha-fence: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let env = |k: &str| std::env::var(k).ok();
+            let mut code = ExitCode::SUCCESS;
+            for (service, fenced) in rt.block_on(ha::hooks::fence_local(&env)) {
+                match fenced {
+                    Ok(()) => println!("hanzod ha-fence: {service} fenced"),
+                    Err(e) => {
+                        eprintln!("hanzod ha-fence: {service} NOT CONFIRMED FENCED: {e}");
+                        code = ExitCode::from(1);
+                    }
+                }
+            }
+            return code;
         }
         CliAction::Install(rest) => {
             return ExitCode::from(service::run_install(&rest) as u8);
@@ -956,6 +993,7 @@ mod cli_tests {
             ("worker", WORKER_USAGE),
             ("status", STATUS_USAGE),
             ("ha-preflight", HA_PREFLIGHT_USAGE),
+            ("ha-fence", HA_FENCE_USAGE),
         ] {
             for flag in ["--help", "-h", "help"] {
                 assert_eq!(
@@ -964,7 +1002,7 @@ mod cli_tests {
                 );
             }
         }
-        for cmd in ["ha-serve", "worker", "status"] {
+        for cmd in ["ha-serve", "ha-fence", "worker", "status"] {
             assert_eq!(
                 parse_cli_args(&s(&[cmd, "--bogus"]), false),
                 CliAction::UnknownSubcommandArg {

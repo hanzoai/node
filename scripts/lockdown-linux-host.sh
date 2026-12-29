@@ -220,6 +220,7 @@ DeviceAllow=/dev/zero rw
 DeviceAllow=/dev/urandom r
 DeviceAllow=/dev/random r
 ExecStart=/usr/local/bin/hanzod
+ExecStopPost=-/usr/local/bin/hanzod ha-fence
 Restart=always
 RestartSec=3
 TimeoutStopSec=180
