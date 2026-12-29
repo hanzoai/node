@@ -2577,6 +2577,42 @@ async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
     StorageBackend::stop(&b).await;
 }
 
+/// Model a 60-second unrelated transfer, not a transport timeout. The old
+/// ReadIndex path went straight through catch_up_from; exercise that same
+/// serialized path beside today's confirmed reads on the very same follower.
+#[tokio::test(start_paused = true)]
+async fn a_busy_pull_cannot_strand_two_confirmed_lease_reads_after_their_pushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    let held = b.pull_mu.lock().await;
+    let old_pg = b.catch_up_from("other-responder", 1, false);
+    let old_kv = b.catch_up_from("other-responder", 2, false);
+    let pg = b.catch_up_read("other-responder", 1);
+    let kv = b.catch_up_read("other-responder", 2);
+    tokio::pin!(old_pg, old_kv, pg, kv);
+    assert!(futures_util::poll!(&mut old_pg).is_pending());
+    assert!(futures_util::poll!(&mut old_kv).is_pending());
+    assert!(futures_util::poll!(&mut pg).is_pending());
+    assert!(futures_util::poll!(&mut kv).is_pending());
+
+    let rec = entry(&b, 3, "/hanzo/ha/pg/writer", "one");
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_secs(1), &mut pg).await.unwrap().unwrap();
+    assert!(futures_util::poll!(&mut kv).is_pending());
+    let rec = entry(&b, 3, "/hanzo/ha/kv/master", "two");
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_secs(1), &mut kv).await.unwrap().unwrap();
+    assert_eq!(b.store.current_revision(), 2);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures_util::poll!(&mut old_pg).is_pending());
+    assert!(futures_util::poll!(&mut old_kv).is_pending());
+    drop(held);
+    old_pg.await.unwrap();
+    old_kv.await.unwrap();
+    StorageBackend::stop(&b).await;
+}
+
 #[tokio::test]
 async fn read_index_rejects_a_push_after_a_vote_or_term_change() {
     for (writer, term) in [("n1", 3), ("n0", 4)] {
