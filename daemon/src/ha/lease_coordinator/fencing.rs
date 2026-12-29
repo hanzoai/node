@@ -5,24 +5,74 @@
 //! when a writer could not be shown to be fenced.
 //!
 //! A writer whose hook does not answer may still be accepting writes. Its node
-//! then holds an `unfenced` record in the quorum, and no other member is
-//! elected while it stands. The record has no expiry: the node removes it once
-//! its engine confirms a fence or a keepalive, or an operator deletes it after
-//! confirming the engine is down.
+//! then holds an `unfenced` record in the quorum, with whether the engine's
+//! durability floor was on: a write is acknowledged only with a replica. The
+//! node removes the record once its engine confirms a fence or a keepalive.
+//! Until then another member is elected only when the floor was on and every
+//! other member has detached from that engine; otherwise an operator deletes
+//! the record after proving the engine is down.
 
 use super::*;
-use crate::ha::promoter::{prefix_end, unfenced_prefix, HookError};
+use crate::ha::promoter::{prefix_end, unfenced_prefix, HookError, Position};
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Unfenced {
+    epoch: u64,
+    #[serde(default)]
+    floor: bool,
+}
+
+/// What this node knows of its own engine.
+#[derive(Debug, Default)]
+pub(super) struct Engine {
+    /// The floor as last read.
+    floor: bool,
+    /// A fence was confirmed and nothing has opened the engine since.
+    fenced: bool,
+}
 
 impl Elector {
     fn unfenced_key(&self) -> String {
         format!("{}{}", unfenced_prefix(self.service.key), self.node_id)
     }
 
+    pub(super) fn observed(&self, p: &Position) {
+        let mut engine = self.engine.lock().unwrap();
+        engine.floor = p.floor;
+        // A primary that would acknowledge a write alone is not the engine
+        // that was confirmed fenced.
+        if p.role == "primary" && !p.floor {
+            engine.fenced = false;
+        }
+    }
+
+    /// Before the engine is asked to open. A promotion rewrites the floor, so
+    /// until it is read again it is not known to be on.
+    pub(super) fn opening(&self, promoting: bool) {
+        let mut engine = self.engine.lock().unwrap();
+        engine.fenced = false;
+        engine.floor &= !promoting;
+    }
+
     /// Records that this node's engine may be writable beyond the lease's reach.
+    /// Never for an engine whose fence is confirmed.
     async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64) {
-        let value = epoch.to_string().into_bytes();
-        match backend.create(&self.unfenced_key(), value, 0).await {
-            Ok(_) | Err(BackendError::KeyExists) => {}
+        let record = {
+            let engine = self.engine.lock().unwrap();
+            if engine.fenced {
+                return;
+            }
+            Unfenced { epoch, floor: engine.floor }
+        };
+        let (key, value) = (self.unfenced_key(), serde_json::to_vec(&record).unwrap_or_default());
+        let written = match backend.get(&key, 0, false).await {
+            Ok((_, None)) => backend.create(&key, value, 0).await.map(|_| ()),
+            Ok((_, Some(kv))) if kv.value != value => backend.update(&key, value, kv.mod_revision, 0).await.map(|_| ()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(()) | Err(BackendError::KeyExists) => {}
             Err(e) => crate::proc::rate_limited_eprintln(
                 "ha.unfenced",
                 &format!("hanzod ha {}: cannot record that this engine is unfenced: {e}", self.service.name),
@@ -37,22 +87,61 @@ impl Elector {
         }
     }
 
-    /// Why no one else may be elected: another member's engine was not
-    /// confirmed fenced.
-    pub(super) async fn unfenced_elsewhere(&self, backend: &Arc<dyn StorageBackend>) -> Option<String> {
+    /// Other members' records, as `(member, key, floor was on)`.
+    async fn records_elsewhere(&self, backend: &Arc<dyn StorageBackend>) -> Result<Vec<(String, String, bool)>, BackendError> {
         let prefix = unfenced_prefix(self.service.key);
-        let kvs = match backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await {
-            Ok((_, kvs)) => kvs,
-            Err(e) => return Some(e.to_string()),
-        };
+        let (_, kvs) = backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await?;
         let own = self.unfenced_key();
-        kvs.iter().find(|kv| kv.key != own).map(|kv| {
-            let key = kv.key.as_str();
-            format!(
-                "member {}'s engine was not confirmed fenced; if it is down for good, delete {key}",
-                key.strip_prefix(&prefix).unwrap_or(key)
-            )
-        })
+        Ok(kvs
+            .into_iter()
+            .filter(|kv| kv.key != own)
+            .map(|kv| {
+                let floor = serde_json::from_slice::<Unfenced>(&kv.value).is_ok_and(|u| u.floor);
+                (kv.key.strip_prefix(&prefix).unwrap_or(&kv.key).to_string(), kv.key.clone(), floor)
+            })
+            .collect())
+    }
+
+    pub(super) async fn floored_elsewhere(&self, backend: &Arc<dyn StorageBackend>) -> bool {
+        self.records_elsewhere(backend).await.is_ok_and(|r| r.iter().any(|(_, _, floor)| *floor))
+    }
+
+    /// Why no one else may be elected: another member's engine was not
+    /// confirmed fenced, and can not be shown to be unable to acknowledge a
+    /// write. It can not when its floor was on and every other member is, by a
+    /// position published since the lease lapsed, a primary or a replica that
+    /// follows no one. `Ok` names the members whose record was passed so.
+    pub(super) async fn unfenced_elsewhere(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        members: &[String],
+        positions: &[(PositionRecord, bool)],
+    ) -> Result<Vec<String>, String> {
+        let mut passed = Vec::new();
+        for (member, key, floor) in self.records_elsewhere(backend).await.map_err(|e| e.to_string())? {
+            let held = format!("member {member}'s engine was not confirmed fenced");
+            if !floor {
+                return Err(format!(
+                    "{held} and its durability floor is not known to have been on; once it is proven stopped, delete {key}"
+                ));
+            }
+            let attached: Vec<&str> = members
+                .iter()
+                .filter(|m| **m != member)
+                .filter(|m| {
+                    !positions.iter().any(|(r, fresh)| *fresh && &r.node == *m && (r.role == "primary" || r.detached))
+                })
+                .map(String::as_str)
+                .collect();
+            if !attached.is_empty() {
+                return Err(format!(
+                    "{held} and {} not shown to have detached from it; once it is proven stopped, delete {key}",
+                    attached.join(", ")
+                ));
+            }
+            passed.push(member);
+        }
+        Ok(passed)
     }
 
     /// A record that appeared between the check and the swap: the lease just
@@ -103,6 +192,7 @@ impl Elector {
         }
         match done {
             Ok(()) => {
+                self.engine.lock().unwrap().fenced = true;
                 self.release_elections(backend).await;
                 true
             }
@@ -120,6 +210,7 @@ impl Elector {
             (at, unread) if *at == epoch => unread.clone(),
             _ => Vec::new(),
         };
+        self.opening(true);
         hook.promote_unread(self.service.name, epoch, &self.node_id, self.service.key, &unread, ttl).await
     }
 
@@ -155,6 +246,7 @@ impl Elector {
                     self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true).await;
                     return;
                 }
+                self.opening(false);
                 let ka = || hook.keepalive(name, lease.epoch, &self.node_id, key, left());
                 let kept = match ka().await {
                     // The lease is this node's at an epoch the engine has not

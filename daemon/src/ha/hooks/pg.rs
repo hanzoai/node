@@ -231,12 +231,15 @@ pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Role, WAL position, WAL timeline, and whether the hook's role is a superuser. A standby is ranked by what it
+/// Role, WAL position, WAL timeline, whether a commit waits for a standby, whether a standby follows no one,
+/// and whether the hook's role is a superuser. A standby is ranked by what it
 /// has flushed, received or replayed: it may have acknowledged a commit it has not applied yet.
 const POSITION: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
     THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END \
     - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    (current_setting('synchronous_standby_names') <> '' AND current_setting('synchronous_commit') NOT IN ('off', 'local'))::text, \
+    (current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver))::text, \
     current_setting('is_superuser')";
 
 /// What the hook runs to read role, WAL position, WAL timeline, backup label, and whether its role is a superuser
@@ -245,6 +248,8 @@ const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN
     THEN GREATEST(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
     hanzo_ha.backup_label_timeline(), \
+    (current_setting('synchronous_standby_names') <> '' AND current_setting('synchronous_commit') NOT IN ('off', 'local'))::text, \
+    (current_setting('primary_conninfo') = '' AND NOT EXISTS (SELECT FROM pg_stat_wal_receiver))::text, \
     current_setting('is_superuser')";
 
 /// Parse `hanzo_ha.backup_label_timeline()` return values:
@@ -293,8 +298,8 @@ impl<S: Sql> Backend for PgBackend<S> {
             // The timeline is the newest one any WAL segment on disk carries: the
             // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
             let r = self.sql.rows(POSITION).await?;
-            let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
-            unprivileged(row.get(3).map(String::as_str))?;
+            let row = r.first().filter(|r| r.len() == 6).ok_or_else(|| HookError::Engine("no position row".into()))?;
+            unprivileged(row.get(5).map(String::as_str))?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
             let pos = row[1]
                 .split('.')
@@ -305,7 +310,8 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .ok()
                 .filter(|t| *t > 0)
                 .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
-            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None })
+            let (floor, detached) = (row[3] == "true", row[4] == "true");
+            Ok(Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, detached })
         })
     }
 
@@ -334,9 +340,9 @@ impl<S: Sql> Backend for PgBackend<S> {
                 Ok(r) => {
                     let row = r
                         .first()
-                        .filter(|r| r.len() == 5)
+                        .filter(|r| r.len() == 7)
                         .ok_or_else(|| HookError::Engine("no position row".into()))?;
-                    unprivileged(row.get(4).map(String::as_str))?;
+                    unprivileged(row.get(6).map(String::as_str))?;
                     let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
                     let pos = row[1]
                         .split('.')
@@ -348,7 +354,9 @@ impl<S: Sql> Backend for PgBackend<S> {
                         .filter(|t| *t > 0)
                         .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
                     let backup = parse_backup_label(&row[3]);
-                    Ok((Reading { role, position: Some(pos), timeline: Some(timeline), linked: None }, backup))
+                    let (floor, detached) = (row[4] == "true", row[5] == "true");
+                    let reading = Reading { role, position: Some(pos), timeline: Some(timeline), linked: None, floor, detached };
+                    Ok((reading, backup))
                 }
                 Err(e) if lacks_the_right(&e) => {
                     Ok((self.role_position().await?, Err(e)))
@@ -415,6 +423,29 @@ impl<S: Sql> Backend for PgBackend<S> {
             self.settled("transaction_read_only", |v| v == "off").await?;
             for slot in &self.replication_slots {
                 self.sql.exec(&format!("SELECT hanzo_ha.ensure_slot({})", quote_lit(slot))).await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// An empty `primary_conninfo` starts no walreceiver. Refused without a follow template: a standby
+    /// detached could then never be pointed at a writer again.
+    fn detach(&self) -> BoxFut<'_, Result<(), HookError>> {
+        Box::pin(async move {
+            if self.follow_conninfo.is_none() {
+                return Err(HookError::Unsupported("no follow conninfo configured".into()));
+            }
+            if !self.in_recovery().await? {
+                return Err(HookError::Unsupported("only a standby detaches".into()));
+            }
+            self.sql.exec("ALTER SYSTEM SET primary_conninfo = ''").await?;
+            self.sql.exec("SELECT pg_reload_conf()").await?;
+            let deadline = tokio::time::Instant::now() + self.settle;
+            while !self.role_position().await?.detached {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(HookError::Engine("the walreceiver did not stop".into()));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Ok(())
         })
@@ -633,6 +664,9 @@ pub(crate) mod tests {
                     return Ok(vec![vec![v]]);
                 }
                 let su = if is_super(&p) { "on" } else { "off" }.to_string();
+                let set = |k: &str| p.live.get(k).cloned().unwrap_or_default();
+                let floor = (!set("synchronous_standby_names").is_empty()).to_string();
+                let detached = set("primary_conninfo").is_empty().to_string();
                 if sql == BACKUP_TIMELINE {
                     if p.no_files {
                         return Err(HookError::Engine("fake: permission denied for function backup_label_timeline (SQLSTATE 42501)".into()));
@@ -645,13 +679,13 @@ pub(crate) mod tests {
                         return Err(HookError::Engine("fake: permission denied for function backup_label_timeline (SQLSTATE 42501)".into()));
                     }
                     let b = p.backup_raw.clone().unwrap_or_else(|| p.backup.map(|t| t.to_string()).unwrap_or_default());
-                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), b, su]]);
+                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), b, floor, detached, su]]);
                 }
                 if sql == IN_RECOVERY {
                     return Ok(vec![vec![p.recovery.to_string(), su]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text,") && sql.ends_with("current_setting('is_superuser')") {
-                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), su]]);
+                    return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), floor, detached, su]]);
                 }
                 Err(HookError::Engine(format!("fake: unhandled {sql}")))
             })
@@ -803,6 +837,7 @@ pub(crate) mod tests {
             follow: Some("10.0.0.57:5432".into()),
             ttl_ms: Some(30_000),
             unread: Vec::new(),
+            detach: false,
         }
     }
 
@@ -1292,6 +1327,7 @@ pub(crate) mod tests {
             follow: None,
             ttl_ms: Some(30_000),
             unread: Vec::new(),
+            detach: false,
         };
         b.make_writable(&c).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();

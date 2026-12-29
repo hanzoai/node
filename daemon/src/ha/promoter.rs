@@ -66,6 +66,12 @@ pub struct Position {
     /// does not tell.
     #[serde(default)]
     pub linked: Option<bool>,
+    /// The engine acknowledges a write only with a replica.
+    #[serde(default)]
+    pub floor: bool,
+    /// A replica configured to follow no writer.
+    #[serde(default)]
+    pub detached: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +103,8 @@ struct Call<'a> {
     /// Members whose position a promotion was decided without.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     unread: &'a [String],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    detach: bool,
 }
 
 /// What a hook that refused said, so the log names the cause (an unreachable
@@ -273,9 +281,10 @@ impl Hook {
         follow: Option<&str>,
         ttl_ms: Option<u64>,
         unread: &[String],
+        detach: bool,
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, unread })
+        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, unread, detach })
             .map_err(|e| HookError::Failed(e.to_string()))?;
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
@@ -298,7 +307,7 @@ impl Hook {
         ttl: Duration,
     ) -> Result<(), HookError> {
         let ttl_ms = Some(ttl.as_millis() as u64);
-        self.call("/promote", service, epoch, holder, key, None, ttl_ms, unread, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/promote", service, epoch, holder, key, None, ttl_ms, unread, false, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -309,7 +318,12 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, follow, None, &[], HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, follow, None, &[], false, HOOK_TRANSITION_TIMEOUT).await
+    }
+
+    /// Demotes a replica and has it follow no writer at all.
+    pub async fn detach(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
+        self.call("/demote", service, epoch, holder, key, None, None, &[], true, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn keepalive(
@@ -329,6 +343,7 @@ impl Hook {
             None,
             Some(ttl.as_millis() as u64),
             &[],
+            false,
             HOOK_TIMEOUT,
         )
         .await
@@ -350,6 +365,8 @@ pub struct PositionRecord {
     /// `None` is unknown, never "re-seeded".
     #[serde(default)]
     pub reseeded: Option<bool>,
+    #[serde(default)]
+    pub detached: bool,
     pub updated_at: String,
 }
 
@@ -513,6 +530,7 @@ mod tests {
                 fenced_epoch: LEASE_EPOCH,
                 ready,
                 reseeded: Some(true),
+                detached: false,
                 updated_at: String::new(),
             },
             true,

@@ -98,6 +98,9 @@ pub struct Call {
     /// Members whose position a promotion was decided without.
     #[serde(default)]
     pub unread: Vec<String>,
+    /// For a demote: a replica is told to follow no writer at all.
+    #[serde(default)]
+    pub detach: bool,
 }
 
 /// Writable-for-this-long after a promote that names no ttl.
@@ -118,6 +121,10 @@ pub struct Position {
     /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linked: Option<bool>,
+    /// A write is acknowledged only with a replica: the engine's durability floor is on.
+    pub floor: bool,
+    /// A replica configured to follow no writer.
+    pub detached: bool,
 }
 
 /// Source metadata read from `backup_label.old` on a Postgres volume.
@@ -151,6 +158,8 @@ pub struct Reading {
     pub timeline: Option<u64>,
     /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
     pub linked: Option<bool>,
+    pub floor: bool,
+    pub detached: bool,
 }
 
 /// The engine-specific primitives. Each verifies its own effect before returning.
@@ -176,6 +185,9 @@ pub trait Backend: Send + Sync {
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>>;
     /// Become a writable primary. Returns once the engine is a primary that accepts writes.
     fn make_writable<'a>(&'a self, call: &'a Call) -> BoxFut<'a, Result<(), HookError>>;
+    /// Stop following any writer, and stay that way until told to follow one.
+    /// Returns once the engine reports it.
+    fn detach(&self) -> BoxFut<'_, Result<(), HookError>>;
     /// Follow a new writer.
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>>;
 }
@@ -300,7 +312,7 @@ impl<B: Backend> Hook<B> {
             (self.backend.role_position().await?, true)
         };
         self.observe(reading.timeline);
-        let Reading { role, position, timeline, linked } = reading;
+        let Reading { role, position, timeline, linked, floor, detached } = reading;
         Ok(Position {
             linked: linked.filter(|_| role == Role::Replica),
             role,
@@ -309,6 +321,8 @@ impl<B: Backend> Hook<B> {
             fenced_epoch: rec.epoch,
             ready: self.ready.load(Ordering::SeqCst),
             reseeded,
+            floor,
+            detached: detached && role == Role::Replica,
         })
     }
 
@@ -346,6 +360,9 @@ impl<B: Backend> Hook<B> {
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         *self.until.lock().unwrap() = None;
         self.backend.fence_writes().await?;
+        if call.detach && self.backend.role_position().await?.role == Role::Replica {
+            self.backend.detach().await?;
+        }
         if let Some(addr) = call.follow.as_deref().filter(|_| call.holder != self.node) {
             self.backend.follow(addr).await?;
         }

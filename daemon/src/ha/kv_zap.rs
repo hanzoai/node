@@ -1062,6 +1062,7 @@ pub(crate) mod tests {
                 ttl_ms: Some(5000),
                 follow: None,
                 unread: Vec::new(),
+                detach: false,
             };
             backend.make_writable(&call).await.expect("promotion");
             backend.fence_writes().await.expect("fencing after promotion");

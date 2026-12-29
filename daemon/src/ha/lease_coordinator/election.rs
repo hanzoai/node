@@ -60,6 +60,37 @@ impl Elector {
         Some(lease)
     }
 
+    /// The members whose record was passed, once the lease is already won; see
+    /// [`Elector::unfenced_elsewhere`].
+    pub(super) async fn blocked_after_swap(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        now: SystemTime,
+        replaced: Option<i64>,
+        won: &HaWriterLease,
+    ) -> Result<Vec<String>, String> {
+        let ttl = Duration::from_secs(won.ttl_seconds);
+        let records = self.read_positions(backend, now, replaced, ttl).await.map_err(|e| e.to_string())?;
+        self.unfenced_elsewhere(backend, &self.active_members(backend), &records).await
+    }
+
+    /// A member's record stands and its engine's floor was on: a replica here is
+    /// told to follow no one, so that engine has nobody to acknowledge a write
+    /// with. It follows again when a new lease names a writer.
+    pub(super) async fn detach_for_election(&self, backend: &Arc<dyn StorageBackend>, hook: &Hook, lease: &HaWriterLease) {
+        if lease.node == self.node_id || !self.floored_elsewhere(backend).await {
+            return;
+        }
+        match hook.position().await {
+            Ok(p) if p.role == "replica" && !p.detached => {}
+            _ => return,
+        }
+        let (name, key) = (self.service.name, self.service.key);
+        if let Err(e) = hook.detach(name, lease.epoch, &lease.node, key).await {
+            self.hook_failed("detach", &e);
+        }
+    }
+
     /// Every member's last published position and whether it is fresh: inside
     /// the lease ttl and, when the lease record at `lapsed` has ended, written
     /// after that lease's mark. One written before may predate its last commits.
@@ -117,9 +148,6 @@ impl Elector {
         if self.hook().is_none() {
             return Ok(Vec::new());
         }
-        if let Some(why) = self.unfenced_elsewhere(backend).await {
-            return Err(why);
-        }
         let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
         if now < expires + policy.renew_interval {
             return Err("waiting out the old holder's fencing grace".into());
@@ -129,6 +157,7 @@ impl Elector {
             Err(e) => return Err(e.to_string()),
         };
         let members = self.active_members(backend);
+        self.unfenced_elsewhere(backend, &members, &records).await?;
         if lease.node == self.node_id {
             behind(&self.node_id, lease.epoch, &members, &records).map_or(Ok(()), Err)?;
         } else {
@@ -145,6 +174,7 @@ impl Elector {
             Ok(p) => p,
             Err(e) => return self.hook_failed("position", &e),
         };
+        self.observed(&p);
         let key = format!("{}{}", positions_prefix(self.service.key), self.node_id);
         // No position is unread: the record from before must not stand in for it.
         let Some(position) = p.position else {
@@ -161,6 +191,7 @@ impl Elector {
             fenced_epoch: p.fenced_epoch,
             ready: p.ready,
             reseeded: p.reseeded,
+            detached: p.detached,
             updated_at: system_time_to_rfc3339(now),
         };
         let Ok(value) = serde_json::to_vec(&rec) else { return };
