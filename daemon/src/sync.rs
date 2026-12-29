@@ -879,6 +879,10 @@ impl SyncCore {
             },
         );
         let now = now_unix();
+        // record() also returns Ok for a refused HTTP response so callers can
+        // inspect its status. Only an accepted beat can trigger publication.
+        #[cfg(unix)]
+        let accepted = matches!(&outcome, Ok((200..=299, _, _)));
         let result = {
             let mut st = self.state.lock().unwrap();
             st.compute.hardware = Some(hw);
@@ -893,16 +897,15 @@ impl SyncCore {
         };
         self.keep(next.as_ref());
         #[cfg(unix)]
-        if let (Ok(_), Some(link), Some(token)) = (&result, next.as_ref(), token.as_deref()) {
+        if let (true, Some(link), Some(token)) = (accepted, next.as_ref(), token.as_deref()) {
             self.publish(&api, token, &link.id);
         }
         result
     }
 
-    /// Puts this computer on its organisation's network, once per link: linking
-    /// is all it takes. The service forwards to the door and carries the device
-    /// id, so two computers never share a name. A refusal is tried again at the
-    /// next beat.
+    /// After an accepted heartbeat, request publication under the same bearer.
+    /// The overlay independently checks the caller's authority. A refusal leaves
+    /// the link intact and publication pending until the next accepted beat.
     #[cfg(unix)]
     fn publish(&self, api: &str, token: &str, id: &str) {
         if self.published.lock().unwrap().as_deref() == Some(id) {
@@ -2019,6 +2022,37 @@ pub(crate) mod tests {
         assert_eq!(core.published.lock().unwrap().as_deref(), Some("dev_a"));
         let sent = beat(vec![(200, "{}")]);
         assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_accepted_beat_can_request_publication() {
+        let (core, _dir) = test_core();
+        let (api, sent) = cloud(vec![
+            (201, r#"{"id":"dev_a"}"#),
+            (403, "{}"), // refused beat
+            (503, "{}"), // unavailable registry
+            (200, "{}"),
+            (403, "{}"), // declined publication after an accepted beat
+            (200, "{}"),
+            (201, "{}"), // publication succeeds
+        ]);
+        core.config.lock().unwrap().cloud_api = api;
+        for (status, published) in [(403, None), (503, None), (200, None), (200, Some("dev_a"))] {
+            let out = core.beat_with(Some("tok".into()), &[]).unwrap();
+            assert_eq!(out["status"], status);
+            assert_eq!(out["registered"], status == 200);
+            assert_eq!(out["machine_id"], "dev_a");
+            assert_eq!(core.published.lock().unwrap().as_deref(), published);
+        }
+        let sent = sent.join().unwrap();
+        let beat = "POST /v1/devices/dev_a/heartbeat ";
+        let publish = "POST /v1/network/services ";
+        let expected = ["POST /v1/devices ", beat, beat, beat, publish, beat, publish];
+        assert_eq!(sent.len(), expected.len(), "{sent:?}");
+        for (line, prefix) in sent.iter().zip(expected) {
+            assert!(line.starts_with(prefix), "{sent:?}");
+        }
     }
 
     #[test]
