@@ -95,6 +95,9 @@ pub struct Call {
     /// How long the engine may stay writable without another keepalive.
     #[serde(default)]
     pub ttl_ms: Option<u64>,
+    /// Members whose position a promotion was decided without.
+    #[serde(default)]
+    pub unread: Vec<String>,
 }
 
 /// Writable-for-this-long after a promote that names no ttl.
@@ -111,6 +114,9 @@ pub struct Position {
     /// False while the engine holds writes a newer writer never saw and has not
     /// been re-seeded from that writer.
     pub reseeded: bool,
+    /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked: Option<bool>,
 }
 
 /// Source metadata read from `backup_label.old` on a Postgres volume.
@@ -151,6 +157,11 @@ pub trait Backend: Send + Sync {
             let backup = self.restored_from().await;
             Ok((role, position, timeline, backup))
         })
+    }
+    /// Whether a replica's link to its writer is up. An engine that started
+    /// with no writer to follow reports it down until it is pointed at one.
+    fn linked(&self) -> BoxFut<'_, Option<bool>> {
+        Box::pin(async { None })
     }
     /// Refuse every write and drop writers. Returns once a write is refused.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>>;
@@ -242,7 +253,9 @@ impl<B: Backend> Hook<B> {
             self.observe(timeline);
             (role, position, timeline, true)
         };
+        let linked = if role == Role::Replica { self.backend.linked().await } else { None };
         Ok(Position {
+            linked,
             role,
             position,
             timeline,
@@ -279,6 +292,7 @@ impl<B: Backend> Hook<B> {
                 holder: call.holder.clone(),
                 reseed_above,
                 fenced_at_unix,
+                unread: Vec::new(),
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         *self.until.lock().unwrap() = None;
@@ -353,6 +367,7 @@ impl<B: Backend> Hook<B> {
                 holder: call.holder.clone(),
                 reseed_above: None,
                 fenced_at_unix: None,
+                unread: call.unread.clone(),
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         self.backend.make_writable(call).await?;
@@ -470,7 +485,7 @@ mod tests {
     use super::*;
 
     fn call(epoch: u64, holder: &str) -> Call {
-        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000) }
+        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), unread: Vec::new() }
     }
 
     async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {
@@ -528,7 +543,7 @@ mod tests {
     #[tokio::test]
     async fn a_restarted_hook_fences_the_engine_until_promote_or_keepalive() {
         let d = tempfile::tempdir().unwrap();
-        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into(), reseed_above: None, fenced_at_unix: None }).unwrap();
+        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 4, holder: "dgx".into(), reseed_above: None, fenced_at_unix: None, unread: Vec::new() }).unwrap();
         let (addr, st) = kvt::fake(true, 10).await;
         let h = Hook::new("dgx", Fence::new(d.path().join("fence")), KvBackend::new(addr, None, 1));
         h.init().await.unwrap();
@@ -565,6 +580,16 @@ mod tests {
         assert_eq!(h.keepalive(&call(8, "evo")).await.unwrap_err().status(), 409, "a newer epoch needs a promote");
         h.demote(&call(9, "dgx")).await.unwrap();
         assert_eq!(h.keepalive(&call(7, "evo")).await.unwrap_err().status(), 409, "a demoted engine cannot be renewed");
+    }
+
+    #[tokio::test]
+    async fn a_kv_replica_says_whether_its_link_is_up() {
+        let (h, st, _d) = kv_hook("van", false, 7).await;
+        assert_eq!(h.position().await.unwrap().linked, Some(true));
+        st.lock().unwrap().link_down = true;
+        assert_eq!(h.position().await.unwrap().linked, Some(false));
+        st.lock().unwrap().master = true;
+        assert_eq!(h.position().await.unwrap().linked, None, "a primary has no link");
     }
 
     #[tokio::test]
@@ -772,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn a_mark_an_older_hanzod_left_on_no_timeline_is_not_one_any_timeline_exceeds() {
         let (h, f, d) = pg_hook("dgx", true, 9000);
-        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 13, holder: "evo".into(), reseed_above: Some(0), fenced_at_unix: None }).unwrap();
+        Fence::new(d.path().join("fence")).persist(FenceRecord { epoch: 13, holder: "evo".into(), reseed_above: Some(0), fenced_at_unix: None, unread: Vec::new() }).unwrap();
         standby(&f, 1, Some(1));
         assert!(!h.position().await.unwrap().reseeded);
     }
@@ -822,6 +847,7 @@ mod tests {
                 holder: "dgx".into(),
                 reseed_above: Some(6),
                 fenced_at_unix: None,
+                unread: Vec::new(),
             })
             .unwrap();
         {
@@ -844,6 +870,7 @@ mod tests {
                 holder: "evo".into(),
                 reseed_above: Some(11),
                 fenced_at_unix: Some(1_798_500_000),
+                unread: Vec::new(),
             })
             .unwrap();
         {

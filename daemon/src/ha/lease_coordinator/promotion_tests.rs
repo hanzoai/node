@@ -25,6 +25,12 @@ pub(crate) struct Eng {
     pub(crate) misconfigured: bool,
     /// The hook cannot read the engine: `/position` answers 503.
     pub(crate) position_down: bool,
+    /// The hook never answers `/position`.
+    pub(crate) position_hangs: bool,
+    /// A replica's link to its writer is down.
+    pub(crate) link_down: bool,
+    /// Members the last promote was told it was decided without.
+    pub(crate) unread: Vec<String>,
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
@@ -83,10 +89,13 @@ pub(crate) async fn serve(eng: Shared) -> String {
                 let body: serde_json::Value =
                     serde_json::from_slice(&buf[head_end..]).unwrap_or(serde_json::Value::Null);
                 let epoch = body["epoch"].as_u64().unwrap_or(0);
+                if line.starts_with("GET /position") && eng.lock().unwrap().position_hangs {
+                    std::future::pending::<()>().await;
+                }
                 let (status, out) = {
                     let mut e = eng.lock().unwrap();
                     if line.starts_with("GET /position") && e.position_down {
-                        (503, String::new())
+                        (502, serde_json::json!({ "error": "kv: AUTH refused" }).to_string())
                     } else if line.starts_with("GET /position") {
                         (
                             200,
@@ -96,6 +105,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
                                 "reseeded": true,
+                                "linked": (!e.primary).then_some(!e.link_down),
                             })
                             .to_string(),
                         )
@@ -109,6 +119,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                             e.fenced_epoch = epoch;
                             e.promoted_epoch = epoch;
                             e.promotes.push(epoch);
+                            e.unread = serde_json::from_value(body["unread"].clone()).unwrap_or_default();
                             e.deadline = e.ttl.map(|t| std::time::Instant::now() + t);
                             (200, "{}".into())
                         }
@@ -143,9 +154,9 @@ pub(crate) async fn serve(eng: Shared) -> String {
     format!("http://{addr}")
 }
 
-struct Node {
-    eng: Shared,
-    elector: Elector,
+pub(super) struct Node {
+    pub(super) eng: Shared,
+    pub(super) elector: Elector,
 }
 
 fn lease_config(id: &str, hook: Hook) -> LeaseCoordinatorConfig {
@@ -175,7 +186,7 @@ fn pg_service(id: &str) -> ServiceLease {
     }
 }
 
-async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, ready: bool) -> Node {
+pub(super) async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, ready: bool) -> Node {
     let eng: Shared = Arc::new(StdMutexT::new(Eng {
         primary,
         position,
@@ -199,7 +210,7 @@ async fn node(id: &str, dir: &std::path::Path, primary: bool, position: u64, rea
     Node { eng, elector: Elector::with_verifier(&cfg, pg_service(id), verify) }
 }
 
-async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime) {
+pub(super) async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: SystemTime) {
     let l = HaWriterLease {
         key: CANONICAL_PG_WRITER_KEY.into(),
         node: holder.into(),
@@ -213,22 +224,22 @@ async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: S
     b.create(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&l).unwrap(), 0).await.unwrap();
 }
 
-async fn lease_of(b: &Arc<dyn StorageBackend>) -> HaWriterLease {
+pub(super) async fn lease_of(b: &Arc<dyn StorageBackend>) -> HaWriterLease {
     let (_, kv) = b.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
     serde_json::from_slice(&kv.unwrap().value).unwrap()
 }
 
-struct Trio {
+pub(super) struct Trio {
     _dir: tempfile::TempDir,
     _qdir: tempfile::TempDir,
-    store: Arc<dyn StorageBackend>,
-    a: Node,
-    b: Node,
-    c: Node,
+    pub(super) store: Arc<dyn StorageBackend>,
+    pub(super) a: Node,
+    pub(super) b: Node,
+    pub(super) c: Node,
 }
 
 /// a holds the lease at epoch 5 and is primary; b and c are replicas.
-async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
+pub(super) async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
     let dir = tempfile::tempdir().unwrap();
     let qdir = tempfile::tempdir().unwrap();
     let store = single(qdir.path()).await;
@@ -240,7 +251,7 @@ async fn trio(pos: (u64, u64, u64)) -> (Trio, SystemTime) {
     (Trio { _dir: dir, _qdir: qdir, store, a, b, c }, t0)
 }
 
-fn s(n: u64) -> Duration {
+pub(super) fn s(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 

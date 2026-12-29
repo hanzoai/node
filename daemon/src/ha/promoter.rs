@@ -60,6 +60,10 @@ pub struct Position {
     /// Absent from a hook that does not report it, which reads as unknown.
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// Whether a replica's link to its writer is up; absent where the hook
+    /// does not tell.
+    #[serde(default)]
+    pub linked: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,21 @@ struct Call<'a> {
     follow: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl_ms: Option<u64>,
+    /// Members whose position a promotion was decided without.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unread: &'a [String],
+}
+
+/// What a hook that refused said, so the log names the cause (an unreachable
+/// engine, a refused password) and not only the status.
+fn answered(path: &str, code: u16, body: &[u8]) -> HookError {
+    let reason = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(|s| s.chars().take(200).collect::<String>()));
+    HookError::Failed(match reason {
+        Some(r) => format!("hook {path} answered {code}: {r}"),
+        None => format!("hook {path} answered {code}"),
+    })
 }
 
 /// A local hook is the only kind there is: a hook that names another host
@@ -184,7 +203,7 @@ impl Hook {
                 200 => String::from_utf8(resp.payload)
                     .map_err(|e| HookError::Failed(format!("hook {path}: utf8: {e}"))),
                 409 => Err(HookError::Stale),
-                c => Err(HookError::Failed(format!("hook {path} answered {c}"))),
+                c => Err(answered(path, c, &resp.payload)),
             }
         };
         tokio::time::timeout(timeout, fut)
@@ -227,7 +246,9 @@ impl Hook {
             match res {
                 Ok(r) => r.into_string().map_err(|e| HookError::Failed(e.to_string())),
                 Err(ureq::Error::Status(409, _)) => Err(HookError::Stale),
-                Err(ureq::Error::Status(c, _)) => Err(HookError::Failed(format!("hook {path} answered {c}"))),
+                Err(ureq::Error::Status(c, r)) => {
+                    Err(answered(path, c, r.into_string().unwrap_or_default().as_bytes()))
+                }
                 Err(e) => Err(HookError::Failed(format!("hook {path}: {e}"))),
             }
         })
@@ -249,15 +270,29 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
         ttl_ms: Option<u64>,
+        unread: &[String],
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms })
+        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, unread })
             .map_err(|e| HookError::Failed(e.to_string()))?;
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
     pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", service, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
+        self.promote_unread(service, epoch, holder, key, &[]).await
+    }
+
+    /// A promotion decided by a majority, without the position of `unread`,
+    /// which the engine's fence record keeps.
+    pub async fn promote_unread(
+        &self,
+        service: &str,
+        epoch: u64,
+        holder: &str,
+        key: &str,
+        unread: &[String],
+    ) -> Result<(), HookError> {
+        self.call("/promote", service, epoch, holder, key, None, None, unread, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -268,7 +303,7 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, follow, None, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, follow, None, &[], HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn keepalive(
@@ -287,6 +322,7 @@ impl Hook {
             key,
             None,
             Some(ttl.as_millis() as u64),
+            &[],
             HOOK_TIMEOUT,
         )
         .await
@@ -348,6 +384,29 @@ pub fn majority_quorum(n: usize) -> usize {
     n / 2 + 1
 }
 
+/// The first fresh member whose engine is strictly further on than `me`'s, if
+/// any, or that `me` has no fresh position to compare with. Asked of an engine
+/// that already answers as a primary before it takes a lapsed lease back: a
+/// primary restarted on an old or empty dataset must not become the copy the
+/// others resync from. A stale or superseded primary is not counted.
+pub fn behind(
+    me: &str,
+    lease_epoch: u64,
+    members: &[String],
+    records: &[(PositionRecord, bool)],
+) -> Option<String> {
+    let rank = |r: &PositionRecord| (r.timeline, r.position);
+    let Some((mine, _)) = records.iter().find(|(r, f)| r.node == me && *f) else {
+        return Some("no fresh position of this node".into());
+    };
+    records
+        .iter()
+        .filter(|(r, f)| *f && r.node != me && members.contains(&r.node))
+        .filter(|(r, _)| !(r.role == "primary" && unacknowledged(r, lease_epoch).is_some()))
+        .find(|(r, _)| rank(r) > rank(mine))
+        .map(|(r, _)| format!("member {} is ahead ({} > {})", r.node, r.position, mine.position))
+}
+
 /// May `me` promote? Yes when:
 /// - `me` is a member with a fresh, ready, acknowledged position record,
 /// - at least a strict >50% majority (`majority_quorum(members.len())`) of
@@ -360,8 +419,10 @@ pub fn majority_quorum(n: usize) -> usize {
 ///   ordered by timeline then position, ties to the lowest id.
 ///
 /// An engine that was superseded and not re-seeded, or is a primary below the
-/// lease epoch, holds writes the writer never acknowledged: it never promotes,
-/// and it does not count as ahead of those that can.
+/// lease epoch, never promotes. Such a primary holds a tail no one
+/// acknowledged and does not count as ahead. Such a standby does: it may be the
+/// one synchronous standby that acknowledged the last commit, and promoting a
+/// member behind it would lose that commit.
 pub fn eligible(
     me: &str,
     _holder: &str,
@@ -407,11 +468,14 @@ pub fn eligible(
         if r.reseeded.is_none() {
             return Err(format!("member {} does not report whether it was re-seeded", r.node));
         }
-        if unacknowledged(r, lease_epoch).is_some() {
+        let unfit = unacknowledged(r, lease_epoch).is_some();
+        if unfit && r.role == "primary" {
             continue;
         }
-        if rank(r) > rank(mine) || (rank(r) == rank(mine) && r.node.as_str() < me) {
-            return Err(format!("member {} is ahead ({} >= {})", r.node, r.position, mine.position));
+        // A member that cannot promote never wins a tie it cannot take.
+        if rank(r) > rank(mine) || (!unfit && rank(r) == rank(mine) && r.node.as_str() < me) {
+            let alone = if unfit { "; it cannot promote itself, so an operator decides" } else { "" };
+            return Err(format!("member {} is ahead ({} >= {}){alone}", r.node, r.position, mine.position));
         }
     }
     Ok(())
@@ -514,10 +578,22 @@ mod tests {
     }
 
     #[test]
-    fn a_superseded_member_does_not_block_those_that_can_promote() {
+    fn a_superseded_primary_does_not_block_those_that_can_promote() {
         let mut recs = vec![rec("b", 99, true), rec("c", 10, true)];
+        recs[0].0.role = "primary".into();
         recs[0].0.reseeded = Some(false);
         assert!(ok("c", &recs).is_ok(), "its tail was never acknowledged");
+    }
+
+    #[test]
+    fn a_standby_that_cannot_promote_blocks_one_that_is_behind_it() {
+        // b alone acknowledged the last commit and is not re-seeded; c lags.
+        let mut recs = vec![rec("b", 99, true), rec("c", 90, true)];
+        recs[0].0.reseeded = Some(false);
+        let why = ok("c", &recs).unwrap_err();
+        assert!(why.contains("member b is ahead") && why.contains("cannot promote itself"), "{why}");
+        recs[0].0.position = 90;
+        assert!(ok("c", &recs).is_ok(), "level: b cannot take the tie");
     }
 
     #[test]
