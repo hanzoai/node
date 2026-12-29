@@ -51,7 +51,7 @@ struct Link {
 }
 
 impl Link {
-    async fn open(target: String) -> Link {
+    async fn open(target: watch::Receiver<Option<SocketAddr>>) -> Link {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mode = Arc::new(AtomicU8::new(PASS));
@@ -66,7 +66,9 @@ impl Link {
                     continue;
                 };
                 let m = Arc::clone(&m);
-                let target = target.clone();
+                let Some(target) = *target.borrow() else {
+                    continue;
+                };
                 let mut rx = rx.clone();
                 rx.borrow_and_update();
                 tokio::spawn(async move {
@@ -123,7 +125,7 @@ impl Link {
 struct Cluster {
     ids: Vec<String>,
     dirs: Vec<tempfile::TempDir>,
-    listen: Vec<String>,
+    targets: Vec<watch::Sender<Option<SocketAddr>>>,
     links: Vec<Vec<Option<Link>>>,
     nodes: Vec<Option<Arc<Arc<QuasarBackend>>>>,
 }
@@ -138,19 +140,18 @@ impl Cluster {
     async fn new(n: usize) -> Cluster {
         let ids: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
         let dirs: Vec<_> = (0..n).map(|_| tempfile::tempdir().unwrap()).collect();
-        let mut listen = Vec::new();
-        for _ in 0..n {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listen.push(l.local_addr().unwrap().to_string());
-        }
+        // Keep fault-injection links stable across restarts. Each backend
+        // binds port zero itself: probing and releasing a port first lets
+        // another listener (including one of these links) claim it.
+        let targets: Vec<_> = (0..n).map(|_| watch::channel(None).0).collect();
         let mut links: Vec<Vec<Option<Link>>> = Vec::new();
         for i in 0..n {
             let mut row = Vec::new();
-            for j in 0..n {
+            for (j, target) in targets.iter().enumerate() {
                 row.push(if i == j {
                     None
                 } else {
-                    Some(Link::open(listen[j].clone()).await)
+                    Some(Link::open(target.subscribe()).await)
                 });
             }
             links.push(row);
@@ -158,7 +159,7 @@ impl Cluster {
         let mut c = Cluster {
             ids,
             dirs,
-            listen,
+            targets,
             links,
             nodes: (0..n).map(|_| None).collect(),
         };
@@ -176,7 +177,7 @@ impl Cluster {
             .map(|j| PeerInfo {
                 id: self.ids[j].clone(),
                 addr: if i == j {
-                    self.listen[i].clone()
+                    "127.0.0.1:0".to_string()
                 } else {
                     self.links[i][j].as_ref().unwrap().addr.to_string()
                 },
@@ -185,7 +186,7 @@ impl Cluster {
         let mut cfg = QuasarConfig {
             data_dir: self.dirs[i].path().to_path_buf(),
             node_id: self.ids[i].clone(),
-            listen_addr: self.listen[i].clone(),
+            listen_addr: "127.0.0.1:0".to_string(),
             advertise_addr: String::new(),
             peers,
             quorum: self.ids.len() / 2 + 1,
@@ -202,13 +203,21 @@ impl Cluster {
 
     async fn boot(&mut self, i: usize) {
         let b = QuasarBackend::open(self.cfg(i)).await.unwrap();
+        let addr = b.bound_peer_addr().expect("missing backend listener");
+        assert_ne!(addr.port(), 0);
+        self.targets[i].send_replace(Some(addr));
         self.nodes[i] = Some(Arc::new(b));
     }
 
-    async fn restart(&mut self, i: usize) {
+    async fn stop_node(&mut self, i: usize) {
+        self.targets[i].send_replace(None);
         if let Some(b) = self.nodes[i].take() {
             b.stop().await;
         }
+    }
+
+    async fn restart(&mut self, i: usize) {
+        self.stop_node(i).await;
         self.boot(i).await;
         self.nodes[i].as_ref().unwrap().start().await.unwrap();
     }
@@ -243,10 +252,8 @@ impl Cluster {
     }
 
     async fn stop(&mut self) {
-        for n in self.nodes.iter_mut() {
-            if let Some(b) = n.take() {
-                b.stop().await;
-            }
+        for i in 0..self.nodes.len() {
+            self.stop_node(i).await;
         }
     }
 }
@@ -807,9 +814,7 @@ async fn a_writer_whose_disk_fails_hands_the_cluster_to_the_next_member() {
     seed(&cluster).await;
 
     // n0 comes back onto a disk where its term cannot be written.
-    if let Some(b) = cluster.nodes[0].take() {
-        b.stop().await;
-    }
+    cluster.stop_node(0).await;
     std::fs::create_dir(cluster.dirs[0].path().join(crate::ha::hardstate::TMP_FILE)).unwrap();
     cluster.boot(0).await;
 
