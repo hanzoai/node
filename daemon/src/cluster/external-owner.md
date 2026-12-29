@@ -67,10 +67,24 @@ and manager observations, and a separate process holding real kernel locks.
 The proposed provisioning authority owns a fixed read-only digest file
 `/etc/hanzo/k3s-owner.sha256` and a separate empty read-only
 `/etc/hanzo/k3s-supervisor.lock`. Never replace either inode during operation.
-The digest binds the service UID, VM home, memory ledger path, approved VM
-binary, forward and rollback daemon digests, existing SystemVm arguments and
-boot settings, and existing persistent root device, inode and exact size.
+The rehearsal uses the `hanzo-system-vm-owner-v2` digest. It binds the
+service UID, VM home, memory ledger path, approved VM binary, forward and
+rollback daemon digests, guarded SystemVm arguments and boot settings, and
+existing persistent root device, inode and exact size. The first argument
+is `--require-existing-persist=DEV:INO` from the checked file, before
+`run`. A v1 pin covers different arguments and cannot qualify. Never retry
+with the unguarded form. Local daemon conflict detection recognizes both
+prefix spellings, but process discovery alone cannot exclude a second owner.
 The pin alone does not verify the binary, guest payload, every mount or disk.
+
+The matching Linux VM CLI must support the existing-only mode. It requires
+an absolute VM home, a working directory without `vm.json`, a direct root
+disk, its lock sidecar and current guest-generation stamp, and continuous
+descriptor locks through attachment. The identity and size are pinned.
+The guest can still write the disk. Secondary disks and archive-required
+storage are incompatible. Stop if either is required. Never remove a data
+disk from the plan to pass this check. The rehearsal rejects extra disks
+and leaves sidecar, stamp and storage checks to the VMM.
 
 The guarded daemon would hold a nonblocking flock and a PID-visible record
 lock on the pin. Keep this inode dedicated. POSIX record locks are released

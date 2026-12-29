@@ -151,6 +151,9 @@ impl Site<'_> {
                     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
                 })
                 && cfg.tap.is_some()
+                // The pinned existing-only VMM rejects secondary disks.
+                // Never omit them silently to make an incompatible site fit.
+                && cfg.disks.is_empty()
                 && cfg.expose_host.is_empty()
                 && cfg.boot_cmd.as_ref().is_some_and(|v| !v.trim().is_empty())
                 && self.home.is_absolute()
@@ -178,18 +181,28 @@ impl Site<'_> {
         Ok(file)
     }
 
+    fn existing_args(&self, m: &Metadata) -> Check<Vec<String>> {
+        require(m.dev() > 0 && m.ino() > 0, Denied::Identity)?;
+        let mut args = self.cfg.build_args();
+        args.insert(
+            0,
+            format!("--require-existing-persist={}:{}", m.dev(), m.ino()),
+        );
+        Ok(args)
+    }
+
     fn expected(&self, disk: &File) -> Check<String> {
         let m = meta(disk)?;
         // Bind the actual daemon argv renderer and the non-argv fields, not a
         // second parser or a VM command reconstructed from shell text.
         let bytes = serde_json::to_vec(&(
-            "hanzo-system-vm-owner-v1",
+            "hanzo-system-vm-owner-v2",
             self.uid,
             self.home,
             self.ledger,
             self.vm_sha256,
             self.daemon_sha256,
-            self.cfg.build_args(),
+            self.existing_args(&m)?,
             &self.cfg.boot_cmd,
             self.cfg.headroom_mb,
             self.cfg.ready_timeout,

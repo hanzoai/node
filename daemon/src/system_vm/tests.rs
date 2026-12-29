@@ -643,6 +643,15 @@ fn cmdline_persist_conflict_detection_handles_both_flag_forms() {
 
     assert!(cmdline_holds_persist_disk(split_form, "dgx-k3s"));
     assert!(cmdline_holds_persist_disk(eq_form, "dgx-k3s"));
+    let pinned = b"hanzo-vm\0--require-existing-persist=7:81\0run\0--stdio\0--persist=dgx-k3s\0";
+    let split_pin = b"hanzo-vm\0--require-existing-persist\x007:81\0run\0--persist\0dgx-k3s\0";
+    assert!(cmdline_holds_persist_disk(pinned, "dgx-k3s"));
+    assert!(cmdline_holds_persist_disk(split_pin, "dgx-k3s"));
+    assert!(!cmdline_holds_persist_disk(pinned, "dgx"));
+    assert!(!cmdline_holds_persist_disk(
+        b"hanzo-vm\0other\0run\0--persist=dgx-k3s\0",
+        "dgx-k3s"
+    ));
     assert!(!cmdline_holds_persist_disk(other_disk, "dgx-k3s"));
     assert!(!cmdline_holds_persist_disk(other_bin, "dgx-k3s"));
 }

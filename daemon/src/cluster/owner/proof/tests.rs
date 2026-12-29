@@ -90,6 +90,29 @@ fn rejects_unprotected_or_drifted_identity_without_creating_disks() {
     assert!(matches!(s.pinned(), Err(Denied::File)));
 }
 
+#[test]
+fn existing_disk_prefix_is_bound_to_the_checked_file_and_visible_to_local_control() {
+    let (_tmp, root) = fixture();
+    let mut cfg = config();
+    let s = site(&root, &cfg);
+    let m = meta(&s.pinned().unwrap().disk).unwrap();
+    let args = s.existing_args(&m).unwrap();
+    assert_eq!(
+        args[0],
+        format!("--require-existing-persist={}:{}", m.dev(), m.ino())
+    );
+    assert_eq!(args[1..], cfg.build_args());
+    assert_eq!(&args[1..4], &["run", "--stdio", "--persist=test"]);
+    let proc = format!("hanzo-vm\0{}\0", args.join("\0"));
+    assert!(crate::system_vm::cmdline_holds_persist_disk(
+        proc.as_bytes(),
+        &cfg.name
+    ));
+    cfg.disks.push("/secondary.ext4:rw".into());
+    assert!(cfg.validate().is_ok());
+    assert!(matches!(site(&root, &cfg).disk(), Err(Denied::Profile)));
+}
+
 struct Mock(Daemon, Option<bool>);
 impl Manager for Mock {
     fn running(&self) -> Check<Daemon> {
