@@ -24,6 +24,10 @@ struct Meddled {
     stale: Option<(&'static str, u64)>,
     /// Once the lease is written, nothing can be listed.
     fails_after_swap: bool,
+    /// A delete is held until this is told, and applied then.
+    late_delete: Option<Arc<tokio::sync::Notify>>,
+    /// A delete sent earlier lands just before this key is next swapped.
+    deleted_before_swap: std::sync::atomic::AtomicBool,
     /// A swap of any other record answers that it did not commit.
     refuses_swaps: bool,
     /// The write of the lease after the first one does not commit.
@@ -86,12 +90,18 @@ impl StorageBackend for Meddled {
                 let _ = self.inner().create(record, b"{}".to_vec(), 0).await;
             }
         }
+        if self.deleted_before_swap.swap(false, Ordering::SeqCst) {
+            self.inner().delete(key, revision).await?;
+        }
         if self.refuses_swaps && key != CANONICAL_PG_WRITER_KEY {
             return Ok((revision, None, false));
         }
         self.inner().update(key, value, revision, lease).await
     }
     async fn delete(&self, key: &str, revision: i64) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        if let Some(held) = &self.late_delete {
+            held.notified().await;
+        }
         self.inner().delete(key, revision).await
     }
     async fn compact(&self, revision: i64) -> Result<i64, BackendError> {
@@ -362,6 +372,30 @@ async fn a_swap_that_does_not_commit_is_not_reported_as_written() {
     let written = el.put_if_changed(&slots, "test", Instant::now() + s(5), &store, key.clone(), b"new".to_vec()).await;
     assert!(written.is_err(), "{written:?}");
     assert_eq!(t.store.get(&key, 0, false).await.unwrap().1.unwrap().value, b"old");
+}
+
+#[tokio::test]
+async fn a_late_delete_does_not_take_the_next_record_with_it() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    let el = &t.a.elector;
+    let mut policy = el.current_policy();
+    policy.renew_interval_ms = 200;
+    el.apply_policy(&policy);
+    let held = Arc::new(tokio::sync::Notify::new());
+    let store: Arc<dyn StorageBackend> = Arc::new(Meddled { late_delete: Some(held.clone()), ..Meddled::over(&t.store) });
+    // The delete is not waited for; the same instant writes the record again.
+    el.hold_elections(&store, 5, t0).await;
+    el.release_elections(&store).await;
+    el.hold_elections(&store, 5, t0).await;
+    held.notify_one();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some(), "written, and gone");
+
+    // It lands between the read and the swap instead: the record is created.
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(Meddled { deleted_before_swap: true.into(), ..Meddled::over(&t.store) });
+    el.hold_elections(&store, 5, t0 + s(1)).await;
+    assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
 }
 
 /// Two members step at once, and neither writes the lease before both have

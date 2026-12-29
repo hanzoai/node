@@ -23,6 +23,10 @@ struct Unfenced {
     /// When its writer last wrote it.
     #[serde(default)]
     at: String,
+    /// Which write of its writer this is: no two are the same value, so each
+    /// write moves the record's revision and a delete sent before it misses.
+    #[serde(default)]
+    write: u64,
 }
 
 /// What this node knows of its own engine.
@@ -36,6 +40,8 @@ pub(super) struct Engine {
     /// Whether this step's probe found the engine writable, or could not
     /// tell what answered; `None` when no probe ran.
     writable: Option<bool>,
+    /// Unfenced records written so far.
+    writes: u64,
     /// A fence was confirmed and nothing has opened the engine since.
     fenced: bool,
 }
@@ -121,22 +127,31 @@ impl Elector {
     /// Records that this node's engine may be writable beyond the lease's reach.
     /// Never for an engine whose fence is confirmed. A quorum that does not
     /// answer in time does not hold up the fence that follows.
-    async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64, now: SystemTime) {
+    pub(super) async fn hold_elections(&self, backend: &Arc<dyn StorageBackend>, epoch: u64, now: SystemTime) {
         let record = {
-            let engine = self.engine.lock().unwrap();
+            let mut engine = self.engine.lock().unwrap();
             if engine.fenced {
                 return;
             }
-            Unfenced { epoch, floor: engine.floor, at: system_time_to_rfc3339(now) }
+            engine.writes += 1;
+            Unfenced { epoch, floor: engine.floor, at: system_time_to_rfc3339(now), write: engine.writes }
         };
         let (key, value) = (self.unfenced_key(), serde_json::to_vec(&record).unwrap_or_default());
-        let slots = &self.record_slots;
-        match self.put_if_changed(slots, "unfenced-write", self.read_deadline(), backend, key, value).await {
-            Ok(()) | Err(BackendError::KeyExists) => {}
-            Err(e) => crate::proc::rate_limited_eprintln(
+        let (slots, deadline) = (&self.record_slots, self.read_deadline());
+        // A delete or a write sent earlier may land between the read and the
+        // swap: it is read again once, inside the same deadline.
+        let mut written = Ok(());
+        for _ in 0..2 {
+            written = self.put_if_changed(slots, "unfenced-write", deadline, backend, key.clone(), value.clone()).await;
+            if written.is_ok() {
+                return;
+            }
+        }
+        if let Err(e) = written {
+            crate::proc::rate_limited_eprintln(
                 "ha.unfenced",
                 &format!("hanzod ha {}: cannot record that this engine is unfenced: {e}", self.service.name),
-            ),
+            );
         }
     }
 
@@ -151,7 +166,7 @@ impl Elector {
     }
 
     /// Removes the record read, at its revision: a later one is not touched.
-    async fn release_elections(&self, backend: &Arc<dyn StorageBackend>) {
+    pub(super) async fn release_elections(&self, backend: &Arc<dyn StorageBackend>) {
         let deadline = self.read_deadline();
         if let Some(rev) = self.own_record(backend, deadline).await {
             let (writer, key) = (Arc::clone(backend), self.unfenced_key());
