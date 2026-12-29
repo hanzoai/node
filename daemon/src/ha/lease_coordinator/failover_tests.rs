@@ -282,3 +282,19 @@ async fn a_slow_member_that_is_ahead_is_read_and_blocks() {
     assert_eq!(d.outcome, Outcome::Expired, "{d:?}");
     assert!(d.detail.contains("member c is ahead"), "{d:?}");
 }
+
+#[tokio::test]
+async fn a_slow_probe_does_not_carry_the_dead_man_switch_past_the_lease() {
+    let (t, t0) = trio((100, 100, 100)).await;
+    t.a.eng.lock().unwrap().probe_delay = Duration::from_millis(1200);
+    // Held: nothing is renewed, so the engine may live to t0+30 and no further.
+    let d = t.a.elector.reconcile(&t.store, t0 + s(1)).await;
+    assert_eq!(d.outcome, Outcome::Held, "{d:?}");
+    let ttl = t.a.eng.lock().unwrap().ttl_ms.expect("kept alive");
+    assert!(ttl <= 27_800 && ttl > 20_000, "{ttl}");
+    // Renewed: the lease is minted before the probe, and the ttl ends with it.
+    let d = t.a.elector.reconcile(&t.store, t0 + s(10)).await;
+    assert_eq!(d.outcome, Outcome::Renewed, "{d:?}");
+    let ttl = t.a.eng.lock().unwrap().ttl_ms.expect("kept alive");
+    assert!(ttl <= 28_800 && ttl > 20_000, "{ttl}");
+}

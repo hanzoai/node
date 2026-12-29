@@ -206,9 +206,14 @@ impl<B: Backend> Hook<B> {
         Ok(())
     }
 
-    fn arm(&self, ttl_ms: Option<u64>) {
-        let ttl = Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1));
-        *self.until.lock().unwrap() = Some(Instant::now() + ttl);
+    /// When a call that arrives now stops being good. Taken on receipt: the
+    /// time spent waiting and opening the engine is not added to the lease.
+    fn deadline(ttl_ms: Option<u64>) -> Instant {
+        Instant::now() + Duration::from_millis(ttl_ms.unwrap_or(DEFAULT_TTL_MS).max(1))
+    }
+
+    fn arm(&self, deadline: Instant) {
+        *self.until.lock().unwrap() = Some(deadline);
     }
 
     /// The dead-man switch: fence once the last keepalive's ttl has lapsed.
@@ -230,6 +235,7 @@ impl<B: Backend> Hook<B> {
     /// Renew the writer's lease on the engine. Only the holder of the current
     /// epoch may; a lapsed engine reopens here, and any other epoch needs a promote.
     pub async fn keepalive(&self, call: &Call) -> Result<Position, HookError> {
+        let deadline = Self::deadline(call.ttl_ms);
         let _g = self.gate.lock().await;
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
@@ -243,9 +249,12 @@ impl<B: Backend> Hook<B> {
         }
         let was_open = self.until.lock().unwrap().is_some();
         if !was_open {
+            if Instant::now() >= deadline {
+                return Err(HookError::Engine("the keepalive's ttl lapsed before the engine could be opened".into()));
+            }
             self.backend.make_writable(call).await?;
         }
-        self.arm(call.ttl_ms);
+        self.arm(deadline);
         drop(_g);
         self.position().await
     }
@@ -337,15 +346,16 @@ impl<B: Backend> Hook<B> {
     }
 
     pub async fn promote(&self, call: &Call) -> Result<Position, HookError> {
+        let deadline = Self::deadline(call.ttl_ms);
         let _g = self.gate.lock().await;
         self.ready.store(false, Ordering::SeqCst);
-        let r = self.promote_locked(call).await;
+        let r = self.promote_locked(call, deadline).await;
         self.ready.store(true, Ordering::SeqCst);
         r?;
         self.position().await
     }
 
-    async fn promote_locked(&self, call: &Call) -> Result<(), HookError> {
+    async fn promote_locked(&self, call: &Call, deadline: Instant) -> Result<(), HookError> {
         let rec = self.read_fence()?;
         if call.epoch < rec.epoch {
             return Err(HookError::Stale(format!("epoch {} is below fenced epoch {}", call.epoch, rec.epoch)));
@@ -385,7 +395,7 @@ impl<B: Backend> Hook<B> {
         if let Ok(reading) = self.backend.role_position().await {
             self.observe(reading.timeline);
         }
-        self.arm(call.ttl_ms);
+        self.arm(deadline);
         Ok(())
     }
 
@@ -580,6 +590,23 @@ mod tests {
         assert!(h.watchdog().await.unwrap(), "lapsed: fenced on its own");
         assert_eq!(st.lock().unwrap().min_replicas, 99);
         assert!(!h.watchdog().await.unwrap(), "already fenced, nothing to do");
+    }
+
+    #[tokio::test]
+    async fn the_ttl_counts_from_the_call_not_from_when_the_engine_opened() {
+        let (h, st, _d) = kv_hook("evo", false, 100).await;
+        let mut c = call(7, "evo");
+        c.ttl_ms = Some(200);
+        h.promote(&c).await.unwrap();
+        // The next keepalive waits behind the gate for longer than its ttl.
+        let gate = h.gate.lock().await;
+        let (kept, ()) = tokio::join!(h.keepalive(&c), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(gate);
+        });
+        kept.unwrap();
+        assert!(h.watchdog().await.unwrap(), "already lapsed when it was applied");
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
     }
 
     #[tokio::test]

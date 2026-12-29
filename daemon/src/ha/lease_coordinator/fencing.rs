@@ -94,12 +94,12 @@ impl Elector {
 
     /// Promotes the local engine at `epoch`, telling its fence record whom the
     /// decision was made without.
-    async fn promote_at(&self, hook: &Hook, epoch: u64) -> Result<(), HookError> {
+    async fn promote_at(&self, hook: &Hook, epoch: u64, ttl: Duration) -> Result<(), HookError> {
         let unread = match &self.state.lock().await.unread {
             (at, unread) if *at == epoch => unread.clone(),
             _ => Vec::new(),
         };
-        hook.promote_unread(self.service.name, epoch, &self.node_id, self.service.key, &unread).await
+        hook.promote_unread(self.service.name, epoch, &self.node_id, self.service.key, &unread, ttl).await
     }
 
     /// What the engine is told after a step: kept alive while this node holds
@@ -111,7 +111,7 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         hook: &Hook,
         d: &Decision,
-        lease_ttl: Duration,
+        clock: &(dyn Fn() -> SystemTime + Send + Sync),
     ) {
         let Some(lease) = d.lease.as_ref() else { return };
         let name = self.service.name;
@@ -125,13 +125,22 @@ impl Elector {
             | Outcome::Misconfigured
                 if d.authorized =>
             {
-                let ka = || hook.keepalive(name, lease.epoch, &self.node_id, key, lease_ttl);
+                // The engine's dead-man switch ends when the lease does: what
+                // is left of it, counted now, never a whole ttl counted from
+                // whenever a slow probe answered.
+                let expires = parse_rfc3339_utc(&lease.expires_at).unwrap_or(UNIX_EPOCH);
+                let left = || expires.duration_since(clock()).unwrap_or_default();
+                if left().is_zero() {
+                    self.demote_confirmed(backend, hook, lease.epoch, &lease.node, None, true).await;
+                    return;
+                }
+                let ka = || hook.keepalive(name, lease.epoch, &self.node_id, key, left());
                 let kept = match ka().await {
                     // The lease is this node's at an epoch the engine has not
                     // yet been promoted at (a re-acquisition, or an engine that
                     // was already primary): promote at the lease epoch, which
                     // is idempotent for the holder, then keep alive.
-                    Err(HookError::Stale) => match self.promote_at(hook, lease.epoch).await {
+                    Err(HookError::Stale) => match self.promote_at(hook, lease.epoch, left()).await {
                         Ok(()) => ka().await.map_err(|e| ("keepalive", e)),
                         Err(e) => Err(("promote at lease epoch", e)),
                     },

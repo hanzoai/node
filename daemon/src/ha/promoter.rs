@@ -280,12 +280,14 @@ impl Hook {
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
+    #[cfg(test)]
     pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.promote_unread(service, epoch, holder, key, &[]).await
+        self.promote_unread(service, epoch, holder, key, &[], Duration::from_secs(30)).await
     }
 
     /// A promotion decided by a majority, without the position of `unread`,
-    /// which the engine's fence record keeps.
+    /// which the engine's fence record keeps. The engine stays writable for
+    /// `ttl`, what is left of the lease, and no longer.
     pub async fn promote_unread(
         &self,
         service: &str,
@@ -293,8 +295,10 @@ impl Hook {
         holder: &str,
         key: &str,
         unread: &[String],
+        ttl: Duration,
     ) -> Result<(), HookError> {
-        self.call("/promote", service, epoch, holder, key, None, None, unread, HOOK_TRANSITION_TIMEOUT).await
+        let ttl_ms = Some(ttl.as_millis() as u64);
+        self.call("/promote", service, epoch, holder, key, None, ttl_ms, unread, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(

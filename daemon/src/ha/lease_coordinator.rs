@@ -1120,6 +1120,8 @@ impl Elector {
         let Some(hook) = self.hook() else {
             return self.reconcile_core(backend, now, policy).await;
         };
+        let began = Instant::now();
+        let clock = move || now + began.elapsed();
         self.publish_position(backend, &hook, now).await;
         let mut d = self.reconcile_core(backend, now, policy).await;
         // A holder that is not authorized has lost its lease, whatever the
@@ -1131,7 +1133,7 @@ impl Elector {
             d.outcome = Outcome::Withheld;
         }
         if policy.fencing {
-            self.fence(backend, &hook, &d, policy.lease_ttl).await;
+            self.fence(backend, &hook, &d, &clock).await;
         }
         d
     }
@@ -1302,7 +1304,8 @@ impl Elector {
             return won;
         }
         let (name, key) = (self.service.name, self.service.key);
-        let failure = match hook.promote_unread(name, epoch, &self.node_id, key, &unread).await {
+        let ttl = (sent + policy.lease_ttl).duration_since(now).unwrap_or_default();
+        let failure = match hook.promote_unread(name, epoch, &self.node_id, key, &unread, ttl).await {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
                 Some("the engine is not primary after promote".to_string())
@@ -1363,7 +1366,7 @@ impl Elector {
                                     lease.epoch,
                                     &self.node_id,
                                     self.service.key,
-                                    policy.lease_ttl,
+                                    expires.duration_since(clock()).unwrap_or_default(),
                                 )
                                 .await
                                 .is_ok()
