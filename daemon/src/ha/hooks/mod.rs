@@ -139,9 +139,20 @@ fn unix_now_secs() -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+/// What one reading of the engine says, all of it from the same reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reading {
+    pub role: Role,
+    pub position: u64,
+    /// The engine's history, which a promotion forks; `None` for an engine without one.
+    pub timeline: Option<u64>,
+    /// Whether a replica's link to its writer is up; `None` where the engine does not tell.
+    pub linked: Option<bool>,
+}
+
 /// The engine-specific primitives. Each verifies its own effect before returning.
 pub trait Backend: Send + Sync {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>>;
+    fn role_position(&self) -> BoxFut<'_, Result<Reading, HookError>>;
     /// Whether a primary that a newer writer supersedes keeps a tail it cannot
     /// shed by following, so it must be re-seeded before it may write again.
     fn reseed_on_demotion(&self) -> bool;
@@ -151,17 +162,12 @@ pub trait Backend: Send + Sync {
     /// Combined single-round-trip position + backup-label query used when `reseed_above` is set.
     fn role_position_and_backup(
         &self,
-    ) -> BoxFut<'_, Result<(Role, u64, Option<u64>, Result<Option<BackupLabel>, HookError>), HookError>> {
+    ) -> BoxFut<'_, Result<(Reading, Result<Option<BackupLabel>, HookError>), HookError>> {
         Box::pin(async move {
-            let (role, position, timeline) = self.role_position().await?;
+            let reading = self.role_position().await?;
             let backup = self.restored_from().await;
-            Ok((role, position, timeline, backup))
+            Ok((reading, backup))
         })
-    }
-    /// Whether a replica's link to its writer is up. An engine that started
-    /// with no writer to follow reports it down until it is pointed at one.
-    fn linked(&self) -> BoxFut<'_, Option<bool>> {
-        Box::pin(async { None })
     }
     /// Refuse every write and drop writers. Returns once a write is refused.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>>;
@@ -243,19 +249,16 @@ impl<B: Backend> Hook<B> {
 
     pub async fn position(&self) -> Result<Position, HookError> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
-        let (role, position, timeline, reseeded) = if rec.reseed_above.is_some() {
-            let (role, position, timeline, backup) = self.backend.role_position_and_backup().await?;
-            self.observe(timeline);
-            let reseeded = evaluate_reseeded(&rec, role, timeline, backup);
-            (role, position, timeline, reseeded)
+        let (reading, reseeded) = if rec.reseed_above.is_some() {
+            let (reading, backup) = self.backend.role_position_and_backup().await?;
+            (reading, evaluate_reseeded(&rec, reading.role, reading.timeline, backup))
         } else {
-            let (role, position, timeline) = self.backend.role_position().await?;
-            self.observe(timeline);
-            (role, position, timeline, true)
+            (self.backend.role_position().await?, true)
         };
-        let linked = if role == Role::Replica { self.backend.linked().await } else { None };
+        self.observe(reading.timeline);
+        let Reading { role, position, timeline, linked } = reading;
         Ok(Position {
-            linked,
+            linked: linked.filter(|_| role == Role::Replica),
             role,
             position,
             timeline,
@@ -313,8 +316,8 @@ impl<B: Backend> Hook<B> {
             return rec.reseed_above;
         }
         let on = match self.backend.role_position().await {
-            Ok((Role::Replica, ..)) => return rec.reseed_above,
-            Ok((Role::Primary, _, timeline)) => {
+            Ok(Reading { role: Role::Replica, .. }) => return rec.reseed_above,
+            Ok(Reading { timeline, .. }) => {
                 self.observe(timeline);
                 timeline
             }
@@ -354,8 +357,8 @@ impl<B: Backend> Hook<B> {
             return Err(HookError::Stale(format!("this node is {}, not {}", self.node, call.holder)));
         }
         if rec.reseed_above.is_some() {
-            let (role, _, timeline, backup) = self.backend.role_position_and_backup().await?;
-            if !evaluate_reseeded(&rec, role, timeline, backup) {
+            let (reading, backup) = self.backend.role_position_and_backup().await?;
+            if !evaluate_reseeded(&rec, reading.role, reading.timeline, backup) {
                 return Err(HookError::Unsupported(
                     "this engine was superseded by a newer writer and must be re-seeded from it before it promotes".into(),
                 ));
@@ -371,8 +374,8 @@ impl<B: Backend> Hook<B> {
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
         self.backend.make_writable(call).await?;
-        if let Ok((_, _, timeline)) = self.backend.role_position().await {
-            self.observe(timeline);
+        if let Ok(reading) = self.backend.role_position().await {
+            self.observe(reading.timeline);
         }
         self.arm(call.ttl_ms);
         Ok(())
@@ -586,6 +589,7 @@ mod tests {
     async fn a_kv_replica_says_whether_its_link_is_up() {
         let (h, st, _d) = kv_hook("van", false, 7).await;
         assert_eq!(h.position().await.unwrap().linked, Some(true));
+        assert_eq!(st.lock().unwrap().infos, 1, "a position is one INFO: two would not fit the caller's timeout");
         st.lock().unwrap().link_down = true;
         assert_eq!(h.position().await.unwrap().linked, Some(false));
         st.lock().unwrap().master = true;

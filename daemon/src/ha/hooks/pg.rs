@@ -12,7 +12,7 @@
 //! slot are the operations that widen what the engine does, and each is refused unless its own session says its role
 //! is no superuser.
 
-use super::{Backend, BackupLabel, BoxFut, Call, HookError, Role};
+use super::{Backend, BackupLabel, BoxFut, Call, HookError, Reading, Role};
 use crate::ha::pg_tls::{conninfo_of, pairs};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -280,7 +280,7 @@ pub(crate) fn parse_backup_label(raw: &str) -> Result<Option<BackupLabel>, HookE
 }
 
 impl<S: Sql> Backend for PgBackend<S> {
-    fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
+    fn role_position(&self) -> BoxFut<'_, Result<Reading, HookError>> {
         Box::pin(async move {
             // The timeline is the newest one any WAL segment on disk carries: the
             // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
@@ -305,7 +305,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .ok()
                 .filter(|t| *t > 0)
                 .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
-            Ok((role, pos, Some(timeline)))
+            Ok(Reading { role, position: pos, timeline: Some(timeline), linked: None })
         })
     }
 
@@ -328,7 +328,7 @@ impl<S: Sql> Backend for PgBackend<S> {
 
     fn role_position_and_backup(
         &self,
-    ) -> BoxFut<'_, Result<(Role, u64, Option<u64>, Result<Option<BackupLabel>, HookError>), HookError>> {
+    ) -> BoxFut<'_, Result<(Reading, Result<Option<BackupLabel>, HookError>), HookError>> {
         Box::pin(async move {
             match self.sql.rows(POSITION_WITH_BACKUP).await {
                 Ok(r) => {
@@ -348,11 +348,10 @@ impl<S: Sql> Backend for PgBackend<S> {
                         .filter(|t| *t > 0)
                         .ok_or_else(|| HookError::Engine(format!("bad timeline {:?}", row[2])))?;
                     let backup = parse_backup_label(&row[3]);
-                    Ok((role, pos, Some(timeline), backup))
+                    Ok((Reading { role, position: pos, timeline: Some(timeline), linked: None }, backup))
                 }
                 Err(e) if lacks_the_right(&e) => {
-                    let (role, pos, timeline) = self.role_position().await?;
-                    Ok((role, pos, timeline, Err(e)))
+                    Ok((self.role_position().await?, Err(e)))
                 }
                 Err(e) => Err(e),
             }

@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
             let backend = KvBackend::new(cfg.addr.clone(), Some(root.join("probe.pass")), 1)
                 .with_user(Some("probe".to_string()))
                 .with_zap(cfg.clone());
-            assert_eq!(backend.role_position().await.expect("position").0, Role::Primary);
+            assert_eq!(backend.role_position().await.expect("position").role, Role::Primary);
             backend.fence_writes().await.expect("fencing");
             let call = Call {
                 service: "kv".into(),
