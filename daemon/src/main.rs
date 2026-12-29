@@ -188,12 +188,6 @@ usage: hanzod ha-preflight [unit-file]
 
 Check the HA state store settings a restart would load.";
 
-const HA_FENCE_USAGE: &str = "\
-usage: hanzod ha-fence
-
-Fence the engines this machine's HA hooks name, without a running daemon. Run it
-when hanzod has stopped (the service's ExecStopPost) with the hooks' environment.";
-
 const STATUS_USAGE: &str = "\
 usage: hanzod status
 
@@ -248,7 +242,7 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
         },
         "ha-fence" => match rest.first().map(String::as_str) {
             None => CliAction::HaFence,
-            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(HA_FENCE_USAGE),
+            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(ha::hooks::FENCE_USAGE),
             Some(a) => CliAction::UnknownSubcommandArg {
                 cmd: "ha-fence",
                 arg: a.to_string(),
@@ -445,27 +439,7 @@ fn main() -> ExitCode {
                 }
             };
         }
-        CliAction::HaFence => {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    eprintln!("hanzod ha-fence: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let env = |k: &str| std::env::var(k).ok();
-            let mut code = ExitCode::SUCCESS;
-            for (service, fenced) in rt.block_on(ha::hooks::fence_local(&env)) {
-                match fenced {
-                    Ok(()) => println!("hanzod ha-fence: {service} fenced"),
-                    Err(e) => {
-                        eprintln!("hanzod ha-fence: {service} NOT CONFIRMED FENCED: {e}");
-                        code = ExitCode::from(1);
-                    }
-                }
-            }
-            return code;
-        }
+        CliAction::HaFence => return ha::hooks::run_fence(),
         CliAction::Install(rest) => {
             return ExitCode::from(service::run_install(&rest) as u8);
         }
@@ -931,8 +905,7 @@ async fn run() -> std::io::Result<()> {
     network_worker.shutdown();
     shared_zap.stop();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
-    // First and outside the budget below: an engine this node holds the lease
-    // for is fenced before anything that could use up the time.
+    // Outside the budget below: an engine this node holds is fenced before anything can use up the time.
     ha_sub.retire_hooks(ha_hooks).await;
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
         engine.unload().await;
@@ -993,7 +966,7 @@ mod cli_tests {
             ("worker", WORKER_USAGE),
             ("status", STATUS_USAGE),
             ("ha-preflight", HA_PREFLIGHT_USAGE),
-            ("ha-fence", HA_FENCE_USAGE),
+            ("ha-fence", ha::hooks::FENCE_USAGE),
         ] {
             for flag in ["--help", "-h", "help"] {
                 assert_eq!(

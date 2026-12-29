@@ -25,11 +25,13 @@
 //! archive reaches the new timeline with its own tail still in its files. A promote
 //! clears the mark.
 
+mod command;
 mod fence;
 mod kv;
 mod pg;
 mod server;
 
+pub use command::{run_fence, FENCE_USAGE};
 pub use fence::{Fence, FenceRecord};
 pub use kv::KvBackend;
 pub use pg::{writer_addr, FollowTemplate, PgBackend, Sql};
