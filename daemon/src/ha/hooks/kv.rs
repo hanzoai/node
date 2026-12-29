@@ -486,6 +486,7 @@ pub(crate) mod tests {
             key: "/hanzo/ha/kv/master".into(),
             follow: None,
             ttl_ms: None,
+            unread: Vec::new(),
         };
         backend.make_writable(&call).await.unwrap();
         {

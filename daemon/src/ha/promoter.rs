@@ -88,6 +88,9 @@ struct Call<'a> {
     follow: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl_ms: Option<u64>,
+    /// Members whose position a promotion was decided without.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    unread: &'a [String],
 }
 
 /// What a hook that refused said, so the log names the cause (an unreachable
@@ -263,15 +266,29 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
         ttl_ms: Option<u64>,
+        unread: &[String],
         timeout: Duration,
     ) -> Result<(), HookError> {
-        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms })
+        let body = serde_json::to_string(&Call { service, epoch, holder, key, follow, ttl_ms, unread })
             .map_err(|e| HookError::Failed(e.to_string()))?;
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
 
     pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", service, epoch, holder, key, None, None, HOOK_TRANSITION_TIMEOUT).await
+        self.promote_unread(service, epoch, holder, key, &[]).await
+    }
+
+    /// A promotion decided by a majority, without the position of `unread`,
+    /// which the engine's fence record keeps.
+    pub async fn promote_unread(
+        &self,
+        service: &str,
+        epoch: u64,
+        holder: &str,
+        key: &str,
+        unread: &[String],
+    ) -> Result<(), HookError> {
+        self.call("/promote", service, epoch, holder, key, None, None, unread, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -282,7 +299,7 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, follow, None, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/demote", service, epoch, holder, key, follow, None, &[], HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn keepalive(
@@ -301,6 +318,7 @@ impl Hook {
             key,
             None,
             Some(ttl.as_millis() as u64),
+            &[],
             HOOK_TIMEOUT,
         )
         .await

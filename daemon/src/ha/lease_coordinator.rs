@@ -1306,6 +1306,11 @@ impl Elector {
             );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
+        let unread: Vec<String> = active_members
+            .iter()
+            .filter(|m| !records.iter().any(|(r, fresh)| *fresh && &r.node == *m))
+            .cloned()
+            .collect();
         let epoch = lease.epoch.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
@@ -1314,8 +1319,15 @@ impl Elector {
         if !won.authorized {
             return won;
         }
+        if !unread.is_empty() {
+            eprintln!(
+                "hanzod ha {}: promoting at epoch {epoch} WITHOUT the position of {}: a majority was read and this node is furthest among it",
+                self.service.name,
+                unread.join(", ")
+            );
+        }
         let (name, key) = (self.service.name, self.service.key);
-        let failure = match hook.promote(name, epoch, &self.node_id, key).await {
+        let failure = match hook.promote_unread(name, epoch, &self.node_id, key, &unread).await {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
                 Some("the engine is not primary after promote".to_string())
