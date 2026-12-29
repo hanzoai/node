@@ -1121,3 +1121,64 @@ fn validator_holds_local_writes_without_forwarding_or_stalling_q() {
         assert_eq!(logs(), before);
     });
 }
+
+#[test]
+fn validator_q_replay_waits_for_a_finalized_child_and_persists_it_once() {
+    use lux_node::vm::{Error, Vm};
+
+    on_big_stack(|| {
+        let scratch = Scratch::new("q-continuity");
+        let dir = scratch.0.join("qchain");
+        let (fixture, first, second) = load_golden_qchain();
+        let genesis = fixture.last_accepted();
+        let epoch = fixture.latest_epoch_commitment().unwrap();
+        let root = format!("0x{}", alloy_primitives::hex::encode(epoch.commitment_root()));
+        let wire = format!("0x{}", alloy_primitives::hex::encode(second.marshal()));
+        let expected = format!("0x{}", alloy_primitives::hex::encode(second.hash()));
+        {
+            let q = QChainVm::open(&dir, genesis).unwrap();
+            q.register_epoch_commitment(epoch).unwrap();
+            q.accept_qblock(first.clone()).unwrap();
+        }
+        {
+            let q = Arc::new(QChainVm::open(&dir, genesis).unwrap());
+            let suite = NativeChainSuite::open_validator(&scratch.0, q.clone(), test_committee_provider())
+                .unwrap();
+            let serving = suite
+                .register_on_rpc(Rpc::new(1, "test"))
+                .listen("127.0.0.1:0".parse().unwrap())
+                .unwrap();
+            let at = serving.addr();
+            let path = "/v1/chain/q/rpc";
+            let (_, tip) = rpc(at, path, "qvm.getHeight", json!([]));
+            assert_eq!(tip["result"]["height"], 1);
+            assert_eq!(tip["result"]["epoch"], 1);
+            assert_eq!(q.last_accepted(), first.hash());
+            assert!(matches!(q.build(), Err(Error::Empty)));
+
+            // Replay preflight is read-only. The anchor uses a single wire string.
+            let (_, proof) = rpc(at, "/v1/chain/Q/rpc", "qvm.verifyQBlock", json!([{
+                "wireHex": wire, "checkParent": true,
+            }]));
+            assert_eq!(proof["result"]["valid"], true);
+            assert_eq!(proof["result"]["epochCommitmentRoot"], root);
+            assert_eq!(proof["result"]["qblockHash"], expected);
+            assert_eq!(q.last_accepted(), first.hash());
+            let (_, result) = rpc(at, path, "qvm.submitQBlock", json!([wire]));
+            assert_eq!(result["result"]["accepted"], true);
+            assert_eq!(result["result"]["height"], 2);
+            assert_eq!(result["result"]["qblockHash"], expected);
+            let (_, duplicate) = rpc(at, "/ext/bc/Q/rpc", "qvm.submitQBlock", json!([wire]));
+            assert!(duplicate["error"].is_object());
+            let (_, block) = rpc(at, path, "qvm.getBlockByHeight", json!([2]));
+            assert_eq!(block["result"]["wireHex"], wire);
+            let (_, tip) = rpc(at, "/v1/chain/Q/rpc", "qvm.getHeight", json!([]));
+            assert_eq!(tip["result"]["tipHash"], expected);
+            assert!(matches!(q.build(), Err(Error::Empty)));
+        }
+        let recovered = QChainVm::open(&dir, genesis).unwrap();
+        assert_eq!(recovered.height(), 2);
+        assert_eq!(recovered.block_id_at(1).unwrap(), first.hash());
+        assert_eq!(recovered.last_accepted(), second.hash());
+    });
+}
