@@ -808,6 +808,8 @@ struct ElectorState {
     /// The epoch this node last decided to take, and the members whose position
     /// it was decided without.
     unread: (u64, Vec<String>),
+    /// A lease given back whose write did not commit: what it is to say.
+    unreturned: Option<HaWriterLease>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -872,6 +874,7 @@ impl Elector {
                 last_recorded: None,
                 blind_since: None,
                 unread: Default::default(),
+                unreturned: None,
             }),
         }
     }
@@ -1046,10 +1049,11 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         state: &mut ElectorState,
         now: SystemTime,
-        rev: Option<i64>,
+        prior: Option<(i64, HaWriterLease)>,
         next: HaWriterLease,
         won: Outcome,
     ) -> Decision {
+        let (rev, previous) = prior.unzip();
         let payload = match serde_json::to_vec(&next) {
             Ok(p) => p,
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("marshal: {e}")),
@@ -1082,7 +1086,9 @@ impl Elector {
                 if matches!(won, Outcome::TookOver | Outcome::Reacquired | Outcome::Granted) && self.hook().is_some() {
                     match self.blocked_after_swap(backend, now, rev, &next).await {
                         Ok(members) => passed = members,
-                        Err(why) => return self.give_back(backend, now, committed_rev, next, won, why).await,
+                        Err(why) => {
+                            return self.give_back(backend, state, now, committed_rev, next, previous, won, why).await
+                        }
                     }
                 }
                 let mut detail = match &state.unread {
@@ -1225,7 +1231,7 @@ impl Elector {
         let next = self.mint(epoch, sent, policy.lease_ttl);
         st.unread = (epoch, unread.clone());
         let won = self
-            .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
+            .swap(backend, st, now, Some((rev, lease)), next, Outcome::TookOver)
             .await;
         if !won.authorized {
             return won;
@@ -1268,6 +1274,13 @@ impl Elector {
         }
         st.high_water = lease.epoch;
         let mine = lease.node == self.node_id;
+
+        // A lease won and given back that the store still holds in this node's
+        // name is not renewed: it is given back again.
+        if let Some(back) = st.unreturned.clone().filter(|b| mine && b.epoch == lease.epoch && !lease.is_expired(clock())) {
+            self.hand_back(backend, &mut st, rev, back).await;
+            return self.decide(Outcome::Withheld, Some(lease), "giving back the lease this node may not hold".into());
+        }
 
         if !lease.is_expired(clock()) {
             if !mine {
@@ -1415,7 +1428,7 @@ impl Elector {
                 || lease.addr.trim().is_empty();
             let kept = if due {
                 let next = self.mint(lease.epoch, sent, policy.lease_ttl);
-                self.swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed).await
+                self.swap(backend, &mut st, now, Some((rev, lease)), next, Outcome::Renewed).await
             } else {
                 Decision {
                     service: self.service.name,
@@ -1485,13 +1498,13 @@ impl Elector {
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::Reacquired)
+                .swap(backend, &mut st, now, Some((rev, lease)), next, Outcome::Reacquired)
                 .await;
         }
         if policy.takeover {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::TookOver)
+                .swap(backend, &mut st, now, Some((rev, lease)), next, Outcome::TookOver)
                 .await;
         }
         let detail = format!(
@@ -1512,7 +1525,7 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
         };
-        let (rev, floor) = match current {
+        let (prior, floor) = match current {
             Read::Absent => (None, 0),
             Read::Invalid(why) => {
                 let detail = format!("existing record is not a valid lease ({why}); remove it explicitly first");
@@ -1572,13 +1585,15 @@ impl Elector {
                         detail: String::new(),
                     };
                 }
-                (Some(rev), lease.epoch)
+                let epoch = lease.epoch;
+                (Some((rev, lease)), epoch)
             }
         };
         // Not even an operator's grant makes a writer beside one that was not
         // confirmed fenced: the record is deleted first.
         let members = self.active_members(backend);
         self.mark_lapse(backend, clock(), policy.renew_interval).await;
+        let rev = prior.as_ref().map(|(rev, _)| *rev);
         let records = self.read_positions(backend, clock(), rev, policy.lease_ttl).await.unwrap_or_default();
         if let Err(why) = self.unfenced_elsewhere(backend, &members, &records, clock(), policy.lease_ttl).await {
             return self.decide(Outcome::Refused, None, why);
@@ -1602,7 +1617,7 @@ impl Elector {
             st.unread.1 = unread_among(&members, &records);
             st.unread.1.retain(|m| m != &self.node_id);
         }
-        self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
+        self.swap(backend, &mut st, now, prior, next, Outcome::Granted)
             .await
     }
 }

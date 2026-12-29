@@ -5,6 +5,7 @@
 
 use super::promotion_tests::{kv_node, lease_of, pg_node, pg_node_naming, pg_node_on, s, seed_lease, trio, watch, Node, PgNode, Trio};
 use super::*;
+use std::sync::atomic::Ordering;
 use crate::ha::backend::{BatchOp, KeyValue};
 use crate::ha::promoter::unfenced_prefix;
 
@@ -19,6 +20,11 @@ struct Meddled {
     record: Option<String>,
     /// A member whose position is listed as this much, and not what it is.
     stale: Option<(&'static str, u64)>,
+    /// Once the lease is written, nothing can be listed.
+    fails_after_swap: bool,
+    /// The write of the lease after the first one does not commit.
+    loses_hand_back: bool,
+    lease_writes: std::sync::atomic::AtomicUsize,
 }
 
 impl Meddled {
@@ -45,6 +51,9 @@ impl StorageBackend for Meddled {
         self.inner().get(key, revision, keys_only).await
     }
     async fn list(&self, key: &str, end: &str, limit: i64, revision: i64, keys_only: bool) -> Result<(i64, Vec<KeyValue>), BackendError> {
+        if self.fails_after_swap && self.lease_writes.load(Ordering::SeqCst) > 0 {
+            return Err(BackendError::Internal("the store cannot be read".into()));
+        }
         let (rev, mut kvs) = self.inner().list(key, end, limit, revision, keys_only).await?;
         if let Some((member, position)) = self.stale {
             for kv in kvs.iter_mut().filter(|kv| kv.key.ends_with(&format!("/position/{member}"))) {
@@ -63,6 +72,9 @@ impl StorageBackend for Meddled {
     }
     async fn update(&self, key: &str, value: Vec<u8>, revision: i64, lease: i64) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
         if key == CANONICAL_PG_WRITER_KEY {
+            if self.lease_writes.fetch_add(1, Ordering::SeqCst) == 1 && self.loses_hand_back {
+                return Err(BackendError::Internal("the write did not commit".into()));
+            }
             if let Some(together) = &self.together {
                 together.wait().await;
             }
@@ -514,4 +526,50 @@ async fn an_engine_reopened_after_a_confirmed_fence_is_recorded_again() {
     assert!(t.store.get(&marker("a"), 0, false).await.unwrap().1.is_some());
     assert!(!writable(&t.b) && !writable(&t.c));
     assert_eq!(lease_of(&t.store).await.node, "a");
+}
+
+/// a, further on than the others, is not there when the lease lapses; b wins it
+/// and then cannot read the store.
+async fn given_back(loses_hand_back: bool) -> (Trio, SystemTime, Arc<dyn StorageBackend>) {
+    let (t, t0) = trio((150, 100, 100)).await;
+    assert!(t.a.elector.reconcile(&t.store, t0 + s(1)).await.authorized);
+    let late = t0 + s(40);
+    t.c.elector.reconcile(&t.store, late).await;
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(Meddled { fails_after_swap: true, loses_hand_back, ..Meddled::over(&t.store) });
+    let d = t.b.elector.reconcile(&store, late).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
+    (t, late, store)
+}
+
+#[tokio::test]
+async fn a_lease_given_back_after_a_storage_error_is_the_previous_holders_again() {
+    let (t, late, _) = given_back(false).await;
+    let lease = lease_of(&t.store).await;
+    assert_eq!((lease.node.as_str(), lease.addr.as_str(), lease.epoch), ("a", "192.0.2.1:5432", 6));
+    assert!(lease.is_expired(late));
+    // a is back and says how far it is, still fenced at the epoch it knew.
+    let again = late + s(40);
+    for n in [&t.a, &t.b, &t.c] {
+        watch(&n.elector, &t.store, late + s(1)).await;
+    }
+    for n in [&t.a, &t.c] {
+        n.elector.mark_lapse(&t.store, again, s(5)).await;
+        let hook = n.elector.hook().expect("hooked");
+        n.elector.publish_position(&t.store, &hook, again, s(30)).await;
+    }
+    let d = t.b.elector.reconcile(&t.store, again).await;
+    assert!(d.detail.contains("member a is ahead"), "{d:?}");
+    assert!(t.b.eng.lock().unwrap().promotes.is_empty());
+}
+
+#[tokio::test]
+async fn a_lease_that_could_not_be_given_back_is_not_renewed() {
+    let (t, late, store) = given_back(true).await;
+    assert_eq!(lease_of(&t.store).await.node, "b", "the write was lost");
+    let d = t.b.elector.reconcile(&store, late + s(1)).await;
+    assert!(!d.authorized && t.b.eng.lock().unwrap().promotes.is_empty(), "{d:?}");
+    let lease = lease_of(&t.store).await;
+    assert_eq!(lease.node, "a", "given back on the next step");
+    assert!(lease.is_expired(late + s(1)));
 }

@@ -471,7 +471,7 @@ pub fn behind(
 /// member behind it would lose that commit.
 pub fn eligible(
     me: &str,
-    _holder: &str,
+    holder: &str,
     lease_epoch: u64,
     members: &[String],
     records: &[(PositionRecord, bool)],
@@ -515,7 +515,10 @@ pub fn eligible(
             return Err(format!("member {} does not report whether it was re-seeded", r.node));
         }
         let unfit = unacknowledged(r, lease_epoch).is_some();
-        if unfit && r.role == "primary" {
+        // The holder's own engine is the writer's, whatever epoch it was last
+        // told of: no newer writer exists than the one the lease names.
+        let own = r.node == holder && r.reseeded != Some(false);
+        if unfit && r.role == "primary" && !own {
             continue;
         }
         // A member that cannot promote never wins a tie it cannot take.
