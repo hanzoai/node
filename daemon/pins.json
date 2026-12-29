@@ -1,6 +1,6 @@
 {
   "version": "0.6.1",
-  "lux_node": "v0.2.2",
+  "lux_node": "v0.2.12",
   "targets": {
     "darwin-amd64": {
       "tarball": "7f82333aad260bc62720c450cfd1636295dbdf18d984627c4c9352c49ef0309d",
@@ -19,7 +19,115 @@
       "binary": "7e19b1105d811e48c7cc2c126dc839575f9cb7ae4f1e0368a172472eea4ceba4"
     }
   },
-  "networks": {},
+  "networks": {
+    "mainnet": {
+      "lux_node": "v0.2.12",
+      "network_id": 1,
+      "chain_id": 36963,
+      "genesis_hash": "0x1ca1d0b12bba5894a57a6cbaf20f774e0659bafed4c2f2d1ddd6f1eed8ac3c9c",
+      "committee_mode": "l1-file",
+      "rpc_url": "https://api.lux.network/v1/chain/HANZO/rpc",
+      "chains": {
+        "hanzo": {
+          "chain_id": 36963,
+          "genesis_hash": "0x1ca1d0b12bba5894a57a6cbaf20f774e0659bafed4c2f2d1ddd6f1eed8ac3c9c",
+          "rpc_url": "https://api.lux.network/v1/chain/HANZO/rpc"
+        },
+        "lux": {
+          "chain_id": 96369,
+          "genesis_hash": "0x3f4fa2a0b0ce089f52bf0ae9199c75ffdd76ecafc987794050cb0d286f1ec61e",
+          "rpc_url": "https://api.lux.network/v1/chain/C/rpc"
+        },
+        "zoo": {
+          "chain_id": 200200,
+          "genesis_hash": "0x7c548af47de27560779ccc67dda32a540944accc71dac3343da3b9cd18f14933",
+          "rpc_url": "https://api.lux.network/v1/chain/ZOO/rpc"
+        }
+      }
+    },
+    "testnet": {
+      "lux_node": "v0.2.12",
+      "network_id": 2,
+      "chain_id": 36962,
+      "genesis_hash": "0xde3769d7ea9689757f55d7f56929061ee3a3cbce59ce7db2b14f3b7a87f5fdbb",
+      "committee_mode": "l1-file",
+      "rpc_url": "https://api.lux.network/v1/chain/HANZO-TESTNET/rpc",
+      "chains": {
+        "hanzo": {
+          "chain_id": 36962,
+          "genesis_hash": "0xde3769d7ea9689757f55d7f56929061ee3a3cbce59ce7db2b14f3b7a87f5fdbb",
+          "rpc_url": "https://api.lux.network/v1/chain/HANZO-TESTNET/rpc"
+        },
+        "lux": {
+          "chain_id": 96368,
+          "genesis_hash": "0x1c5fe37764b8bc146dc88bc1c2e0259cd8369b07a06439bcfa1782b5d4fb0995",
+          "rpc_url": "https://api.lux.network/v1/chain/C-TESTNET/rpc"
+        },
+        "zoo": {
+          "chain_id": 200201,
+          "genesis_hash": "0x0652fb2fde1460544a5893e5eba5095ff566861cbc87fcb1c73be2b81d6d1979",
+          "rpc_url": "https://api.lux.network/v1/chain/ZOO-TESTNET/rpc"
+        }
+      }
+    },
+    "devnet": {
+      "lux_node": "v0.2.12",
+      "network_id": 3,
+      "chain_id": 36964,
+      "genesis_hash": "0x6b7ad62025711020d236e9f4b9d9de49db5cab94564bf8380e5063415f75c77a",
+      "committee_mode": "l1-file",
+      "rpc_url": "https://api.lux.network/v1/chain/HANZO-DEVNET/rpc",
+      "chains": {
+        "hanzo": {
+          "chain_id": 36964,
+          "genesis_hash": "0x6b7ad62025711020d236e9f4b9d9de49db5cab94564bf8380e5063415f75c77a",
+          "rpc_url": "https://api.lux.network/v1/chain/HANZO-DEVNET/rpc"
+        },
+        "lux": {
+          "chain_id": 96367,
+          "genesis_hash": "0x10675b7751fe8aa5ea634e7516ef4206daf982a4b472cf5a505f45b300310aad",
+          "rpc_url": "https://api.lux.network/v1/chain/C-DEVNET/rpc"
+        },
+        "zoo": {
+          "chain_id": 200202,
+          "genesis_hash": "0x3835aaa878b8fcb7ff3115eedfdbe614f451d49d56b927b337ad1fb5c76a8796",
+          "rpc_url": "https://api.lux.network/v1/chain/ZOO-DEVNET/rpc"
+        }
+      }
+    }
+  },
+  "native_chains": {
+    "Q": {
+      "vm": "qchain/lp-4015-v1",
+      "genesis_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "rpc_url": "https://api.lux.network/v1/chain/Q/rpc"
+    },
+    "B": {
+      "vm": "bchain/warp-v1",
+      "genesis_hash": "0x6a2da1907db067bcdf2b760c466d08ae3fc925f0dd41f07f3c268413978d83d4",
+      "rpc_url": "https://api.lux.network/v1/chain/B/rpc"
+    },
+    "M": {
+      "vm": "mchain/threshold-v1",
+      "genesis_hash": "0xf534bf983c5a13ae6fc6098790651a190a9a10122eb6c8cf680f07ad447c9da3",
+      "rpc_url": "https://api.lux.network/v1/chain/M/rpc"
+    },
+    "F": {
+      "vm": "fchain/fhe-v1",
+      "genesis_hash": "0x0d73196ad9aed82348396f88e8772c5392913b71ee97cc2fe4608e94d39b4444",
+      "rpc_url": "https://api.lux.network/v1/chain/F/rpc"
+    },
+    "Z": {
+      "vm": "zchain/stark-pq-v1",
+      "genesis_hash": "0xe5b1dd5058b24ab8567f0693f9afb860fadf1211c2717e31706001061e9a6006",
+      "rpc_url": "https://api.lux.network/v1/chain/Z/rpc"
+    },
+    "A": {
+      "vm": "achain/poai-v1",
+      "genesis_hash": "0x8051dd1d6374097011ad4989d042b919e03869883ce0bc4f67bb34d20ed5a2da",
+      "rpc_url": "https://api.lux.network/v1/chain/A/rpc"
+    }
+  },
   "programs": {
     "hanzo-engine": {
       "darwin-arm64": "5af4d930c418081534fe12b1716c5ac7876000aa593e4ef359f6b4da7e6b8bd8"

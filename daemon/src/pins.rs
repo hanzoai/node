@@ -126,4 +126,19 @@ mod tests {
         assert!(pins.verify("a", &p).is_err(), "the compiled pin wins");
         assert!(pins.verify("b", &p).is_ok());
     }
+
+    #[test]
+    fn compiled_pins_json_is_valid_with_networks_and_programs() {
+        let v: Value = serde_json::from_str(COMPILED).expect("daemon/pins.json must be valid JSON");
+        assert!(v["version"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(v["lux_node"].as_str(), Some("v0.2.12"));
+        for net in ["mainnet", "testnet", "devnet"] {
+            assert_eq!(v["networks"][net]["lux_node"].as_str(), Some("v0.2.12"), "{net}");
+            assert_eq!(v["networks"][net]["committee_mode"].as_str(), Some("l1-file"), "{net}");
+        }
+        for native in ["Q", "B", "M", "F", "Z", "A"] {
+            assert!(v["native_chains"][native]["genesis_hash"].as_str().is_some(), "{native}");
+        }
+        assert!(v["programs"]["hanzo-zt"].is_object());
+    }
 }

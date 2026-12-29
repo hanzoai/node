@@ -1085,4 +1085,57 @@ mod tests {
         assert_eq!(decoded_r, vec![receipt]);
         assert_eq!(decoded_r[0].encoded_2718()[0], PQ_TX_TYPE);
     }
+
+    /// Deterministic cross-client golden vector for EIP-2718 `0x50` (ML-DSA-65).
+    ///
+    /// Locks the canonical wire RLP bytes, `signing_hash`, `tx_hash`, FIPS 204
+    /// context-separated deterministic ML-DSA-65 signature (`b"lux-evm-pq-tx-v1"`),
+    /// and `HIP-0085` 20-byte sender address (`keccak256(pk)[12..32]`) so Go,
+    /// C++, and Rust stay byte-for-byte identical.
+    #[test]
+    fn mldsa65_golden_vector_locks_cross_client_wire_parity() {
+        use alloy_primitives::{b256, hex};
+        use sha2::{Digest as _, Sha256};
+
+        const GOLDEN_SENDER: Address = address!("879d9cb8a08b5ca7fe643de117d9055ddb55df35");
+        const GOLDEN_PK_KECCAK: B256 =
+            b256!("608bbdd69b905d467358c99d879d9cb8a08b5ca7fe643de117d9055ddb55df35");
+        const GOLDEN_SIGNING_HASH: B256 =
+            b256!("715ce1d8166a9a28d5384b78fbbc44b454eb05c3a6681e2a0bfe11a17ea2784c");
+        const GOLDEN_SIG_KECCAK: B256 =
+            b256!("11eeae6c9dc59f20cb37b3c25b389a026e9da8cdb70c29638ea0f551378738c5");
+        const GOLDEN_TX_HASH: B256 =
+            b256!("f2d5060309fcd21b494918eda22def3dff3009fad86d451997c315bb1d479344");
+        const GOLDEN_RAW_SHA256: B256 =
+            b256!("e579d7bd570d993d0fd055643ca24e742f29e3b012067482946f7c5ed860aa18");
+        const GOLDEN_RAW_LEN: usize = 5321;
+        // 0x50 || rlp_list(0x14c5) || chain_id(36963) || nonce(7) || fees || gas || to || value || data || [] || scheme(1) || pk_hdr(1952) || pk[0..7]
+        const GOLDEN_RAW_PREFIX: &str =
+            "50f914c582906307843b9aca008506fc23ac00830186a09400000000000000000000000000000000000000ff8204d284deadbeefc001b907a0b1f7a2c606aef9";
+        const GOLDEN_RAW_SUFFIX: &str =
+            "e8ff192a99f7fd141e4da7bb213ae900000000000000000000000d191f24292c";
+
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&Seed::from([0x11u8; 32]));
+        let signed = sample_tx(36963, 7).sign_mldsa65(&sk);
+        let raw = signed.encoded_2718();
+
+        assert_eq!(signed.tx().public_key.len(), PqSigScheme::MlDsa65.public_key_len());
+        assert_eq!(signed.signature().len(), PqSigScheme::MlDsa65.signature_len());
+        assert_eq!(keccak256(signed.tx().public_key.as_ref()), GOLDEN_PK_KECCAK);
+        assert_eq!(signed.tx().sender_address(), GOLDEN_SENDER);
+        assert_eq!(signed.tx().signing_hash(), GOLDEN_SIGNING_HASH);
+        assert_eq!(keccak256(signed.signature().as_ref()), GOLDEN_SIG_KECCAK);
+        assert_eq!(*signed.tx_hash(), GOLDEN_TX_HASH);
+        assert_eq!(raw.len(), GOLDEN_RAW_LEN);
+        assert_eq!(B256::from_slice(&Sha256::digest(&raw)), GOLDEN_RAW_SHA256);
+        assert_eq!(hex::encode(&raw[..64]), GOLDEN_RAW_PREFIX);
+        assert_eq!(hex::encode(&raw[raw.len() - 32..]), GOLDEN_RAW_SUFFIX);
+
+        let decoded = LuxTx::decode_2718(&mut &raw[..]).expect("golden 0x50 tx decodes");
+        assert_eq!(*decoded.tx_hash(), GOLDEN_TX_HASH);
+        assert_eq!(
+            decoded.recover_signer().expect("golden ML-DSA-65 signature verifies"),
+            GOLDEN_SENDER
+        );
+    }
 }

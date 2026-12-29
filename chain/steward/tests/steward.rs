@@ -201,3 +201,60 @@ fn the_compiled_table_pins_every_released_target() {
         assert!(hex(&e["tarball"]) && hex(&e["binary"]), "{t} has no tarball and binary digest");
     }
 }
+
+/// Every Hanzo network entry in `daemon/pins.json` carries authoritative chain IDs,
+/// live-verified block-0 genesis hashes, and a matching `lux_node` tag while keeping
+/// L1 committee selection fail-closed until an operator supplies a committee file.
+#[test]
+fn the_compiled_table_pins_networks_and_stays_fail_closed_without_committee() {
+    let raw = include_str!("../../../daemon/pins.json");
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let top_lux_node = v["lux_node"].as_str().expect("top-level lux_node");
+    let is_hash32 = |s: &serde_json::Value| {
+        s.as_str().is_some_and(|h| {
+            h.strip_prefix("0x")
+                .is_some_and(|rest| rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    };
+
+    for (name, net_id, chain_id) in [("mainnet", 1u64, 36963u64), ("testnet", 2, 36962), ("devnet", 3, 36964)] {
+        let net = &v["networks"][name];
+        assert_eq!(net["lux_node"].as_str(), Some(top_lux_node), "{name} lux_node mismatch");
+        assert_eq!(net["network_id"].as_u64(), Some(net_id), "{name} network_id");
+        assert_eq!(net["chain_id"].as_u64(), Some(chain_id), "{name} chain_id");
+        assert_eq!(net["committee_mode"].as_str(), Some("l1-file"), "{name} committee_mode");
+        assert!(is_hash32(&net["genesis_hash"]), "{name} genesis_hash");
+        assert!(net.get("pchain").is_none(), "{name} must not carry deprecated L2 pchain");
+        assert!(net.get("committee").is_none(), "{name} must not hardcode a machine-local committee path");
+
+        for brand in ["hanzo", "lux", "zoo"] {
+            assert!(is_hash32(&net["chains"][brand]["genesis_hash"]), "{name}/{brand} genesis_hash");
+        }
+    }
+
+    for native in ["Q", "B", "M", "F", "Z", "A"] {
+        assert!(is_hash32(&v["native_chains"][native]["genesis_hash"]), "native {native} genesis_hash");
+    }
+
+    // With compiled pins and no committee file, steward must fail closed with 422
+    // (never failing on lux-node mismatch and never silently starting).
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Steward::new(
+        d.path().join("hanzod"),
+        d.path().join("bin"),
+        "http://127.0.0.1:1".into(),
+        Pins::parse(raw).unwrap(),
+    )
+    .with_embedded_exe(d.path().join("fake-hanzod"));
+    s.rpc = ([127, 0, 0, 1], free_port()).into();
+    s.mesh = ([127, 0, 0, 1], free_port()).into();
+    for name in ["mainnet", "testnet", "devnet"] {
+        let r = put(&s, name);
+        assert_eq!(r.status, 422, "{name}: {}", r.body);
+        assert!(
+            r.body["error"].as_str().unwrap_or_default().contains("committee file required"),
+            "{name}: unexpected error {}",
+            r.body
+        );
+    }
+}
