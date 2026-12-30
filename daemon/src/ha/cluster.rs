@@ -5622,7 +5622,7 @@ impl QuasarBackend {
             return refusal("quasar: snapshot carries a record from a later term than its own");
         }
         if !snapshot_fits(&snap) {
-            return refusal("quasar: snapshot carries a key the log cannot hold");
+            return refusal("quasar: invalid snapshot key or log revision");
         }
         let local_term = match self.follow(snap.term, None).await {
             Ok(Grant::Granted(t)) => t,

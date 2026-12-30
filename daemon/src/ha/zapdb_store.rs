@@ -15,7 +15,7 @@
 //! migration and preserves the original WAL as `kine.zap.log.pre-zapdb`.
 
 use crate::ha::hardstate::DbStopped;
-use crate::ha::store::key_fits;
+use crate::ha::store::{key_fits, snapshot_fits};
 use crate::ha::wal::{ReplayStats, WAL_FILE_NAME, WAL_TMP_FILE_NAME};
 use crate::ha::zap::{
     decode_snapshot_payload, decode_wal_record, encode_wal_record, read_entry_payload, read_frame,
@@ -217,7 +217,12 @@ fn replace_snapshot_in(
     log: &Keyspace,
     snap: &SnapshotData,
 ) -> io::Result<()> {
-    floor_keys_fit(snap.floor_entries.iter())?;
+    if !snapshot_fits(snap) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quasar zapdb: invalid snapshot key or log revision",
+        ));
+    }
     let kept_floor: HashSet<&[u8]> = snap
         .floor_entries
         .iter()
@@ -654,6 +659,12 @@ impl ZapdbWal {
         let term = read_u64_be(&inner.meta, META_TERM)?.unwrap_or(0);
         let compact_revision = read_i64_be(&inner.meta, META_COMPACT_REV)?.unwrap_or(0);
         let current_revision = read_i64_be(&inner.meta, META_CURRENT_REV)?.unwrap_or(0);
+        if !(0..=current_revision).contains(&compact_revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quasar zapdb: invalid compact or current revision",
+            ));
+        }
         let mut last_entry_term = read_u64_be(&inner.meta, META_LAST_ENTRY_TERM)?.unwrap_or(0);
 
         let mut floor_entries = Vec::new();
@@ -675,9 +686,21 @@ impl ZapdbWal {
         }
 
         let mut log_entries = Vec::new();
+        // Ignore obsolete keys below the authoritative floor. Ordered,
+        // unique physical keys must name the revisions in their payloads.
         for item in inner.log.range(compact_revision.to_be_bytes()..) {
-            let val = item.value().map_err(zapdb_err)?;
+            let (key, val) = item.into_inner().map_err(zapdb_err)?;
             let rec = decode_entry_bytes(val.as_ref())?;
+            let bytes: &[u8] = key.as_ref();
+            if rec.revision <= 0
+                || rec.revision > current_revision
+                || bytes != rec.revision.to_be_bytes().as_slice()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "quasar zapdb: invalid retained log revision",
+                ));
+            }
             if rec.revision == current_revision {
                 last_entry_term = rec.term;
             }
@@ -999,6 +1022,35 @@ mod tests {
         assert_eq!(snap.floor_entries.len(), 2);
         assert_eq!(snap.log_entries.len(), 1);
         assert_eq!(snap.log_entries[0].revision, 3);
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn replay_refuses_bad_bounds_and_mismatched_retained_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        assert_eq!(wal.replay().unwrap().0.current_revision, 0);
+        let a = log_record(1, 1, "/a", "a");
+        let b = log_record(1, 2, "/b", "b");
+        wal.append_records(&[&a, &b], 1, 2, 1).unwrap();
+        for (floor, current, first) in [
+            (-1_i64, 2_i64, &a),
+            (3, 2, &a),
+            (0, -1, &a),
+            (0, 1, &a),
+            (0, 2, &b),
+        ] {
+            {
+                let guard = wal.inner.read().unwrap();
+                let inner = guard.as_ref().unwrap();
+                let mut batch = inner.db.batch();
+                batch.insert(&inner.meta, META_COMPACT_REV, floor.to_be_bytes());
+                batch.insert(&inner.meta, META_CURRENT_REV, current.to_be_bytes());
+                batch.insert(&inner.log, 1_i64.to_be_bytes(), encode_entry_bytes(first));
+                batch.commit().unwrap();
+            }
+            assert!(matches!(wal.replay(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
         wal.close().unwrap();
     }
 

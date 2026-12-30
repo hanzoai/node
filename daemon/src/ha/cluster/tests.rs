@@ -1516,7 +1516,7 @@ fn snapshot_of(term: u64, log: Vec<WalRecord>) -> SnapshotData {
     SnapshotData {
         term,
         compact_revision: 0,
-        current_revision: log.len() as i64,
+        current_revision: log.last().map_or(0, |r| r.revision),
         last_entry_term: log.last().map_or(0, |r| r.term),
         floor_entries: vec![],
         log_entries: log,

@@ -185,12 +185,17 @@ pub(crate) fn records_fit(records: &[WalRecord]) -> bool {
         .all(|r| r.rec_type != MSG_LOG_ENTRY || key_fits(&r.key))
 }
 
-/// Every entry a snapshot carries holds a key the log database can hold.
+/// Validate before the peer can change our term. Retained revisions may
+/// have gaps, but duplicate keys in the revision index would overwrite data.
 pub(crate) fn snapshot_fits(snap: &SnapshotData) -> bool {
-    snap.floor_entries
-        .iter()
-        .chain(&snap.log_entries)
-        .all(|r| key_fits(&r.key))
+    let mut previous = snap.compact_revision.max(1) - 1;
+    (0..=snap.current_revision).contains(&snap.compact_revision)
+        && snap.floor_entries.iter().all(|r| key_fits(&r.key))
+        && snap.log_entries.iter().all(|r| {
+            let ordered = r.revision > previous && r.revision <= snap.current_revision;
+            previous = r.revision;
+            ordered && key_fits(&r.key)
+        })
 }
 
 const SOUND: u8 = 0;
@@ -455,13 +460,11 @@ impl MvccStore {
         let rev = self.current_revision.load(Ordering::Acquire);
         let cursor = LeaseCursor { generation: inner.generation, revision: rev };
         let floor = self.compact_revision.load(Ordering::Acquire);
-        if let Some(idx) = since
+        if let Some(delta) = since
             .filter(|c| c.generation == cursor.generation && c.revision <= rev)
-            .and_then(|c| log_index_after(c.revision, floor).ok())
+            .and_then(|c| inner.log_after(c.revision, floor).ok())
         {
-            if let Some(delta) = inner.log.get(idx..) {
-                return (cursor, false, delta.to_vec());
-            }
+            return (cursor, false, delta.to_vec());
         }
         let live = inner.keys.values()
             .filter_map(|hist| hist.last())
@@ -1209,9 +1212,9 @@ impl MvccStore {
             ));
         }
         if !snapshot_fits(snap) {
-            return Err(BackendError::Unsupported(format!(
-                "a snapshot key outside 1..={MAX_KEY_LEN} bytes"
-            )));
+            return Err(BackendError::Unsupported(
+                "invalid snapshot key or log revision".into(),
+            ));
         }
         let _cguard = self
             .commit_lock()
@@ -1369,8 +1372,8 @@ impl MvccStore {
                     peer_term: rec.term,
                 };
             }
-            let idx = match log_index_after(rec.revision - 1, compact_rev) {
-                Ok(i) => i,
+            let retained = match inner.log_after(rec.revision - 1, compact_rev) {
+                Ok(retained) => retained,
                 Err(_) if compact_rev > 0 && rec.revision < compact_rev => {
                     compacted_past = Some(compact_rev);
                     continue;
@@ -1387,7 +1390,7 @@ impl MvccStore {
                     };
                 }
             };
-            let Some(held) = inner.log.get(idx) else {
+            let Some(held) = retained.first() else {
                 return LogCheck::Conflict {
                     reason: "missing_slot",
                     rev: rec.revision,
@@ -1474,13 +1477,12 @@ impl MvccStore {
             } else if from_rev >= cur_rev {
                 Plan::Empty { term, compact_rev, cur_rev }
             } else {
-                match log_index_after(from_rev, compact_rev) {
-                    Ok(start_idx) if start_idx <= inner.log.len() => Plan::Entries {
-                        term,
-                        compact_rev,
-                        cur_rev,
-                        arcs: inner.log[start_idx..].iter().map(Arc::clone).collect(),
-                    },
+                // The receiver accepts contiguous appends only. A gap in
+                // the requested suffix requires the complete snapshot.
+                match inner.log_after(from_rev, compact_rev) {
+                    Ok(delta) if i64::try_from(delta.len()).ok() == Some(cur_rev - from_rev) => {
+                        Plan::Entries { term, compact_rev, cur_rev, arcs: delta.to_vec() }
+                    }
                     _ => {
                         let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
                             self.collect_snapshot_arcs(&inner);
@@ -1871,18 +1873,8 @@ impl MvccStore {
                     compact_rev,
                 ));
             }
-            if revision < compact_rev - 1 {
-                return Err((
-                    EventBatch {
-                        events: Vec::new(),
-                        current_rev: cur_rev,
-                    },
-                    compact_rev,
-                    BackendError::Compacted { compact_rev },
-                ));
-            }
-            let idx = match log_index_after(revision, compact_rev) {
-                Ok(i) => i,
+            let retained = match inner.log_after(revision, compact_rev) {
+                Ok(retained) => retained,
                 Err(e) => {
                     return Err((
                         EventBatch {
@@ -1894,10 +1886,8 @@ impl MvccStore {
                     ));
                 }
             };
-            let pairs: Vec<(Arc<Entry>, Option<Arc<Entry>>)> = inner
-                .log
+            let pairs: Vec<(Arc<Entry>, Option<Arc<Entry>>)> = retained
                 .iter()
-                .skip(idx)
                 .filter(|e| key_in_range(&e.key, key, end))
                 .map(|e| (Arc::clone(e), e.prev.as_ref().and_then(|w| w.upgrade())))
                 .collect();
@@ -1912,7 +1902,7 @@ impl MvccStore {
                 ));
             }
             // Advance through all scanned revisions, even for an empty match.
-            let through = inner.log.get(idx..).and_then(|log| log.last());
+            let through = retained.last();
             (through.map_or(cur_rev, |e| e.revision), compact_rev, pairs)
         };
         let mut batch = EventBatch {
@@ -1961,14 +1951,21 @@ fn at_revision_hist(hist: &[Arc<Entry>], revision: i64) -> Option<&Arc<Entry>> {
     }
 }
 
-fn log_index_after(mut rev: i64, compact_rev: i64) -> Result<usize, BackendError> {
-    if compact_rev != 0 {
-        rev -= compact_rev - 1;
+impl StoreInner {
+    // Dense appends have a direct offset. A snapshot can skip revisions,
+    // so use the offset only when the preceding record proves it.
+    fn log_after(&self, rev: i64, compact_rev: i64) -> Result<&[Arc<Entry>], BackendError> {
+        let base = compact_rev.max(1) - 1;
+        if rev < base {
+            return Err(BackendError::Compacted { compact_rev });
+        }
+        let start = match usize::try_from(rev - base) {
+            Ok(0) => 0,
+            Ok(i) if self.log.get(i - 1).is_some_and(|e| e.revision == rev) => i,
+            _ => self.log.partition_point(|e| e.revision <= rev),
+        };
+        Ok(&self.log[start..])
     }
-    if rev < 0 {
-        return Err(BackendError::Compacted { compact_rev });
-    }
-    Ok(rev as usize)
 }
 
 /// The in-memory index and counters a log's contents load into.
@@ -2533,6 +2530,30 @@ mod fault_tests {
             ],
         };
         assert!(store.install_snapshot(&snapshot).unwrap());
+        // A remote at revision 1 cannot append a discontinuous suffix.
+        assert!(store.sync_payload(1, false).is_snapshot);
+        let floor = boundary - 1;
+        let (rec, ..) = store.prepare_compact(2, floor).unwrap();
+        store.commit_records(&[rec]).unwrap();
+        let (batch, compact) = store.after_range(floor, "/boundary", "").unwrap();
+        assert_eq!(compact, floor);
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].kv.mod_revision, boundary);
+        let sync = store.sync_payload(floor, false);
+        assert!(!sync.is_snapshot);
+        assert_eq!(sync.entries.len(), 2);
+        assert_eq!(sync.entries[0].revision, boundary);
+        assert_eq!(store.check_log(&snapshot.log_entries[1..]), LogCheck::Ok);
+        assert!(store.conflicts_with_log(&[entry(2, floor, "/missing", "x")]));
+        let (cursor, ..) = store.lease_changes(None);
+        let (_, reset, delta) = store.lease_changes(Some(LeaseCursor {
+            revision: floor,
+            ..cursor
+        }));
+        assert!(!reset);
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[0].revision, boundary);
+
         let (rec, ..) = store.prepare_compact(2, boundary).unwrap();
         store.commit_records(&[rec]).unwrap();
         let live = store.sync_payload(0, true).snapshot.unwrap();
@@ -2543,6 +2564,33 @@ mod fault_tests {
             assert_eq!(snap.log_entries.len(), 2);
             assert_eq!(snap.log_entries[0].revision, boundary);
             assert_eq!(snap.log_entries[1].revision, boundary + 1);
+        }
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn malformed_snapshot_revisions_are_refused_before_publication() {
+        let (_dir, store) = open_with(0);
+        assert!(store.install_snapshot(&SnapshotData::default()).unwrap());
+        for (compact_revision, current_revision, revisions) in [
+            (-1, 0, vec![]),
+            (2, 1, vec![]),
+            (0, 3, vec![0, 3]),
+            (0, 3, vec![1, 1, 3]),
+            (0, 3, vec![2, 1, 3]),
+            (2, 3, vec![1, 3]),
+            (1, 3, vec![1, 4]),
+        ] {
+            let snap = SnapshotData {
+                compact_revision,
+                current_revision,
+                log_entries: revisions.iter().map(|&r| entry(1, r, "/k", "v")).collect(),
+                ..Default::default()
+            };
+            assert!(store.install_snapshot(&snap).is_err(), "{snap:?}");
+            assert!(!store.failed());
+            assert_eq!(store.current_revision(), 0);
+            assert_eq!(store.wal.replay().unwrap().0.current_revision, 0);
         }
         store.close().unwrap();
     }
