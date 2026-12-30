@@ -367,12 +367,37 @@ fn lines(physical: Capacity, cap: Capacity, window: Option<&Window>) -> Vec<Stri
     out
 }
 
-/// Confines a job's processes to the CPUs the policy allows now: the first
-/// `cpus` of those hanzod may run on. Linux only; elsewhere jobs are admitted
-/// against the policy but not confined.
+/// Puts a job behind the services on this host for CPU and disk. hanzod runs
+/// raised for the quorum's sake and a child inherits that, so a job reading
+/// weights would hold up the quorum's own writes. An idle disk is still all the
+/// job's.
+#[cfg(target_os = "linux")]
+fn give_way(cmd: &mut tokio::process::Command) {
+    const NICE: libc::c_int = 10;
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    const IOPRIO_IDLE: libc::c_int = 3 << 13;
+    // Safety: these are bare system calls on the calling process.
+    unsafe {
+        cmd.pre_exec(|| {
+            // A worker already below this stays there: raising needs privilege.
+            let behind = libc::getpriority(libc::PRIO_PROCESS, 0) >= NICE;
+            if (!behind && libc::setpriority(libc::PRIO_PROCESS, 0, NICE) != 0)
+                || libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_IDLE) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Confines a job's processes to the CPUs the policy allows now, the first
+/// `cpus` of those hanzod may run on, behind the host's services. Linux only;
+/// elsewhere jobs are admitted against the policy but not confined.
 pub fn confine(cmd: &mut tokio::process::Command) {
     #[cfg(target_os = "linux")]
     {
+        give_way(cmd);
         let Some(n) = limits().cpus.map(|c| c as usize).filter(|&c| c > 0) else {
             return;
         };
@@ -413,6 +438,18 @@ pub fn confine(cmd: &mut tokio::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_gives_way_to_the_host() {
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let mut cmd = crate::proc::bg_tokio_cmd("sh");
+        cmd.args(["-c", "nice; ionice"]);
+        confine(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        let want = format!("{}\nidle\n", own.max(10));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    }
 
     const MON: u8 = 0;
     const FRI: u8 = 4;
