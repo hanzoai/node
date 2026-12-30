@@ -1062,6 +1062,7 @@ pub(crate) mod tests {
                 ttl_ms: Some(5000),
                 deadline_unix_ms: None,
                 follow: None,
+                arch: None,
             };
             backend.make_writable(&call).await.expect("promotion");
             backend.fence_writes().await.expect("fencing after promotion");

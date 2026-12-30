@@ -12,10 +12,12 @@
 //! slot are the operations that widen what the engine does, and each is refused unless its own session says its role
 //! is no superuser.
 
-use super::{Backend, BackupLabel, BoxFut, Call, HookError, Role};
+use super::{is_cross_arch, local_arch, normalize_arch, Backend, BackupLabel, BoxFut, Call, HookError, ReplicationMode, Role};
 use crate::ha::pg_tls::{conninfo_of, pairs};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// A synchronous standby that never exists: a commit waits for it forever.
@@ -127,6 +129,30 @@ impl FollowTemplate {
     }
 }
 
+/// HARD CROSS-ARCH PHYSICAL GUARD:
+/// Refuses physical PostgreSQL replication (`primary_conninfo` / `standby.signal` / `pg_rewind`)
+/// whenever `writer_arch` and `local_arch` are both known and differ (`arm64` <-> `amd64`).
+pub fn ensure_same_arch_for_physical(writer_arch: Option<&str>, local_arch: &str) -> Result<(), HookError> {
+    if is_cross_arch(writer_arch, local_arch) {
+        let w = writer_arch.map(normalize_arch).unwrap_or_default();
+        let l = normalize_arch(local_arch);
+        return Err(HookError::Unsupported(format!(
+            "cross-architecture physical replication refused (writer arch {w:?} != local arch {l:?}): physical primary_conninfo/standby.signal/pg_rewind corrupts PostgreSQL across architectures; use logical replication"
+        )));
+    }
+    Ok(())
+}
+
+/// What the hook runs in `ReplicationMode::Logical` to inspect `pg_stat_subscription` lag/state,
+/// read-only GUC, WAL timeline, and unprivileged role check (does NOT require `pg_is_in_recovery()`).
+const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read_only'), \
+    COALESCE(COUNT(*) FILTER (WHERE pid IS NOT NULL), 0)::text, \
+    COALESCE((MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn))) - '0/0'::pg_lsn)::numeric::text, '0'), \
+    COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint::text, '0'), \
+    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    current_setting('is_superuser') \
+    FROM pg_stat_subscription WHERE relid IS NULL";
+
 pub struct PgBackend<S: Sql> {
     pub sql: S,
     /// synchronous_standby_names once writable; the engine's own durability floor.
@@ -135,6 +161,12 @@ pub struct PgBackend<S: Sql> {
     pub follow_conninfo: Option<FollowTemplate>,
     /// Physical replication slots ensured on promotion (`HANZO_HA_PG_REPLICATION_SLOTS`).
     pub replication_slots: Vec<String>,
+    /// Normalized CPU architecture of this node (`"arm64"` / `"amd64"`).
+    pub arch: String,
+    /// Active replication mode (`Physical` for same-arch streaming; `Logical` for cross-arch).
+    pub replication_mode: Arc<RwLock<ReplicationMode>>,
+    /// Latest aggregate logical replication lag in bytes (observed from `pg_stat_subscription`).
+    logical_lag: Arc<AtomicU64>,
     pub settle: Duration,
 }
 
@@ -176,6 +208,9 @@ impl<S: Sql> PgBackend<S> {
             sync_names: sync_names.into(),
             follow_conninfo,
             replication_slots: Vec::new(),
+            arch: local_arch(),
+            replication_mode: Arc::new(RwLock::new(ReplicationMode::Physical)),
+            logical_lag: Arc::new(AtomicU64::new(0)),
             settle: Duration::from_secs(10),
         }
     }
@@ -183,6 +218,75 @@ impl<S: Sql> PgBackend<S> {
     pub fn with_replication_slots(mut self, slots: Vec<String>) -> Self {
         self.replication_slots = slots;
         self
+    }
+
+    pub fn with_arch(mut self, arch: impl AsRef<str>) -> Self {
+        let norm = normalize_arch(arch.as_ref());
+        if !norm.is_empty() {
+            self.arch = norm;
+        }
+        self
+    }
+
+    pub fn with_replication_mode(self, mode: ReplicationMode) -> Self {
+        *self.replication_mode.write().unwrap() = mode;
+        self
+    }
+
+    pub fn current_replication_mode(&self) -> ReplicationMode {
+        *self.replication_mode.read().unwrap()
+    }
+
+    pub fn set_replication_mode(&self, mode: ReplicationMode) {
+        *self.replication_mode.write().unwrap() = mode;
+    }
+
+    /// Queries `pg_stat_subscription` lag/state + read-only GUC for `ReplicationMode::Logical`
+    /// without requiring `pg_is_in_recovery() == true`.
+    async fn logical_role_position(&self) -> Result<(Role, u64, Option<u64>, u64), HookError> {
+        let r = self.sql.rows(LOGICAL_POSITION).await?;
+        let row = r
+            .first()
+            .filter(|r| r.len() == 6)
+            .ok_or_else(|| HookError::Engine("no logical subscription row".into()))?;
+        unprivileged(row.get(5).map(String::as_str))?;
+        let read_only = row[0] == "on";
+        let active_subs = row[1]
+            .parse::<u64>()
+            .map_err(|_| HookError::Engine(format!("bad logical subscription count {:?}", row[1])))?;
+        let pos = row[2]
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| HookError::Engine(format!("bad logical lsn {:?}", row[2])))?;
+        let lag = row[3]
+            .split('.')
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| HookError::Engine(format!("bad logical lag {:?}", row[3])))?;
+        let timeline = u64::from_str_radix(&row[4], 16).ok().filter(|t| *t > 0);
+        self.logical_lag.store(lag, Ordering::SeqCst);
+        let role = if read_only || active_subs > 0 { Role::Replica } else { Role::Primary };
+        Ok((role, pos, timeline, lag))
+    }
+
+    /// Physical streaming follow (`primary_conninfo`). Enforces the hard cross-arch guard
+    /// first so physical replication can NEVER be configured across CPU architectures.
+    pub async fn follow_physical(&self, addr: &str, writer_arch: Option<&str>) -> Result<(), HookError> {
+        ensure_same_arch_for_physical(writer_arch, &self.arch)?;
+        let tpl = self
+            .follow_conninfo
+            .as_ref()
+            .ok_or_else(|| HookError::Unsupported("no follow conninfo configured".into()))?;
+        let ci = tpl.render(addr).map_err(HookError::Unsupported)?;
+        if !self.in_recovery().await? {
+            return Err(HookError::Unsupported(
+                "a demoted primary stays fenced until its volume is re-seeded from the new writer".into(),
+            ));
+        }
+        self.sql.exec(&format!("ALTER SYSTEM SET primary_conninfo = {}", quote_lit(&ci))).await?;
+        self.sql.exec("SELECT pg_reload_conf()").await?;
+        self.settled("primary_conninfo", move |v| v == ci).await
     }
 
     async fn setting(&self, name: &str) -> Result<String, HookError> {
@@ -280,8 +384,25 @@ pub(crate) fn parse_backup_label(raw: &str) -> Result<Option<BackupLabel>, HookE
 }
 
 impl<S: Sql> Backend for PgBackend<S> {
+    fn local_arch(&self) -> String {
+        self.arch.clone()
+    }
+
+    fn replication_mode(&self) -> ReplicationMode {
+        self.current_replication_mode()
+    }
+
+    fn logical_lag_bytes(&self) -> Option<u64> {
+        (self.current_replication_mode() == ReplicationMode::Logical)
+            .then(|| self.logical_lag.load(Ordering::SeqCst))
+    }
+
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
+            if self.current_replication_mode() == ReplicationMode::Logical {
+                let (role, pos, timeline, _lag) = self.logical_role_position().await?;
+                return Ok((role, pos, timeline));
+            }
             // The timeline is the newest one any WAL segment on disk carries: the
             // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
             let r = self
@@ -399,11 +520,19 @@ impl<S: Sql> Backend for PgBackend<S> {
 
     fn make_writable<'a>(&'a self, _call: &'a Call) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
-            if self.in_recovery().await? {
-                self.sql.exec("SELECT pg_promote(true, 60)").await?;
-            }
-            if self.in_recovery().await? {
-                return Err(HookError::Engine("still in recovery after pg_promote".into()));
+            let logical = self.current_replication_mode() == ReplicationMode::Logical;
+            if logical {
+                // Logical standbys run with pg_is_in_recovery() == false; verify unprivileged
+                // role without requiring physical recovery or invoking pg_promote().
+                let (_standby, superuser) = self.state().await?;
+                unprivileged(superuser.as_deref())?;
+            } else {
+                if self.in_recovery().await? {
+                    self.sql.exec("SELECT pg_promote(true, 60)").await?;
+                }
+                if self.in_recovery().await? {
+                    return Err(HookError::Engine("still in recovery after pg_promote".into()));
+                }
             }
             self.sql.exec("ALTER SYSTEM RESET default_transaction_read_only").await?;
             self.sql
@@ -417,25 +546,40 @@ impl<S: Sql> Backend for PgBackend<S> {
             for slot in &self.replication_slots {
                 self.sql.exec(&format!("SELECT hanzo_ha.ensure_slot({})", quote_lit(slot))).await?;
             }
+            if logical {
+                self.logical_lag.store(0, Ordering::SeqCst);
+            }
             Ok(())
         })
     }
 
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>> {
+        self.follow_with_arch(addr, None)
+    }
+
+    fn follow_with_arch<'a>(
+        &'a self,
+        addr: &'a str,
+        writer_arch: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
-            let tpl = self
-                .follow_conninfo
-                .as_ref()
-                .ok_or_else(|| HookError::Unsupported("no follow conninfo configured".into()))?;
-            let ci = tpl.render(addr).map_err(HookError::Unsupported)?;
-            if !self.in_recovery().await? {
-                return Err(HookError::Unsupported(
-                    "a demoted primary stays fenced until its volume is re-seeded from the new writer".into(),
-                ));
+            let cross_arch = is_cross_arch(writer_arch, &self.arch);
+            if cross_arch || self.current_replication_mode() == ReplicationMode::Logical {
+                // Validate writer address fail-closed even in logical mode.
+                writer_addr(addr).map_err(|e| HookError::Unsupported(format!("follow {e}")))?;
+                // HARD CROSS-ARCH GUARD: NEVER write primary_conninfo / standby.signal or run pg_rewind.
+                // Switch to ReplicationMode::Logical, enforce default_transaction_read_only=on for app
+                // roles while logical apply workers run, and inspect pg_stat_subscription lag/state.
+                self.set_replication_mode(ReplicationMode::Logical);
+                let (_standby, superuser) = self.state().await?;
+                unprivileged(superuser.as_deref())?;
+                self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
+                self.sql.exec("SELECT pg_reload_conf()").await?;
+                self.settled("default_transaction_read_only", |v| v == "on").await?;
+                let _ = self.logical_role_position().await?;
+                return Ok(());
             }
-            self.sql.exec(&format!("ALTER SYSTEM SET primary_conninfo = {}", quote_lit(&ci))).await?;
-            self.sql.exec("SELECT pg_reload_conf()").await?;
-            self.settled("primary_conninfo", move |v| v == ci).await
+            self.follow_physical(addr, writer_arch).await
         })
     }
 }
@@ -543,6 +687,12 @@ pub(crate) mod tests {
         pub drop_error: Option<String>,
         /// The server does not answer.
         pub down: bool,
+        /// Active logical replication subscriptions (pg_stat_subscription apply workers).
+        pub logical_active_subs: u64,
+        /// Latest received/end LSN reported by pg_stat_subscription in logical standby mode.
+        pub logical_received_lsn: u64,
+        /// Aggregate logical replication lag in bytes reported by pg_stat_subscription.
+        pub logical_lag_bytes: u64,
         pub pending: Vec<(String, Option<String>)>,
         pub live: std::collections::HashMap<String, String>,
         pub log: Vec<String>,
@@ -631,6 +781,19 @@ pub(crate) mod tests {
                 let p = self.0.lock().unwrap();
                 if p.down {
                     return Err(HookError::Engine("fake: down".into()));
+                }
+                if sql == LOGICAL_POSITION {
+                    let su = if is_super(&p) { "on" } else { "off" }.to_string();
+                    let ro = p.live.get("default_transaction_read_only").cloned().unwrap_or_else(|| "off".into());
+                    let lag = if p.logical_active_subs == 0 { 0 } else { p.logical_lag_bytes };
+                    return Ok(vec![vec![
+                        ro,
+                        p.logical_active_subs.to_string(),
+                        p.logical_received_lsn.to_string(),
+                        lag.to_string(),
+                        format!("{:08X}", p.timeline),
+                        su,
+                    ]]);
                 }
                 if sql.starts_with("SELECT current_setting('") {
                     let name = sql.split('\'').nth(1).unwrap();
@@ -804,6 +967,7 @@ pub(crate) mod tests {
             follow: Some("10.0.0.57:5432".into()),
             ttl_ms: Some(30_000),
             deadline_unix_ms: None,
+            arch: None,
         }
     }
 
@@ -1314,6 +1478,7 @@ pub(crate) mod tests {
             follow: None,
             ttl_ms: Some(30_000),
             deadline_unix_ms: None,
+            arch: None,
         };
         b.make_writable(&c).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();
@@ -1375,5 +1540,100 @@ pub(crate) mod tests {
         assert!(parse_backup_label("0").is_err());
         assert!(parse_backup_label("rewind:0").is_err());
         assert!(parse_backup_label("rewind:0x00000006:not_ts").is_err());
+    }
+
+    #[test]
+    fn arch_normalization_and_cross_arch_physical_guard() {
+        assert_eq!(normalize_arch("aarch64"), "arm64");
+        assert_eq!(normalize_arch("arm64"), "arm64");
+        assert_eq!(normalize_arch("x86_64"), "amd64");
+        assert_eq!(normalize_arch("amd64"), "amd64");
+        assert_eq!(normalize_arch(""), "");
+
+        // Same-arch (including Rust/Go aliases) allowed for physical replication.
+        assert!(ensure_same_arch_for_physical(Some("aarch64"), "arm64").is_ok());
+        assert!(ensure_same_arch_for_physical(Some("x86_64"), "amd64").is_ok());
+        assert!(ensure_same_arch_for_physical(None, "arm64").is_ok());
+
+        // Cross-arch MUST be refused with 501 Unsupported.
+        for (writer, local) in [("arm64", "amd64"), ("aarch64", "x86_64"), ("amd64", "arm64"), ("x86_64", "aarch64")] {
+            let err = ensure_same_arch_for_physical(Some(writer), local).unwrap_err();
+            assert_eq!(err.status(), 501);
+            assert!(err.message().contains("cross-architecture physical replication refused"), "{}", err.message());
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_arch_follow_refuses_physical_primary_conninfo_and_switches_to_logical_mode() {
+        for (writer_arch, local_arch) in [("arm64", "amd64"), ("amd64", "arm64")] {
+            // Even when pg_is_in_recovery() == false, cross-arch follow MUST refuse physical
+            // primary_conninfo and switch cleanly into ReplicationMode::Logical.
+            let f = fake(false, 500);
+            {
+                let mut p = f.0.lock().unwrap();
+                p.logical_active_subs = 2;
+                p.logical_received_lsn = 900_000;
+                p.logical_lag_bytes = 2048;
+            }
+            let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()))
+                .with_arch(local_arch);
+
+            // Direct physical follow MUST fail closed and touch zero settings.
+            let err = b.follow_physical("10.0.0.57:5432", Some(writer_arch)).await.unwrap_err();
+            assert_eq!(err.status(), 501);
+            assert!(f.0.lock().unwrap().log.is_empty(), "cross-arch follow_physical must touch nothing");
+
+            // follow_with_arch switches to ReplicationMode::Logical, keeps default_transaction_read_only=on,
+            // NEVER sets primary_conninfo, and reads pg_stat_subscription lag/state.
+            b.follow_with_arch("10.0.0.57:5432", Some(writer_arch)).await.unwrap();
+            assert_eq!(b.replication_mode(), ReplicationMode::Logical);
+            assert_eq!(b.logical_lag_bytes(), Some(2048));
+            {
+                let s = f.0.lock().unwrap();
+                assert_eq!(s.live["default_transaction_read_only"], "on");
+                assert_eq!(s.live["primary_conninfo"], "", "CROSS-ARCH VIOLATION: primary_conninfo written!");
+                assert!(
+                    !s.log.iter().any(|q| q.contains("primary_conninfo")),
+                    "primary_conninfo must never be altered cross-arch: {:?}",
+                    s.log
+                );
+            }
+
+            // role_position uses pg_stat_subscription (NOT pg_is_in_recovery) -> reports Replica + logical LSN!
+            let (role, pos, tl) = b.role_position().await.unwrap();
+            assert_eq!((role, pos, tl), (Role::Replica, 900_000, Some(1)));
+            assert_eq!(b.logical_lag_bytes(), Some(2048));
+
+            // Clean logical-standby promotion does NOT require pg_is_in_recovery() == true and does NOT call pg_promote!
+            f.0.lock().unwrap().logical_active_subs = 0;
+            b.make_writable(&promotion()).await.unwrap();
+            {
+                let s = f.0.lock().unwrap();
+                assert_eq!(s.live["default_transaction_read_only"], "off");
+                assert!(
+                    !s.log.iter().any(|q| q.contains("pg_promote")),
+                    "logical standby promotion must not require pg_promote: {:?}",
+                    s.log
+                );
+            }
+            let (role_after, _, _) = b.role_position().await.unwrap();
+            assert_eq!(role_after, Role::Primary);
+            assert_eq!(b.logical_lag_bytes(), Some(0));
+        }
+    }
+
+    #[tokio::test]
+    async fn same_arch_follow_continues_using_physical_primary_conninfo() {
+        for arch in ["amd64", "arm64"] {
+            let f = fake(true, 500);
+            let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()))
+                .with_arch(arch);
+            b.follow_with_arch("10.0.0.57:5432", Some(arch)).await.unwrap();
+            assert_eq!(b.replication_mode(), ReplicationMode::Physical);
+            assert!(
+                f.0.lock().unwrap().live["primary_conninfo"].contains("hostaddr='10.0.0.57' port='5432'"),
+                "same-arch follow must continue setting primary_conninfo"
+            );
+        }
     }
 }

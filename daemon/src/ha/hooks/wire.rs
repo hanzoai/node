@@ -8,7 +8,7 @@
 //! Integers are little-endian, strings are u32-length UTF-8. The service
 //! tag determines the canonical writer key. No body is sent for Position.
 
-use super::{Call, HookOp, Position, Role};
+use super::{Call, HookOp, Position, ReplicationMode, Role};
 use crate::ha::lease_coordinator::{
     CANONICAL_KV_MASTER_KEY, CANONICAL_PG_WRITER_KEY, MAX_POLICY_LEASE_TTL_MS,
 };
@@ -41,6 +41,7 @@ fn validate(op: HookOp, c: &Call) -> Result<u8> {
         || c.follow
             .as_ref()
             .is_some_and(|s| !valid_text(s) || op != HookOp::Demote)
+        || c.arch.as_ref().is_some_and(|s| !valid_text(s))
         || c.ttl_ms
             .is_some_and(|ms| !(1..=MAX_POLICY_LEASE_TTL_MS).contains(&ms))
         || c.deadline_unix_ms == Some(0)
@@ -60,7 +61,8 @@ pub(crate) fn encode_call(op: HookOp, c: &Call) -> Result<Vec<u8>> {
     w.u8(tag);
     w.u8(u8::from(c.follow.is_some())
         | u8::from(c.ttl_ms.is_some()) << 1
-        | u8::from(c.deadline_unix_ms.is_some()) << 2);
+        | u8::from(c.deadline_unix_ms.is_some()) << 2
+        | u8::from(c.arch.is_some()) << 3);
     w.u64(c.epoch);
     w.str(&c.holder);
     if let Some(s) = &c.follow {
@@ -71,6 +73,9 @@ pub(crate) fn encode_call(op: HookOp, c: &Call) -> Result<Vec<u8>> {
     }
     if let Some(ms) = c.deadline_unix_ms {
         w.u64(ms);
+    }
+    if let Some(arch) = &c.arch {
+        w.str(arch);
     }
     Ok(w.buf)
 }
@@ -91,8 +96,9 @@ pub(crate) fn decode_call(op: HookOp, body: &[u8]) -> Result<Call> {
         follow: (fields & 1 != 0).then(|| text(&mut r)).transpose()?,
         ttl_ms: (fields & 2 != 0).then(|| r.u64()).transpose()?,
         deadline_unix_ms: (fields & 4 != 0).then(|| r.u64()).transpose()?,
+        arch: (fields & 8 != 0).then(|| text(&mut r)).transpose()?,
     };
-    if fields & !7 != 0 || r.u8().is_ok() {
+    if fields & !15 != 0 || r.u8().is_ok() {
         return Err(invalid());
     }
     validate(op, &call)?;
@@ -100,17 +106,29 @@ pub(crate) fn decode_call(op: HookOp, body: &[u8]) -> Result<Call> {
 }
 
 pub(crate) fn encode_position(p: &Position) -> Vec<u8> {
-    let mut w = BinWriter::with_capacity(27);
+    let mut w = BinWriter::with_capacity(48);
     w.u8(VERSION as u8);
     w.u8(match p.role {
         Role::Primary => 1,
         Role::Replica => 2,
     });
-    w.u8(u8::from(p.ready) | u8::from(p.reseeded) << 1 | u8::from(p.timeline.is_some()) << 2);
+    let logical = p.replication_mode == ReplicationMode::Logical;
+    w.u8(u8::from(p.ready)
+        | u8::from(p.reseeded) << 1
+        | u8::from(p.timeline.is_some()) << 2
+        | u8::from(p.arch.is_some()) << 3
+        | u8::from(logical) << 4
+        | u8::from(p.logical_lag_bytes.is_some()) << 5);
     w.u64(p.position);
     w.u64(p.fenced_epoch);
     if let Some(t) = p.timeline {
         w.u64(t);
+    }
+    if let Some(arch) = &p.arch {
+        w.str(arch);
+    }
+    if let Some(lag) = p.logical_lag_bytes {
+        w.u64(lag);
     }
     w.buf
 }
@@ -133,8 +151,15 @@ pub(crate) fn decode_position(body: &[u8]) -> Result<crate::ha::promoter::Positi
         position: r.u64()?,
         fenced_epoch: r.u64()?,
         timeline: (fields & 4 != 0).then(|| r.u64()).transpose()?,
+        arch: (fields & 8 != 0).then(|| text(&mut r)).transpose()?,
+        replication_mode: Some(if fields & 16 != 0 {
+            ReplicationMode::Logical
+        } else {
+            ReplicationMode::Physical
+        }),
+        logical_lag_bytes: (fields & 32 != 0).then(|| r.u64()).transpose()?,
     };
-    if fields & !7 != 0 || r.u8().is_ok() {
+    if fields & !63 != 0 || r.u8().is_ok() {
         return Err(invalid());
     }
     Ok(p)
@@ -154,6 +179,7 @@ mod tests {
             follow: None,
             ttl_ms: Some(5000),
             deadline_unix_ms: Some(65535),
+            arch: None,
         };
         let v = encode_call(HookOp::Keepalive, &c).unwrap();
         assert_eq!(
@@ -196,6 +222,9 @@ mod tests {
             ready: true,
             reseeded: false,
             timeline: Some(9),
+            arch: None,
+            replication_mode: ReplicationMode::Physical,
+            logical_lag_bytes: None,
         };
         let v = encode_position(&p);
         assert_eq!(
@@ -224,5 +253,38 @@ mod tests {
         }
         assert!(decode_position(br#"{"role":"primary"}"#).is_err());
         assert!(decode_position(&[v.as_slice(), &[0]].concat()).is_err());
+    }
+
+    #[test]
+    fn wire_round_trips_arch_and_logical_replication_fields() {
+        let c = Call {
+            service: "pg".into(),
+            key: CANONICAL_PG_WRITER_KEY.into(),
+            epoch: 77,
+            holder: "dgx".into(),
+            follow: Some("10.0.0.19:5432".into()),
+            ttl_ms: None,
+            deadline_unix_ms: None,
+            arch: Some("arm64".into()),
+        };
+        let enc = encode_call(HookOp::Demote, &c).unwrap();
+        assert_eq!(decode_call(HookOp::Demote, &enc).unwrap(), c);
+
+        let p = Position {
+            role: Role::Replica,
+            position: 900_000,
+            fenced_epoch: 12,
+            ready: true,
+            reseeded: true,
+            timeline: Some(3),
+            arch: Some("amd64".into()),
+            replication_mode: ReplicationMode::Logical,
+            logical_lag_bytes: Some(4096),
+        };
+        let enc_p = encode_position(&p);
+        let dec_p = decode_position(&enc_p).unwrap();
+        assert_eq!(dec_p.arch.as_deref(), Some("amd64"));
+        assert_eq!(dec_p.replication_mode, Some(ReplicationMode::Logical));
+        assert_eq!(dec_p.logical_lag_bytes, Some(4096));
     }
 }

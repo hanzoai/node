@@ -923,6 +923,7 @@ mod promotion {
             node: format!("n{holder}"),
             addr: format!("192.0.2.{}:5432", holder + 1),
             ip: String::new(),
+            arch: String::new(),
             epoch: 1,
             ttl_seconds: TTL.as_secs(),
             updated_at: crate::ha::lease_coordinator::system_time_to_rfc3339(now),

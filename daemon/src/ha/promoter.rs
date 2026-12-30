@@ -60,6 +60,15 @@ pub struct Position {
     /// Absent from a hook that does not report it, which reads as unknown.
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// Normalized CPU architecture of the engine host (`"arm64"` / `"amd64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// Active replication mode (`physical` vs `logical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_mode: Option<super::hooks::ReplicationMode>,
+    /// Aggregate logical replication lag in bytes when running in logical standby mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_lag_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,13 +265,20 @@ impl Hook {
         holder: &str,
         key: &str,
         follow: Option<&str>,
+        arch: Option<&str>,
         ttl_ms: Option<u64>,
         deadline_unix_ms: Option<u64>,
         timeout: Duration,
     ) -> Result<(), HookError> {
         let body = Call {
-            service: service.into(), epoch, holder: holder.into(), key: key.into(),
-            follow: follow.map(str::to_owned), ttl_ms, deadline_unix_ms,
+            service: service.into(),
+            epoch,
+            holder: holder.into(),
+            key: key.into(),
+            follow: follow.map(str::to_owned),
+            ttl_ms,
+            deadline_unix_ms,
+            arch: arch.map(str::to_owned),
         };
         self.request("POST", path, Some(body), timeout).await.map(|_| ())
     }
@@ -289,8 +305,9 @@ impl Hook {
         } else {
             ("/keepalive", HOOK_TIMEOUT)
         };
+        let arch = (!lease.arch.is_empty()).then_some(lease.arch.as_str());
         self.call(
-            path, service, lease.epoch, &lease.node, key, None,
+            path, service, lease.epoch, &lease.node, key, None, arch,
             Some(left.as_millis() as u64),
             Some(deadline.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64),
             timeout.min(left),
@@ -298,7 +315,7 @@ impl Hook {
     }
 
     pub async fn promote(&self, service: &str, epoch: u64, holder: &str, key: &str) -> Result<(), HookError> {
-        self.call("/promote", service, epoch, holder, key, None, None, None, HOOK_TRANSITION_TIMEOUT).await
+        self.call("/promote", service, epoch, holder, key, None, None, None, None, HOOK_TRANSITION_TIMEOUT).await
     }
 
     pub async fn demote(
@@ -309,7 +326,31 @@ impl Hook {
         key: &str,
         follow: Option<&str>,
     ) -> Result<(), HookError> {
-        self.call("/demote", service, epoch, holder, key, follow, None, None, HOOK_TRANSITION_TIMEOUT).await
+        self.demote_with_arch(service, epoch, holder, key, follow, None).await
+    }
+
+    pub async fn demote_with_arch(
+        &self,
+        service: &str,
+        epoch: u64,
+        holder: &str,
+        key: &str,
+        follow: Option<&str>,
+        writer_arch: Option<&str>,
+    ) -> Result<(), HookError> {
+        self.call(
+            "/demote",
+            service,
+            epoch,
+            holder,
+            key,
+            follow,
+            writer_arch,
+            None,
+            None,
+            HOOK_TRANSITION_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn keepalive(
@@ -326,6 +367,7 @@ impl Hook {
             epoch,
             holder,
             key,
+            None,
             None,
             Some(ttl.as_millis() as u64),
             None,

@@ -487,6 +487,7 @@ pub(crate) mod tests {
             follow: None,
             ttl_ms: None,
             deadline_unix_ms: None,
+            arch: None,
         };
         backend.make_writable(&call).await.unwrap();
         {

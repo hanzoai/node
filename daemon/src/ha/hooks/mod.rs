@@ -34,7 +34,7 @@ pub(super) mod wire;
 
 pub use fence::{Fence, FenceRecord};
 pub use kv::KvBackend;
-pub use pg::{writer_addr, FollowTemplate, PgBackend, Sql};
+pub use pg::{ensure_same_arch_for_physical, writer_addr, FollowTemplate, PgBackend, Sql};
 #[allow(unused_imports)]
 pub use server::{
     decode_hook_zap_request, encode_hook_zap_request, serve, spawn_from_env, HookBind, HookConfig,
@@ -49,6 +49,42 @@ use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Normalize CPU architecture strings across Rust (`aarch64`/`x86_64`) and Go
+/// (`arm64`/`amd64`) into canonical `"arm64"` / `"amd64"` labels.
+pub fn normalize_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "arm64" | "aarch64" => "arm64".to_string(),
+        "amd64" | "x86_64" | "x64" => "amd64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Normalized CPU architecture of the current `hanzod` process (`"arm64"` or `"amd64"`).
+pub fn local_arch() -> String {
+    normalize_arch(std::env::consts::ARCH)
+}
+
+/// True when both `writer_arch` and `local_arch` are known and distinct.
+/// Physical PostgreSQL replication (`primary_conninfo` / `standby.signal` / `pg_rewind`)
+/// is strictly forbidden across distinct CPU architectures.
+pub fn is_cross_arch(writer_arch: Option<&str>, local_arch: &str) -> bool {
+    let Some(writer) = writer_arch.map(normalize_arch).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let local = normalize_arch(local_arch);
+    !local.is_empty() && writer != local
+}
+
+/// Replication mode used by a PostgreSQL HA hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplicationMode {
+    #[default]
+    Physical,
+    Logical,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +137,9 @@ pub struct Call {
     /// envelope is unchanged for both ZAP/Unix and loopback HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_unix_ms: Option<u64>,
+    /// Optional normalized CPU architecture (`"arm64"` / `"amd64"`) of the writer/holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
 }
 
 impl Call {
@@ -131,6 +170,15 @@ pub struct Position {
     /// False while the engine holds writes a newer writer never saw and has not
     /// been re-seeded from that writer.
     pub reseeded: bool,
+    /// Normalized CPU architecture of this engine host (`"arm64"` / `"amd64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// Active replication mode (`physical` for same-arch streaming, `logical` for cross-arch).
+    #[serde(default)]
+    pub replication_mode: ReplicationMode,
+    /// Aggregate logical replication lag in bytes when running in `ReplicationMode::Logical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_lag_bytes: Option<u64>,
 }
 
 /// Source metadata read from `backup_label.old` on a Postgres volume.
@@ -178,6 +226,30 @@ pub trait Backend: Send + Sync {
     fn make_writable<'a>(&'a self, call: &'a Call) -> BoxFut<'a, Result<(), HookError>>;
     /// Follow a new writer.
     fn follow<'a>(&'a self, addr: &'a str) -> BoxFut<'a, Result<(), HookError>>;
+    /// Normalized CPU architecture of the host running this engine.
+    fn local_arch(&self) -> String {
+        local_arch()
+    }
+    /// Current replication mode (`Physical` vs `Logical`).
+    fn replication_mode(&self) -> ReplicationMode {
+        ReplicationMode::Physical
+    }
+    /// Aggregate logical replication lag in bytes when in `ReplicationMode::Logical`.
+    fn logical_lag_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Follow a new writer, carrying the writer's optional normalized CPU architecture.
+    /// Backends that cannot replicate physically across CPU architectures (PostgreSQL)
+    /// MUST refuse physical `primary_conninfo` / `standby.signal` / `pg_rewind` and use
+    /// `ReplicationMode::Logical` instead.
+    fn follow_with_arch<'a>(
+        &'a self,
+        addr: &'a str,
+        writer_arch: Option<&'a str>,
+    ) -> BoxFut<'a, Result<(), HookError>> {
+        let _ = writer_arch;
+        self.follow(addr)
+    }
 }
 
 pub struct Hook<B: Backend> {
@@ -269,7 +341,8 @@ impl<B: Backend> Hook<B> {
 
     pub async fn position(&self) -> Result<Position, HookError> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
-        let (role, position, timeline, reseeded) = if rec.reseed_above.is_some() {
+        let mode = self.backend.replication_mode();
+        let (role, position, timeline, reseeded) = if rec.reseed_above.is_some() && mode != ReplicationMode::Logical {
             let (role, position, timeline, backup) = self.backend.role_position_and_backup().await?;
             self.observe(timeline);
             let reseeded = evaluate_reseeded(&rec, role, timeline, backup);
@@ -279,6 +352,7 @@ impl<B: Backend> Hook<B> {
             self.observe(timeline);
             (role, position, timeline, true)
         };
+        let arch = self.backend.local_arch();
         Ok(Position {
             role,
             position,
@@ -286,6 +360,9 @@ impl<B: Backend> Hook<B> {
             fenced_epoch: rec.epoch,
             ready: self.ready.load(Ordering::SeqCst),
             reseeded,
+            arch: (!arch.is_empty()).then_some(arch),
+            replication_mode: mode,
+            logical_lag_bytes: self.backend.logical_lag_bytes(),
         })
     }
 
@@ -330,7 +407,7 @@ impl<B: Backend> Hook<B> {
         self.backend.fence_writes().await?;
         *self.until.lock().unwrap() = None;
         if let Some(addr) = call.follow.as_deref().filter(|_| call.holder != self.node) {
-            self.backend.follow(addr).await?;
+            self.backend.follow_with_arch(addr, call.arch.as_deref()).await?;
         }
         Ok(())
     }
@@ -340,9 +417,18 @@ impl<B: Backend> Hook<B> {
     /// (the larger of that and any earlier mark); a standby holds none. An engine
     /// that cannot be read is marked with the last timeline the hook saw it on, and
     /// with one nothing can exceed when the hook has seen none.
+    ///
+    /// Cross-architecture writers (`call.arch != local_arch`) and logical standbys
+    /// never use physical WAL timelines / `pg_basebackup` / `pg_rewind`, so they are
+    /// not marked with a physical timeline reseed gate.
     async fn superseded(&self, rec: &FenceRecord, call: &Call) -> Option<u64> {
         if call.holder == self.node || !self.backend.reseed_on_demotion() {
             return rec.reseed_above;
+        }
+        if self.backend.replication_mode() == ReplicationMode::Logical
+            || is_cross_arch(call.arch.as_deref(), &self.backend.local_arch())
+        {
+            return None;
         }
         let on = match self.backend.role_position().await {
             Ok((Role::Replica, ..)) => return rec.reseed_above,
@@ -387,7 +473,7 @@ impl<B: Backend> Hook<B> {
         if call.holder != self.node {
             return Err(HookError::Stale(format!("this node is {}, not {}", self.node, call.holder)));
         }
-        if rec.reseed_above.is_some() {
+        if rec.reseed_above.is_some() && self.backend.replication_mode() != ReplicationMode::Logical {
             let (role, _, timeline, backup) = self.backend.role_position_and_backup().await?;
             if !evaluate_reseeded(&rec, role, timeline, backup) {
                 return Err(HookError::Unsupported(
@@ -518,7 +604,7 @@ mod tests {
     use super::*;
 
     fn call(epoch: u64, holder: &str) -> Call {
-        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), deadline_unix_ms: None }
+        Call { service: "kv".into(), epoch, holder: holder.into(), key: "/hanzo/ha/kv/master".into(), follow: None, ttl_ms: Some(10_000), deadline_unix_ms: None, arch: None }
     }
 
     async fn kv_hook(node: &str, master: bool, offset: u64) -> (Hook<KvBackend>, std::sync::Arc<std::sync::Mutex<kvt::FakeKv>>, tempfile::TempDir) {
@@ -1033,5 +1119,48 @@ mod tests {
         assert_eq!(mark(&d), None);
         let p = h.position().await.unwrap();
         assert_eq!((p.timeline, p.reseeded), (None, true));
+    }
+
+    #[tokio::test]
+    async fn pg_cross_arch_demote_switches_to_logical_mode_and_promotes_without_physical_recovery() {
+        let d = tempfile::tempdir().unwrap();
+        let f = pgt::fake(false, 9000);
+        {
+            let mut p = f.0.lock().unwrap();
+            p.logical_active_subs = 1;
+            p.logical_received_lsn = 123_456;
+            p.logical_lag_bytes = 512;
+        }
+        let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(pgt::follow()))
+            .with_arch("amd64");
+        let h = Hook::new("evo", Fence::new(d.path().join("fence")), b);
+
+        // Cross-arch primary (arm64 dgx) wins epoch 13 -> amd64 evo demotes into logical mode
+        // without leaving a physical WAL timeline reseed_above mark and without touching primary_conninfo.
+        let mut dem = call(13, "dgx");
+        dem.service = "pg".into();
+        dem.follow = Some("10.0.0.19:5432".into());
+        dem.arch = Some("arm64".into());
+        let p = h.demote(&dem).await.unwrap();
+        assert_eq!(p.role, Role::Replica);
+        assert_eq!(p.arch.as_deref(), Some("amd64"));
+        assert_eq!(p.replication_mode, ReplicationMode::Logical);
+        assert_eq!(p.logical_lag_bytes, Some(512));
+        assert_eq!(p.position, 123_456);
+        assert!(p.reseeded);
+        assert_eq!(mark(&d), None, "cross-arch logical demote must not set physical timeline reseed_above");
+        assert_eq!(f.0.lock().unwrap().live["primary_conninfo"], "");
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+
+        // Later, evo promotes cleanly from logical standby (pg_is_in_recovery() == false)!
+        f.0.lock().unwrap().logical_active_subs = 0;
+        let mut prom = call(14, "evo");
+        prom.service = "pg".into();
+        prom.arch = Some("amd64".into());
+        let promoted = h.promote(&prom).await.unwrap();
+        assert_eq!(promoted.role, Role::Primary);
+        assert_eq!(promoted.fenced_epoch, 14);
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "off");
+        assert!(!f.0.lock().unwrap().log.iter().any(|q| q.contains("pg_promote")));
     }
 }
