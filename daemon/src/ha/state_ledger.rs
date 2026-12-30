@@ -158,7 +158,18 @@ pub struct StateLedgerHead {
     pub services: BTreeMap<String, CommittedServiceState>,
 }
 
+/// Expiration receipts that conflicted with the immediately preceding
+/// recorded owner. Expose only aggregate locations, never owner metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StaleExpirations {
+    pub count: u64,
+    pub first_height: u64,
+    pub last_height: u64,
+}
+
 /// Result of verifying the complete state ledger chain from genesis to head.
+/// Validity denotes integrity of the historical bytes and replayed roots.
+/// A valid chain can still contain pre-upgrade ordering inconsistencies.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerVerifyReport {
     pub valid: bool,
@@ -166,6 +177,8 @@ pub struct LedgerVerifyReport {
     pub head_hash: String,
     pub state_root: String,
     pub verified_blocks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_expirations: Option<StaleExpirations>,
 }
 
 /// Current committed network HA state across all active services.
@@ -379,6 +392,15 @@ fn verify_block_integrity(
     ))
 }
 
+fn conflicts_with_owner(
+    services: &BTreeMap<String, CommittedServiceState>,
+    key: &str,
+    owner: &str,
+    epoch: u64,
+) -> bool {
+    services.get(key).is_some_and(|s| s.epoch != epoch || s.owner != owner)
+}
+
 /// Deterministic state transition function applied identically during `append` and `verify`.
 fn apply_transition(
     services: &mut BTreeMap<String, CommittedServiceState>,
@@ -415,6 +437,8 @@ fn apply_transition(
 /// Immutable Quasar blockchain state ledger backed by `StorageBackend`.
 pub struct StateLedger;
 
+pub(super) type LedgerHeadRead = (i64, Option<(i64, StateLedgerHead)>);
+
 impl StateLedger {
     /// Write a pre-built block with strict create-only semantics.
     /// Existing heights can NEVER be overwritten.
@@ -437,9 +461,9 @@ impl StateLedger {
         }
     }
 
-    async fn read_head(
+    pub(super) async fn read_head(
         backend: &Arc<dyn StorageBackend>,
-    ) -> Result<(i64, Option<(i64, StateLedgerHead)>), String> {
+    ) -> Result<LedgerHeadRead, String> {
         let (cur_rev, kv) = backend
             .get(LEDGER_HEAD_KEY, 0, false)
             .await
@@ -508,12 +532,34 @@ impl StateLedger {
         backend: &Arc<dyn StorageBackend>,
         entry: StateLedgerEntry,
     ) -> Result<StateLedgerBlock, String> {
+        Self::append_with_head(backend, entry, || Self::read_head(backend)).await
+    }
+
+    // An elector reporting expiry must revalidate its observation against
+    // each new head. Only this preflight may time out. Once creation starts,
+    // let the durable mutation and any contested-head repair settle.
+    pub(super) async fn append_with_head<F>(
+        backend: &Arc<dyn StorageBackend>,
+        entry: StateLedgerEntry,
+        read_head: impl Fn() -> F,
+    ) -> Result<StateLedgerBlock, String>
+    where
+        F: std::future::Future<Output = Result<LedgerHeadRead, String>>,
+    {
         for _ in 0..MAX_APPEND_RETRIES {
-            let (cur_rev, head_opt) = Self::read_head(backend).await?;
+            let (cur_rev, head_opt) = read_head().await?;
             let (head_rev, prev_height, prev_hash, mut services) = match head_opt {
                 None => (None, 0u64, GENESIS_PREV_HASH.to_string(), BTreeMap::new()),
                 Some((rev, head)) => (Some(rev), head.height, head.head_hash, head.services),
             };
+
+            // Check every proposed append, including retries after another
+            // writer won this height. Leave immutable replay and repair alone.
+            if entry.action == "expired"
+                && conflicts_with_owner(&services, &entry.key, &entry.owner, entry.epoch)
+            {
+                return Err("expiry no longer matches ledger owner".into());
+            }
 
             let next_height = prev_height
                 .checked_add(1)
@@ -655,6 +701,7 @@ impl StateLedger {
                 head_hash: GENESIS_PREV_HASH.to_string(),
                 state_root: compute_state_root(&BTreeMap::new()),
                 verified_blocks: 0,
+                stale_expirations: None,
             });
         };
 
@@ -675,6 +722,7 @@ impl StateLedger {
                 head_hash: head.head_hash,
                 state_root: head.state_root,
                 verified_blocks: 0,
+                stale_expirations: None,
             });
         }
 
@@ -703,6 +751,7 @@ impl StateLedger {
         let mut last_state_root = compute_state_root(&BTreeMap::new());
         let mut services: BTreeMap<String, CommittedServiceState> = BTreeMap::new();
 
+        let mut stale_expirations: Option<StaleExpirations> = None;
         for h in 1..=head.height {
             let block = blocks_by_height
                 .get(&h)
@@ -712,6 +761,19 @@ impl StateLedger {
                     "broken prev_hash at height {h}: expected {expected_prev}, got {}",
                     block.prev_hash
                 ));
+            }
+            // Diagnose against the state BEFORE this historical block, but
+            // replay the original transition exactly to verify its root.
+            if block.action == "expired"
+                && conflicts_with_owner(&services, &block.key, &block.owner, block.epoch)
+            {
+                let issues = stale_expirations.get_or_insert(StaleExpirations {
+                    count: 0,
+                    first_height: h,
+                    last_height: h,
+                });
+                issues.count += 1;
+                issues.last_height = h;
             }
             apply_transition(
                 &mut services,
@@ -749,6 +811,7 @@ impl StateLedger {
             head_hash: head.head_hash,
             state_root: head.state_root,
             verified_blocks: head.height,
+            stale_expirations,
         })
     }
 
@@ -1409,5 +1472,89 @@ mod tests {
         assert!(StateLedger::verify(&backend).await.is_err());
 
         backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_expiration_cannot_remove_a_new_grant_even_after_losing_a_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_quasar(dir.path()).await;
+        let key = "/hanzo/ha/pg/writer";
+        let entry = |action, epoch, owner| mk_entry("pg", key, action, epoch, owner, "192.0.2.1:5432");
+        StateLedger::append(&store, entry("grant", 335, "a")).await.unwrap();
+        let earlier = StateLedger::read_head(&store).await.unwrap();
+        StateLedger::append(&store, entry("reacquire", 336, "a")).await.unwrap();
+        let current = StateLedger::read_head(&store).await.unwrap();
+
+        // The expiry observed height 1. Another append committed before
+        // create, so the retry must check the new head before writing.
+        let attempts = std::cell::Cell::new(0);
+        let result = StateLedger::append_with_head(&store, entry("expired", 335, "a"), || {
+            let i = attempts.get();
+            attempts.set(i + 1);
+            std::future::ready(Ok(if i == 0 { earlier.clone() } else { current.clone() }))
+        }).await;
+        assert!(result.unwrap_err().contains("ledger owner"));
+        assert_eq!(attempts.get(), 2);
+        let wrong_node = StateLedger::append(&store, entry("expired", 336, "b")).await;
+        assert!(wrong_node.unwrap_err().contains("ledger owner"));
+        let state = StateLedger::current_state(&store).await.unwrap();
+        assert_eq!(state.services[key].epoch, 336);
+        let clean = StateLedger::verify(&store).await.unwrap();
+        assert_eq!(clean.verified_blocks, 2);
+        assert!(serde_json::to_value(&clean).unwrap().get("stale_expirations").is_none());
+        StateLedger::append(&store, entry("expired", 336, "a")).await.unwrap();
+        assert!(StateLedger::current_state(&store).await.unwrap().services.is_empty());
+        assert!(StateLedger::verify(&store).await.unwrap().stale_expirations.is_none());
+        store.stop().await;
+    }
+
+    #[tokio::test]
+    async fn historical_stale_expiration_is_reported_without_rewriting_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_quasar(dir.path()).await;
+        let key = "/hanzo/ha/pg/writer";
+        let grant = mk_entry("pg", key, "reacquire", 336, "a", "192.0.2.1:5432");
+        let first = StateLedger::append(&store, grant).await.unwrap();
+        let (_, head) = StateLedger::read_head(&store).await.unwrap();
+        let (rev, _) = head.unwrap();
+
+        // Reconstruct the old immutable format directly. A delayed receipt
+        // removed the service even though the newer epoch had already won.
+        let mut old = StateLedgerBlock {
+            height: 2,
+            prev_hash: first.block_hash.clone(),
+            timestamp_ms: first.timestamp_ms - 5_000,
+            node_id: "b".into(),
+            action: "expired".into(),
+            epoch: 335,
+            state_root: compute_state_root(&BTreeMap::new()),
+            ..first
+        };
+        old.block_hash = compute_block_hash(&old);
+        StateLedger::write_block_immutable(&store, &old).await.unwrap();
+        let tip = StateLedgerHead {
+            height: old.height,
+            head_hash: old.block_hash.clone(),
+            state_root: old.state_root.clone(),
+            timestamp_ms: old.timestamp_ms,
+            services: BTreeMap::new(),
+        };
+        StateLedger::persist_head(&store, Some(rev), &tip).await.unwrap();
+        let report = StateLedger::verify(&store).await.unwrap();
+        assert!(report.valid);
+        assert_eq!(report.verified_blocks, 2);
+        assert_eq!(report.head_hash, old.block_hash);
+        assert_eq!(report.state_root, old.state_root);
+        assert_eq!(report.stale_expirations, Some(StaleExpirations {
+            count: 1,
+            first_height: 2,
+            last_height: 2,
+        }));
+        let next = mk_entry("pg", key, "reacquire", 337, "a", "192.0.2.1:5432");
+        let extended = StateLedger::append(&store, next).await.unwrap();
+        assert_eq!(extended.prev_hash, old.block_hash);
+        assert_eq!(StateLedger::verify(&store).await.unwrap().stale_expirations, report.stale_expirations);
+        assert_eq!(StateLedger::current_state(&store).await.unwrap().services[key].epoch, 337);
+        store.stop().await;
     }
 }

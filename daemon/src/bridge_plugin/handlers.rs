@@ -275,16 +275,20 @@ pub async fn handle_native_status(cfg: &BridgePluginConfig) -> Response {
         .iter()
         .filter(|v| v.get("ok").and_then(|b| b.as_bool()) == Some(true))
         .count();
-    let fully_native_ready = healthy_native == NATIVE_CHAINS.len();
+    // These probes report RPC reachability only. The plugin cannot independently
+    // attest validator agreement on B/M history or authorize native execution.
+    let rpcs_available = healthy_native == NATIVE_CHAINS.len();
 
     json_response(
         200,
         CacheTier::ShortState,
         &json!({
             "driver": "native-bmq",
+            "rpcs_available": rpcs_available,
+            "fully_native_ready": false,
             "signing_enabled": false,
+            "deposits_enabled": false,
             "custody": "decentralized-mpc",
-            "fully_native_ready": fully_native_ready,
             "healthy_native_chains": healthy_native,
             "total_native_chains": NATIVE_CHAINS.len(),
             "healthy_evm_chains": healthy_evm,

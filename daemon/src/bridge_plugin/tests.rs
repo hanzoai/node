@@ -448,14 +448,16 @@ async fn all_bridge_routes_cache_tiers_and_swap_decoding_verified() {
         .iter()
         .all(|rt| rt["source_chain_id"] == "96369"));
 
-    // 5. GET /v1/bridge/native-status [ShortState] — all healthy
+    // 5. GET /v1/bridge/native-status [ShortState] — all RPCs responding
     let r = call_bridge(&plugin, "GET", "/v1/bridge/native-status").await;
     assert_eq!(r.status, 200);
     assert_short_state(&r, "bridge native-status");
     let v: Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(v["driver"], "native-bmq");
     assert_eq!(v["signing_enabled"], false);
-    assert_eq!(v["fully_native_ready"], true);
+    assert_eq!(v["rpcs_available"], true);
+    assert_eq!(v["fully_native_ready"], false);
+    assert_eq!(v["deposits_enabled"], false);
     assert_eq!(v["healthy_native_chains"], 3);
     assert_eq!(v["healthy_evm_chains"], 7);
     assert_eq!(v["native_chains"]["Q"]["height"], 9001);
@@ -468,6 +470,9 @@ async fn all_bridge_routes_cache_tiers_and_swap_decoding_verified() {
     assert_eq!(r_deg.status, 200);
     assert_short_state(&r_deg, "bridge native-status degraded");
     let vd: Value = serde_json::from_slice(&r_deg.body).unwrap();
+    assert_eq!(vd["rpcs_available"], false);
+    assert_eq!(vd["signing_enabled"], false);
+    assert_eq!(vd["deposits_enabled"], false);
     assert_eq!(vd["fully_native_ready"], false);
     assert_eq!(vd["healthy_native_chains"], 2);
     assert_eq!(vd["native_chains"]["B"]["ok"], false);
@@ -587,6 +592,21 @@ async fn permissionless_http_access_via_daemon_and_listener() {
     assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
     assert!(text.contains("Cache-Control: no-store\r\n"), "{text}");
     assert!(text.contains("\"service\":\"hanzod-bridge-plugin\""), "{text}");
+
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /v1/bridge/native-status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    let status: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(status["rpcs_available"], true);
+    assert_eq!(status["fully_native_ready"], false);
+    assert_eq!(status["signing_enabled"], false);
+    assert_eq!(status["deposits_enabled"], false);
 
     srv.abort();
 }

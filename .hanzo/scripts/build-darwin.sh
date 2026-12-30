@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cross-build hanzod for macOS (arm64 or amd64) on a Linux runner and write
-# dist/darwin-<arch>/: tarball, checksum, SBOM, provenance and (when a signing key
-# is present) detached signatures. Zig is the C toolchain and a pinned macOS SDK
+# dist/darwin-<arch>/: tarball, checksum, SBOM and unsigned provenance.
+# Zig is the C toolchain and a pinned macOS SDK
 # supplies the frameworks Zig does not ship (SDKROOT). The binary cannot run on
 # this host, so nothing is smoke-tested here: the same commit's native builds ran
 # the same tests, and a Mach-O header check stands in for a launch.
@@ -53,7 +53,7 @@ test -f "$bin"
 asset=hanzod-darwin-$arch.tar.gz
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     -czf "$out/$asset" -C "target/$target/release" hanzod
-(cd "$out" && sha256sum "$asset" > "$asset.sha256")
+(cd "$out" && sha256sum "$asset" > "$asset.sha256" && sha256sum -c "$asset.sha256")
 
 tools=${HANZO_CI_TOOLS:-$HOME/.cache/hanzo-ci/tools}
 cdx=0.5.10
@@ -69,7 +69,7 @@ if git status --porcelain --untracked-files=all | grep -qv '^?? dist/'; then
 fi
 
 bash "$here/provenance.sh" "darwin-$arch" "$out" "cargo zigbuild --release --locked --target $target -p hanzod --bin hanzod"
-bash "$here/sign.sh" "$out"
+echo "Source check only. Not for distribution." > "$out/UNSIGNED"
 
 (cd "$out" && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp "SHA256SUMS-darwin-$arch")
 echo "== artifacts for darwin-$arch @ $sha"

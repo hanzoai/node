@@ -1,11 +1,7 @@
 name: CI/CD
-# The one pipeline for hanzod and hanzo-chain. It runs on our own runners against
-# git.hanzo.ai; there is no GitHub CI. Each Linux architecture is built on a runner
-# of that architecture from the same commit, never emulated; macOS (arm64, amd64)
-# and Windows (amd64), which no runner of ours is, are cross-built with Zig.
-#
-#   gate ─→ build (linux-amd64 | linux-arm64 | darwin-arm64 | darwin-amd64 | windows-amd64) ─→ release (tags only)
-#
+# Native source checks only. Linux runs on its target architecture. Zig
+# cross-builds Darwin and Windows with locked inputs. Tags cannot publish.
+# See .hanzo/README.md for required native IAM enrollment and release gates.
 # A job must name a label a registered runner carries, or the forge fails it
 # unstarted. Every job names a Linux architecture: linux-amd64 or linux-arm64.
 on:
@@ -22,7 +18,7 @@ concurrency:
 permissions:
   contents: read
 
-# Release bytes come from this checkout and the pinned toolchain alone. A runner
+# Source checks come from this checkout and the pinned toolchain alone. A runner
 # may carry a shared compile cache for its other work (RUSTC_WRAPPER in its
 # config, rustc-wrapper in ~/.cargo/config.toml); an empty value disables both,
 # so an artifact never depends on what an earlier build on that host left behind.
@@ -37,10 +33,12 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+        with: { fetch-depth: 1, persist-credentials: false }
       - name: Tests
+        shell: bash
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           bash .hanzo/scripts/check-vm-tools.sh
           bash .hanzo/scripts/test-rust-toolchain.sh
           . .hanzo/scripts/cargo-env.sh ""
@@ -54,11 +52,6 @@ jobs:
           # Settlement outbox, PoAI receipts, protocol, fault-evidence and chain genesis gates.
           cargo test --release --locked -p hanzo-chain
           cargo test --release --locked -p steward
-      - name: Prepare draft release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh --ensure-draft
 
   build:
     needs: gate
@@ -71,22 +64,14 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+        with: { fetch-depth: 1, persist-credentials: false }
       - name: Tag matches the daemon crate
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           v=$(grep -m1 '^version' daemon/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
-          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != daemon version v$v"; exit 1; }
-      - name: Build, smoke, package, SBOM, provenance, sign
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != daemon version v$v"; exit 1; }
+      - name: Build, smoke, package, SBOM, provenance (source check only)
         run: bash .hanzo/scripts/build.sh ${{ matrix.arch }}
-      - name: Publish to the draft release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
 
   # macOS (Apple silicon arm64 + Intel amd64, required for universal macOS Hanzo
   # Desktop .dmg). A Linux runner cannot run a Mach-O, so Zig is the C toolchain
@@ -110,12 +95,12 @@ jobs:
       MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+        with: { fetch-depth: 1, persist-credentials: false }
       - name: Tag matches the daemon crate
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           v=$(grep -m1 '^version' daemon/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
-          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != daemon version v$v"; exit 1; }
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != daemon version v$v"; exit 1; }
       - name: Zig, cargo-zigbuild and the macOS SDK, each by checksum
         run: |
           set -euo pipefail
@@ -132,16 +117,8 @@ jobs:
           echo "$HOME/zigbuild" >> "$GITHUB_PATH"
           echo "SDKROOT=$HOME/MacOSX11.3.sdk" >> "$GITHUB_ENV"
           rm -f zig.tar.xz zigbuild.tar.xz macsdk.tar.xz
-      - name: Build, package, SBOM, provenance, sign
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      - name: Build, package, SBOM, provenance (source check only)
         run: bash .hanzo/scripts/build-darwin.sh ${{ matrix.arch }}
-      - name: Publish to the draft release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh dist/darwin-${{ matrix.arch }}
 
   # Windows x86_64 (required for Windows Hanzo Desktop NSIS/MSIX). Cross-built
   # with Zig (MinGW-w64) on a Linux runner. Marked continue-on-error until
@@ -160,12 +137,12 @@ jobs:
       ZIGBUILD_SHA256: 'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+        with: { fetch-depth: 1, persist-credentials: false }
       - name: Tag matches the daemon crate
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           v=$(grep -m1 '^version' daemon/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
-          [ "v$v" = "${{ github.ref_name }}" ] || { echo "::error::tag ${{ github.ref_name }} != daemon version v$v"; exit 1; }
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME != daemon version v$v"; exit 1; }
       - name: Zig and cargo-zigbuild, each by checksum
         run: |
           set -euo pipefail
@@ -178,88 +155,16 @@ jobs:
           echo "$HOME/zig" >> "$GITHUB_PATH"
           echo "$HOME/zigbuild" >> "$GITHUB_PATH"
           rm -f zig.tar.xz zigbuild.tar.xz
-      - name: Build, package, SBOM, provenance, sign
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      - name: Build, package, SBOM, provenance (source check only)
         run: bash .hanzo/scripts/build-windows.sh
-      - name: Publish to the draft release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh dist/windows-amd64
 
   release:
     needs: [build, build-darwin, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [linux-amd64]
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
-      - name: Verify required assets and publish the draft
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: bash .hanzo/scripts/publish.sh --publish
-      - name: Mirror release to Factory-native hanzo.sh/releases (S3)
-        env:
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
-          S3_ENDPOINT: ${{ vars.HANZO_SITES_S3_ENDPOINT || 'https://s3.hanzo.ai' }}
-          S3_BUCKET: ${{ vars.HANZO_SITES_S3_BUCKET || '' }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.HANZO_SITES_S3_ACCESS_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.HANZO_SITES_S3_SECRET_KEY }}
+      - name: Hold release until native IAM approval and signed publication are enrolled
         run: |
-          set -euo pipefail
-          [ -n "${S3_BUCKET:-}" ] && [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || {
-            echo "Factory S3 bucket/credentials not configured; skipping hanzo.sh/releases mirror"
-            exit 0
-          }
-          command -v aws >/dev/null 2>&1 || { echo "aws cli unavailable; skipping S3 mirror"; exit 0; }
-          stage="$(mktemp -d)"
-          trap 'rm -rf "$stage"' EXIT
-          for t in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
-            for ext in ".tar.gz" ".tar.gz.sha256"; do
-              f="hanzod-${t}${ext}"
-              curl -fsSL --retry 20 --retry-delay 10 --retry-all-errors \
-                "https://github.com/$REPO/releases/download/$TAG/$f" -o "$stage/$f"
-            done
-            (cd "$stage" && sha256sum -c "hanzod-${t}.tar.gz.sha256")
-          done
-          if curl -fsSL --retry 5 --retry-delay 5 \
-               "https://github.com/$REPO/releases/download/$TAG/hanzod-windows-amd64.tar.gz" -o "$stage/hanzod-windows-amd64.tar.gz" \
-             && curl -fsSL --retry 5 --retry-delay 5 \
-               "https://github.com/$REPO/releases/download/$TAG/hanzod-windows-amd64.tar.gz.sha256" -o "$stage/hanzod-windows-amd64.tar.gz.sha256"; then
-            (cd "$stage" && sha256sum -c "hanzod-windows-amd64.tar.gz.sha256")
-          else
-            rm -f "$stage/hanzod-windows-amd64.tar.gz" "$stage/hanzod-windows-amd64.tar.gz.sha256"
-            echo "hanzod-windows-amd64.tar.gz not present for $TAG; mirroring required Unix targets"
-          fi
-          (cd "$stage" && LC_ALL=C sha256sum hanzod-*.tar.gz > SHA256SUMS && sha256sum -c SHA256SUMS)
-          prefix="s3://${S3_BUCKET}/hanzo/sh/releases/${REPO}"
-          for f in "$stage"/hanzod-*.tar.gz "$stage"/hanzod-*.tar.gz.sha256 "$stage/SHA256SUMS"; do
-            aws --endpoint-url "$S3_ENDPOINT" s3 cp "$f" "$prefix/$TAG/$(basename "$f")" --only-show-errors
-          done
-          new_ver="$(printf '%s' "$TAG" | sed -E 's/^(rust-)?v//')"
-          should_update_latest=1
-          if ! printf '%s' "$new_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            should_update_latest=0
-          elif existing_tag="$(aws --endpoint-url "$S3_ENDPOINT" s3 cp "$prefix/latest.txt" - 2>/dev/null | head -1 | tr -d '\r\n ')"; then
-            cur_ver="$(printf '%s' "$existing_tag" | sed -E 's/^(rust-)?v//')"
-            if printf '%s' "$cur_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
-              && printf '%s\n%s\n' "$new_ver" "$cur_ver" | awk -F. '
-                NR==1 { a1=$1+0; a2=$2+0; a3=$3+0; next }
-                { b1=$1+0; b2=$2+0; b3=$3+0 }
-                END { exit (a1<b1 || (a1==b1 && (a2<b2 || (a2==b2 && a3<b3)))) ? 0 : 1 }
-              '; then
-              should_update_latest=0
-              echo "keeping existing $prefix/latest.txt=$existing_tag (newer than $TAG)"
-            fi
-          fi
-          if [ "$should_update_latest" -eq 1 ]; then
-            printf '%s\n' "$TAG" > "$stage/latest.txt"
-            aws --endpoint-url "$S3_ENDPOINT" s3 cp "$stage/latest.txt" "$prefix/latest.txt" \
-              --cache-control "no-store, no-transform" --content-type "text/plain" --only-show-errors
-            echo "mirrored $REPO $TAG -> $prefix/$TAG and updated $prefix/latest.txt"
-          else
-            echo "mirrored $REPO $TAG -> $prefix/$TAG (kept existing latest.txt)"
-          fi
+          echo "::error::Source checks cannot publish. Native IAM release enrollment and protected signing are required. See .hanzo/README.md."
+          exit 1
