@@ -9,8 +9,8 @@
 //!   resume across `dev` / `claude` / `codex`, and live watch-channel cancellation.
 //! - Zero-dependency fallback (`core_fallback`): pure `dev_core::Session` loop when no
 //!   external coding agent binary is installed on minimal hosts or unit tests.
-//! - Durable storage (`store`): WAL-mode SQLite (`<data>/hanzo/dev/state.sqlite`) with
-//!   seamless `backend_session_id` migration, deduplicated `action_ledger`, and git
+//! - Durable storage (`store`): pure-Rust ZapDB (`<data>/hanzo/dev/zapdb`) with
+//!   seamless `backend_session_id` evolution, deduplicated `action_ledger`, and git
 //!   checkpoints.
 
 mod core_fallback;
@@ -23,7 +23,6 @@ use crate::engine::Engine;
 use crate::ledger::Ledger;
 use crate::paths;
 use dev_protocol::Message;
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::collections::HashMap;
@@ -200,7 +199,7 @@ impl Drop for OwnedTurnGuard {
 pub struct DevNative {
     pub(super) db_path: PathBuf,
     pub(super) root_override: Option<PathBuf>,
-    pub(super) conn: Mutex<Option<Connection>>,
+    store: Mutex<Option<store::DevStore>>,
     pub(super) ledger: Arc<Ledger>,
     pub(super) engine: Option<Arc<Engine>>,
     pub(super) tracker: Arc<TurnTracker>,
@@ -217,7 +216,7 @@ impl DevNative {
         engine: Option<Arc<Engine>>,
         idle_notify: Arc<Notify>,
     ) -> Self {
-        let db_path = paths::data().join("dev").join("state.sqlite");
+        let db_path = paths::data().join("dev").join("zapdb");
         Self::with_db_path_and_notify(db_path, ledger, engine, idle_notify)
     }
 
@@ -265,7 +264,7 @@ impl DevNative {
         Self {
             db_path,
             root_override,
-            conn: Mutex::new(None),
+            store: Mutex::new(None),
             ledger,
             engine,
             tracker: Arc::new(TurnTracker {
@@ -367,7 +366,8 @@ impl DevNative {
             "external_worker": external_worker_running,
             "embedded_chain": true,
             "engine_port": self.engine.as_ref().and_then(|e| e.port()),
-            "sqlite_path": self.db_path.display().to_string(),
+            "storage_engine": "zapdb-3",
+            "zapdb_path": self.db_path.display().to_string(),
         })
     }
 

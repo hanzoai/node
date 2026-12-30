@@ -14,8 +14,6 @@
 //! - Resolves `zt` binary (`HANZO_ZT_BIN`, `PATH`, `~/.local/bin/zt`, `~/.hanzo/bin/zt`)
 //!   and token command (`HANZOD_ZT_TOKEN_COMMAND`, `HANZO_TOKEN_COMMAND`, or
 //!   executable `~/.hanzo/link/token`).
-//! - A node with a link token hosts the services its identity is bound to,
-//!   unless `dial_only` is set.
 //! - Optional `HANZOD_ZT_CONSENSUS_PEERS=evo,dgx,van,isis,ra` expands deterministic
 //!   loopback proxy bindings (`127.0.0.1`) for Quasar HA (`:22380+s`), Quasar ZAP
 //!   (`:29180+s`), 9-chain RPC (`:29630+s`), and 9-chain mesh (`:29640+s*10+k`).
@@ -52,6 +50,7 @@ struct ZtSection {
     token_command: Option<String>,
     proxies: Option<Vec<String>>,
     dial_only: Option<bool>,
+    host: Option<bool>,
     org: Option<String>,
     node: Option<String>,
     consensus_peers: Option<Vec<String>>,
@@ -64,6 +63,7 @@ pub struct ZtConfig {
     pub token_command: String,
     pub proxies: Vec<String>,
     pub dial_only: bool,
+    pub host: bool,
     pub consensus_peers: Vec<String>,
 }
 
@@ -135,12 +135,15 @@ pub fn host_args(controller: &str, token_command: &str) -> Vec<String> {
 }
 
 /// Build the argv passed to `zt`:
-/// - no proxies: `zt tunnel host`, serving what this identity is bound to.
-/// - proxies: `zt tunnel proxy --bind 127.0.0.1 <service:port...>`, which hosts
-///   too and dials peer services strictly on loopback.
-/// - `dial_only`: the proxy form with `--dial-only`, which hosts nothing.
+/// - when `proxies` is empty and `host` is explicitly true (without `dial_only`):
+///   `zt tunnel host ...` for dedicated bare-metal service hosting.
+/// - when `proxies` is empty by default (`!host` or `dial_only`):
+///   `zt tunnel proxy --bind 127.0.0.1 --dial-only ...` so bare-metal nodes never
+///   bind `#all` cluster-internal `.svc.cluster.local` services.
+/// - when `proxies` is non-empty: `zt tunnel proxy --bind 127.0.0.1 [--dial-only] ... <service:port...>`
+///   exposing dialed peer services strictly on loopback (`127.0.0.1`).
 pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
-    if cfg.proxies.is_empty() && !cfg.dial_only {
+    if cfg.proxies.is_empty() && cfg.host && !cfg.dial_only {
         return host_args(&cfg.controller, &cfg.token_command);
     }
     let mut args = vec![
@@ -149,7 +152,7 @@ pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
         "--bind".into(),
         "127.0.0.1".into(),
     ];
-    if cfg.dial_only {
+    if cfg.proxies.is_empty() || cfg.dial_only {
         args.push("--dial-only".into());
     }
     args.extend([
@@ -409,6 +412,7 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
     let env_hanzo_cmd = std::env::var("HANZO_TOKEN_COMMAND").ok();
     let env_proxies = std::env::var("HANZOD_ZT_PROXIES").ok();
     let env_dial_only = std::env::var("HANZOD_ZT_DIAL_ONLY").ok();
+    let env_host = std::env::var("HANZOD_ZT_HOST").ok();
     let env_consensus_peers = std::env::var("HANZOD_ZT_CONSENSUS_PEERS").ok();
     let env_org = std::env::var("HANZOD_ZT_ORG").ok();
     let env_node = std::env::var("HANZOD_ZT_NODE")
@@ -426,6 +430,7 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
         env_hanzo_cmd.as_deref(),
         env_proxies.as_deref(),
         env_dial_only.as_deref(),
+        env_host.as_deref(),
         env_consensus_peers.as_deref(),
         env_node.as_deref(),
         env_org.as_deref(),
@@ -443,6 +448,7 @@ fn resolve_config_with(
     env_hanzo_cmd: Option<&str>,
     env_proxies: Option<&str>,
     env_dial_only: Option<&str>,
+    env_host: Option<&str>,
     env_consensus_peers: Option<&str>,
     env_node: Option<&str>,
     env_org: Option<&str>,
@@ -478,6 +484,7 @@ fn resolve_config_with(
         .trim_end_matches('/')
         .to_string();
     let dial_only = env_enabled(env_dial_only).or(section.dial_only).unwrap_or(false);
+    let host = env_enabled(env_host).or(section.host).unwrap_or(false);
     let consensus_peers =
         parse_consensus_peers(env_consensus_peers, section.consensus_peers.as_deref());
     let self_node = env_node
@@ -503,6 +510,7 @@ fn resolve_config_with(
         token_command,
         proxies,
         dial_only,
+        host,
         consensus_peers,
     })
 }
@@ -562,10 +570,10 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
     let stopped_bg = Arc::clone(&stopped);
     let wake_bg = Arc::clone(&wake);
 
-    let mode = if cfg.dial_only {
-        "dial-only"
-    } else if cfg.proxies.is_empty() {
+    let mode = if cfg.proxies.is_empty() && cfg.host && !cfg.dial_only {
         "host"
+    } else if cfg.proxies.is_empty() || cfg.dial_only {
+        "dial-only"
     } else {
         "proxy+host"
     };
@@ -576,7 +584,7 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
         s.bin = cfg.bin.display().to_string();
         s.pid = None;
         s.proxies = cfg.proxies.clone();
-        s.dial_only = cfg.dial_only;
+        s.dial_only = cfg.proxies.is_empty() || cfg.dial_only;
         s.consensus_peers = cfg.consensus_peers.clone();
         s.last_error = None;
     });
@@ -702,20 +710,7 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(
-            &disabled_cfg,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(dir.path()),
-        ),
+            resolve_config_with(&disabled_cfg, None, None, None, None, None, None, None, None, None, None, None, Some(dir.path())),
             None
         );
 
@@ -728,20 +723,7 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(
-            &enabled_cfg,
-            Some("0"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(dir.path()),
-        ),
+            resolve_config_with(&enabled_cfg, Some("0"), None, None, None, None, None, None, None, None, None, None, Some(dir.path())),
             None
         );
         let resolved = resolve_config_with(
@@ -752,6 +734,7 @@ mod tests {
             None,
             None,
             Some("chain-dgx-0.hanzo:29650"),
+            None,
             None,
             None,
             None,
@@ -807,6 +790,7 @@ mod tests {
             None,
             None,
             Some("1"),
+            None,
             Some("evo,dgx,van,isis,ra"),
             Some("isis"),
             None,
@@ -913,13 +897,46 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(dir.path()),
         )
         .expect("zt auto-discovers without HANZOD_ZT env");
         assert_eq!(cfg.token_command, fake_tok.to_str().unwrap());
-        assert!(!cfg.dial_only);
+        assert!(!cfg.host);
         assert_eq!(
             tunnel_args(&cfg),
+            vec![
+                "tunnel",
+                "proxy",
+                "--bind",
+                "127.0.0.1",
+                "--dial-only",
+                "--controller",
+                DEFAULT_CONTROLLER,
+                "--token-command",
+                fake_tok.to_str().unwrap(),
+            ]
+        );
+
+        let hosted = resolve_config_with(
+            &json!({}),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("1"),
+            None,
+            None,
+            None,
+            Some(dir.path()),
+        )
+        .expect("explicit host opt-in resolves");
+        assert!(hosted.host);
+        assert_eq!(
+            tunnel_args(&hosted),
             host_args(DEFAULT_CONTROLLER, fake_tok.to_str().unwrap())
         );
     }
@@ -938,5 +955,28 @@ mod tests {
         assert!(line.starts_with("this computer is not on the network"));
         assert!(line.contains("does not match the pinned digest of hanzo-zt"));
         assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn an_explicit_no_never_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("zt");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let resolve = |host: bool, env: Option<&str>| {
+            let cfg = json!({"zt": {"bin": bin, "token_command": "/bin/echo tok", "host": host}});
+            resolve_config_with(
+                &cfg, None, None, None, None, None, None, None, env, None, None, None,
+                Some(dir.path()),
+            )
+            .unwrap()
+        };
+        for cfg in [resolve(false, None), resolve(true, Some("0"))] {
+            assert!(tunnel_args(&cfg).contains(&"--dial-only".to_string()));
+        }
     }
 }

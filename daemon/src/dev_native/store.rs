@@ -1,19 +1,80 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Durable SQLite store (`state.sqlite`) for `DevNative` sessions, seamless
-//! `backend_session_id` migration, deduplicated `action_ledger`, and git checkpoints.
+//! Durable ZapDB-3 store (`<data>/hanzo/dev/zapdb`) for `DevNative` sessions,
+//! seamless `backend_session_id` schema evolution, deduplicated `action_ledger`,
+//! and git checkpoints.
 
 use super::{
     new_session_id, now_ms, CheckpointRow, CreateSessionReq, DevNative, LedgerEventRow,
     SessionSummary, HARNESS_NAME,
 };
+use crate::local_db::{
+    decode_scoped_u64_id, encode_scope_prefix, encode_scoped_u64_key, open_keyspace, open_local_db,
+    zapdb_io,
+};
 use dev_core::Session;
 use dev_protocol::{Cancel, Config, Event};
-use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
+use zapdb::{Database, Keyspace, PersistMode};
+
+const KS_SESSIONS: &str = "sessions";
+const KS_SNAPSHOTS: &str = "snapshots";
+const KS_ACTION_LEDGER: &str = "action_ledger";
+const KS_CHECKPOINTS: &str = "checkpoints";
+
+pub(super) struct DevStore {
+    db: Database,
+    sessions: Keyspace,
+    snapshots: Keyspace,
+    action_ledger: Keyspace,
+    checkpoints: Keyspace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredSession {
+    id: String,
+    label: String,
+    workspace: String,
+    model: Option<String>,
+    prelude: Option<String>,
+    status: String,
+    next_turn_id: u64,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(default)]
+    backend_session_id: Option<String>,
+}
+
+impl StoredSession {
+    fn into_summary(self) -> SessionSummary {
+        SessionSummary {
+            id: self.id,
+            label: self.label,
+            workspace: self.workspace,
+            model: self.model,
+            status: self.status,
+            runtime: HARNESS_NAME.into(),
+            next_turn_id: self.next_turn_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            backend_session_id: self.backend_session_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAction {
+    action_id: u64,
+    kind: String,
+    summary: String,
+    output_text: String,
+    failed: bool,
+    completed_at: i64,
+}
 
 pub(super) struct LoadedSession {
     pub summary: SessionSummary,
@@ -23,70 +84,38 @@ pub(super) struct LoadedSession {
 }
 
 impl DevNative {
-    pub(super) fn with_db<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let mut guard = self.conn.lock().unwrap();
+    pub(super) fn with_db<T>(&self, f: impl FnOnce(&DevStore) -> io::Result<T>) -> io::Result<T> {
+        let mut guard = self.store.lock().unwrap();
         if guard.is_none() {
-            if let Some(parent) = self.db_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let c = Connection::open(&self.db_path).map_err(io::Error::other)?;
-            c.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
-                 PRAGMA foreign_keys = ON;
-                 CREATE TABLE IF NOT EXISTS sessions (
-                     id TEXT PRIMARY KEY,
-                     label TEXT NOT NULL,
-                     workspace TEXT NOT NULL,
-                     model TEXT,
-                     prelude TEXT,
-                     status TEXT NOT NULL DEFAULT 'active',
-                     next_turn_id INTEGER NOT NULL DEFAULT 1,
-                     snapshot BLOB NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     updated_at INTEGER NOT NULL,
-                     backend_session_id TEXT
-                 );
-                 CREATE TABLE IF NOT EXISTS action_ledger (
-                     session_id TEXT NOT NULL,
-                     action_id INTEGER NOT NULL,
-                     kind TEXT NOT NULL,
-                     summary TEXT NOT NULL,
-                     output_text TEXT NOT NULL,
-                     failed INTEGER NOT NULL DEFAULT 0,
-                     completed_at INTEGER NOT NULL,
-                     PRIMARY KEY (session_id, action_id),
-                     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-                 );
-                 CREATE TABLE IF NOT EXISTS checkpoints (
-                     session_id TEXT NOT NULL,
-                     seq INTEGER NOT NULL,
-                     git_ref TEXT NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     PRIMARY KEY (session_id, seq),
-                     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
-                 );",
-            )
-            .map_err(io::Error::other)?;
-            // Seamless in-place upgrade for pre-v0.5.0 state.sqlite databases on disk.
-            let _ = c.execute("ALTER TABLE sessions ADD COLUMN backend_session_id TEXT", []);
-            *guard = Some(c);
+            let db = open_local_db(&self.db_path)?;
+            let sessions = open_keyspace(&db, KS_SESSIONS)?;
+            let snapshots = open_keyspace(&db, KS_SNAPSHOTS)?;
+            let action_ledger = open_keyspace(&db, KS_ACTION_LEDGER)?;
+            let checkpoints = open_keyspace(&db, KS_CHECKPOINTS)?;
+            *guard = Some(DevStore {
+                db,
+                sessions,
+                snapshots,
+                action_ledger,
+                checkpoints,
+            });
         }
         f(guard.as_ref().unwrap())
     }
 
     pub(super) fn session_counts_db(&self) -> io::Result<(i64, i64)> {
-        self.with_db(|c| {
-            let total: i64 = c
-                .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
-                .unwrap_or(0);
-            let active: i64 = c
-                .query_row(
-                    "SELECT COUNT(*) FROM sessions WHERE status = 'active'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+        self.with_db(|s| {
+            let mut total: i64 = 0;
+            let mut active: i64 = 0;
+            for item in s.sessions.iter() {
+                let raw = item.value().map_err(zapdb_io)?;
+                if let Ok(rec) = serde_json::from_slice::<StoredSession>(raw.as_ref()) {
+                    total += 1;
+                    if rec.status == "active" {
+                        active += 1;
+                    }
+                }
+            }
             Ok((total, active))
         })
     }
@@ -118,14 +147,24 @@ impl DevNative {
         });
         let snap = session.snapshot().map_err(io::Error::other)?;
         let ts = now_ms();
-        self.with_db(|c| {
-            c.execute(
-                "INSERT INTO sessions (id, label, workspace, model, prelude, status, next_turn_id, snapshot, created_at, updated_at, backend_session_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', 1, ?6, ?7, ?7, NULL)",
-                params![id, label, workspace, req.model, req.prelude, snap, ts],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
+        let stored = StoredSession {
+            id: id.clone(),
+            label: label.clone(),
+            workspace: workspace.clone(),
+            model: req.model.clone(),
+            prelude: req.prelude,
+            status: "active".into(),
+            next_turn_id: 1,
+            created_at: ts,
+            updated_at: ts,
+            backend_session_id: None,
+        };
+        let meta_bytes = serde_json::to_vec(&stored).map_err(io::Error::other)?;
+        self.with_db(|s| {
+            let mut batch = s.db.batch().durability(Some(PersistMode::Buffer));
+            batch.insert(&s.sessions, id.as_bytes(), meta_bytes);
+            batch.insert(&s.snapshots, id.as_bytes(), snap);
+            batch.commit().map_err(zapdb_io)
         })?;
         self.ledger
             .record(who, "dev.session.create", &format!("{id} ({workspace})"));
@@ -144,33 +183,15 @@ impl DevNative {
     }
 
     pub fn list_sessions(&self) -> io::Result<Vec<SessionSummary>> {
-        self.with_db(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT id, label, workspace, model, status, next_turn_id, created_at, updated_at, backend_session_id
-                     FROM sessions ORDER BY updated_at DESC",
-                )
-                .map_err(io::Error::other)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok(SessionSummary {
-                        id: r.get(0)?,
-                        label: r.get(1)?,
-                        workspace: r.get(2)?,
-                        model: r.get(3)?,
-                        status: r.get(4)?,
-                        runtime: HARNESS_NAME.into(),
-                        next_turn_id: r.get::<_, i64>(5)? as u64,
-                        created_at: r.get(6)?,
-                        updated_at: r.get(7)?,
-                        backend_session_id: r.get(8)?,
-                    })
-                })
-                .map_err(io::Error::other)?;
+        self.with_db(|s| {
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(io::Error::other)?);
+            for item in s.sessions.iter() {
+                let raw = item.value().map_err(zapdb_io)?;
+                let rec: StoredSession =
+                    serde_json::from_slice(raw.as_ref()).map_err(io::Error::other)?;
+                out.push(rec.into_summary());
             }
+            out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
             Ok(out)
         })
     }
@@ -180,42 +201,26 @@ impl DevNative {
     }
 
     pub(super) fn load_session_full(&self, id: &str) -> io::Result<LoadedSession> {
-        self.with_db(|c| {
-            let row = c
-                .query_row(
-                    "SELECT id, label, workspace, model, prelude, status, next_turn_id, snapshot, created_at, updated_at, backend_session_id
-                     FROM sessions WHERE id = ?1",
-                    params![id],
-                    |r| {
-                        let backend_sid: Option<String> = r.get(10)?;
-                        let summary = SessionSummary {
-                            id: r.get(0)?,
-                            label: r.get(1)?,
-                            workspace: r.get(2)?,
-                            model: r.get(3)?,
-                            status: r.get(5)?,
-                            runtime: HARNESS_NAME.into(),
-                            next_turn_id: r.get::<_, i64>(6)? as u64,
-                            created_at: r.get(8)?,
-                            updated_at: r.get(9)?,
-                            backend_session_id: backend_sid.clone(),
-                        };
-                        let prelude: Option<String> = r.get(4)?;
-                        let snap: Vec<u8> = r.get(7)?;
-                        Ok((summary, prelude, snap, backend_sid))
-                    },
-                )
-                .optional()
-                .map_err(io::Error::other)?;
-            let Some((summary, prelude, snap, backend_session_id)) = row else {
+        self.with_db(|s| {
+            let Some(meta_raw) = s.sessions.get(id.as_bytes()).map_err(zapdb_io)? else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("session {id} not found"),
                 ));
             };
-            let session = Session::restore(&snap).map_err(io::Error::other)?;
+            let rec: StoredSession =
+                serde_json::from_slice(meta_raw.as_ref()).map_err(io::Error::other)?;
+            let Some(snap_raw) = s.snapshots.get(id.as_bytes()).map_err(zapdb_io)? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("session {id} missing snapshot"),
+                ));
+            };
+            let session = Session::restore(snap_raw.as_ref()).map_err(io::Error::other)?;
+            let prelude = rec.prelude.clone();
+            let backend_session_id = rec.backend_session_id.clone();
             Ok(LoadedSession {
-                summary,
+                summary: rec.into_summary(),
                 session,
                 prelude,
                 backend_session_id,
@@ -224,52 +229,40 @@ impl DevNative {
     }
 
     pub fn list_checkpoints(&self, id: &str) -> io::Result<Vec<CheckpointRow>> {
-        self.with_db(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT seq, git_ref, created_at FROM checkpoints WHERE session_id = ?1 ORDER BY seq DESC",
-                )
-                .map_err(io::Error::other)?;
-            let rows = stmt
-                .query_map(params![id], |r| {
-                    Ok(CheckpointRow {
-                        seq: r.get::<_, i64>(0)? as u64,
-                        git_ref: r.get(1)?,
-                        created_at: r.get(2)?,
-                    })
-                })
-                .map_err(io::Error::other)?;
+        let prefix = encode_scope_prefix(id)?;
+        self.with_db(|s| {
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(io::Error::other)?);
+            for item in s.checkpoints.prefix(&prefix).rev() {
+                let raw = item.value().map_err(zapdb_io)?;
+                let row: CheckpointRow =
+                    serde_json::from_slice(raw.as_ref()).map_err(io::Error::other)?;
+                out.push(row);
             }
             Ok(out)
         })
     }
 
     pub fn list_action_events(&self, id: &str) -> io::Result<Vec<LedgerEventRow>> {
-        self.with_db(|c| {
-            let mut stmt = c
-                .prepare(
-                    "SELECT action_id, kind, summary, failed, completed_at
-                     FROM action_ledger WHERE session_id = ?1 ORDER BY completed_at ASC, action_id ASC",
-                )
-                .map_err(io::Error::other)?;
-            let rows = stmt
-                .query_map(params![id], |r| {
-                    Ok(LedgerEventRow {
-                        action_id: r.get::<_, i64>(0)? as u64,
-                        kind: r.get(1)?,
-                        summary: r.get(2)?,
-                        failed: r.get::<_, i64>(3)? != 0,
-                        completed_at: r.get(4)?,
-                    })
-                })
-                .map_err(io::Error::other)?;
+        let prefix = encode_scope_prefix(id)?;
+        self.with_db(|s| {
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(io::Error::other)?);
+            for item in s.action_ledger.prefix(&prefix) {
+                let raw = item.value().map_err(zapdb_io)?;
+                let row: StoredAction =
+                    serde_json::from_slice(raw.as_ref()).map_err(io::Error::other)?;
+                out.push(LedgerEventRow {
+                    action_id: row.action_id,
+                    kind: row.kind,
+                    summary: row.summary,
+                    failed: row.failed,
+                    completed_at: row.completed_at,
+                });
             }
+            out.sort_by(|a, b| {
+                a.completed_at
+                    .cmp(&b.completed_at)
+                    .then_with(|| a.action_id.cmp(&b.action_id))
+            });
             Ok(out)
         })
     }
@@ -277,13 +270,14 @@ impl DevNative {
     pub fn get_session_detail(&self, id: &str) -> io::Result<Value> {
         let loaded = self.load_session_full(id)?;
         let checkpoints = self.list_checkpoints(id)?;
-        let action_count: i64 = self.with_db(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM action_ledger WHERE session_id = ?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(io::Error::other)
+        let prefix = encode_scope_prefix(id)?;
+        let action_count: i64 = self.with_db(|s| {
+            let mut count: i64 = 0;
+            for item in s.action_ledger.prefix(&prefix) {
+                let _ = item.key().map_err(zapdb_io)?;
+                count += 1;
+            }
+            Ok(count)
         })?;
         Ok(json!({
             "session": loaded.summary,
@@ -299,11 +293,24 @@ impl DevNative {
         if let Some((_, tx)) = self.tracker.active_cancels.lock().unwrap().get(id) {
             let _ = tx.send_replace(true);
         }
-        let deleted = self.with_db(|c| {
-            let n = c
-                .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-                .map_err(io::Error::other)?;
-            Ok(n > 0)
+        let prefix = encode_scope_prefix(id)?;
+        let deleted = self.with_db(|s| {
+            if !s.sessions.contains_key(id.as_bytes()).map_err(zapdb_io)? {
+                return Ok(false);
+            }
+            let mut batch = s.db.batch().durability(Some(PersistMode::Buffer));
+            batch.remove(&s.sessions, id.as_bytes());
+            batch.remove(&s.snapshots, id.as_bytes());
+            for item in s.action_ledger.prefix(&prefix) {
+                let key = item.key().map_err(zapdb_io)?;
+                batch.remove(&s.action_ledger, key);
+            }
+            for item in s.checkpoints.prefix(&prefix) {
+                let key = item.key().map_err(zapdb_io)?;
+                batch.remove(&s.checkpoints, key);
+            }
+            batch.commit().map_err(zapdb_io)?;
+            Ok(true)
         })?;
         if deleted {
             self.ledger.record(who, "dev.session.delete", id);
@@ -331,12 +338,18 @@ impl DevNative {
         } else {
             status
         };
-        self.with_db(|c| {
-            c.execute(
-                "UPDATE sessions SET status = ?1, snapshot = ?2, updated_at = ?3 WHERE id = ?4",
-                params![persisted_status, snap, ts, id],
-            )
-            .map_err(io::Error::other)?;
+        self.with_db(|s| {
+            if let Some(raw) = s.sessions.get(id.as_bytes()).map_err(zapdb_io)? {
+                let mut rec: StoredSession =
+                    serde_json::from_slice(raw.as_ref()).map_err(io::Error::other)?;
+                rec.status = persisted_status.into();
+                rec.updated_at = ts;
+                let meta_bytes = serde_json::to_vec(&rec).map_err(io::Error::other)?;
+                let mut batch = s.db.batch().durability(Some(PersistMode::Buffer));
+                batch.insert(&s.sessions, id.as_bytes(), meta_bytes);
+                batch.insert(&s.snapshots, id.as_bytes(), snap);
+                batch.commit().map_err(zapdb_io)?;
+            }
             Ok(())
         })?;
         self.ledger
@@ -352,16 +365,7 @@ impl DevNative {
         next_turn_id: u64,
         session: &Session,
     ) -> io::Result<()> {
-        let snap = session.snapshot().map_err(io::Error::other)?;
-        let ts = now_ms();
-        self.with_db(|c| {
-            c.execute(
-                "UPDATE sessions SET next_turn_id = ?1, snapshot = ?2, updated_at = ?3 WHERE id = ?4",
-                params![next_turn_id as i64, snap, ts, id],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
-        })
+        self.save_snapshot_and_backend(id, next_turn_id, session, None)
     }
 
     pub(super) fn save_snapshot_and_backend(
@@ -373,31 +377,36 @@ impl DevNative {
     ) -> io::Result<()> {
         let snap = session.snapshot().map_err(io::Error::other)?;
         let ts = now_ms();
-        self.with_db(|c| {
-            c.execute(
-                "UPDATE sessions
-                 SET next_turn_id = ?1,
-                     snapshot = ?2,
-                     backend_session_id = COALESCE(?3, backend_session_id),
-                     updated_at = ?4
-                 WHERE id = ?5",
-                params![next_turn_id as i64, snap, backend_session_id, ts, id],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
+        self.with_db(|s| {
+            let Some(raw) = s.sessions.get(id.as_bytes()).map_err(zapdb_io)? else {
+                return Ok(());
+            };
+            let mut rec: StoredSession =
+                serde_json::from_slice(raw.as_ref()).map_err(io::Error::other)?;
+            rec.next_turn_id = next_turn_id;
+            if let Some(bsid) = backend_session_id {
+                rec.backend_session_id = Some(bsid.to_string());
+            }
+            rec.updated_at = ts;
+            let meta_bytes = serde_json::to_vec(&rec).map_err(io::Error::other)?;
+            let mut batch = s.db.batch().durability(Some(PersistMode::Buffer));
+            batch.insert(&s.sessions, id.as_bytes(), meta_bytes);
+            batch.insert(&s.snapshots, id.as_bytes(), snap);
+            batch.commit().map_err(zapdb_io)
         })
     }
 
     pub(super) fn next_ledger_action_id(&self, session_id: &str, min_next: u64) -> io::Result<u64> {
-        let max_db: i64 = self.with_db(|c| {
-            c.query_row(
-                "SELECT COALESCE(MAX(action_id), 0) FROM action_ledger WHERE session_id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .map_err(io::Error::other)
+        let prefix = encode_scope_prefix(session_id)?;
+        let max_db = self.with_db(|s| {
+            if let Some(last) = s.action_ledger.prefix(&prefix).next_back() {
+                let key = last.key().map_err(zapdb_io)?;
+                Ok(decode_scoped_u64_id(session_id, key.as_ref()).unwrap_or(0))
+            } else {
+                Ok(0)
+            }
         })?;
-        Ok((max_db.max(0) as u64).max(min_next) + 1)
+        Ok(max_db.max(min_next) + 1)
     }
 
     pub(super) fn ledger_lookup(
@@ -406,15 +415,18 @@ impl DevNative {
         action_id: u64,
         kind: &str,
     ) -> io::Result<Option<(String, bool)>> {
-        self.with_db(|c| {
-            c.query_row(
-                "SELECT output_text, failed FROM action_ledger
-                 WHERE session_id = ?1 AND action_id = ?2 AND kind = ?3",
-                params![session_id, action_id as i64, kind],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
-            )
-            .optional()
-            .map_err(io::Error::other)
+        let key = encode_scoped_u64_key(session_id, action_id)?;
+        self.with_db(|s| {
+            let Some(raw) = s.action_ledger.get(&key).map_err(zapdb_io)? else {
+                return Ok(None);
+            };
+            let row: StoredAction =
+                serde_json::from_slice(raw.as_ref()).map_err(io::Error::other)?;
+            if row.kind == kind {
+                Ok(Some((row.output_text, row.failed)))
+            } else {
+                Ok(None)
+            }
         })
     }
 
@@ -427,23 +439,21 @@ impl DevNative {
         output_text: &str,
         failed: bool,
     ) -> io::Result<()> {
-        let ts = now_ms();
-        self.with_db(|c| {
-            c.execute(
-                "INSERT OR IGNORE INTO action_ledger (session_id, action_id, kind, summary, output_text, failed, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    session_id,
-                    action_id as i64,
-                    kind,
-                    summary,
-                    output_text,
-                    if failed { 1i64 } else { 0i64 },
-                    ts
-                ],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
+        let key = encode_scoped_u64_key(session_id, action_id)?;
+        let row = StoredAction {
+            action_id,
+            kind: kind.to_string(),
+            summary: summary.to_string(),
+            output_text: output_text.to_string(),
+            failed,
+            completed_at: now_ms(),
+        };
+        let bytes = serde_json::to_vec(&row).map_err(io::Error::other)?;
+        self.with_db(|s| {
+            if s.action_ledger.contains_key(&key).map_err(zapdb_io)? {
+                return Ok(());
+            }
+            s.action_ledger.insert(key, bytes).map_err(zapdb_io)
         })
     }
 
@@ -464,15 +474,17 @@ impl DevNative {
                 .args(["update-ref", &ref_name, &sha])
                 .current_dir(workspace)
                 .output();
-            let ts = now_ms();
-            let _ = self.with_db(|c| {
-                c.execute(
-                    "INSERT OR REPLACE INTO checkpoints (session_id, seq, git_ref, created_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![session_id, seq as i64, format!("{ref_name}@{sha}"), ts],
-                )
-                .map_err(io::Error::other)?;
-                Ok(())
-            });
+            let row = CheckpointRow {
+                seq,
+                git_ref: format!("{ref_name}@{sha}"),
+                created_at: now_ms(),
+            };
+            if let (Ok(key), Ok(bytes)) = (
+                encode_scoped_u64_key(session_id, seq),
+                serde_json::to_vec(&row),
+            ) {
+                let _ = self.with_db(|s| s.checkpoints.insert(key, bytes).map_err(zapdb_io));
+            }
         }
     }
 }

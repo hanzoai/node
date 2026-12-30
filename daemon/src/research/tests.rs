@@ -168,7 +168,8 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
         "{record}"
     );
 
-    // Re-open Research on the same SQLite file to prove restart durability!
+    // Re-open Research on the same ZapDB directory to prove restart durability!
+    drop(research);
     let mut reopened = Research::with_db_path(db, ledger.clone());
     reopened.allow_workspace = true;
     let persisted = reopened
@@ -786,4 +787,60 @@ async fn research_subsystem_routes_canonical_harnesses_and_bench_paths() {
         serde_json::from_slice::<Value>(&b_400.body).unwrap()["code"],
         "INVALID_JSON"
     );
+}
+
+#[test]
+fn zapdb_research_runs_preserve_seq_order_limit_and_persist_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("runs.zapdb");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+
+    let mk = |id: &str, status: &str| LocalResearchRun {
+        owner: "alice".into(),
+        request: "req".into(),
+        job_result: None,
+        id: id.into(),
+        hypothesis_id: None,
+        candidate_id: None,
+        study_id: None,
+        benchmark: "bench".into(),
+        split: "test".into(),
+        system: "sys".into(),
+        workspace: "/tmp".into(),
+        command: "true".into(),
+        sandbox: "workspace".into(),
+        status: status.into(),
+        completion: "complete".into(),
+        questions: 1,
+        answered: 1,
+        exit_code: Some(0),
+        commit_sha: String::new(),
+        started_at: "2026-01-01T00:00:00Z".into(),
+        ended_at: Some("2026-01-01T00:00:01Z".into()),
+        duration_ms: 10,
+        artifacts: vec![],
+        error: None,
+        output_tail: String::new(),
+        blobs: vec![],
+    };
+
+    {
+        let r = Research::with_db_path(db_path.clone(), ledger.clone());
+        for i in 0..505 {
+            assert!(r.reserve_run(&mk(&format!("run-{i:04}"), "running")).unwrap().is_none());
+        }
+        // Updating an earlier run preserves its original seq rather than bumping it to the top.
+        r.save_run(&mk("run-0001", "complete")).unwrap();
+    }
+
+    // Reopen fresh Research on same ZapDB directory.
+    let r = Research::with_db_path(db_path, ledger);
+    let runs = r.list_runs().unwrap();
+    assert_eq!(runs.len(), 500);
+    assert_eq!(runs[0].id, "run-0504");
+    assert_eq!(runs[499].id, "run-0005");
+    assert_eq!(r.get_run("run-0001").unwrap().unwrap().status, "complete");
+    // Next inserted run continues monotonically above 505.
+    assert!(r.reserve_run(&mk("run-0505", "complete")).unwrap().is_none());
+    assert_eq!(r.list_runs().unwrap()[0].id, "run-0505");
 }

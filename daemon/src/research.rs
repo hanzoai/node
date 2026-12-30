@@ -8,13 +8,14 @@
 //! (or via linked-desktop HIP-1350 relay), preferring hardware-isolated `hanzo-vm`
 //! microVM execution when installed, enforcing pre-registered `max_compute_seconds`
 //! budgets, content-addressing artifacts with SHA-256, persisting durable run
-//! state in WAL SQLite across restarts. A run is a local record: this machine files
+//! state in ZapDB across restarts. A run is a local record: this machine files
 //! no score and no receipt with Hanzo Cloud. Measured results come from cloud's eval
 //! service, which dispatches `eval.run` jobs and grades their completions itself.
 
 mod checkout;
 mod replay;
 use crate::ledger::Ledger;
+use crate::local_db::{open_keyspace, open_local_db, zapdb_io};
 use crate::paths;
 #[cfg(test)]
 use crate::proc;
@@ -23,7 +24,7 @@ use crate::zap::{Request, Response};
 pub use checkout::Checkout;
 pub use runner::{LiveOutput, LIVE};
 use replay::{request_digest, sweep_stale, Reserved};
-use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::Notify;
+use zapdb::{Database, Keyspace, PersistMode};
 
 mod bench;
 mod policy;
@@ -61,11 +63,26 @@ pub use types::{
     discover_hanzo_vm, ActiveRunGuard, ArtifactDigest, ExecuteResearchReq, LocalResearchRun,
 };
 
+const META_MAX_SEQ: &[u8] = b"max_seq";
+
+pub(super) struct ResearchStore {
+    pub(super) db: Database,
+    pub(super) meta: Keyspace,
+    pub(super) runs: Keyspace,
+    pub(super) runs_by_seq: Keyspace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct StoredRun {
+    pub(super) seq: u64,
+    pub(super) run: LocalResearchRun,
+}
+
 pub struct Research {
     db_path: PathBuf,
     policy_path: PathBuf,
     policy_lock: Mutex<()>,
-    conn: Mutex<Option<Connection>>,
+    store: Mutex<Option<ResearchStore>>,
     ledger: Arc<Ledger>,
     active: AtomicUsize,
     idle_notify: Arc<Notify>,
@@ -80,7 +97,7 @@ impl Research {
 
     pub fn with_notify(ledger: Arc<Ledger>, idle_notify: Arc<Notify>) -> Self {
         Self::with_paths_and_notify(
-            paths::data().join("research").join("runs.sqlite"),
+            paths::data().join("research").join("zapdb"),
             paths::share_policy(),
             ledger,
             idle_notify,
@@ -124,7 +141,7 @@ impl Research {
             db_path,
             policy_path,
             policy_lock: Mutex::new(()),
-            conn: Mutex::new(None),
+            store: Mutex::new(None),
             ledger,
             active: AtomicUsize::new(0),
             idle_notify,
@@ -403,102 +420,107 @@ impl Research {
         }
     }
 
-    fn with_db<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let mut guard = self.conn.lock().unwrap();
+    fn with_db<T>(&self, f: impl FnOnce(&ResearchStore) -> io::Result<T>) -> io::Result<T> {
+        let mut guard = self.store.lock().unwrap();
         if guard.is_none() {
-            if let Some(parent) = self.db_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let c = Connection::open(&self.db_path).map_err(io::Error::other)?;
-            c.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
-                 CREATE TABLE IF NOT EXISTS research_runs (
-                     id TEXT PRIMARY KEY,
-                     seq INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );
-                 DROP TABLE IF EXISTS research_pending;
-                 DROP TABLE IF EXISTS research_deliveries;",
-            )
-            .map_err(io::Error::other)?;
-            let swept = sweep_stale(&c)?;
+            let db = open_local_db(&self.db_path)?;
+            let meta = open_keyspace(&db, "meta")?;
+            let runs = open_keyspace(&db, "research_runs")?;
+            let runs_by_seq = open_keyspace(&db, "research_runs_by_seq")?;
+            let store = ResearchStore {
+                db,
+                meta,
+                runs,
+                runs_by_seq,
+            };
+            let swept = sweep_stale(&store)?;
             if swept > 0 {
                 self.ledger
                     .record("hanzod", "research.sweep", &format!("{swept} interrupted"));
             }
-            *guard = Some(c);
+            *guard = Some(store);
         }
         f(guard.as_ref().unwrap())
     }
 
+    fn next_seq(store: &ResearchStore) -> io::Result<u64> {
+        let cur = match store.meta.get(META_MAX_SEQ).map_err(zapdb_io)? {
+            Some(v) if v.len() == 8 => {
+                let arr: [u8; 8] = v.as_ref().try_into().unwrap();
+                u64::from_be_bytes(arr)
+            }
+            _ => 0,
+        };
+        Ok(cur.saturating_add(1))
+    }
+
     /// Takes `run.id` for a new run. When the id is taken, writes nothing and returns the run
-    /// that holds it: the insert and the lookup are one step under the connection lock, so of
+    /// that holds it: the insert and the lookup are one step under the store lock, so of
     /// any number of requests for one id exactly one gets `None`.
     fn reserve_run(&self, run: &LocalResearchRun) -> io::Result<Option<LocalResearchRun>> {
-        let payload = serde_json::to_string(run).map_err(io::Error::other)?;
-        self.with_db(|c| {
-            let changed = c
-                .execute(
-                    "INSERT INTO research_runs (id, seq, payload)
-                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM research_runs), ?2)
-                 ON CONFLICT(id) DO NOTHING",
-                    params![run.id, payload],
-                )
-                .map_err(io::Error::other)?;
-            if changed == 1 {
-                return Ok(None);
+        self.with_db(|s| {
+            if let Some(held) = s.runs.get(run.id.as_bytes()).map_err(zapdb_io)? {
+                let stored: StoredRun =
+                    serde_json::from_slice(held.as_ref()).map_err(io::Error::other)?;
+                return Ok(Some(stored.run));
             }
-            let held: String = c
-                .query_row(
-                    "SELECT payload FROM research_runs WHERE id = ?1",
-                    params![run.id],
-                    |r| r.get(0),
-                )
-                .map_err(io::Error::other)?;
-            serde_json::from_str(&held)
-                .map(Some)
-                .map_err(io::Error::other)
+            let seq = Self::next_seq(s)?;
+            let payload = serde_json::to_vec(&StoredRun {
+                seq,
+                run: run.clone(),
+            })
+            .map_err(io::Error::other)?;
+            let mut batch = s.db.batch().durability(Some(PersistMode::Buffer));
+            batch.insert(&s.meta, META_MAX_SEQ, seq.to_be_bytes());
+            batch.insert(&s.runs, run.id.as_bytes(), payload);
+            batch.insert(&s.runs_by_seq, seq.to_be_bytes(), run.id.as_bytes());
+            batch.commit().map_err(zapdb_io)?;
+            Ok(None)
         })
     }
 
     fn save_run(&self, run: &LocalResearchRun) -> io::Result<()> {
-        let payload = serde_json::to_string(run).map_err(io::Error::other)?;
-        self.with_db(|c| {
-            let tx = c.unchecked_transaction().map_err(io::Error::other)?;
-            let seq: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(
-                        (SELECT seq FROM research_runs WHERE id = ?1),
-                        (SELECT COALESCE(MAX(seq), 0) + 1 FROM research_runs)
-                     )",
-                    params![run.id],
-                    |r| r.get(0),
-                )
+        self.with_db(|s| {
+            let existing = s
+                .runs
+                .get(run.id.as_bytes())
+                .map_err(zapdb_io)?
+                .and_then(|v| serde_json::from_slice::<StoredRun>(v.as_ref()).ok());
+            if let Some(prev) = existing {
+                let payload = serde_json::to_vec(&StoredRun {
+                    seq: prev.seq,
+                    run: run.clone(),
+                })
                 .map_err(io::Error::other)?;
-            tx.execute(
-                "INSERT INTO research_runs (id, seq, payload) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-                params![run.id, seq, payload],
-            )
-            .map_err(io::Error::other)?;
-            tx.commit().map_err(io::Error::other)
+                s.runs.insert(run.id.as_bytes(), payload).map_err(zapdb_io)
+            } else {
+                let seq = Self::next_seq(s)?;
+                let payload = serde_json::to_vec(&StoredRun {
+                    seq,
+                    run: run.clone(),
+                })
+                .map_err(io::Error::other)?;
+                let mut batch = s.db.batch().durability(Some(PersistMode::Buffer));
+                batch.insert(&s.meta, META_MAX_SEQ, seq.to_be_bytes());
+                batch.insert(&s.runs, run.id.as_bytes(), payload);
+                batch.insert(&s.runs_by_seq, seq.to_be_bytes(), run.id.as_bytes());
+                batch.commit().map_err(zapdb_io)
+            }
         })
     }
 
     pub fn list_runs(&self) -> io::Result<Vec<LocalResearchRun>> {
-        self.with_db(|c| {
-            let mut stmt = c
-                .prepare("SELECT payload FROM research_runs ORDER BY seq DESC LIMIT 500")
-                .map_err(io::Error::other)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(io::Error::other)?;
+        self.with_db(|s| {
             let mut out = Vec::new();
-            for row in rows {
-                let raw = row.map_err(io::Error::other)?;
-                if let Ok(parsed) = serde_json::from_str::<LocalResearchRun>(&raw) {
-                    out.push(parsed);
+            for item in s.runs_by_seq.iter().rev() {
+                if out.len() >= 500 {
+                    break;
+                }
+                let id_bytes = item.value().map_err(zapdb_io)?;
+                if let Some(raw) = s.runs.get(id_bytes.as_ref()).map_err(zapdb_io)? {
+                    if let Ok(parsed) = serde_json::from_slice::<StoredRun>(raw.as_ref()) {
+                        out.push(parsed.run);
+                    }
                 }
             }
             Ok(out)
@@ -506,16 +528,11 @@ impl Research {
     }
 
     pub fn get_run(&self, id: &str) -> io::Result<Option<LocalResearchRun>> {
-        self.with_db(|c| {
-            let raw: Option<String> = c
-                .query_row(
-                    "SELECT payload FROM research_runs WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(io::Error::other)?;
-            Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+        self.with_db(|s| {
+            let raw = s.runs.get(id.as_bytes()).map_err(zapdb_io)?;
+            Ok(raw
+                .and_then(|v| serde_json::from_slice::<StoredRun>(v.as_ref()).ok())
+                .map(|st| st.run))
         })
     }
 

@@ -4,7 +4,7 @@
 //! `hanzod` — the single unified Hanzo daemon per machine (HIP-1330).
 //!
 //! One Rust binary for:
-//! - Local app & native Rust Dev runtime (`/v1/dev`, SQLite + `dev-core` + `dev-orchestrator`)
+//! - Local app & native Rust Dev runtime (`/v1/dev`, ZapDB + `dev-core` + `dev-orchestrator`)
 //! - Local inference (`/v1/ai`, `/v1/ai/catalog` — Metal offline from shared HF cache)
 //! - Embedded blockchain validator (`/v1/chain` + `HANZOD_MODE=chain` self-exec)
 //! - Local cloud host (`/v1/*`) & outbound WebTransport/ZAP relay (`link.rs`)
@@ -52,6 +52,7 @@ mod inventory;
 mod ledger;
 mod lifecycle;
 mod link;
+mod local_db;
 mod local_models;
 #[allow(dead_code)]
 mod local_zap;
