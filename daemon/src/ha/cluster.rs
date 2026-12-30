@@ -2933,7 +2933,7 @@ impl QuasarBackend {
         force_snapshot: bool,
     ) -> Result<(), BackendError> {
         let guard = self.peer_wait(Some(peer), self.pull_mu.lock()).await?;
-        self.pull_locked(guard, &peer.addr, peer.revision, force_snapshot, Some(peer))
+        self.pull_locked(guard, &peer.addr, peer.revision, force_snapshot, Some(peer), None)
             .await
     }
 
@@ -2955,6 +2955,7 @@ impl QuasarBackend {
             peer_addr,
             min_rev,
             force_snapshot,
+            None,
             None,
         )
         .await
@@ -3000,9 +3001,28 @@ impl QuasarBackend {
         self.store.current_revision() >= target
     }
 
+    // Subscribe before checking the durable revision. A notification can
+    // coalesce several appends or arrive for only a prefix of the target.
+    async fn applied(&self, target: i64) -> Result<(), BackendError> {
+        let stopped = self.stop_notify.notified();
+        let mut changes = self.store.subscribe_rev();
+        if self.closed.load(Ordering::Acquire) || self.halted() {
+            return Err(BackendError::NoLeader);
+        }
+        tokio::select! {
+            _ = stopped => Err(BackendError::NoLeader),
+            result = async {
+                while self.store.current_revision() < target {
+                    changes.changed().await.map_err(|_| BackendError::NoLeader)?;
+                }
+                Ok(())
+            } => result,
+        }
+    }
+
     // Only a quorum read or an answered writer handoff supplies a confirmed
-    // target. Race the mutex acquisition, never a started RPC, snapshot
-    // install or commit. Writer recovery still serializes all pulls.
+    // target. An append can satisfy it while waiting for either the lock or
+    // the initial sync reply. Snapshot installation and writes always finish.
     async fn catch_up_confirmed(
         &self,
         peer_addr: &str,
@@ -3013,24 +3033,17 @@ impl QuasarBackend {
             // Pulling it back would contend with the commit that brings it.
         } else if self.bft.is_some() || peer_addr.is_empty() {
             self.catch_up_from(peer_addr, target, false).await?;
-        } else if let Ok(guard) = self.pull_mu.try_lock() {
-            self.pull_locked(guard, peer_addr, target, false, None)
-                .await?;
         } else if let Some(expected) = self.read_follower() {
             let start = Instant::now();
-            // Subscribe before sampling the applied revision. Notifications
-            // can coalesce and are only hints, never evidence of freshness.
-            let mut revisions = self.store.subscribe_rev();
-            let guard = tokio::select! {
-                guard = self.pull_mu.lock() => Some(guard),
-                result = async {
-                    while self.store.current_revision() < target {
-                        revisions.changed().await.map_err(|_| BackendError::NoLeader)?;
+            let guard = if let Ok(guard) = self.pull_mu.try_lock() {
+                Some(guard)
+            } else {
+                tokio::select! {
+                    guard = self.pull_mu.lock() => Some(guard),
+                    result = self.applied(target) => {
+                        result?;
+                        None
                     }
-                    Ok::<_, BackendError>(())
-                } => {
-                    result?;
-                    None
                 }
             };
             if start.elapsed() >= Duration::from_secs(1) {
@@ -3049,8 +3062,13 @@ impl QuasarBackend {
                 return Err(BackendError::NoLeader);
             }
             if let Some(guard) = guard {
-                self.pull_locked(guard, peer_addr, target, false, None)
+                self.pull_locked(guard, peer_addr, target, false, None, Some(&expected))
                     .await?;
+                // A complete response can itself advance the term. Apply it
+                // first, then reject a barrier obtained under the old vote.
+                if self.read_follower().as_ref() != Some(&expected) {
+                    return Err(BackendError::NoLeader);
+                }
             }
         } else {
             self.catch_up_from(peer_addr, target, false).await?;
@@ -3072,6 +3090,7 @@ impl QuasarBackend {
         min_rev: i64,
         force_snapshot: bool,
         peer: Option<&PeerState>,
+        confirmed: Option<&(String, u64)>,
     ) -> Result<(), BackendError> {
         if let Some(ref bft) = self.bft {
             return self.catch_up_bft_from(bft, peer_addr, min_rev, peer).await;
@@ -3088,7 +3107,23 @@ impl QuasarBackend {
         // comes back with the rest, so a peer whose log forked from this one is
         // seen before anything is applied.
         let rpc = self.sync_rpc(peer_addr, local_rev.saturating_sub(1), force_snapshot);
-        let resp = self.peer_wait(peer, rpc).await??;
+        let resp = if let Some(expected) = confirmed {
+            // A complete reply wins ties so term and log checks still run.
+            // Dropping this read discards its socket, never a durable apply.
+            tokio::select! {
+                biased;
+                reply = rpc => reply?,
+                result = self.applied(min_rev) => {
+                    result?;
+                    if self.read_follower().as_ref() != Some(expected) {
+                        return Err(BackendError::NoLeader);
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            self.peer_wait(peer, rpc).await??
+        };
         let reach = hardstate::reach(self.state.read().unwrap().term);
         let in_bounds = resp.term <= reach
             && records_within(resp.term, &resp.entries)

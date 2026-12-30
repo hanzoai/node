@@ -3733,13 +3733,82 @@ async fn forward_admission_releases_after_a_lost_reply_without_retrying() {
 }
 
 #[tokio::test]
-async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_pull() {
-    for ok in [true, false] {
+async fn a_sync_that_changes_the_term_cannot_satisfy_the_old_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    let addr = sync_peer(SyncResp {
+        term: 4,
+        compact_revision: 0,
+        current_revision: 1,
+        is_snapshot: false,
+        snapshot: None,
+        entries: vec![entry(&b, 3, "/committed", "one")],
+    })
+    .await;
+    let result = b.catch_up_read(&addr, 1).await;
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert_eq!(b.store.current_revision(), 1, "the durable apply must finish");
+    assert_eq!(b.state.read().unwrap().term, 4);
+    b.stop().await;
+}
+
+async fn acknowledge_sync(socket: &mut TcpStream) {
+    let (mut frame, _) = read_frame_async(socket).await.unwrap().unwrap();
+    assert_eq!(frame.msg_type, MSG_SYNC_REQ);
+    assert_eq!(frame.flags, SYNC_WANT_ACK);
+    frame.flags = SYNC_ACCEPTED;
+    frame.payload.clear();
+    write_frame_async(socket, &frame).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_sync_accepts_only_a_complete_push_under_the_same_vote() {
+    for (writer, term, valid) in [("n0", 3, true), ("n1", 3, false), ("n0", 4, false)] {
         let dir = tempfile::tempdir().unwrap();
         let b = open_node(dir.path(), "n2").await;
         end_loops(&b);
         assert!(append(&b, "n0", 3, vec![]).await.ok);
-        let held = b.pull_mu.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let read = b.catch_up_read(&addr, 1);
+        tokio::pin!(read);
+        let _socket = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut read => panic!("read completed without the requested revision"),
+                socket = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    acknowledge_sync(&mut socket).await;
+                    socket
+                } => socket,
+            }
+        })
+        .await
+        .expect("expected a sync request");
+        let rec = entry(&b, term, "/pushed", "one");
+        assert!(append(&b, writer, term, vec![rec]).await.ok);
+        let result = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .expect("read still waiting for the sync response");
+        if valid {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(BackendError::NoLeader)));
+        }
+        assert!(b.pull_mu.try_lock().is_ok());
+        b.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_pull() {
+    for (ok, stalled) in [(true, false), (false, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let b = open_node(dir.path(), "n2").await;
+        end_loops(&b);
+        assert!(append(&b, "n0", 3, vec![]).await.ok);
+        let held = if stalled { None } else { Some(b.pull_mu.lock().await) };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let peer = tokio::spawn(async move {
@@ -3757,6 +3826,7 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
                 ..Default::default()
             });
             write_frame_async(&mut socket, &frame).await.unwrap();
+            socket
         });
         let req = ForwardWriteReq {
             op: WRITE_OP_UPDATE,
@@ -3769,17 +3839,24 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         let permit = b.forward_slots.try_acquire().unwrap();
         let pending = b.hand_to_writer(&addr, req, permit, Duration::from_secs(1));
         tokio::pin!(pending);
-        // The permit returns only once call_once has its answer. Keep the pull
-        // gate occupied across both pushes, including the incomplete prefix.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while b.forward_slots.available_permits() != MAX_FORWARD_WRITES {
-                assert!(futures_util::poll!(&mut pending).is_pending());
-                tokio::task::yield_now().await;
+        // Either another pull owns the lock or the writer has acknowledged
+        // our own sync request but has yet to return its snapshot.
+        let _socket = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut pending => panic!("CAS returned before the confirmed revision"),
+                socket = async {
+                    let mut socket = peer.await.unwrap();
+                    if stalled {
+                        acknowledge_sync(&mut socket).await;
+                    } else {
+                        let _all = b.forward_slots.acquire_many(MAX_FORWARD_WRITES as u32).await.unwrap();
+                    }
+                    socket
+                } => socket,
             }
         })
         .await
-        .unwrap();
-        peer.await.unwrap();
+        .expect("expected the settled writer response");
         let first = entry(&b, 3, "/a", "one");
         assert!(append(&b, "n0", 3, vec![first]).await.ok);
         assert!(futures_util::poll!(&mut pending).is_pending());
@@ -3793,9 +3870,13 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         assert_eq!((reply.rev, reply.ok), (2, ok));
         assert_eq!(
             b.transport.req_seq.load(Ordering::Relaxed),
-            seq.wrapping_add(1)
+            seq.wrapping_add(if stalled { 2 } else { 1 })
         );
-        assert!(b.pull_mu.try_lock().is_err());
+        assert_eq!(b.pull_mu.try_lock().is_ok(), stalled);
+        if stalled {
+            let pools = b.transport.pools.lock().unwrap();
+            assert!(pools.get(&addr).is_none_or(Vec::is_empty));
+        }
         drop(held);
         b.stop().await;
     }
