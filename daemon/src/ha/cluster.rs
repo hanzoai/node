@@ -71,6 +71,8 @@ pub const HA_CLUSTER_MEMBERS_KEY: &str = "/hanzo/ha/cluster/members";
 const GROUP_MAX: usize = 256;
 /// Transfer budget for large monolithic Quasar snapshot / compacted sync frames (~150-200 MB over ZT links).
 const SNAPSHOT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
+/// A forwarded write has its answer already. Bound only the local catch-up.
+const CATCH_UP_MAX_WAIT: Duration = Duration::from_secs(10);
 
 struct GroupSlot {
     id: u64,
@@ -663,6 +665,16 @@ struct CallFail {
     err: io::Error,
 }
 
+impl CallFail {
+    fn sync_error(self, protocol: &str) -> BackendError {
+        if self.err.kind() == io::ErrorKind::TimedOut {
+            BackendError::NoLeader
+        } else {
+            BackendError::Internal(format!("{protocol} sync rpc: {}", self.err))
+        }
+    }
+}
+
 /// The answer to a request, and how far the attempts before the answered one
 /// got. The answer says nothing about those: a peer that refuses the second may
 /// have acted on the first, or may still be at it.
@@ -1192,7 +1204,21 @@ impl ZapTransport {
             return self.exchange_mux(addr, frame, timeout, attempts).await;
         }
 
+        let call_started = tokio::time::Instant::now();
+        let call_deadline = call_started + timeout;
+        let call_start_deadline = call_started + start_budget;
         for attempt in 0..attempts {
+            let remaining_start =
+                call_start_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining_start.is_zero() {
+                last_err.get_or_insert_with(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("quasar rpc to {addr} timed out"),
+                    )
+                });
+                break;
+            }
             let earlier = fate;
             let pooled = if attempt == 0 {
                 self.take_pooled(addr)
@@ -1201,15 +1227,14 @@ impl ZapTransport {
             };
             let mut pc = match pooled {
                 Some(c) => c,
-                None => match self.dial(addr, start_budget).await {
+                None => match self.dial(addr, remaining_start).await {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 },
             };
 
-            let started = tokio::time::Instant::now();
-            let deadline = started + timeout;
-            let start_deadline = started + start_budget;
+            let deadline = call_deadline;
+            let start_deadline = call_start_deadline;
             match tokio::time::timeout_at(
                 start_deadline,
                 write_frame_async_with_buf(pc.stream.get_mut(), &frame, &mut pc.write_buf),
@@ -1226,7 +1251,7 @@ impl ZapTransport {
                         io::ErrorKind::TimedOut,
                         format!("quasar rpc to {addr} timed out writing"),
                     ));
-                    continue;
+                    break;
                 }
             }
             if start_deadline < deadline {
@@ -1242,7 +1267,7 @@ impl ZapTransport {
                             io::ErrorKind::TimedOut,
                             format!("quasar rpc to {addr} timed out before response"),
                         ));
-                        continue;
+                        break;
                     }
                 }
             }
@@ -1256,7 +1281,7 @@ impl ZapTransport {
                     {
                         // Snapshot disk hydration + full transfer may take the full `timeout`
                         // after the peer confirms receipt via `SYNC_ACCEPTED`.
-                        tokio::time::timeout(timeout, read_frame_async(&mut pc.stream)).await
+                        tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await
                     }
                     other => other,
                 }
@@ -1293,6 +1318,7 @@ impl ZapTransport {
                         io::ErrorKind::TimedOut,
                         format!("quasar rpc to {addr} timed out"),
                     ));
+                    break;
                 }
             }
         }
@@ -2979,7 +3005,21 @@ impl QuasarBackend {
         } else if let Some(bft) = &self.bft {
             self.catch_up_bft_from(bft, peer_addr, target, mode).await?;
         } else {
-            let guard = mode.wait(self, self.confirmed_gate(target, mode)).await??;
+            let start = Instant::now();
+            let waiting = mode.wait(self, self.confirmed_gate(target, mode)).await;
+            if waiting.is_err() && mode.expired() {
+                let source = if mode.read_index() { "read" } else { "forward" };
+                crate::proc::rate_limited_eprintln(
+                    &format!("quasar.{source}.pull_wait_timeout"),
+                    &format!(
+                        "quasar {source} pull_wait_timeout_ms={} target={} applied={}",
+                        start.elapsed().as_millis(),
+                        target,
+                        self.store.current_revision(),
+                    ),
+                );
+            }
+            let guard = waiting??;
             if let Some(guard) = guard {
                 self.pull_checked(guard, peer_addr, target, false, mode).await?;
             }
@@ -3011,7 +3051,7 @@ impl QuasarBackend {
         // can coalesce and are only hints, never evidence of freshness.
         let mut revisions = self.store.subscribe_rev();
         let guard = tokio::select! {
-            guard = self.pull_mu.lock() => Some(guard),
+            biased;
             result = async {
                 while self.store.current_revision() < target {
                     revisions.changed().await.map_err(|_| BackendError::NoLeader)?;
@@ -3020,7 +3060,8 @@ impl QuasarBackend {
             } => {
                 result?;
                 None
-            }
+            },
+            guard = self.pull_mu.lock() => Some(guard),
         };
         if start.elapsed() >= Duration::from_secs(1) {
             let source = if mode.read_index() { "read" } else { "forward" };
@@ -3039,6 +3080,30 @@ impl QuasarBackend {
             return Err(BackendError::NoLeader);
         }
         Ok(guard)
+    }
+
+    fn sync_timeout_for(
+        &self,
+        peer_addr: &str,
+        local_rev: i64,
+        force_snapshot: bool,
+    ) -> Duration {
+        if force_snapshot || local_rev <= 0 {
+            return self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT);
+        }
+        let peer_compacted_past = self
+            .state
+            .read()
+            .unwrap()
+            .alive
+            .values()
+            .find(|p| p.addr == peer_addr)
+            .is_some_and(|p| p.compact_revision > local_rev);
+        if peer_compacted_past {
+            self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT)
+        } else {
+            self.cfg.rpc_timeout
+        }
     }
 
     async fn pull_locked(
@@ -3139,6 +3204,7 @@ impl QuasarBackend {
                 peer_addr,
                 local_rev.saturating_sub(1),
                 force_snapshot,
+                self.sync_timeout_for(peer_addr, local_rev, force_snapshot),
                 mode,
             )
             .await?
@@ -3203,8 +3269,18 @@ impl QuasarBackend {
                 }
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
-                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true, mode).await {
+                let snap_resp = match self
+                    .sync_rpc(
+                        peer_addr,
+                        local_rev,
+                        true,
+                        self.sync_timeout_for(peer_addr, local_rev, true),
+                        mode,
+                    )
+                    .await
+                {
                     Ok(Some(r)) => r,
+                    Err(BackendError::NoLeader) => return Err(BackendError::NoLeader),
                     _ => return Err(commit_err),
                 };
                 return match snap_resp.snapshot {
@@ -3216,6 +3292,7 @@ impl QuasarBackend {
                             .await
                         {
                             Ok(true) => Ok(()),
+                            Err(BackendError::NoLeader) => Err(BackendError::NoLeader),
                             Ok(false) | Err(_) => Err(commit_err),
                         }
                     }
@@ -3296,6 +3373,7 @@ impl QuasarBackend {
         peer_addr: &str,
         from_rev: i64,
         force_snapshot: bool,
+        timeout: Duration,
         mode: PullMode<'_>,
     ) -> Result<Option<SyncResp>, BackendError> {
         let periodic = match mode {
@@ -3309,9 +3387,9 @@ impl QuasarBackend {
                 from_rev,
                 force_snapshot,
             }),
-            self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT),
+            timeout,
             2,
-            periodic.is_some() || mode.read_index(),
+            periodic.is_some() || mode.deadline().is_some(),
         );
         // Revalidate only during a periodic read. A removed peer or an
         // obsolete term must not occupy pull_mu for the snapshot timeout.
@@ -3340,7 +3418,7 @@ impl QuasarBackend {
             mode.wait(self, rpc).await?
         };
         let resp_frame = result
-            .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {}", e.err)))?
+            .map_err(|e| e.sync_error("quasar"))?
             .frame;
         if resp_frame.msg_type != MSG_SYNC_RESP {
             return Err(BackendError::Internal(
@@ -3489,10 +3567,10 @@ impl QuasarBackend {
             encode_bft_sync_req(&BftSyncReq { from_height }),
             self.cfg.rpc_timeout,
             2,
-            mode.read_index(),
+            mode.deadline().is_some(),
         );
         let resp_frame = mode.wait(self, rpc).await?
-            .map_err(|e| BackendError::Internal(format!("quasar-bft sync rpc: {}", e.err)))?
+            .map_err(|e| e.sync_error("quasar-bft"))?
             .frame;
         if resp_frame.msg_type != MSG_BFT_SYNC_RESP {
             return Err(BackendError::Internal(
@@ -4316,8 +4394,9 @@ impl QuasarBackend {
             // A push may apply the entire acknowledged revision while a slow
             // unrelated snapshot owns pull_mu. Catch-up remains best effort:
             // only the original writer reply determines the CAS result.
+            let deadline = tokio::time::Instant::now() + self.cfg.rpc_timeout.min(CATCH_UP_MAX_WAIT);
             let _ = self
-                .catch_up_confirmed(writer_addr, resp.rev, PullMode::Required)
+                .catch_up_confirmed(writer_addr, resp.rev, PullMode::Forward(deadline))
                 .await;
         }
         Ok(Some(resp))

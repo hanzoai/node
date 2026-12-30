@@ -6,7 +6,7 @@ use tokio::time::{advance, pause, resume, timeout};
 
 pub(super) fn read_mode(b: &QuasarBackend) -> PullMode<'static> {
     PullMode::ReadIndex {
-        deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+        deadline: tokio::time::Instant::now() + b.cfg.rpc_timeout.min(Duration::from_secs(2)),
         membership: b.membership_rev.load(Ordering::Acquire),
         term: b.state.read().unwrap().term,
     }

@@ -233,7 +233,16 @@ impl ZapTransport {
             } else {
                 // Never let a late reply to the previous attempt satisfy a retry.
                 frame.req_id = self.req_seq.fetch_add(1, Ordering::Relaxed);
-                Deadline::now() + timeout
+                if matches!(frame.msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ) {
+                    // A retry must not hold the pull lock for another RPC timeout.
+                    if Deadline::now() >= first {
+                        err = io::ErrorKind::TimedOut.into();
+                        break;
+                    }
+                    first
+                } else {
+                    Deadline::now() + timeout
+                }
             };
             let conn = match timeout_at(deadline, self.connection(&lane, addr, deadline)).await {
                 Ok(Ok(c)) => c,
