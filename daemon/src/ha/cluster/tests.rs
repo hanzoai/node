@@ -486,7 +486,7 @@ async fn an_abandoned_write_releases_its_claim_on_the_revisions() {
     };
     let mut claimed = false;
     for _ in 0..250 {
-        if b.inflight.lock().unwrap().is_some() {
+        if b.inflight.borrow().is_some() {
             claimed = true;
             break;
         }
@@ -497,7 +497,7 @@ async fn an_abandoned_write_releases_its_claim_on_the_revisions() {
     write.abort();
     let _ = write.await;
     assert!(
-        b.inflight.lock().unwrap().is_none(),
+        b.inflight.borrow().is_none(),
         "a dropped write left its revisions marked: every later append would be refused as a rival"
     );
     StorageBackend::stop(&b).await;
@@ -524,6 +524,132 @@ async fn an_append_is_answered_while_a_pull_waits_on_a_silent_peer() {
         started.elapsed()
     );
     pull.abort();
+    StorageBackend::stop(&b).await;
+}
+
+/// Answers every heartbeat as `id` at `revision`, and counts sync requests
+/// without answering them.
+async fn ahead_peer(id: &'static str, revision: i64) -> (String, Arc<AtomicU32>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let pulls = Arc::new(AtomicU32::new(0));
+    let (me, count) = (addr.clone(), Arc::clone(&pulls));
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (me, count) = (me.clone(), Arc::clone(&count));
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    if req.msg_type != MSG_HEARTBEAT_REQ {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    let out = ZapFrame {
+                        msg_type: MSG_HEARTBEAT_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_heartbeat(&HeartbeatMsg {
+                            revision,
+                            ..hello(id, &me)
+                        }),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, pulls)
+}
+
+#[tokio::test]
+async fn a_read_waits_for_this_members_own_write_instead_of_pulling_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let silent = silent_peer().await;
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+
+    let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
+    let read = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.catch_up_confirmed(&silent, 1, "read").await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        b.pull_mu.try_lock().is_ok(),
+        "the read asked a peer for a revision this member was writing"
+    );
+    assert!(!read.is_finished(), "the read did not wait for the write");
+
+    let rec = entry(&b, 1, "/k", "v");
+    b.store.commit_records_async(vec![rec]).await.unwrap();
+    drop(claim);
+    tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .expect("the read outlived the write it waited for")
+        .unwrap()
+        .unwrap();
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_read_pulls_the_revision_of_a_write_that_was_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let addr = sync_peer(SyncResp {
+        term: 1,
+        current_revision: 1,
+        entries: vec![entry(&b, 1, "/k", "v")],
+        ..Default::default()
+    })
+    .await;
+
+    let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
+    let read = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.catch_up_confirmed(&addr, 1, "read").await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(claim);
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("the read waited for a write that had ended")
+        .unwrap()
+        .unwrap();
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"v"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_pulls_what_this_member_lacks_and_not_what_it_is_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, pulls) = ahead_peer("n1", 1).await;
+    let mut c = cfg(dir.path(), "n0");
+    c.peers = vec![
+        peer("n0", "127.0.0.1:1"),
+        peer("n1", &addr),
+        peer("n2", "127.0.0.1:1"),
+    ];
+    // Every probe of this member is the test's own.
+    c.heartbeat_interval = Duration::from_secs(3600);
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    let before = pulls.load(Ordering::SeqCst);
+
+    let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
+    tokio::time::timeout(Duration::from_secs(5), b.probe_peers())
+        .await
+        .expect("a heartbeat waited for a peer to send back this member's own write");
+    assert_eq!(pulls.load(Ordering::SeqCst), before);
+
+    drop(claim);
+    let _ = tokio::time::timeout(Duration::from_secs(5), b.probe_peers()).await;
+    assert!(
+        pulls.load(Ordering::SeqCst) > before,
+        "a member that lacks a revision did not ask for it"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -736,6 +862,108 @@ async fn multiplexes_64_concurrent_peer_rpcs_over_one_tcp_connection() {
         1,
         "all 64 concurrent peer RPCs must share 1 persistent multiplexed TCP connection"
     );
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_is_answered_while_the_peer_writes_an_append() {
+    // A member that answers each connection's requests in order.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let msg_type = if req.msg_type == MSG_HEARTBEAT_REQ {
+                        MSG_HEARTBEAT_RESP
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        MSG_APPEND_RESP
+                    };
+                    let out = ZapFrame { msg_type, ..req };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let t = ZapTransport::new(Duration::from_secs(5));
+    let beat = |t: Arc<ZapTransport>, addr: String| async move {
+        t.call(
+            &addr,
+            MSG_HEARTBEAT_REQ,
+            heartbeat_payload(),
+            Duration::from_millis(700),
+        )
+        .await
+        .map(|f| f.msg_type)
+    };
+    beat(Arc::clone(&t), addr.clone()).await.unwrap();
+    let append = {
+        let (t, addr) = (Arc::clone(&t), addr.clone());
+        tokio::spawn(async move {
+            t.call(&addr, MSG_APPEND_REQ, vec![0], Duration::from_secs(5))
+                .await
+                .map(|f| f.msg_type)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        beat(Arc::clone(&t), addr).await.unwrap(),
+        MSG_HEARTBEAT_RESP,
+        "a heartbeat waited behind the peer's disk"
+    );
+    assert_eq!(append.await.unwrap().unwrap(), MSG_APPEND_RESP);
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_frame_cut_short_ends_the_connection_it_was_written_to() {
+    // The first connection is never read; the next ones are answered.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let _unread = l.accept().await;
+        while let Ok((s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let out = ZapFrame {
+                        msg_type: MSG_HEARTBEAT_RESP,
+                        ..req
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let t = ZapTransport::new(Duration::from_secs(5));
+    let long = t.call(
+        &addr,
+        MSG_HEARTBEAT_REQ,
+        vec![0; 32 << 20],
+        Duration::from_secs(5),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), long)
+            .await
+            .is_err(),
+        "the frame was to outgrow what the sockets hold"
+    );
+    let answer = t
+        .call(
+            &addr,
+            MSG_HEARTBEAT_REQ,
+            heartbeat_payload(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("a request followed a part of a frame");
+    assert_eq!(answer.msg_type, MSG_HEARTBEAT_RESP);
     t.close().await;
 }
 
