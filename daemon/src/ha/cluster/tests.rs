@@ -3479,6 +3479,15 @@ async fn late_handoffs_and_commits_respect_explicit_step_down() {
 
 #[tokio::test]
 async fn an_acknowledged_advisory_pull_cannot_block_heartbeats_or_a_fully_caught_up_writer() {
+    advisory_pull_fixture(false).await;
+}
+
+#[tokio::test]
+async fn periodic_heartbeats_continue_during_advisory_pull_and_stop_releases_it() {
+    advisory_pull_fixture(true).await;
+}
+
+async fn advisory_pull_fixture(periodic: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut c = cfg(dir.path(), "n0");
@@ -3486,20 +3495,30 @@ async fn an_acknowledged_advisory_pull_cannot_block_heartbeats_or_a_fully_caught
     c.peers[1].addr = listener.local_addr().unwrap().to_string();
     c.rpc_timeout = Duration::from_millis(500);
     let b = QuasarBackend::open(c).await.unwrap();
-    end_loops(&b);
+    if !periodic {
+        end_loops(&b);
+    }
+    let beats = Arc::new(Semaphore::new(0));
+    let record = entry(&b, 1, "/pulled", "old");
     let ready = Arc::new(Notify::new());
     let finish = Arc::new(Notify::new());
     let pulls = Arc::new(AtomicU32::new(0));
     let server = tokio::spawn({
+        let beats = beats.clone();
         let (ready, finish, pulls) = (ready.clone(), finish.clone(), pulls.clone());
         async move {
             let mut tasks = tokio::task::JoinSet::new();
             while let Ok((mut socket, _)) = listener.accept().await {
                 let (ready, finish, pulls) = (ready.clone(), finish.clone(), pulls.clone());
+                let beats = beats.clone();
+                let record = record.clone();
                 tasks.spawn(async move {
                     while let Ok(Some((mut frame, _))) = read_frame_async(&mut socket).await {
                         match frame.msg_type {
                             MSG_HEARTBEAT_REQ => {
+                                if pulls.load(Ordering::SeqCst) > 0 {
+                                    beats.add_permits(1);
+                                }
                                 frame.msg_type = MSG_HEARTBEAT_RESP;
                                 frame.payload = encode_heartbeat(&beat("n1", 1));
                             }
@@ -3518,7 +3537,7 @@ async fn an_acknowledged_advisory_pull_cannot_block_heartbeats_or_a_fully_caught
                                     current_revision: 1,
                                     is_snapshot: false,
                                     snapshot: None,
-                                    entries: vec![],
+                                    entries: if periodic { vec![record.clone()] } else { vec![] },
                                 });
                             }
                             _ => return,
@@ -3531,11 +3550,47 @@ async fn an_acknowledged_advisory_pull_cannot_block_heartbeats_or_a_fully_caught
             }
         }
     });
+    let limit = Duration::from_secs(3);
+    if periodic {
+        // No manual probe, read or writer calls. Only the actual periodic
+        // ticker can send these heartbeats after the peer accepted a sync.
+        tokio::time::timeout(limit, ready.notified()).await.unwrap();
+        tokio::time::timeout(limit, beats.acquire_many(3))
+            .await
+            .expect("periodic heartbeats stalled behind an acknowledged pull")
+            .unwrap()
+            .forget();
+        assert_eq!(pulls.load(Ordering::SeqCst), 1);
+        assert!(b.pull_mu.try_lock().is_err());
+
+        // A response to the old round must not apply in the new term.
+        {
+            let mut st = b.state.write().unwrap();
+            let higher = st.term + 1;
+            assert!(b.learn_locked(&mut st, higher));
+        }
+        finish.notify_one();
+        tokio::time::timeout(limit, ready.notified())
+            .await
+            .expect("the next round must request a fresh pull");
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
+        assert_eq!(b.store.current_revision(), 0);
+        assert!(b.pull_mu.try_lock().is_err());
+
+        // Never release the second response. Shutdown owns the whole pull.
+        tokio::time::timeout(limit, StorageBackend::stop(&b))
+            .await
+            .expect("shutdown waited for the peer");
+        assert!(b.pull_mu.try_lock().is_ok());
+        assert_eq!(b.store.current_revision(), 0);
+        server.abort();
+        let _ = server.await;
+        return;
+    }
     let slow = tokio::spawn({
         let b = b.clone();
         async move { b.probe_peers().await }
     });
-    let limit = Duration::from_secs(3);
     tokio::time::timeout(limit, ready.notified()).await.unwrap();
     assert!(b.pull_mu.try_lock().is_err());
     assert!(b.probe_mu.try_lock().is_ok(), "probe gate held across sync");

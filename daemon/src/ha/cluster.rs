@@ -1399,6 +1399,15 @@ struct PeerState {
     compact_revision: i64,
 }
 
+// The single handoff carries the pull permit itself. There can be no
+// buffered work behind a busy transfer, even across membership changes.
+struct AdvisoryPull<'a> {
+    guard: tokio::sync::MutexGuard<'a, ()>,
+    peer: PeerState,
+    membership: i64,
+    term: u64,
+}
+
 struct ClusterState {
     term: u64,
     /// The writer this member follows in `term`; empty until it follows one.
@@ -2505,7 +2514,21 @@ impl QuasarBackend {
     }
 
     async fn heartbeat_loop(self: Arc<Self>) {
-        self.probe_peers().await;
+        // Poll both halves in this one tracked voter task. A conflicting or
+        // mandatory pull can wait for pull_mu without starving its owner.
+        let (tx, mut rx) = mpsc::channel::<AdvisoryPull<'_>>(1);
+        tokio::select! {
+            _ = self.heartbeat_ticks(&tx) => {}
+            _ = async {
+                while let Some(pull) = rx.recv().await {
+                    self.advisory_pull(pull).await;
+                }
+            } => {}
+        }
+    }
+
+    async fn heartbeat_ticks<'a>(self: &'a Arc<Self>, tx: &mpsc::Sender<AdvisoryPull<'a>>) {
+        self.probe_round(false, Some(tx)).await;
         let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         const AUTO_COMPACT_RETAIN_REVS: i64 = 8_192;
@@ -2526,7 +2549,7 @@ impl QuasarBackend {
                         self.note_sync(Some(e.to_string()));
                         return;
                     }
-                    self.probe_peers().await;
+                    self.probe_round(false, Some(tx)).await;
                     if last_compact_check.elapsed() >= Duration::from_secs(30) {
                         last_compact_check = Instant::now();
                         let target_rev = {
@@ -2559,11 +2582,15 @@ impl QuasarBackend {
     }
 
     pub async fn probe_peers(self: &Arc<Self>) {
-        self.probe_round(false).await;
+        self.probe_round(false, None).await;
     }
 
     // A writer runs its own mandatory catch-up against the refreshed view.
-    async fn probe_round(self: &Arc<Self>, writer_sync: bool) {
+    async fn probe_round<'a>(
+        self: &'a Arc<Self>,
+        writer_sync: bool,
+        periodic: Option<&mpsc::Sender<AdvisoryPull<'a>>>,
+    ) {
         let probe_guard = self.probe_mu.lock().await;
         let membership = self.membership_rev.load(Ordering::Acquire);
         if self.closed.load(Ordering::Acquire) || self.halted() {
@@ -2739,17 +2766,16 @@ impl QuasarBackend {
                 // queue another advisory transfer behind an existing pull.
                 drop(probe_guard);
                 if let Ok(guard) = self.pull_mu.try_lock() {
-                    let started = Instant::now();
-                    let result = self.pull_locked(guard, &bp.addr, bp.revision, false).await;
-                    if started.elapsed() >= Duration::from_secs(1) {
-                        crate::proc::rate_limited_eprintln(
-                            "quasar.probe.pull",
-                            &format!(
-                                "quasar phase=probe-pull elapsed_ms={} target={} applied={} ok={}",
-                                started.elapsed().as_millis(), bp.revision,
-                                self.store.current_revision(), result.is_ok()
-                            ),
-                        );
+                    let pull = AdvisoryPull {
+                        guard,
+                        peer: bp,
+                        membership,
+                        term: self.state.read().unwrap().term,
+                    };
+                    if let Some(tx) = periodic {
+                        let _ = tx.try_send(pull);
+                    } else {
+                        self.advisory_pull(pull).await;
                     }
                 }
             }
@@ -2762,6 +2788,35 @@ impl QuasarBackend {
                 self.expiry_waiting.store(false, Ordering::Release);
                 self.expiry_writer.notify_one();
             }
+        }
+    }
+
+    async fn advisory_pull(&self, pull: AdvisoryPull<'_>) {
+        let AdvisoryPull {
+            guard,
+            peer,
+            membership,
+            term,
+        } = pull;
+        let started = Instant::now();
+        let result = self
+            .pull_checked(
+                guard,
+                &peer.addr,
+                peer.revision,
+                false,
+                Some((&peer, membership, term)),
+            )
+            .await;
+        if started.elapsed() >= Duration::from_secs(1) {
+            crate::proc::rate_limited_eprintln(
+                "quasar.probe.pull",
+                &format!(
+                    "quasar phase=probe-pull elapsed_ms={} target={} applied={} ok={}",
+                    started.elapsed().as_millis(), peer.revision,
+                    self.store.current_revision(), result.is_ok()
+                ),
+            );
         }
     }
 
@@ -2893,11 +2948,48 @@ impl QuasarBackend {
 
     async fn pull_locked(
         &self,
-        _pull: tokio::sync::MutexGuard<'_, ()>,
+        pull: tokio::sync::MutexGuard<'_, ()>,
         peer_addr: &str,
         min_rev: i64,
         force_snapshot: bool,
     ) -> Result<(), BackendError> {
+        self.pull_checked(pull, peer_addr, min_rev, force_snapshot, None)
+            .await
+    }
+
+    async fn pull_checked(
+        &self,
+        _pull: tokio::sync::MutexGuard<'_, ()>,
+        peer_addr: &str,
+        min_rev: i64,
+        force_snapshot: bool,
+        advisory: Option<(&PeerState, i64, u64)>,
+    ) -> Result<(), BackendError> {
+        // A new round can change the view while the peer or application
+        // lock is pending. Discard out-of-date advisory work at each boundary.
+        let check = || {
+            if let Some((peer, membership, term)) = advisory {
+                if self.closed.load(Ordering::Acquire) || self.halted() {
+                    return Err(BackendError::NoLeader);
+                }
+                let st = self.state.read().unwrap();
+                if self.membership_rev.load(Ordering::Acquire) != membership
+                    || st.term != term
+                    || self.peer_addr(&peer.id).as_deref() != Some(peer_addr)
+                    || !st.alive.get(&peer.id).is_some_and(|current| {
+                        current.addr == peer_addr
+                            && current.last_seen.elapsed() <= self.cfg.lease_timeout
+                            && current.revision >= min_rev
+                            && (current.revision != min_rev
+                                || current.last_entry_term == peer.last_entry_term)
+                    })
+                {
+                    return Err(BackendError::NoLeader);
+                }
+            }
+            Ok(())
+        };
+        check()?;
         let (_, local_rev, local_last_term, local_compact) = self.store.meta();
         if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
             return Ok(());
@@ -2912,6 +3004,7 @@ impl QuasarBackend {
         let resp = self
             .sync_rpc(peer_addr, local_rev.saturating_sub(1), force_snapshot)
             .await?;
+        check()?;
         let reach = hardstate::reach(self.state.read().unwrap().term);
         let in_bounds = resp.term <= reach
             && records_within(resp.term, &resp.entries)
@@ -2932,7 +3025,7 @@ impl QuasarBackend {
 
         if resp.is_snapshot {
             if let Some(snap) = resp.snapshot {
-                self.install_pulled_snapshot(snap, decided, peer_addr)
+                self.install_pulled_snapshot(snap, decided, peer_addr, check)
                     .await?;
                 return Ok(());
             }
@@ -2941,6 +3034,7 @@ impl QuasarBackend {
         if !resp.entries.is_empty() {
             let committed = {
                 let _apply = self.sync_mu.lock().await;
+                check()?;
                 match self.store.check_log(&resp.entries) {
                     LogCheck::Ok => self.store.commit_records_async(resp.entries).await,
                     LogCheck::CompactedPast { compact_rev } => {
@@ -2962,6 +3056,7 @@ impl QuasarBackend {
             if let Err(commit_err) = committed {
                 // Replacing the whole state with a peer's is only safe when a
                 // majority holds that peer's tail.
+                check()?;
                 if !self.tail_backed(peer_addr) {
                     return Err(commit_err);
                 }
@@ -2975,7 +3070,10 @@ impl QuasarBackend {
                     Some(snap)
                         if snapshot_within(&snap) && snapshot_fits(&snap) && snap.term <= reach =>
                     {
-                        match self.install_pulled_snapshot(snap, decided, peer_addr).await {
+                        match self
+                            .install_pulled_snapshot(snap, decided, peer_addr, check)
+                            .await
+                        {
                             Ok(true) => Ok(()),
                             Ok(false) | Err(_) => Err(commit_err),
                         }
@@ -2988,6 +3086,7 @@ impl QuasarBackend {
         let cur_rev = self.store.current_revision();
         if resp.compact_revision > local_compact && resp.compact_revision <= cur_rev {
             let _apply = self.sync_mu.lock().await;
+            check()?;
             let _ = self
                 .store
                 .commit_records_async(vec![WalRecord {
@@ -3023,8 +3122,10 @@ impl QuasarBackend {
         snap: SnapshotData,
         decided: (i64, u64),
         peer_addr: &str,
+        check: impl FnOnce() -> Result<(), BackendError>,
     ) -> Result<bool, BackendError> {
         let _apply = self.sync_mu.lock().await;
+        check()?;
         let (_, held_rev, held_term, _) = self.store.meta();
         if snap.current_revision == held_rev {
             // One term has one writer, so the same last entry at the same
@@ -3088,7 +3189,7 @@ impl QuasarBackend {
             }
         }
 
-        self.probe_round(true).await;
+        self.probe_round(true, None).await;
         if self.bft.is_none() && !self.selected_writer(membership) {
             return Err(BackendError::NoLeader);
         }
@@ -5539,8 +5640,12 @@ impl StorageBackend for Arc<QuasarBackend> {
         self.closed.store(true, Ordering::SeqCst);
         self.stop_notify.notify_waiters();
         let tasks = std::mem::take(&mut *self.bg_tasks.lock().unwrap());
-        for t in tasks {
+        for t in &tasks {
             t.abort();
+        }
+        // Drop any in-flight periodic pull before releasing the voter.
+        for t in tasks {
+            let _ = t.await;
         }
         self.transport.close().await;
         // A promise on its way to the disk ends before the folder is given up.
