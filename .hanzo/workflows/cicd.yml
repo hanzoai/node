@@ -50,7 +50,7 @@ jobs:
           # libtest ORs the filters. Keep usage unfiltered and link one target at a time.
           cargo test --release --locked -p hanzod --bin hanzod -- research::tests vm_manager::tests auth::tests engine::tests cluster::read
           cargo test --release --locked -p hanzod --test usage
-          cargo test --release --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests network_worker::
+          cargo test --release --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests network_worker:: zt::
           # Settlement outbox, PoAI receipts, protocol, fault-evidence and chain genesis gates.
           cargo test --release --locked -p hanzo-chain
           cargo test --release --locked -p steward
