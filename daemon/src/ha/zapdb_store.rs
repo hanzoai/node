@@ -102,25 +102,41 @@ fn read_i64_be(ks: &Keyspace, key: &[u8]) -> io::Result<Option<i64>> {
     }
 }
 
-const DEFAULT_ZAPDB_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+const DEFAULT_ZAPDB_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const ZAPDB_WRITE_BUF_BYTES: u64 = 16 * 1024 * 1024;
 const ZAPDB_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
 
-fn zapdb_cache_bytes() -> u64 {
-    std::env::var("HANZO_HA_ZAPDB_CACHE_MB")
-        .ok()
+fn parse_zapdb_cache_bytes(primary: Option<&str>, legacy: Option<&str>) -> u64 {
+    primary
+        .or(legacy)
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| mb >= 4)
         .map(|mb| mb.saturating_mul(1024 * 1024))
         .unwrap_or(DEFAULT_ZAPDB_CACHE_BYTES)
 }
 
+fn zapdb_cache_bytes() -> u64 {
+    let primary = std::env::var("QUASAR_ZAPDB_CACHE_MB").ok();
+    let legacy = std::env::var("HANZO_HA_ZAPDB_CACHE_MB").ok();
+    parse_zapdb_cache_bytes(primary.as_deref(), legacy.as_deref())
+}
+
+fn parse_zapdb_pin_lookup_blocks(raw: Option<&str>) -> bool {
+    raw.map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn zapdb_pin_lookup_blocks() -> bool {
+    let raw = std::env::var("QUASAR_ZAPDB_PIN_LOOKUP_BLOCKS").ok();
+    parse_zapdb_pin_lookup_blocks(raw.as_deref())
+}
+
 fn open_db(path: &Path) -> io::Result<(Database, Keyspace, Keyspace, Keyspace)> {
     let db = Database::builder(path)
         .cache_size(zapdb_cache_bytes())
-        // The index of a floor table is one block of megabytes. The cache holds no block larger
-        // than one of its shards (half a megabyte on 20 cores), so every lookup read it again.
-        .pin_lookup_blocks(true)
+        // Leave cold floor table lookup blocks unpinned by default to trim resident RssAnon;
+        // opt in explicitly via `QUASAR_ZAPDB_PIN_LOOKUP_BLOCKS=1` when profiling demands it.
+        .pin_lookup_blocks(zapdb_pin_lookup_blocks())
         .max_write_buffer_size(Some(ZAPDB_WRITE_BUF_BYTES))
         .max_journaling_size(ZAPDB_JOURNAL_BYTES)
         .open()
@@ -1073,5 +1089,18 @@ mod tests {
         assert!(!dir.join(LEGACY_FJALL_DIR_NAME).exists());
         let (_, kv) = store2.get("/rename/test", 0, false).expect("get");
         assert_eq!(kv.expect("kv").value, b"preserved");
+    }
+
+    #[test]
+    fn zapdb_memory_defaults_trim_cache_and_unpin_cold_lookup_blocks() {
+        assert_eq!(parse_zapdb_cache_bytes(None, None), 16 * 1024 * 1024);
+        assert_eq!(parse_zapdb_cache_bytes(Some("8"), None), 8 * 1024 * 1024);
+        assert_eq!(parse_zapdb_cache_bytes(Some("24"), Some("64")), 24 * 1024 * 1024);
+        assert_eq!(parse_zapdb_cache_bytes(None, Some("32")), 32 * 1024 * 1024);
+        assert_eq!(parse_zapdb_cache_bytes(Some("2"), None), 16 * 1024 * 1024);
+        assert!(!parse_zapdb_pin_lookup_blocks(None));
+        assert!(!parse_zapdb_pin_lookup_blocks(Some("0")));
+        assert!(parse_zapdb_pin_lookup_blocks(Some("1")));
+        assert!(parse_zapdb_pin_lookup_blocks(Some("true")));
     }
 }

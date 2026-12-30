@@ -256,6 +256,21 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
+/// Minimum idle heartbeat interval for production leases (`>= 250ms`).
+/// When a caller configures a very tight `lease_timeout` (e.g. fast
+/// leader-election tests with `lease_timeout < 1s`), cap the floor at
+/// `lease_timeout / 4` so at least 4 heartbeats fit in one lease window.
+const IDLE_HEARTBEAT_FLOOR: Duration = Duration::from_millis(250);
+
+fn effective_heartbeat_interval(heartbeat: Duration, lease_timeout: Duration) -> Duration {
+    let safe_floor = if lease_timeout.is_zero() {
+        IDLE_HEARTBEAT_FLOOR
+    } else {
+        IDLE_HEARTBEAT_FLOOR.min(lease_timeout / 4)
+    };
+    heartbeat.max(safe_floor)
+}
+
 /// Parses a `quasar:///path/to/dir?node-id=...&listen=...&advertise=...&peers=...` DSN.
 pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
     let rest = dsn
@@ -364,14 +379,15 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         ));
     }
 
-    let heartbeat_interval = match params.get("heartbeat-interval").filter(|s| !s.is_empty()) {
+    let raw_heartbeat = match params.get("heartbeat-interval").filter(|s| !s.is_empty()) {
         Some(v) => parse_go_duration(v)?,
         None => Duration::from_millis(500),
     };
     let lease_timeout = match params.get("lease-timeout").filter(|s| !s.is_empty()) {
         Some(v) => parse_go_duration(v)?,
-        None => heartbeat_interval * 6,
+        None => raw_heartbeat.max(IDLE_HEARTBEAT_FLOOR) * 6,
     };
+    let heartbeat_interval = effective_heartbeat_interval(raw_heartbeat, lease_timeout);
     let rpc_timeout = match params.get("rpc-timeout").filter(|s| !s.is_empty()) {
         Some(v) => parse_go_duration(v)?,
         None => Duration::from_secs(5),
@@ -856,12 +872,14 @@ impl ZapTransport {
         *self.bound_addr.lock().unwrap() = Some(local);
         let tr = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            let mut err_backoff = Duration::from_millis(50);
             loop {
                 if tr.closed.load(Ordering::Acquire) {
                     break;
                 }
                 match ln.accept().await {
                     Ok((stream, _peer)) => {
+                        err_backoff = Duration::from_millis(50);
                         configure_low_latency_tcp(&stream);
                         let tr_conn = Arc::clone(&tr);
                         let b_conn = Arc::clone(&backend);
@@ -873,7 +891,8 @@ impl ZapTransport {
                         if tr.closed.load(Ordering::Acquire) {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::time::sleep(err_backoff).await;
+                        err_backoff = (err_backoff * 2).min(Duration::from_millis(500));
                     }
                 }
             }
@@ -2600,8 +2619,9 @@ impl QuasarBackend {
     /// A member alone sends no heartbeats. This is what it needs of that loop,
     /// for as long as somebody holds the member.
     async fn room_loop(member: Weak<Self>, every: Duration) {
+        let period = every.max(IDLE_HEARTBEAT_FLOOR);
         loop {
-            tokio::time::sleep(every.max(Duration::from_millis(50))).await;
+            tokio::time::sleep(period).await;
             let Some(me) = member.upgrade() else { return };
             if me.closed.load(Ordering::Acquire) {
                 return;
@@ -2614,7 +2634,9 @@ impl QuasarBackend {
 
     async fn heartbeat_loop(self: Arc<Self>) {
         self.probe_peers().await;
-        let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
+        let hb_period =
+            effective_heartbeat_interval(self.cfg.heartbeat_interval, self.cfg.lease_timeout);
+        let mut interval = tokio::time::interval(hb_period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         const AUTO_COMPACT_RETAIN_REVS: i64 = 8_192;
         let compact_in_flight = Arc::new(AtomicBool::new(false));
@@ -4066,7 +4088,7 @@ impl QuasarBackend {
         let base_ms = self
             .cfg
             .heartbeat_interval
-            .min(Duration::from_millis(200))
+            .min(IDLE_HEARTBEAT_FLOOR)
             .as_millis()
             .max(20) as u64;
         let nanos = std::time::SystemTime::now()

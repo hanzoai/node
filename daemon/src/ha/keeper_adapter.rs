@@ -914,6 +914,8 @@ pub struct KeeperAdapter {
     verified_seq_parents: Mutex<HashSet<String>>,
     /// What the last pass of the session reaper saw.
     reaped: tokio::sync::Mutex<Reaped>,
+    /// Wakes the idle session reaper immediately when a new session is created.
+    session_notify: Arc<Notify>,
     /// How often the ephemeral znodes were read.
     #[cfg(test)]
     pub(crate) sweeps: std::sync::atomic::AtomicU64,
@@ -983,6 +985,7 @@ impl KeeperAdapter {
             watch_task: Mutex::new(None),
             verified_seq_parents: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Mutex::default(),
+            session_notify: Arc::new(Notify::new()),
             #[cfg(test)]
             sweeps: Default::default(),
         });
@@ -1041,6 +1044,16 @@ impl KeeperAdapter {
 
     pub fn subscribe_finalized_events(&self) -> broadcast::Receiver<KeeperWatchEvent> {
         self.finalized_events_tx.subscribe()
+    }
+
+    pub fn session_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.session_notify)
+    }
+
+    /// True while active sessions exist, a prior reap failed, or no initial sweep has run yet.
+    pub async fn has_tracked_sessions(&self) -> bool {
+        let last = self.reaped.lock().await;
+        !last.active.is_empty() || last.failed || last.swept.is_none()
     }
 
     /// Seeds `/keeper`, `/keeper/api_version`, and `/keeper/feature_flags` (`[0xFF, 0xE0]`)
@@ -1371,6 +1384,7 @@ impl KeeperAdapter {
                 .await
             {
                 Ok(created_rev) => {
+                    self.session_notify.notify_one();
                     let zxid = self.read_barrier(Some(created_rev)).await?;
                     return Ok(SessionHandle {
                         session_id: candidate,
@@ -1413,7 +1427,10 @@ impl KeeperAdapter {
             .create(&session_key(session_id), sess.encode()?, lease_secs)
             .await
         {
-            Ok(created_rev) => self.read_barrier(Some(created_rev)).await,
+            Ok(created_rev) => {
+                self.session_notify.notify_one();
+                self.read_barrier(Some(created_rev)).await
+            }
             Err(BackendError::KeyExists) => {
                 // Idempotent refresh if already created.
                 if let Some((mut existing, kv)) = self.load_session(session_id).await? {
@@ -1429,6 +1446,7 @@ impl KeeperAdapter {
                         )
                         .await?;
                     if ok {
+                        self.session_notify.notify_one();
                         return self.read_barrier(Some(rev)).await;
                     }
                 }

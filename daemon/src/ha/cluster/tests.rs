@@ -3566,3 +3566,35 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         b.stop().await;
     }
 }
+
+#[test]
+fn idle_heartbeat_floor_raises_production_ticks_without_starving_short_test_leases() {
+    // Production leases (>= 1s): raise <=100ms/200ms up to 250ms floor; preserve >=250ms.
+    assert_eq!(
+        effective_heartbeat_interval(Duration::from_millis(100), Duration::from_secs(15)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        effective_heartbeat_interval(Duration::from_millis(200), Duration::from_secs(2)),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        effective_heartbeat_interval(Duration::from_millis(500), Duration::from_secs(15)),
+        Duration::from_millis(500)
+    );
+    // Short election-test leases (< 1s): preserve at least 4 heartbeats per lease.
+    assert_eq!(
+        effective_heartbeat_interval(Duration::from_millis(50), Duration::from_millis(300)),
+        Duration::from_millis(75)
+    );
+    assert_eq!(
+        effective_heartbeat_interval(Duration::from_millis(80), Duration::from_millis(600)),
+        Duration::from_millis(150)
+    );
+    // DSN parsing raises 100ms/200ms to 250ms under normal leases.
+    let cfg = parse_quasar_dsn(
+        "quasar:///tmp/hb-floor?node-id=a&heartbeat-interval=100ms&lease-timeout=15s",
+    )
+    .unwrap();
+    assert_eq!(cfg.heartbeat_interval, Duration::from_millis(250));
+}

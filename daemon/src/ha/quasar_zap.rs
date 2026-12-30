@@ -1997,21 +1997,30 @@ impl QuasarZapServer {
         let apply_gate = Arc::new(AsyncMutex::new(()));
 
         // 1. Background session reaper -> deletes expired ephemeral znodes & pushes 0x3C WatchEvent.
+        // Event-driven via `session_notify` with a 5s safety fallback when idle (zero active sessions).
         let reaper_adapter = Arc::clone(&adapter);
         let reaper_chain = Arc::clone(&chain);
         let reaper_subs = Arc::clone(&watch_subs);
         let reaper_emitted = Arc::clone(&local_emitted_zxids);
         let reaper_shutdown = Arc::clone(&shutdown);
         let reaper_notify = Arc::clone(&shutdown_notify);
+        let reaper_session_notify = reaper_adapter.session_notify();
         let reaper_interval = cfg.session_reaper_interval.max(Duration::from_millis(50));
+        let reaper_idle_fallback = reaper_interval.max(Duration::from_secs(5));
         let reaper_task = tokio::spawn(async move {
             loop {
                 if reaper_shutdown.load(Ordering::Acquire) {
                     return;
                 }
+                let wait = if reaper_adapter.has_tracked_sessions().await {
+                    reaper_interval
+                } else {
+                    reaper_idle_fallback
+                };
                 tokio::select! {
                     _ = reaper_notify.notified() => return,
-                    _ = tokio::time::sleep(reaper_interval) => {}
+                    _ = reaper_session_notify.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
                 if reaper_shutdown.load(Ordering::Acquire) {
                     return;
@@ -2316,6 +2325,7 @@ async fn accept_loop(
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
 ) {
+    let mut err_backoff = Duration::from_millis(50);
     loop {
         if shutdown.load(Ordering::Acquire) {
             return;
@@ -2325,9 +2335,16 @@ async fn accept_loop(
             res = listener.accept() => res,
         };
         let (stream, _peer) = match accepted {
-            Ok(v) => v,
+            Ok(v) => {
+                err_backoff = Duration::from_millis(50);
+                v
+            }
             Err(_) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::select! {
+                    _ = shutdown_notify.notified() => return,
+                    _ = tokio::time::sleep(err_backoff) => {}
+                }
+                err_backoff = (err_backoff * 2).min(Duration::from_millis(500));
                 continue;
             }
         };
