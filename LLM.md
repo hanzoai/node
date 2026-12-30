@@ -251,6 +251,14 @@ existing jobs or guarantee a disk bandwidth ceiling. Keep this policy at
 the job boundary. The shared process helpers also launch services, the
 system VM and foreground tools. A process name alone cannot identify a job.
 
+When a writable cgroup v2 job subgroup exists, the daemon opens its
+`cgroup.procs` once before spawning the job. The child moves itself through
+that descriptor before exec. `HANZO_JOB_CGROUP_PROCS` can select a delegated
+subgroup under `/sys/fs/cgroup`. The defaults are `research.slice/jobs` and
+`hanzo-build.slice/jobs`, in that order. If delegation is absent or revoked,
+CPU affinity, nice and idle I/O still apply. This creates no idle runner or
+resource reservation.
+
 `node.capacity` in `hanzod.json` (`daemon/src/capacity.rs`) says how much of the machine the
 schedulers may use: `{"gpu": bool, "cpus": N, "memory_gib": N, "windows": [{"days":
 "mon-fri"|"sat,sun"|"daily"|"fri-mon", "from": "22:00", "to": "07:00", "gpu"|"cpus"|"memory_gib"}]}`.
