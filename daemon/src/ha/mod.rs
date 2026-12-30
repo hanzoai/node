@@ -16,7 +16,6 @@ pub mod etcd_proto;
 pub mod hardstate;
 pub mod hooks;
 pub mod keeper_adapter;
-pub mod keeper_server;
 #[cfg(feature = "k3s-etcd-compat")]
 pub mod kine;
 pub mod kv_zap;
@@ -39,10 +38,7 @@ pub mod zap;
 
 use crate::ha::backend::{BackendError, BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend, QuasarPeerTlsConfig};
-use crate::ha::keeper_adapter::{parse_digest_users, KeeperAdapter, KeeperAuthConfig};
-use crate::ha::keeper_server::{
-    KeeperServer, KeeperServerConfig, KeeperServerHandle, KeeperTlsConfig,
-};
+use crate::ha::keeper_adapter::KeeperAdapter;
 #[cfg(feature = "k3s-etcd-compat")]
 use crate::ha::kine::KineAdapter;
 use crate::ha::metrics::{is_metrics_addr_disabled, HaServerHandle};
@@ -87,19 +83,6 @@ pub struct HaConfig {
     pub node_id: String,
     pub listen_addr: String,
     pub metrics_addr: String,
-    /// Optional LP-0400 ZooKeeper / ClickHouse Keeper TCP listener address
-    /// (e.g. `0.0.0.0:9181` or shadow `127.0.0.1:9182`), served directly over
-    /// the same shared Quasar `StorageBackend` (zero NuRaft, zero 2nd committee).
-    pub keeper_listen: Option<String>,
-    /// Configured `digest` users (`HANZO_KEEPER_DIGEST_USERS`: `user:digest,...`).
-    pub keeper_digest_users: HashMap<String, String>,
-    /// Optional Hanzo IAM OIDC origin URL (`HANZO_KEEPER_IAM_ORIGIN`) for `iam`/`bearer` auth.
-    pub keeper_iam_origin: Option<String>,
-    /// Strict default-deny ACL mode (`HANZO_KEEPER_REQUIRE_AUTH`). Defaults to `true`
-    /// whenever digest users or IAM verification are configured.
-    pub keeper_require_auth: bool,
-    /// Optional or mandatory TLS 1.3 mTLS config for the Keeper TCP listener.
-    pub keeper_tls: KeeperTlsConfig,
     /// Optional native Pure-PQ ZAP Quasar coordination listener (`0x39`–`0x3D`, default port 9182)
     /// directly serving Hanzo Datastore `Coordination::QuasarClient` over `hanzod`'s shared Quasar
     /// consensus backend (zero separate `quasarkeeper`, zero legacy `:9181` Jute framing).
@@ -148,7 +131,11 @@ enum RetiredReason {
 fn retired_setting(key: &str) -> Option<RetiredReason> {
     const NO_SUCCESSOR: &str = "remove it: hanzoai/ingress quasarHA owns HA listeners";
     const PATRONI_RETIRED: &str = "remove Patroni: hanzod + hanzoai/ha Quasar consensus owns SQL HA";
+    const KEEPER_RETIRED: &str = "remove legacy ZooKeeper/Keeper (:9181 Jute): hanzod serves native Pure-PQ ZAP Quasar on :9182 (HANZO_HA_QUASAR_ZAP_*)";
     match key {
+        "HANZO_HA_KEEPER_LISTEN" | "HANZO_KEEPER_LISTEN" => Some(RetiredReason::Rename(
+            "HANZO_HA_QUASAR_ZAP_LISTEN".into(),
+        )),
         "HANZO_HA_PROXY_PEERS" | "HANZO_HA_PEERS_PG" => Some(RetiredReason::Rename(
             "HANZO_HA_PG_ADDR + HANZO_HA_PG_CONNINFO_FILE (this node only)".into(),
         )),
@@ -164,6 +151,9 @@ fn retired_setting(key: &str) -> Option<RetiredReason> {
         )),
         "HANZO_KINE_LISTEN" => Some(RetiredReason::Rename("HANZO_HA_LISTEN_ADDRESS".into())),
         "HANZO_KINE_METRICS" => Some(RetiredReason::Rename("HANZO_HA_METRICS_BIND_ADDRESS".into())),
+        k if k.starts_with("HANZO_KEEPER_") || k.starts_with("HANZO_HA_KEEPER_") => {
+            Some(RetiredReason::Remove(KEEPER_RETIRED))
+        }
         k if k.starts_with("PATRONI_") => Some(RetiredReason::Remove(PATRONI_RETIRED)),
         k if k.starts_with("HANZO_HA_PROXY") => Some(RetiredReason::Remove(NO_SUCCESSOR)),
         k => k
@@ -191,6 +181,12 @@ fn retired_settings_error<'a>(
     }
     if root.get("ha").and_then(|h| h.get("proxy")).is_some() {
         found.push(format!("hanzod.json `ha.proxy` ({NO_SUCCESSOR})"));
+    }
+    if root.get("ha").and_then(|h| h.get("keeper_listen")).is_some() {
+        found.push(
+            "hanzod.json `ha.keeper_listen` (rename to `ha.quasar_zap_listen`; legacy :9181 ZooKeeper Jute removed)"
+                .into(),
+        );
     }
     if found.is_empty() {
         return None;
@@ -242,9 +238,6 @@ impl HaConfig {
                 "endpoint": cfg.client_endpoint(),
                 "adapter": cfg.adapter,
                 "bootstrap_zap_socket": cfg.bootstrap_zap_socket,
-                "keeper_listen": cfg.keeper_listen,
-                "keeper_tls_mtls": cfg.keeper_tls.is_enabled(),
-                "keeper_require_auth": cfg.keeper_require_auth,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
                 "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
                 "quasar_peer_tls_mtls": cfg.peer_tls.is_enabled(),
@@ -429,81 +422,7 @@ impl HaConfig {
             "127.0.0.1:2381".to_string()
         };
 
-        let keeper_listen = str_opt(
-            &["HANZO_HA_KEEPER_LISTEN", "HANZO_KEEPER_LISTEN"],
-            "keeper_listen",
-        )
-        .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
-
         let mut keeper_config_errors: Vec<String> = Vec::new();
-        let keeper_digest_users = match str_opt(
-            &["HANZO_KEEPER_DIGEST_USERS", "HANZO_HA_KEEPER_DIGEST_USERS"],
-            "keeper_digest_users",
-        ) {
-            Some(raw) => match parse_digest_users(&raw) {
-                Ok(m) => m,
-                Err(e) => {
-                    keeper_config_errors.push(e);
-                    HashMap::new()
-                }
-            },
-            None => HashMap::new(),
-        };
-        let keeper_iam_origin = str_opt(
-            &["HANZO_KEEPER_IAM_ORIGIN", "HANZO_HA_KEEPER_IAM_ORIGIN"],
-            "keeper_iam_origin",
-        );
-        let keeper_require_auth = str_opt(
-            &["HANZO_KEEPER_REQUIRE_AUTH", "HANZO_HA_KEEPER_REQUIRE_AUTH"],
-            "keeper_require_auth",
-        )
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or_else(|| {
-            json_cfg
-                .get("keeper_require_auth")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(!keeper_digest_users.is_empty() || keeper_iam_origin.is_some())
-        });
-        let keeper_require_tls = str_opt(
-            &["HANZO_KEEPER_REQUIRE_TLS", "HANZO_HA_KEEPER_REQUIRE_TLS"],
-            "keeper_require_tls",
-        )
-        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or_else(|| {
-            json_cfg
-                .get("keeper_require_tls")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-        });
-        let keeper_tls = KeeperTlsConfig {
-            cert_path: str_opt(
-                &["HANZO_KEEPER_TLS_CERT", "HANZO_HA_KEEPER_TLS_CERT"],
-                "keeper_tls_cert",
-            )
-            .map(PathBuf::from),
-            key_path: str_opt(
-                &["HANZO_KEEPER_TLS_KEY", "HANZO_HA_KEEPER_TLS_KEY"],
-                "keeper_tls_key",
-            )
-            .map(PathBuf::from),
-            ca_path: str_opt(
-                &["HANZO_KEEPER_TLS_CA", "HANZO_HA_KEEPER_TLS_CA"],
-                "keeper_tls_ca",
-            )
-            .map(PathBuf::from),
-            require_tls: keeper_require_tls,
-        };
-        if keeper_listen.is_some() && keeper_tls.is_enabled() {
-            if keeper_tls.cert_path.is_none()
-                || keeper_tls.key_path.is_none()
-                || keeper_tls.ca_path.is_none()
-            {
-                keeper_config_errors.push(
-                    "keeper mTLS requires HANZO_KEEPER_TLS_CERT, HANZO_KEEPER_TLS_KEY, and HANZO_KEEPER_TLS_CA"
-                        .into(),
-                );
-            }
-        }
 
         let quasar_zap_listen = str_opt(
             &["HANZO_HA_QUASAR_ZAP_LISTEN", "HANZO_QUASAR_ZAP_LISTEN"],
@@ -791,13 +710,9 @@ impl HaConfig {
                 keeper_config_errors.push("bootstrap ZAP requires an absolute Unix socket path".into());
             }
         }
-        if adapter == "zap-only" {
-            if keeper_listen.is_some() {
-                keeper_config_errors.push("zap-only cannot start a legacy Keeper listener".into());
-            }
-            if quasar_zap_listen.is_none() && bootstrap_zap_socket.is_none() {
-                keeper_config_errors.push("zap-only requires a Quasar ZAP listener or bootstrap socket".into());
-            }
+        if adapter == "zap-only" && quasar_zap_listen.is_none() && bootstrap_zap_socket.is_none() {
+            keeper_config_errors
+                .push("zap-only requires a Quasar ZAP listener or bootstrap socket".into());
         }
         let mut config_error = retired_settings_error(root, env.keys().map(String::as_str));
         for ke in keeper_config_errors {
@@ -833,11 +748,6 @@ impl HaConfig {
             node_id,
             listen_addr,
             metrics_addr,
-            keeper_listen,
-            keeper_digest_users,
-            keeper_iam_origin,
-            keeper_require_auth,
-            keeper_tls,
             quasar_zap_listen,
             quasar_zap_tls,
             quasar_zap_cluster_seed,
@@ -946,7 +856,6 @@ impl Drop for DedicatedHaRuntime {
 struct RunningHa {
     backend: Arc<dyn StorageBackend>,
     server: HaServerHandle,
-    keeper_server: Option<KeeperServerHandle>,
     quasar_zap_server: Option<QuasarZapServerHandle>,
     lease_tls_server: Option<LeaseTlsServerHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
@@ -976,7 +885,6 @@ pub struct Ha {
     backend_ref: StdMutex<Option<Arc<dyn StorageBackend>>>,
     policy_commit: AsyncMutex<()>,
     status_probe: Arc<AsyncMutex<()>>,
-    keeper_ref: StdMutex<Option<(SocketAddr, bool, Arc<KeeperAdapter>)>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
@@ -1021,7 +929,6 @@ impl Ha {
             backend_ref: StdMutex::new(None),
             policy_commit: AsyncMutex::new(()),
             status_probe: Arc::new(AsyncMutex::new(())),
-            keeper_ref: StdMutex::new(None),
             quasar_zap_ref: StdMutex::new(None),
             lease_tls_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
@@ -1186,17 +1093,6 @@ impl Ha {
         #[cfg(unix)]
         let bootstrap_tls = self.cfg.bootstrap_zap_tls_dir.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
-        let keeper_listen = self.cfg.keeper_listen.clone();
-        let keeper_auth = KeeperAuthConfig {
-            digest_users: self.cfg.keeper_digest_users.clone(),
-            iam_verifier: self
-                .cfg
-                .keeper_iam_origin
-                .clone()
-                .map(|origin| Arc::new(crate::auth::Verifier::new(origin))),
-            require_auth: self.cfg.keeper_require_auth,
-        };
-        let keeper_tls = self.cfg.keeper_tls.clone();
         let quasar_zap_listen = self.cfg.quasar_zap_listen.clone();
         let quasar_zap_cfg = QuasarZapServerConfig {
             node_id: self.cfg.node_id.clone(),
@@ -1221,7 +1117,6 @@ impl Ha {
             (
                 Arc<dyn StorageBackend>,
                 HaServerHandle,
-                Option<KeeperServerHandle>,
                 Option<QuasarZapServerHandle>,
                 Option<LeaseTlsServerHandle>,
             ),
@@ -1271,44 +1166,18 @@ impl Ha {
                         }
                     }
                 }
-                // Share ONE KeeperAdapter across optional legacy :9181 and native Pure-PQ ZAP :9182.
-                let shared_keeper = if keeper_listen.is_some() || quasar_zap_listen.is_some() {
-                    match KeeperAdapter::start_with_auth(Arc::clone(&backend), keeper_auth).await {
-                        Ok(k) => Some(k),
-                        Err(e) => {
-                            server.stop().await;
-                            backend.stop().await;
-                            return Err(format!("lp0400 keeper adapter: {e}"));
-                        }
-                    }
-                } else {
-                    None
-                };
-                let keeper_server = if let Some(kaddr) = keeper_listen {
-                    let kadapter = Arc::clone(shared_keeper.as_ref().unwrap());
-                    let kcfg = KeeperServerConfig {
-                        tls: keeper_tls,
-                        ..Default::default()
-                    };
-                    match KeeperServer::serve_with_config(kadapter, &kaddr, kcfg).await {
-                        Ok(kh) => Some(kh),
-                        Err(e) => {
-                            server.stop().await;
-                            backend.stop().await;
-                            return Err(format!("lp0400 keeper server: {e}"));
-                        }
-                    }
-                } else {
-                    None
-                };
                 let quasar_zap_server = if let Some(qz_addr) = quasar_zap_listen {
-                    let kadapter = Arc::clone(shared_keeper.as_ref().unwrap());
+                    let kadapter = match KeeperAdapter::start(Arc::clone(&backend)).await {
+                        Ok(k) => k,
+                        Err(e) => {
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(format!("quasar znode adapter: {e}"));
+                        }
+                    };
                     match QuasarZapServer::serve(kadapter, &qz_addr, quasar_zap_cfg).await {
                         Ok(qzh) => Some(qzh),
                         Err(e) => {
-                            if let Some(ks) = keeper_server {
-                                ks.stop().await;
-                            }
                             server.stop().await;
                             backend.stop().await;
                             return Err(format!("quasar-zap server: {e}"));
@@ -1324,9 +1193,6 @@ impl Ha {
                             if let Some(qz) = quasar_zap_server {
                                 qz.stop().await;
                             }
-                            if let Some(ks) = keeper_server {
-                                ks.stop().await;
-                            }
                             server.stop().await;
                             backend.stop().await;
                             return Err(e);
@@ -1335,13 +1201,13 @@ impl Ha {
                 } else {
                     None
                 };
-                Ok((backend, server, keeper_server, quasar_zap_server, lease_tls_server))
+                Ok((backend, server, quasar_zap_server, lease_tls_server))
             })
             .await
             .map_err(|e| format!("ha boot join: {e}"))
             .and_then(|r| r);
 
-        let (backend, server, keeper_server, quasar_zap_server, lease_tls_server) = match boot_res {
+        let (backend, server, quasar_zap_server, lease_tls_server) = match boot_res {
             Ok(quad) => quad,
             Err(msg) => {
                 dedicated_rt
@@ -1377,9 +1243,6 @@ impl Ha {
         )));
         *self.upgrade_ref.lock().unwrap() = upgrade_coord.clone();
 
-        *self.keeper_ref.lock().unwrap() = keeper_server
-            .as_ref()
-            .map(|ks| (ks.listen_addr, ks.tls_enabled, Arc::clone(ks.adapter())));
         *self.quasar_zap_ref.lock().unwrap() = quasar_zap_server.as_ref().map(|qz| {
             let m = qz.metrics_fn();
             QuasarZapRef {
@@ -1398,7 +1261,6 @@ impl Ha {
         *rt = Some(RunningHa {
             backend,
             server,
-            keeper_server,
             quasar_zap_server,
             lease_tls_server,
             lease_coord,
@@ -1487,7 +1349,6 @@ impl Ha {
         self.shutdown_notify.notify_waiters();
         self.running_flag.store(false, Ordering::SeqCst);
         *self.backend_ref.lock().unwrap() = None;
-        *self.keeper_ref.lock().unwrap() = None;
         *self.quasar_zap_ref.lock().unwrap() = None;
         *self.lease_tls_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
@@ -1505,7 +1366,6 @@ impl Ha {
             }
             if let Some(ha_handle) = r.dedicated_rt.handle() {
                 let lease_tls_server = r.lease_tls_server.take();
-                let keeper_server = r.keeper_server.take();
                 let quasar_zap_server = r.quasar_zap_server.take();
                 let server = r.server;
                 let backend = r.backend;
@@ -1515,9 +1375,6 @@ impl Ha {
                     }
                     if let Some(qz) = quasar_zap_server {
                         let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
-                    }
-                    if let Some(ks) = keeper_server {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), ks.stop()).await;
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(2), server.stop()).await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), backend.stop()).await;
@@ -1532,9 +1389,6 @@ impl Ha {
                 }
                 if let Some(qz) = r.quasar_zap_server.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), qz.stop()).await;
-                }
-                if let Some(ks) = r.keeper_server.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), ks.stop()).await;
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(2), r.server.stop()).await;
                 let _ = tokio::time::timeout(Duration::from_secs(2), r.backend.stop()).await;
@@ -1610,28 +1464,6 @@ impl Ha {
             "listen": (self.cfg.adapter != "zap-only").then_some(&self.cfg.listen_addr),
             "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
             "metrics": (!is_metrics_addr_disabled(&self.cfg.metrics_addr)).then_some(&self.cfg.metrics_addr),
-            "keeper_listen": self.cfg.keeper_listen,
-            "keeper": self
-                .keeper_ref
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(addr, tls_mtls, kadapter)| {
-                    json!({
-                        "running": true,
-                        "listen": addr.to_string(),
-                        "protocol": "lp0400-zookeeper-tcp",
-                        "consensus": "quasar",
-                        "tls_mtls": *tls_mtls,
-                        "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
-                        "kem": CANONICAL_PQ_KEM,
-                        "sig": CANONICAL_PQ_SIG,
-                        "require_auth": kadapter.auth_config().require_auth,
-                        "last_zxid": kadapter.last_committed_index(),
-                        "active_watches": kadapter.watch_count(),
-                    })
-                })
-                .unwrap_or(Value::Null),
             "quasar_zap_listen": self.cfg.quasar_zap_listen,
             "quasar_zap": self
                 .quasar_zap_ref
@@ -3272,11 +3104,6 @@ mod tests {
             node_id: "route-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
-            keeper_listen: None,
-            keeper_digest_users: HashMap::new(),
-            keeper_iam_origin: None,
-            keeper_require_auth: false,
-            keeper_tls: KeeperTlsConfig::default(),
             quasar_zap_listen: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4668,11 +4495,6 @@ mod tests {
             node_id: "rebind-node".into(),
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
-            keeper_listen: None,
-            keeper_digest_users: HashMap::new(),
-            keeper_iam_origin: None,
-            keeper_require_auth: false,
-            keeper_tls: KeeperTlsConfig::default(),
             quasar_zap_listen: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4898,11 +4720,6 @@ mod tests {
             node_id: "sigterm-cancel-node".into(),
             listen_addr: format!("127.0.0.1:{gp}"),
             metrics_addr: format!("127.0.0.1:{mp}"),
-            keeper_listen: None,
-            keeper_digest_users: HashMap::new(),
-            keeper_iam_origin: None,
-            keeper_require_auth: false,
-            keeper_tls: KeeperTlsConfig::default(),
             quasar_zap_listen: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4980,94 +4797,22 @@ mod tests {
             .expect("graceful stop_embedded should complete well within SIGTERM budget");
     }
 
-    #[cfg(feature = "k3s-etcd-compat")]
-    #[tokio::test]
-    async fn ha_subsystem_wires_keeper_server_on_shared_quasar_backend() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let dir = tempfile::tempdir().unwrap();
-        let listeners: Vec<TcpListener> = (0..3)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let grpc_addr = listeners[0].local_addr().unwrap().to_string();
-        let metrics_addr = listeners[1].local_addr().unwrap().to_string();
-        let keeper_addr = listeners[2].local_addr().unwrap().to_string();
-        drop(listeners);
-
-        let mut env = HashMap::new();
-        env.insert("HANZO_HA_NODE_ID".into(), "shared-node".into());
-        env.insert("HANZO_HA_LISTEN_ADDRESS".into(), grpc_addr.clone());
-        env.insert("HANZO_HA_METRICS_BIND_ADDRESS".into(), metrics_addr);
-        env.insert("HANZO_HA_KEEPER_LISTEN".into(), keeper_addr.clone());
-        env.insert("HANZO_HA_DATA_DIR".into(), dir.path().display().to_string());
-        env.insert("HANZO_HA_SYNC".into(), "false".into());
-
-        let cfg = HaConfig::from_sources(&Value::Null, &env);
-        assert_eq!(cfg.keeper_listen.as_deref(), Some(keeper_addr.as_str()));
-
-        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
-        let ha = Ha::with_config(Arc::clone(&ledger), cfg.clone());
-        assert!(ha.ensure_running().await.unwrap());
-
-        let st = ha.status();
-        assert_eq!(st["running"], true);
-        assert_eq!(st["keeper"]["running"], true);
-        assert_eq!(st["keeper"]["consensus"], "quasar");
-        assert_eq!(st["keeper"]["listen"], keeper_addr);
-
-        // Verify LP-0400 Keeper TCP port responds to four-letter `ruok`
-        let mut s = tokio::net::TcpStream::connect(&keeper_addr).await.unwrap();
-        s.write_all(b"ruok").await.unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
-        assert_eq!(out, "imok");
-
-        // Verify etcd kine gRPC on :2379 equivalent and LP-0400 Keeper share the same backend
-        let ch = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let mut maint = tonic::client::Grpc::new(ch);
-        maint.ready().await.unwrap();
-        let codec = tonic::codec::ProstCodec::<StatusRequest, StatusResponse>::default();
-        let resp = maint
-            .unary(
-                tonic::Request::new(StatusRequest {}),
-                tonic::codegen::http::uri::PathAndQuery::from_static(
-                    "/etcdserverpb.Maintenance/Status",
-                ),
-                codec,
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(resp.header.unwrap().revision >= 1);
-
-        // Graceful stop + immediate rebind on exact same ports
-        ha.stop_embedded().await;
-        let ha2 = Ha::with_config(ledger, cfg);
-        assert!(ha2.ensure_running().await.unwrap());
-        let mut s2 = tokio::net::TcpStream::connect(&keeper_addr).await.unwrap();
-        s2.write_all(b"isro").await.unwrap();
-        let mut out2 = String::new();
-        s2.read_to_string(&mut out2).await.unwrap();
-        assert_eq!(out2, "rw");
-        ha2.stop_embedded().await;
-    }
-
     #[test]
-    fn keeper_config_fails_closed_on_malformed_digest_or_missing_mtls_files() {
-        let mut bad_digest = HashMap::new();
-        bad_digest.insert("HANZO_KEEPER_DIGEST_USERS".into(), "alice:not-base64!!!".into());
-        let cfg = HaConfig::from_sources(&Value::Null, &bad_digest);
-        assert!(cfg.config_error.is_some());
+    fn retired_keeper_settings_fail_closed_and_name_quasar_zap() {
+        let mut legacy_listen = HashMap::new();
+        legacy_listen.insert("HANZO_HA_KEEPER_LISTEN".into(), "127.0.0.1:9181".into());
+        let cfg = HaConfig::from_sources(&Value::Null, &legacy_listen);
+        let err = cfg.config_error.expect("legacy keeper listen must fail closed");
+        assert!(err.contains("HANZO_HA_QUASAR_ZAP_LISTEN"), "err={err}");
 
-        let mut missing_tls = HashMap::new();
-        missing_tls.insert("HANZO_HA_KEEPER_LISTEN".into(), "127.0.0.1:9181".into());
-        missing_tls.insert("HANZO_KEEPER_REQUIRE_TLS".into(), "true".into());
-        let cfg2 = HaConfig::from_sources(&Value::Null, &missing_tls);
+        let mut legacy_env = HashMap::new();
+        legacy_env.insert("HANZO_KEEPER_REQUIRE_TLS".into(), "true".into());
+        let cfg2 = HaConfig::from_sources(&Value::Null, &legacy_env);
         assert!(cfg2.config_error.is_some());
+
+        let legacy_json = json!({ "ha": { "keeper_listen": "127.0.0.1:9181" } });
+        let cfg3 = HaConfig::from_sources(&legacy_json, &HashMap::new());
+        assert!(cfg3.config_error.is_some());
     }
 
     #[tokio::test]
@@ -5102,7 +4847,6 @@ mod tests {
 
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert!(cfg.config_error.is_none());
-        assert!(cfg.keeper_listen.is_none());
         assert_eq!(cfg.quasar_zap_listen.as_deref(), Some(qz_addr.as_str()));
 
         let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
@@ -5111,7 +4855,7 @@ mod tests {
 
         let st = ha.status();
         assert_eq!(st["running"], true);
-        assert_eq!(st["keeper"], Value::Null);
+        assert!(st.get("keeper").is_none());
         assert_eq!(st["quasar_zap"]["running"], true);
         assert_eq!(st["quasar_zap"]["protocol"], "zap");
         assert_eq!(st["quasar_zap"]["pure_pq"], true);
