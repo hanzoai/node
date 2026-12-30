@@ -1,5 +1,7 @@
 # node
 
+Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
+
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
 
 `hanzod` — the single unified Hanzo daemon and sole Desktop, Bot, and Team backend per machine (v0.4.0, HIP-0106 / HIP-1330 / HIP-1400). Rust. One binary.

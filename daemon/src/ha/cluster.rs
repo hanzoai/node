@@ -580,6 +580,48 @@ impl AsyncWrite for PeerStream {
 
 const MAX_CONN_IN_FLIGHT: usize = 64;
 
+/// All replies on one connection share the same write lock. A partial frame
+/// makes the stream unusable. Signal the reader before releasing that lock so
+/// queued replies cannot retry the broken stream or each wait a full timeout.
+struct Replies<W> {
+    stream: W,
+    scratch: Vec<u8>,
+    failed: Option<oneshot::Sender<()>>,
+}
+
+impl<W: AsyncWrite + Unpin> Replies<W> {
+    fn new(stream: W) -> (Self, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        let replies = Self {
+            stream,
+            scratch: Vec::with_capacity(4096),
+            failed: Some(tx),
+        };
+        (replies, rx)
+    }
+
+    async fn send(&mut self, frame: &ZapFrame, budget: Duration, node: &str) -> bool {
+        if self.failed.is_none() {
+            return false;
+        }
+        let write = write_frame_async_with_buf(&mut self.stream, frame, &mut self.scratch);
+        let error = match tokio::time::timeout(budget, write).await {
+            Ok(Ok(_)) => return true,
+            Ok(Err(e)) => e,
+            Err(_) => io::Error::new(io::ErrorKind::TimedOut, format!("timeout after {budget:?}")),
+        };
+        if let Some(tx) = self.failed.take() {
+            let _ = tx.send(());
+        }
+        eprintln!(
+            "quasar[{node}]: write_frame_async failed (msg_type=0x{:02x} payload={}B): {error}",
+            frame.msg_type,
+            frame.payload.len()
+        );
+        false
+    }
+}
+
 struct PooledConn {
     stream: BufReader<PeerStream>,
     write_buf: Vec<u8>,
@@ -887,35 +929,38 @@ impl ZapTransport {
     ) {
         let (rh, wh) = tokio::io::split(stream);
         let mut br = BufReader::with_capacity(32 * 1024, rh);
-        let writer = Arc::new(AsyncMutex::new((wh, Vec::with_capacity(4096))));
+        let (replies, mut failed) = Replies::new(wh);
+        let writer = Arc::new(AsyncMutex::new(replies));
         let sem = Arc::new(Semaphore::new(MAX_CONN_IN_FLIGHT));
-        let conn_dead = Arc::new(AtomicBool::new(false));
 
-        loop {
-            if self.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
-                return;
-            }
-            let frame_res =
-                tokio::time::timeout(SERVER_IDLE_TIMEOUT, read_frame_async(&mut br)).await;
-            let req = match frame_res {
-                Ok(Ok(Some((f, _)))) => f,
-                _ => return,
+        while !self.closed.load(Ordering::Acquire) {
+            let next = async {
+                let read = tokio::time::timeout(SERVER_IDLE_TIMEOUT, read_frame_async(&mut br));
+                let Ok(Ok(Some((frame, _)))) = read.await else {
+                    return None;
+                };
+                let permit = sem.clone().acquire_many_owned(mux::cost(&frame)).await.ok()?;
+                Some((frame, permit))
             };
-            let Ok(permit) = sem.clone().acquire_many_owned(mux::cost(&req)).await else {
+            let Some((req, permit)) = (tokio::select! {
+                biased;
+                _ = &mut failed => return,
+                pair = next => pair,
+            }) else {
                 return;
             };
-            if self.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) {
                 return;
             }
             let backend = Arc::clone(&backend);
             let writer = Arc::clone(&writer);
-            let conn_dead = Arc::clone(&conn_dead);
             let rpc_timeout = self.rpc_timeout;
             self.spawn_inbound(async move {
                 let _permit = permit;
                 if backend.closed.load(Ordering::Acquire) {
                     return;
                 }
+                let node = &backend.cfg.node_id;
                 if req.flags == SYNC_WANT_ACK
                     && matches!(req.msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ)
                 {
@@ -925,25 +970,14 @@ impl ZapTransport {
                         req_id: req.req_id,
                         payload: Vec::new(),
                     };
+                    let mut replies = writer.lock().await;
+                    if backend.closed.load(Ordering::Acquire)
+                        || !replies.send(&ack, rpc_timeout, node).await
                     {
-                        let mut guard = writer.lock().await;
-                        if backend.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let (wh, buf) = &mut *guard;
-                        if !matches!(
-                            tokio::time::timeout(
-                                rpc_timeout,
-                                write_frame_async_with_buf(wh, &ack, buf),
-                            )
-                            .await,
-                            Ok(Ok(_))
-                        ) {
-                            conn_dead.store(true, Ordering::Release);
-                            return;
-                        }
+                        return;
                     }
                 }
+                // A disconnect cannot cancel or replay an admitted write.
                 let req_id = req.req_id;
                 let mut resp = backend.handle_frame(req).await;
                 resp.req_id = req_id;
@@ -952,39 +986,9 @@ impl ZapTransport {
                 } else {
                     rpc_timeout
                 };
-                let write_res = {
-                    let mut guard = writer.lock().await;
-                    if backend.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let (wh, buf) = &mut *guard;
-                    let result = tokio::time::timeout(write_timeout, write_frame_async_with_buf(wh, &resp, buf))
-                        .await;
-                    // Never append a second response behind a partial frame.
-                    if !matches!(result, Ok(Ok(_))) {
-                        conn_dead.store(true, Ordering::Release);
-                    }
-                    result
-                };
-                match write_res {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => {
-                        eprintln!(
-                            "quasar[{}]: write_frame_async failed (msg_type=0x{:02x} payload={}B): {e}",
-                            backend.cfg.node_id,
-                            resp.msg_type,
-                            resp.payload.len()
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "quasar[{}]: write_frame_async timed out after {:?} (msg_type=0x{:02x} payload={}B)",
-                            backend.cfg.node_id,
-                            write_timeout,
-                            resp.msg_type,
-                            resp.payload.len()
-                        );
-                    }
+                let mut replies = writer.lock().await;
+                if !backend.closed.load(Ordering::Acquire) {
+                    replies.send(&resp, write_timeout, node).await;
                 }
             });
         }
