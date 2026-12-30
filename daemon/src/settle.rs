@@ -65,8 +65,9 @@ pub async fn observe(record: [u8; 32], line: Option<Value>, body: &[u8]) {
     let measured = line["base_model_sha256"]
         .as_str()
         .is_some_and(|h| hex::decode_to_slice(h, &mut model).is_ok());
-    let count = |k: &str| line[k].as_u64().unwrap_or(0);
-    let (input, output) = (count("prompt_tokens"), count("output_tokens"));
+    let Ok((input, output, _)) = crate::attest::run_counters(&line) else {
+        return;
+    };
     let Some(ms) = compute_ms(body).filter(|_| measured) else {
         return;
     };

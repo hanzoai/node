@@ -79,7 +79,7 @@ pub enum Refusal {
     /// Image, audio or video bytes were input; the digests do not cover them.
     Unhashed,
     /// A digest is not 64 lowercase hex digits, a nonce has no message to bind, or the engine
-    /// named a file this module does not place.
+    /// named a file this module does not place, or run counters are incomplete.
     Malformed(String),
     /// The engine did not answer the identity call.
     Engine(String),
@@ -323,6 +323,20 @@ pub struct Run {
     pub rounds: u64,
 }
 
+// Engine RunRecord and the local ledger line have the same required counters.
+pub(crate) fn run_counters(run: &Value) -> Result<(u64, u64, u64), Refusal> {
+    let count = |k: &str| {
+        run.get(k)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| Refusal::Malformed(format!("run without valid {k}")))
+    };
+    Ok((
+        count("prompt_tokens")?,
+        count("output_tokens")?,
+        count("rounds")?,
+    ))
+}
+
 pub fn parse_run(run: &Value) -> Result<Run, Refusal> {
     if run.get("unhashed_input").and_then(Value::as_bool) != Some(false) {
         return Err(Refusal::Unhashed);
@@ -330,15 +344,36 @@ pub fn parse_run(run: &Value) -> Result<Run, Refusal> {
     let field = |k: &str| -> Result<Hash, Refusal> {
         digest(run.get(k).and_then(Value::as_str).ok_or_else(|| Refusal::Malformed(format!("run without {k}")))?)
     };
-    let count = |k: &str| run.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let (prompt_tokens, output_tokens, rounds) = run_counters(run)?;
     Ok(Run {
         input_ids: field("input_ids_sha256")?,
         output_ids: field("output_ids_sha256")?,
         sampling: field("sampling_sha256")?,
-        prompt_tokens: count("prompt_tokens"),
-        output_tokens: count("output_tokens"),
-        rounds: count("rounds"),
+        prompt_tokens,
+        output_tokens,
+        rounds,
     })
+}
+
+#[test]
+fn run_counter_absence_never_means_zero() {
+    let counts = json!({"prompt_tokens": 0, "output_tokens": 0, "rounds": 0});
+    assert_eq!(run_counters(&counts), Ok((0, 0, 0)));
+    for field in ["prompt_tokens", "output_tokens", "rounds"] {
+        let mut incomplete = counts.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(matches!(
+            run_counters(&incomplete),
+            Err(Refusal::Malformed(_))
+        ));
+        for invalid in [Value::Null, json!(-1), json!(0.5), json!("0"), json!(false)] {
+            incomplete[field] = invalid;
+            assert!(matches!(
+                run_counters(&incomplete),
+                Err(Refusal::Malformed(_))
+            ));
+        }
+    }
 }
 
 /// The `run` object of a reply: a JSON body (`timings.run`, `usage.run`, or `run` for a

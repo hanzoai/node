@@ -444,9 +444,27 @@ fn gateway(api: &str, credential: &str, body: &[u8]) -> Result<Response, String>
     Ok(Response { status, headers: vec![], body: out })
 }
 
+// Keep the v1 keys. Null means unreported or invalid, distinct from a measured zero.
+// A partial pair preserves the observed counter but cannot yield a scorable completion.
+fn set_usage(sample: &mut Value, reported: &Value) {
+    let prompt = reported["prompt_tokens"].as_u64();
+    let completion = reported["completion_tokens"].as_u64();
+    sample["usage"] = json!({"prompt_tokens": prompt, "completion_tokens": completion});
+    if prompt.is_none() || completion.is_none() {
+        sample["completion"] = "".into();
+        sample["finish"] = "".into();
+        if sample["error"].as_str().unwrap_or("").is_empty() {
+            sample["error"] = "missing or invalid token usage".into();
+        }
+    }
+}
+
 fn failed(handle: &str, why: impl std::fmt::Display) -> Value {
-    json!({ "item": handle, "completion": "", "finish": "", "usage": {"prompt_tokens": 0, "completion_tokens": 0},
-            "served_identity": null, "attest": null, "error": why.to_string() })
+    let mut sample = json!({
+        "item": handle, "served_identity": null, "attest": null, "error": why.to_string()
+    });
+    set_usage(&mut sample, &Value::Null);
+    sample
 }
 
 /// The reply's `served_identity` when it is a valid one for the route, else None. The rules are
@@ -488,12 +506,10 @@ fn answer(l: &impl Local, job: &Job, item: &Item, resp: &Response, pinned: Optio
     let Some(served) = served_identity(&reply, matches!(job.route, Route::Engine { .. })) else {
         return Ok(failed(&item.handle, "no served_identity"));
     };
-    let count = |k: &str| reply.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
     let mut out = json!({
         "item": item.handle,
         "completion": completion,
         "finish": reply.pointer("/choices/0/finish_reason").and_then(Value::as_str).unwrap_or(""),
-        "usage": { "prompt_tokens": count("prompt_tokens"), "completion_tokens": count("completion_tokens") },
         "served_identity": served,
         "attest": null,
         "error": "",
@@ -527,6 +543,8 @@ fn answer(l: &impl Local, job: &Job, item: &Item, resp: &Response, pinned: Optio
             }
         }
     }
+    // Validate the pinned model and nonce even if the response lacks usage.
+    set_usage(&mut out, &reply["usage"]);
     Ok(out)
 }
 
@@ -611,6 +629,50 @@ pub(super) async fn run(
         samples.push(sample);
     }
     Ok(json!({ "v": 1, "eval": job.eval, "arm": job.arm, "shard": job.shard, "samples": samples }))
+}
+
+#[test]
+fn unobserved_usage_is_an_error_without_zero_filling() {
+    let failure = failed("", "timed out");
+    assert_eq!(failure["error"], "timed out");
+    assert_eq!(
+        failure["usage"],
+        json!({"prompt_tokens": null, "completion_tokens": null})
+    );
+    assert_eq!(failure["completion"], "");
+
+    for invalid in [Value::Null, json!(-1), json!(0.5), json!("0"), json!(false)] {
+        let mut sample = json!({});
+        set_usage(
+            &mut sample,
+            &json!({"prompt_tokens": 0, "completion_tokens": invalid}),
+        );
+        assert_eq!(
+            sample["usage"],
+            json!({"prompt_tokens": 0, "completion_tokens": null})
+        );
+        assert_eq!(sample["error"], "missing or invalid token usage");
+        assert_eq!(sample["completion"], "");
+        assert_eq!(sample["finish"], "");
+    }
+}
+
+#[test]
+fn reported_zero_is_distinct_from_an_absent_counter() {
+    let mut sample = json!({});
+    let mut counts = json!({"completion_tokens": 0});
+    set_usage(&mut sample, &counts);
+    assert_eq!(
+        sample["usage"],
+        json!({"prompt_tokens": null, "completion_tokens": 0})
+    );
+    assert_eq!(sample["error"], "missing or invalid token usage");
+
+    counts["prompt_tokens"] = u64::MAX.into();
+    let mut sample = json!({});
+    set_usage(&mut sample, &counts);
+    assert_eq!(sample["usage"], counts);
+    assert!(sample.get("error").is_none());
 }
 
 #[cfg(test)]
