@@ -22,7 +22,7 @@ mod mirror;
 #[cfg(test)]
 mod native;
 mod probe;
-mod render;
+pub(crate) mod render;
 mod run;
 mod token;
 mod unit;

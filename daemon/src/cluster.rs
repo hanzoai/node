@@ -478,15 +478,18 @@ impl ClusterCore {
                         cmd.env("K3S_TOKEN", tok);
                     }
                 } else {
-                    cmd.args([
-                        "server",
-                        "--data-dir",
-                        &k3s_dir.display().to_string(),
-                        "--write-kubeconfig",
-                        &kube.display().to_string(),
-                        "--https-listen-port",
-                        "6443",
-                    ]);
+                    cmd.env("GOGC", crate::system_vm::DEFAULT_K3S_GOGC.to_string())
+                        .env("GOMEMLIMIT", crate::system_vm::DEFAULT_K3S_GOMEMLIMIT)
+                        .args([
+                            "server",
+                            "--data-dir",
+                            &k3s_dir.display().to_string(),
+                            "--write-kubeconfig",
+                            &kube.display().to_string(),
+                            "--https-listen-port",
+                            "6443",
+                        ])
+                        .args(crate::vm_node::render::k3s_leader_elect_cli_args());
                 }
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())

@@ -46,6 +46,10 @@ pub const DEFAULT_READY_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 45;
 pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 1_000;
 pub const DEFAULT_MAX_BACKOFF_MS: u64 = 60_000;
+/// Aggressive Go GC target for the embedded k3s control plane (replaces Go default 100 / legacy 50).
+pub const DEFAULT_K3S_GOGC: u32 = 20;
+/// Soft Go heap ceiling for the embedded k3s control plane (safe headroom while cutting idle heap).
+pub const DEFAULT_K3S_GOMEMLIMIT: &str = "768MiB";
 const MIN_HEADROOM_MB_LARGE_HOST: u64 = 2048;
 const LARGE_HOST_THRESHOLD_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
@@ -284,6 +288,21 @@ fn valid_simple_arg(val: &str) -> bool {
         && !val.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// Validate Go runtime `GOMEMLIMIT` syntax (`<positive-int>[B|KiB|MiB|GiB|TiB]` or `off`)
+/// so shell-safe values only are exported into the guest k3s boot command.
+pub(crate) fn valid_gomemlimit(raw: &str) -> bool {
+    if raw == "off" {
+        return true;
+    }
+    let digits = ["KiB", "MiB", "GiB", "TiB", "B"]
+        .iter()
+        .find_map(|suffix| raw.strip_suffix(suffix))
+        .unwrap_or(raw);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemVmConfig {
     pub enabled: bool,
@@ -294,6 +313,8 @@ pub struct SystemVmConfig {
     pub nested_virt: bool,
     pub disk_size_mb: Option<u64>,
     pub boot_cmd: Option<String>,
+    pub k3s_gogc: u32,
+    pub k3s_gomemlimit: String,
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
     pub rootfs: Option<PathBuf>,
@@ -318,6 +339,8 @@ impl Default for SystemVmConfig {
             nested_virt: false,
             disk_size_mb: None,
             boot_cmd: None,
+            k3s_gogc: DEFAULT_K3S_GOGC,
+            k3s_gomemlimit: DEFAULT_K3S_GOMEMLIMIT.to_string(),
             kernel: None,
             initrd: None,
             rootfs: None,
@@ -384,6 +407,14 @@ impl SystemVmConfig {
         let boot_cmd = get("HANZO_K3S_VM_BOOT_CMD")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let k3s_gogc = get("HANZO_K3S_GOGC")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&g| (1..=1000).contains(&g))
+            .unwrap_or(DEFAULT_K3S_GOGC);
+        let k3s_gomemlimit = get("HANZO_K3S_GOMEMLIMIT")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_K3S_GOMEMLIMIT.to_string());
         let non_empty_path = |key: &str| {
             get(key)
                 .map(|s| s.trim().to_string())
@@ -420,6 +451,8 @@ impl SystemVmConfig {
             nested_virt,
             disk_size_mb,
             boot_cmd,
+            k3s_gogc,
+            k3s_gomemlimit,
             kernel,
             initrd,
             rootfs,
@@ -463,6 +496,15 @@ impl SystemVmConfig {
             if cmd.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
                 return Err("HANZO_K3S_VM_BOOT_CMD must be a single line without control characters".into());
             }
+        }
+        if !(1..=1000).contains(&self.k3s_gogc) {
+            return Err("HANZO_K3S_GOGC must be between 1 and 1000".into());
+        }
+        if !valid_gomemlimit(&self.k3s_gomemlimit) {
+            return Err(format!(
+                "invalid HANZO_K3S_GOMEMLIMIT '{}' (expected <positive-int>[B|KiB|MiB|GiB|TiB] or off)",
+                self.k3s_gomemlimit
+            ));
         }
         if let Some(ref tap) = self.tap {
             if !valid_tap_spec(tap) {
@@ -545,6 +587,14 @@ impl SystemVmConfig {
             }
         }
         args
+    }
+
+    /// Render the guest shell command with Go heap bounds (`GOGC`, `GOMEMLIMIT`) and
+    /// hardened k3s leader-election flags (`120s` lease / `90s` renew / `15s` retry).
+    pub fn effective_boot_cmd(&self) -> Option<String> {
+        self.boot_cmd
+            .as_deref()
+            .map(|cmd| stdio::wrap_boot_cmd(cmd, self.k3s_gogc, &self.k3s_gomemlimit))
     }
 }
 
@@ -1313,10 +1363,10 @@ async fn supervise_loop(
         #[cfg(unix)]
         let mut zap_boot_pid: Option<u32> = None;
 
-        if let Some(ref boot_cmd) = cfg.boot_cmd {
+        if let Some(effective_cmd) = cfg.effective_boot_cmd() {
             #[cfg(unix)]
             if let Some(ref mut zc) = zap_client {
-                let argv = ["/bin/sh", "-lc", boot_cmd.as_str()];
+                let argv = ["/bin/sh", "-lc", effective_cmd.as_str()];
                 match zc.spawn(argv.iter().copied(), Duration::from_secs(10)).await {
                     Ok(pid) => {
                         zap_boot_pid = Some(pid);
@@ -1334,7 +1384,7 @@ async fn supervise_loop(
                     }
                 }
             } else {
-                let line = format!("{}\n", build_spawn_request(1, boot_cmd));
+                let line = format!("{}\n", build_spawn_request(1, &effective_cmd));
                 if let Err(e) = async {
                     stdin.write_all(line.as_bytes()).await?;
                     stdin.flush().await
@@ -1356,7 +1406,7 @@ async fn supervise_loop(
 
             #[cfg(not(unix))]
             {
-                let line = format!("{}\n", build_spawn_request(1, boot_cmd));
+                let line = format!("{}\n", build_spawn_request(1, &effective_cmd));
                 if let Err(e) = async {
                     stdin.write_all(line.as_bytes()).await?;
                     stdin.flush().await
