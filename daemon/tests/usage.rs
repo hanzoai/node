@@ -8,6 +8,7 @@ async fn run_args(args: &[&str]) -> (Option<i32>, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hanzod"));
     cmd.args(args)
         .env_remove("HANZOD_MODE")
+        .env_remove("HANZO_BRAND")
         .env("HANZO_HA_ENABLED", "0")
         .env("HANZO_DATA_DIR", dir.path())
         .kill_on_drop(true);
@@ -24,8 +25,30 @@ async fn run_args(args: &[&str]) -> (Option<i32>, String, String) {
     )
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_resident_across_data_directories() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    // Each child receives a fresh, empty data directory. The parent holds
+    // only the kernel address, with no socket files or HTTP port in common.
+    let addr = SocketAddr::from_abstract_name(b"ai.hanzo.hanzod").unwrap();
+    let owner = UnixDatagram::bind_addr(&addr).unwrap();
+    for args in [&[][..], &["worker"][..], &["ha-serve"][..]] {
+        let (code, _, err) = run_args(args).await;
+        assert_eq!(code, Some(1), "{args:?}: {err}");
+        assert!(err.contains("hanzod is already running"), "{err}");
+    }
+    assert_eq!(run_args(&["--version"]).await.0, Some(0));
+    drop(owner);
+    UnixDatagram::bind_addr(&addr).expect("address released on close");
+}
+
 #[tokio::test]
 async fn unknown_command_is_refused() {
+    let (code, _, err) = run_args(&["kv", "get", "/test"]).await;
+    assert_eq!(code, Some(2), "{err}");
     for arg in ["devices", "--no-such-flag", "-x"] {
         let (code, _, err) = run_args(&[arg]).await;
         assert_eq!(code, Some(2), "{arg}: {err}");

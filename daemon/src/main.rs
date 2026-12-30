@@ -268,6 +268,22 @@ fn main() -> ExitCode {
     let chain_mode = std::env::var("HANZOD_MODE").as_deref() == Ok("chain");
     let action = parse_cli_args(&args, chain_mode);
 
+    // Reject a competing resident before Tokio, the GPU, or the store starts.
+    // Self-exec validators and short-lived commands must remain usable.
+    #[cfg(target_os = "linux")]
+    let _instance = match action {
+        CliAction::RunDaemon | CliAction::HaServe | CliAction::Worker => {
+            match socket::claim(active_brand) {
+                Ok(instance) => Some(instance),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => None,
+    };
+
     // Every long-running mode, before it opens a listener or a peer.
     #[cfg(unix)]
     if matches!(
@@ -593,6 +609,7 @@ async fn ha_serve_only() -> std::io::Result<()> {
 }
 
 async fn run() -> std::io::Result<()> {
+    let sock = socket::bind().await?;
     let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
     let table_cell: Arc<OnceLock<Arc<table::Table>>> = Arc::new(OnceLock::new());
@@ -796,7 +813,6 @@ async fn run() -> std::io::Result<()> {
         si_at_home: Some(si_at_home),
     });
 
-    let sock = socket::bind().await?;
     let http_listener = match TcpListener::bind(&http).await {
         Ok(l) => Some(l),
         Err(e) => {

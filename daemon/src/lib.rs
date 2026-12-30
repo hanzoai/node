@@ -128,6 +128,11 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
     if RUNNING.load(Ordering::SeqCst) {
         return 0;
     }
+    #[cfg(target_os = "linux")]
+    let instance = match socket::claim(brand::current()) {
+        Ok(instance) => instance,
+        Err(_) => return -3,
+    };
     #[cfg(unix)]
     proc::raise_open_files();
 
@@ -150,6 +155,8 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
     let spawn_res = std::thread::Builder::new()
         .name("hanzod-embedded".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            let _instance = instance;
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -161,6 +168,13 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 }
             };
             rt.block_on(async move {
+                let sock = match socket::bind().await {
+                    Ok(sock) => sock,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
                 let data = paths::data();
                 let _ = std::fs::create_dir_all(&data);
                 let pins = Arc::new(pins::Pins::load(&data.join("pins.json")));
@@ -347,9 +361,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     si_at_home: Some(si_at_home),
                 });
 
-                if let Ok(sock) = socket::bind().await {
-                    tokio::spawn(socket::serve(sock, d.clone()));
-                }
+                tokio::spawn(socket::serve(sock, d.clone()));
                 #[cfg(unix)]
                 {
                     let fabric = mesh_fabric.clone();
