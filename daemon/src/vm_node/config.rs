@@ -437,13 +437,15 @@ fn owned(path: &Path, uid: u32) -> Result<std::fs::Metadata, String> {
     Ok(m)
 }
 
-/// `http://a.b.c.d:port` or `https://...`: the host and port of a datastore endpoint.
+/// `zap+pq://a.b.c.d:port` or `quasarzap://a.b.c.d:port` (optional `?query`):
+/// Pure-PQ Quasar ZAP datastore endpoint (`:2379` etcd/kine and plaintext HTTP/ZAP are refused).
 pub fn endpoint(url: &str) -> Option<(Ipv4Addr, u16)> {
     let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
-    let (ip, port) = rest.split_once(':')?;
-    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+        .strip_prefix("zap+pq://")
+        .or_else(|| url.strip_prefix("quasarzap://"))?;
+    let host_port = rest.split('?').next()?;
+    let (ip, port) = host_port.split_once(':')?;
+    let port: u16 = port.parse().ok().filter(|p| *p != 0 && *p != 2379)?;
     Some((ip.parse().ok()?, port))
 }
 
@@ -576,7 +578,10 @@ impl Config {
         }
         for e in &self.datastore {
             if endpoint(e).is_none() {
-                return bad("datastore", format!("{e:?} is not http://a.b.c.d:port"));
+                return bad(
+                    "datastore",
+                    format!("{e:?} is not zap+pq://a.b.c.d:port (legacy etcd/kine :2379 is retired)"),
+                );
             }
         }
         let t = &self.token;
@@ -770,7 +775,7 @@ pub(crate) mod tests {
             "root_mb": 16384,
             "data": {"path": data.join("box-vm-data.ext4"), "size_gb": 600},
             "net": {"tap": "hvtap0", "mac": "52:54:00:13:00:3c", "ip": "192.0.2.60/24", "gw": "192.0.2.19", "dns": "192.0.2.1"},
-            "datastore": ["http://192.0.2.19:2379", "http://192.0.2.57:2379", "http://192.0.2.235:2379"],
+            "datastore": ["zap+pq://192.0.2.19:9182", "zap+pq://192.0.2.57:9182", "zap+pq://192.0.2.235:9182"],
             "token": "lan/k3s/server-token",
             "peers": ["192.0.2.19", "192.0.2.57", "192.0.2.235", "192.0.2.60", "192.0.2.61", "192.0.2.62"],
             "tls_san": ["192.0.2.60"],
@@ -1002,17 +1007,27 @@ pub(crate) mod tests {
         refused(d, |v| v["datastore"] = json!([]), "node.vm.datastore");
         refused(
             d,
-            |v| v["datastore"] = json!(["http://db.example:2379"]),
+            |v| v["datastore"] = json!(["http://192.0.2.19:2379"]),
             "node.vm.datastore",
         );
         refused(
             d,
-            |v| v["datastore"] = json!(["http://192.0.2.19"]),
+            |v| v["datastore"] = json!(["zap://192.0.2.19:9182"]),
             "node.vm.datastore",
         );
         refused(
             d,
-            |v| v["datastore"] = json!(["tcp://192.0.2.19:2379"]),
+            |v| v["datastore"] = json!(["zap+pq://db.example:9182"]),
+            "node.vm.datastore",
+        );
+        refused(
+            d,
+            |v| v["datastore"] = json!(["zap+pq://192.0.2.19"]),
+            "node.vm.datastore",
+        );
+        refused(
+            d,
+            |v| v["datastore"] = json!(["zap+pq://192.0.2.19:2379"]),
             "node.vm.datastore",
         );
         refused(d, |v| v["token"] = json!("/lan/token"), "node.vm.token");

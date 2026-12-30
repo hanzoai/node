@@ -422,7 +422,7 @@ pub(crate) mod tests {
              - 192.0.2.242\n\
              - box\n\
              - box.local\n\
-             datastore-endpoint: http://192.0.2.19:2379,http://192.0.2.57:2379,http://192.0.2.235:2379\n\
+             datastore-endpoint: zap+pq://192.0.2.19:9182,zap+pq://192.0.2.57:9182,zap+pq://192.0.2.235:9182\n\
              token-file: /etc/hanzo/node/token\n\
              write-kubeconfig: /run/hanzo-out/kubeconfig\n\
              write-kubeconfig-mode: '0644'\n\

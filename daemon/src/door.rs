@@ -76,18 +76,110 @@ pub async fn open(own: impl Fn() -> String + Send + Sync + 'static, engine: Arc<
     }
 }
 
-/// Any login may wait here: the seat runs as the person, the daemon may not.
+/// Authorized local logins may wait here: mode `0660` (owner + group) with
+/// parent `/run/hanzo` locked to `0750`, reinforced by Linux `SO_PEERCRED`.
 async fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        if dir == Path::new("/run/hanzo") {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750));
+        }
     }
     if UnixStream::connect(path).await.is_ok() {
         return Err(io::ErrorKind::AddrInUse.into());
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
     Ok(listener)
+}
+
+fn parse_allowed_ids(env_var: &str) -> Vec<u32> {
+    std::env::var(env_var)
+        .ok()
+        .map(|raw| {
+            raw.split([',', ' ', '\t'])
+                .filter_map(|tok| tok.trim().parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn uid_in_supplementary_group(uid: u32, target_gid: u32) -> bool {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            &mut res,
+        )
+    };
+    if rc != 0 || res.is_null() {
+        return false;
+    }
+    let pwd = unsafe { pwd.assume_init() };
+    if pwd.pw_gid == target_gid {
+        return true;
+    }
+    let mut ngroups: libc::c_int = 64;
+    let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
+    let got = unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, groups.as_mut_ptr(), &mut ngroups) };
+    if got < 0 && ngroups > 0 {
+        groups.resize(ngroups as usize, 0);
+        if unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, groups.as_mut_ptr(), &mut ngroups) } < 0 {
+            return false;
+        }
+    }
+    let len = (ngroups.max(0) as usize).min(groups.len());
+    groups[..len].contains(&target_gid)
+}
+
+fn peer_authorized(
+    peer_uid: u32,
+    peer_gid: u32,
+    self_uid: u32,
+    self_gid: u32,
+    extra_uids: &[u32],
+    extra_gids: &[u32],
+) -> bool {
+    if peer_uid == 0 || peer_uid == self_uid || peer_gid == self_gid {
+        return true;
+    }
+    if extra_uids.contains(&peer_uid) || extra_gids.contains(&peer_gid) {
+        return true;
+    }
+    uid_in_supplementary_group(peer_uid, self_gid)
+}
+
+fn verify_seat_peer_cred(seat: &UnixStream) -> io::Result<()> {
+    let cred = seat.peer_cred()?;
+    let self_uid = unsafe { libc::geteuid() };
+    let self_gid = unsafe { libc::getegid() };
+    let extra_uids = parse_allowed_ids("HANZO_DOOR_ALLOWED_UIDS");
+    let extra_gids = parse_allowed_ids("HANZO_DOOR_ALLOWED_GIDS");
+    if peer_authorized(
+        cred.uid(),
+        cred.gid(),
+        self_uid,
+        self_gid,
+        &extra_uids,
+        &extra_gids,
+    ) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "door.sock peer uid={} gid={} refused (requires root, uid={self_uid}, or gid={self_gid})",
+                cred.uid(),
+                cred.gid()
+            ),
+        ))
+    }
 }
 
 /// A request's head, and what was read past it.
@@ -178,6 +270,10 @@ impl Door {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
+            if let Err(e) = verify_seat_peer_cred(&seat) {
+                eprintln!("hanzod: computer door rejected unauthorized peer: {e}");
+                continue;
+            }
             let door = self.clone();
             tokio::spawn(async move { door.wait(seat).await });
         }
@@ -374,7 +470,7 @@ mod tests {
         let (path, at) = open(dir.path()).await;
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o666
+            0o660
         );
         for (said, heard) in [("Caller: person\r\n", "person"), ("", "agent")] {
             let mut seat = sit(&path).await;
@@ -444,5 +540,14 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn peer_cred_authorization_enforces_root_owner_group_and_refuses_foreign_uid() {
+        assert!(peer_authorized(0, 0, 980, 980, &[], &[]));
+        assert!(peer_authorized(980, 980, 980, 980, &[], &[]));
+        assert!(peer_authorized(1000, 980, 980, 980, &[], &[]));
+        assert!(peer_authorized(1000, 1000, 980, 980, &[1000], &[]));
+        assert!(!peer_authorized(65534, 65534, 980, 980, &[], &[]));
     }
 }

@@ -10,10 +10,8 @@
 
 use serde::Serialize;
 use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 fn normalize_short_host(raw: &str) -> Option<String> {
     let head = raw.trim().split('.').next()?.trim().to_ascii_lowercase();
@@ -41,7 +39,6 @@ pub const POD_CIDR: &str = "10.42.0.0/16";
 pub const VM_CIDR: &str = "10.44.0.0/16";
 pub const CLUSTER_CIDR: &str = "10.0.0.0/8";
 pub const ZAP_PORT: u16 = 9182;
-pub const KINE_PORT: u16 = 2379;
 pub const QUASAR_PEER_PORT: u16 = 2380;
 pub const POD_BLOCKED_HOST_PORTS: &[u16] = &[22, 2379, 2380, 9731, 9732];
 pub const IMDS_CIDR: &str = "169.254.0.0/16";
@@ -104,7 +101,6 @@ impl TapSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostContext {
     pub pq_kex: Vec<String>,
-    pub kine_2379_live: bool,
     pub nfs_active: bool,
     pub nfs_tcp_ports: Vec<u16>,
     pub nfs_udp_ports: Vec<u16>,
@@ -115,7 +111,6 @@ pub struct HostContext {
 impl HostContext {
     pub fn detect() -> Self {
         let pq_kex = detect_pq_kex();
-        let kine_2379_live = tcp_port_listening(KINE_PORT);
         let nfs_active = has_active_nfs_exports(Path::new("/etc/exports"));
         let (nfs_tcp_ports, nfs_udp_ports) = if nfs_active {
             detect_nfs_rpc_ports()
@@ -128,7 +123,6 @@ impl HostContext {
             .unwrap_or(false);
         Self {
             pq_kex,
-            kine_2379_live,
             nfs_active,
             nfs_tcp_ports,
             nfs_udp_ports,
@@ -194,20 +188,6 @@ pub fn render_guest_quasar_dnat_rules(vm_ip: &str, vm_gw: &str) -> String {
 
 /// Compile the host Pure-PQ Zero-Trust netfilter table purely in memory (zero `.nft` files).
 pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
-    let kine_tap_rule = if ctx.kine_2379_live {
-        format!(
-            "        iifname \"{TAP_IFACE}\" ip saddr {VM_CIDR} tcp dport {KINE_PORT} accept comment \"k3s VM Kine :2379 (auto-dropped once closed)\"\n"
-        )
-    } else {
-        String::new()
-    };
-    let kine_cluster_rule = if ctx.kine_2379_live {
-        format!(
-            "        ip saddr {CLUSTER_CIDR} tcp dport {{ {KINE_PORT}, {QUASAR_PEER_PORT} }} accept comment \"inter-node Kine/Quasar :2379/:2380 (auto-dropped once closed)\"\n"
-        )
-    } else {
-        String::new()
-    };
     let nfs_rules = if ctx.nfs_active {
         let tcp = format_port_set(&ctx.nfs_tcp_ports, &[111, 2049]);
         let udp = format_port_set(&ctx.nfs_udp_ports, &[111, 2049]);
@@ -237,7 +217,6 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  iifname \"{TAP_IFACE}\" tcp dport 53 accept comment \"DNS TCP for k3s VM\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport 19630 accept comment \"chain RPC from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" ip saddr {POD_CIDR} counter drop comment \"block k3s pod CIDR from non-ZAP host ports\"\n\
-                 {kine_tap_rule}\
                  iifname \"{TAP_IFACE}\" counter drop comment \"drop all other traffic from k3s TAP\"\n\
                  ip saddr {{ {CLUSTER_CIDR}, 192.168.0.0/16 }} tcp dport 22 ct state new accept comment \"trusted LAN SSH\"\n\
                  tcp dport 22 ct state new add @ssh_ratelimit_v4 {{ ip saddr limit rate 60/minute burst 120 packets }} accept comment \"rate-limited SSH IPv4\"\n\
@@ -245,10 +224,9 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  tcp dport 22 ct state new counter drop comment \"drop excessive SSH attempts\"\n\
                  tcp dport {{ 443, 3022, 3023, 10080 }} accept comment \"Hanzo ZT TCP\"\n\
                  udp dport {{ 443, 3022, 51820 }} accept comment \"Hanzo ZT UDP\"\n\
-                 ip saddr {CLUSTER_CIDR} tcp dport {{ 9182, 19630, 19640-19648 }} accept comment \"inter-node hanzod Pure-PQ ZAP & consensus\"\n\
+                 ip saddr {CLUSTER_CIDR} tcp dport {{ {QUASAR_PEER_PORT}, 9182, 19630, 19640-19648 }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
                  ip saddr {CLUSTER_CIDR} tcp dport {{ 6443, 10250 }} accept comment \"inter-node k3s API & kubelet\"\n\
                  ip saddr {CLUSTER_CIDR} udp dport 8472 accept comment \"inter-node Flannel VXLAN\"\n\
-                 {kine_cluster_rule}\
                  {nfs_rules}\
                  counter drop\n\
              }}\n\
@@ -338,7 +316,6 @@ pub struct PostureReport {
     pub pq_kex_available: bool,
     pub zt_tunnel_host_active: bool,
     pub nfs_preserved: bool,
-    pub kine_2379_live: bool,
     pub loose_stage3_scripts: Vec<String>,
 }
 
@@ -363,7 +340,6 @@ impl PostureReport {
             pq_kex_available,
             zt_tunnel_host_active: ctx.zt_tunnel_host_active,
             nfs_preserved: true,
-            kine_2379_live: ctx.kine_2379_live,
             loose_stage3_scripts,
         }
     }
@@ -436,14 +412,13 @@ pub fn run_posture(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     } else {
         println!(
-            "node={} ok={} pod_quorum_order={} no_rfc1918_drop={} pq_kex={} zt_host={} kine_2379={} loose_scripts={}",
+            "node={} ok={} pod_quorum_order={} no_rfc1918_drop={} pq_kex={} zt_host={} loose_scripts={}",
             report.node,
             report.ok,
             report.pod_quorum_order_ok,
             report.no_blanket_rfc1918_drop,
             report.pq_kex_available,
             report.zt_tunnel_host_active,
-            report.kine_2379_live,
             report.loose_stage3_scripts.len()
         );
     }
@@ -494,11 +469,6 @@ fn detect_pq_kex() -> Vec<String> {
         .filter(|alg| lines.contains(*alg))
         .map(|s| (*s).to_string())
         .collect()
-}
-
-fn tcp_port_listening(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
 pub fn has_active_nfs_exports(exports_path: &Path) -> bool {
@@ -632,10 +602,9 @@ mod tests {
     }
 
     #[test]
-    fn host_firewall_allows_tap_9182_before_pod_drop_and_preserves_nfs_and_kine() {
+    fn host_firewall_allows_tap_9182_quasar_2380_and_preserves_nfs_with_zero_2379() {
         let ctx = HostContext {
             pq_kex: vec!["mlkem768x25519-sha256".into()],
-            kine_2379_live: true,
             nfs_active: true,
             nfs_tcp_ports: vec![36803, 54321],
             nfs_udp_ports: vec![42281],
@@ -654,22 +623,22 @@ mod tests {
             .expect("TAP pod drop");
         assert!(tap_allow < tap_pod_drop, "TAP :9182 must precede pod CIDR drop");
         assert!(tap_rpc_allow < tap_pod_drop, "TAP :19630 must precede pod CIDR drop");
-        assert!(rules.contains("tcp dport 2379 accept"));
+        assert!(!rules.contains("2379"), "legacy etcd/kine :2379 must never be accepted");
+        assert!(rules.contains("2380, 9182, 19630, 19640-19648"), "Quasar :2380 & :9182 peer mesh must remain allowed");
         assert!(rules.contains("111, 2049, 36803, 54321"));
         assert!(rules.contains("111, 2049, 42281"));
         assert!(rules.contains("limit rate 60/minute burst 120 packets"));
 
-        let retired_ctx = HostContext { kine_2379_live: false, nfs_active: false, ..ctx };
-        let retired_rules = render_host_firewall_rules(&retired_ctx);
-        assert!(!retired_rules.contains("2379"));
-        assert!(!retired_rules.contains("2049"));
+        let no_nfs_ctx = HostContext { nfs_active: false, ..ctx };
+        let no_nfs_rules = render_host_firewall_rules(&no_nfs_ctx);
+        assert!(!no_nfs_rules.contains("2379"));
+        assert!(!no_nfs_rules.contains("2049"));
     }
 
     #[test]
     fn sshd_pq_config_keeps_local_forwarding_and_fails_closed_without_pq_kex() {
         let empty = HostContext {
             pq_kex: vec![],
-            kine_2379_live: false,
             nfs_active: false,
             nfs_tcp_ports: vec![],
             nfs_udp_ports: vec![],

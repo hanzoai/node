@@ -13,16 +13,28 @@
 //! fails verification closed.
 
 use crate::ha::backend::{BackendError, StorageBackend};
+use alloy_primitives::{Bytes, U256};
+use lux_evm::poai::ADDRESS as POAI_ADDRESS;
+use lux_evm::pq_tx::{PqSigScheme, TxPq, PQ_TX_TYPE};
+use ml_dsa::{MlDsa65, Seed, SigningKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const LEDGER_PREFIX: &str = "/hanzo/ha/ledger/";
 pub const LEDGER_BLOCKS_PREFIX: &str = "/hanzo/ha/ledger/blocks/";
 pub const LEDGER_BLOCKS_END: &str = "/hanzo/ha/ledger/blocks0";
 pub const LEDGER_HEAD_KEY: &str = "/hanzo/ha/ledger/head";
+pub const LEDGER_ANCHORS_PREFIX: &str = "/hanzo/ha/ledger/anchors/";
+pub const LEDGER_ANCHORS_END: &str = "/hanzo/ha/ledger/anchors0";
+pub const LEDGER_LATEST_ANCHOR_KEY: &str = "/hanzo/ha/ledger/latest_anchor";
+pub const HANZO_MAINNET_CHAIN_ID: u64 = 36963;
+pub const DEFAULT_HANZO_CHAIN_RPC_BASE: &str = "http://127.0.0.1:19630";
+pub const LEDGER_ANCHOR_MODEL_ID: &str = "hanzo-ha-state-ledger-v1";
+pub const LEDGER_ANCHOR_DOMAIN: &[u8] = b"HANZO-HA-LEDGER-V1";
 pub const GENESIS_PREV_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -31,6 +43,33 @@ const MAX_APPEND_RETRIES: usize = 16;
 /// Canonical storage key for a ledger block at `height` (1-indexed, 20-digit zero-padded).
 pub fn block_key(height: u64) -> String {
     format!("{LEDGER_BLOCKS_PREFIX}{height:020}")
+}
+
+/// Canonical storage key for a `hanzo.network` (`36963`) anchor receipt at `height`.
+pub fn anchor_key(height: u64) -> String {
+    format!("{LEDGER_ANCHORS_PREFIX}{height:020}")
+}
+
+/// Immutable on-chain anchor receipt committing a `StateLedgerBlock` onto
+/// `hanzo.network` (`36963`, Q-Chain + A-Chain ML-DSA-65 attestation and canonical
+/// EIP-2718 `0x50` ML-DSA-65 EVM transaction).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StateLedgerAnchor {
+    pub height: u64,
+    pub head_hash: String,
+    pub state_root: String,
+    pub chain_id: u64,
+    pub evm_block_number: u64,
+    pub achain_attestation_id: String,
+    pub achain_block_height: u64,
+    pub achain_block_hash: String,
+    pub qchain_height: u64,
+    pub pq_tx_type: u8,
+    pub pq_tx_hash: String,
+    pub pq_sender: String,
+    pub evm_tx_submitted: bool,
+    pub sig_scheme: String,
+    pub anchored_at_ms: u64,
 }
 
 fn parse_block_height_key(key: &str) -> Option<u64> {
@@ -623,6 +662,23 @@ impl StateLedger {
                         services,
                     };
                     Self::persist_head(backend, head_rev, &new_head).await?;
+                    if let Some(rpc_base) = resolve_auto_anchor_rpc_base() {
+                        let b_ref = Arc::clone(backend);
+                        let blk = block.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                Self::anchor_block_to_hanzo_network(&b_ref, &blk, &rpc_base).await
+                            {
+                                crate::proc::rate_limited_eprintln(
+                                    "ha.state_ledger.anchor",
+                                    &format!(
+                                        "hanzod ha ledger anchor height={} to hanzo.network (36963) deferred: {e}",
+                                        blk.height
+                                    ),
+                                );
+                            }
+                        });
+                    }
                     return Ok(block);
                 }
                 Err(BackendError::KeyExists) => {
@@ -900,6 +956,448 @@ impl StateLedger {
             services,
         })
     }
+
+    /// Read the latest persisted `hanzo.network` (`36963`) anchor receipt, if any.
+    pub async fn latest_anchor(
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Result<Option<StateLedgerAnchor>, String> {
+        let (_, kv) = backend
+            .get(LEDGER_LATEST_ANCHOR_KEY, 0, false)
+            .await
+            .map_err(|e| format!("read latest ledger anchor: {e}"))?;
+        match kv {
+            None => Ok(None),
+            Some(kv) => serde_json::from_slice::<StateLedgerAnchor>(&kv.value)
+                .map(Some)
+                .map_err(|e| format!("corrupt latest ledger anchor: {e}")),
+        }
+    }
+
+    /// Read the immutable `hanzo.network` (`36963`) anchor receipt for `height`.
+    pub async fn get_anchor(
+        backend: &Arc<dyn StorageBackend>,
+        height: u64,
+    ) -> Result<Option<StateLedgerAnchor>, String> {
+        if height == 0 {
+            return Ok(None);
+        }
+        let (_, kv) = backend
+            .get(&anchor_key(height), 0, false)
+            .await
+            .map_err(|e| format!("read ledger anchor {height}: {e}"))?;
+        match kv {
+            None => Ok(None),
+            Some(kv) => serde_json::from_slice::<StateLedgerAnchor>(&kv.value)
+                .map(Some)
+                .map_err(|e| format!("corrupt ledger anchor {height}: {e}")),
+        }
+    }
+
+    async fn persist_anchor(
+        backend: &Arc<dyn StorageBackend>,
+        anchor: &StateLedgerAnchor,
+    ) -> Result<(), String> {
+        let payload =
+            serde_json::to_vec(anchor).map_err(|e| format!("marshal ledger anchor: {e}"))?;
+        match backend.create(&anchor_key(anchor.height), payload.clone(), 0).await {
+            Ok(_) | Err(BackendError::KeyExists) => {}
+            Err(e) => return Err(format!("persist ledger anchor {}: {e}", anchor.height)),
+        }
+        for _ in 0..MAX_APPEND_RETRIES {
+            let (_, kv) = backend
+                .get(LEDGER_LATEST_ANCHOR_KEY, 0, false)
+                .await
+                .map_err(|e| format!("read latest ledger anchor: {e}"))?;
+            match kv {
+                None => match backend
+                    .create(LEDGER_LATEST_ANCHOR_KEY, payload.clone(), 0)
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(BackendError::KeyExists) => continue,
+                    Err(e) => return Err(format!("create latest ledger anchor: {e}")),
+                },
+                Some(existing_kv) => {
+                    if let Ok(existing) =
+                        serde_json::from_slice::<StateLedgerAnchor>(&existing_kv.value)
+                    {
+                        if existing.height >= anchor.height {
+                            return Ok(());
+                        }
+                    }
+                    match backend
+                        .update(
+                            LEDGER_LATEST_ANCHOR_KEY,
+                            payload.clone(),
+                            existing_kv.mod_revision,
+                            0,
+                        )
+                        .await
+                    {
+                        Ok((_, _, true)) => return Ok(()),
+                        Ok((_, _, false)) => continue,
+                        Err(e) => return Err(format!("update latest ledger anchor: {e}")),
+                    }
+                }
+            }
+        }
+        Err("failed to advance latest ledger anchor after retries".into())
+    }
+
+    /// Anchor `block` onto `hanzo.network` (`36963`): verifies `eth_chainId == 0x9063`,
+    /// signs a canonical EIP-2718 `0x50` FIPS 204 `ML-DSA-65` transaction (submitting
+    /// via `eth_sendRawTransaction` whenever the anchor sender holds gas balance),
+    /// submits a FIPS 204 `ML-DSA-65`-verified A-Chain/Q-Chain attestation to
+    /// `{rpc_base}/v1/chain/A/rpc`, and persists the immutable receipt in Quasar.
+    pub async fn anchor_block_to_hanzo_network(
+        backend: &Arc<dyn StorageBackend>,
+        block: &StateLedgerBlock,
+        rpc_base: &str,
+    ) -> Result<StateLedgerAnchor, String> {
+        if block.height == 0 {
+            return Err("cannot anchor genesis height 0".into());
+        }
+        if let Some(existing) = Self::get_anchor(backend, block.height).await? {
+            return Ok(existing);
+        }
+        let blk = block.clone();
+        let base = rpc_base.trim().trim_end_matches('/').to_string();
+        let anchor = tokio::task::spawn_blocking(move || submit_block_anchor_blocking(&blk, &base))
+            .await
+            .map_err(|e| format!("ledger anchor join: {e}"))??;
+        Self::persist_anchor(backend, &anchor).await?;
+        Ok(anchor)
+    }
+
+    /// If auto-anchoring is active and the current ledger head is newer than
+    /// `/hanzo/ha/ledger/latest_anchor`, anchor the latest head block onto
+    /// `hanzo.network` (`36963`). Returns the latest anchor when present.
+    pub async fn anchor_head_if_needed(
+        backend: &Arc<dyn StorageBackend>,
+    ) -> Result<Option<StateLedgerAnchor>, String> {
+        let existing = Self::latest_anchor(backend).await?;
+        let Some(rpc_base) = resolve_auto_anchor_rpc_base() else {
+            return Ok(existing);
+        };
+        let (_, head_opt) = Self::read_head(backend).await?;
+        let Some((_, head)) = head_opt else {
+            return Ok(existing);
+        };
+        if head.height == 0 || existing.as_ref().is_some_and(|a| a.height >= head.height) {
+            return Ok(existing);
+        }
+        let (_, kv) = backend
+            .get(&block_key(head.height), 0, false)
+            .await
+            .map_err(|e| format!("read ledger head block {}: {e}", head.height))?;
+        let Some(kv) = kv else {
+            return Ok(existing);
+        };
+        let block: StateLedgerBlock = serde_json::from_slice(&kv.value)
+            .map_err(|e| format!("corrupt ledger head block {}: {e}", head.height))?;
+        let anchored = Self::anchor_block_to_hanzo_network(backend, &block, &rpc_base).await?;
+        Ok(Some(anchored))
+    }
+}
+
+fn resolve_auto_anchor_rpc_base() -> Option<String> {
+    if let Ok(raw) = std::env::var("HANZO_HA_CHAIN_RPC_BASE") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "none" | "disabled"
+            )
+        {
+            return None;
+        }
+        return Some(trimmed.trim_end_matches('/').to_string());
+    }
+    if let Ok(raw) = std::env::var("HANZO_HA_CHAIN_RPC") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "none" | "disabled"
+            )
+        {
+            let base = trimmed
+                .strip_suffix("/v1/chain/hanzo/rpc")
+                .or_else(|| trimmed.strip_suffix("/v1/chain/hanzo"))
+                .unwrap_or(trimmed);
+            return Some(base.trim_end_matches('/').to_string());
+        }
+    }
+    if crate::chain::active_embedded().is_some() {
+        return Some(DEFAULT_HANZO_CHAIN_RPC_BASE.to_string());
+    }
+    None
+}
+
+fn parse_hex_32(hex_str: &str, label: &str) -> Result<[u8; 32], String> {
+    let clean = hex_str
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| hex_str.trim().strip_prefix("0X"))
+        .unwrap_or(hex_str.trim());
+    let raw = hex::decode(clean).map_err(|e| format!("invalid hex {label}: {e}"))?;
+    raw.try_into()
+        .map_err(|v: Vec<u8>| format!("{label} must be 32 bytes, got {}", v.len()))
+}
+
+fn parse_hex_u64(raw: &str, label: &str) -> Result<u64, String> {
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if clean.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(clean, 16).map_err(|e| format!("invalid hex u64 {label} {raw:?}: {e}"))
+}
+
+fn parse_hex_u128(raw: &str) -> u128 {
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    u128::from_str_radix(clean, 16).unwrap_or(0)
+}
+
+fn derive_anchor_signer_seed(node_id: &str) -> [u8; 32] {
+    if let Ok(raw) = std::env::var("HANZO_HA_ANCHOR_SIGNER_SEED") {
+        let trimmed = raw.trim();
+        if let Ok(seed) = parse_hex_32(trimmed, "HANZO_HA_ANCHOR_SIGNER_SEED") {
+            return seed;
+        }
+        if !trimmed.is_empty() {
+            let mut h = Sha256::new();
+            h.update(b"hanzo/ha/ledger-anchor-seed/v1:");
+            h.update(trimmed.as_bytes());
+            return h.finalize().into();
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(b"hanzo/ha/ledger-anchor-mldsa65/v1:");
+    h.update(node_id.as_bytes());
+    if let Ok(cluster_seed) = std::env::var("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED") {
+        h.update(b":");
+        h.update(cluster_seed.trim().as_bytes());
+    }
+    h.finalize().into()
+}
+
+fn jsonrpc_post(url: &str, method: &str, params: Value) -> Result<Value, String> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let resp = crate::zap_client::shared_http_agent()
+        .post(url)
+        .timeout(Duration::from_secs(5))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
+        .map_err(|e| format!("chain RPC {method} on {url}: {e}"))?;
+    let val: Value = serde_json::from_reader(resp.into_reader())
+        .map_err(|e| format!("chain RPC {method} decode: {e}"))?;
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        return Err(format!("chain RPC {method} error: {err}"));
+    }
+    Ok(val.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn submit_block_anchor_blocking(
+    block: &StateLedgerBlock,
+    rpc_base: &str,
+) -> Result<StateLedgerAnchor, String> {
+    let hanzo_rpc = format!("{rpc_base}/v1/chain/hanzo/rpc");
+    let achain_rpc = format!("{rpc_base}/v1/chain/A/rpc");
+
+    let chain_id_hex = jsonrpc_post(&hanzo_rpc, "eth_chainId", json!([]))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "eth_chainId returned non-string result".to_string())?;
+    let chain_id = parse_hex_u64(&chain_id_hex, "eth_chainId")?;
+    if chain_id != HANZO_MAINNET_CHAIN_ID {
+        return Err(format!(
+            "refusing anchor on unexpected chain_id {chain_id}; expected hanzo.network ({HANZO_MAINNET_CHAIN_ID})"
+        ));
+    }
+
+    let block_num_hex = jsonrpc_post(&hanzo_rpc, "eth_blockNumber", json!([]))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "eth_blockNumber returned non-string result".to_string())?;
+    let evm_block_number = parse_hex_u64(&block_num_hex, "eth_blockNumber")?;
+
+    let head_hash_32 = parse_hex_32(&block.block_hash, "block_hash")?;
+    let state_root_32 = parse_hex_32(&block.state_root, "state_root")?;
+
+    let seed = derive_anchor_signer_seed(&block.node_id);
+    let sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
+    let expanded = sk.expanded_key();
+    let vk_bytes = expanded.verifying_key().encode().as_slice().to_vec();
+
+    // Build and self-verify canonical EIP-2718 0x50 FIPS 204 ML-DSA-65 transaction.
+    let mut tx_data = Vec::with_capacity(LEDGER_ANCHOR_DOMAIN.len() + 8 + 32 + 32);
+    tx_data.extend_from_slice(LEDGER_ANCHOR_DOMAIN);
+    tx_data.extend_from_slice(&block.height.to_be_bytes());
+    tx_data.extend_from_slice(&head_hash_32);
+    tx_data.extend_from_slice(&state_root_32);
+
+    let sender_nonce = block.height.saturating_sub(1);
+    let unsigned = TxPq {
+        chain_id,
+        nonce: sender_nonce,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 25_000_000_000,
+        gas_limit: 100_000,
+        to: Some(POAI_ADDRESS),
+        value: U256::ZERO,
+        data: Bytes::from(tx_data),
+        access_list: Default::default(),
+        sig_scheme: PqSigScheme::MlDsa65,
+        public_key: Bytes::new(),
+    };
+    let signed_tx = unsigned.clone().sign_mldsa65(&sk);
+    let sender_addr = signed_tx
+        .verify_and_recover()
+        .map_err(|e| format!("self-verify 0x50 ledger anchor tx: {e}"))?;
+    let pq_sender = format!("0x{}", hex::encode(sender_addr.as_slice()));
+    let mut pq_tx_hash = format!("0x{}", hex::encode(signed_tx.tx_hash().as_slice()));
+
+    // Submit 0x50 EVM transaction on hanzo.network (36963) when the anchor sender holds gas balance.
+    let mut evm_tx_submitted = false;
+    let balance = jsonrpc_post(&hanzo_rpc, "eth_getBalance", json!([pq_sender, "latest"]))
+        .ok()
+        .and_then(|v| v.as_str().map(parse_hex_u128))
+        .unwrap_or(0);
+    if balance >= 2_500_000_000_000_000u128 {
+        if let Ok(live_nonce_val) = jsonrpc_post(
+            &hanzo_rpc,
+            "eth_getTransactionCount",
+            json!([pq_sender, "pending"]),
+        ) {
+            if let Some(live_nonce_hex) = live_nonce_val.as_str() {
+                if let Ok(live_nonce) = parse_hex_u64(live_nonce_hex, "eth_getTransactionCount") {
+                    let mut funded = unsigned;
+                    funded.nonce = live_nonce;
+                    let signed_funded = funded.sign_mldsa65(&sk);
+                    let raw_hex = format!("0x{}", hex::encode(signed_funded.encoded_2718()));
+                    if let Ok(res) =
+                        jsonrpc_post(&hanzo_rpc, "eth_sendRawTransaction", json!([raw_hex]))
+                    {
+                        if let Some(h) = res.as_str() {
+                            pq_tx_hash = h.to_ascii_lowercase();
+                            evm_tx_submitted = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Submit unmodified FIPS 204 ML-DSA-65 verified attestation onto native A-Chain
+    // (bound directly to hanzo.network Q-Chain finality headers).
+    let worker_id = sanitize_public_node_id(&block.node_id);
+    let compute_units = block.quorum_term.max(1);
+    let epoch = block.epoch.max(1);
+    let nonce = block.height;
+    let attestation_id = hanzo_chain::AChainVm::attestation_digest(
+        LEDGER_ANCHOR_MODEL_ID,
+        &worker_id,
+        &head_hash_32,
+        &state_root_32,
+        compute_units,
+        epoch,
+        nonce,
+    );
+    let sig = expanded
+        .sign_deterministic(&attestation_id, &[])
+        .map_err(|_| "FIPS 204 ML-DSA-65 ledger anchor signing failed".to_string())?;
+    let sig_bytes = sig.encode().as_slice().to_vec();
+
+    let params = json!({
+        "modelId": LEDGER_ANCHOR_MODEL_ID,
+        "workerId": worker_id,
+        "inputHash": format!("0x{}", hex::encode(head_hash_32)),
+        "outputHash": format!("0x{}", hex::encode(state_root_32)),
+        "computeUnits": compute_units,
+        "epoch": epoch,
+        "nonce": nonce,
+        "sigScheme": "ml-dsa-65",
+        "publicKey": format!("0x{}", hex::encode(&vk_bytes)),
+        "signature": format!("0x{}", hex::encode(&sig_bytes)),
+    });
+    let achain_res = match jsonrpc_post(&achain_rpc, "avm.submitAttestation", params) {
+        Ok(val) => val,
+        Err(err) if err.contains("duplicate PoAI attestation") => {
+            let id_hex = format!("0x{}", hex::encode(attestation_id));
+            let existing = jsonrpc_post(
+                &achain_rpc,
+                "avm.getAttestation",
+                json!({ "attestationId": id_hex }),
+            )?;
+            json!({
+                "accepted": true,
+                "verified": existing.get("verified").and_then(Value::as_bool).unwrap_or(false),
+                "attestationId": id_hex,
+                "blockHeight": existing.get("blockHeight").and_then(Value::as_u64).unwrap_or(0),
+                "blockHash": "",
+                "attestation": existing,
+            })
+        }
+        Err(err) => return Err(err),
+    };
+
+    if !achain_res
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err("hanzo.network A-Chain refused ML-DSA-65 verification of ledger anchor".into());
+    }
+
+    let achain_attestation_id = achain_res
+        .get("attestationId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("0x{}", hex::encode(attestation_id)));
+    let achain_block_height = achain_res
+        .get("blockHeight")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let achain_block_hash = achain_res
+        .get("blockHash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let qchain_height = achain_res
+        .pointer("/attestation/qchainHeight")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    Ok(StateLedgerAnchor {
+        height: block.height,
+        head_hash: block.block_hash.clone(),
+        state_root: block.state_root.clone(),
+        chain_id,
+        evm_block_number,
+        achain_attestation_id,
+        achain_block_height,
+        achain_block_hash,
+        qchain_height,
+        pq_tx_type: PQ_TX_TYPE,
+        pq_tx_hash,
+        pq_sender,
+        evm_tx_submitted,
+        sig_scheme: "ml-dsa-65".to_string(),
+        anchored_at_ms: now_timestamp_ms(),
+    })
 }
 
 #[cfg(test)]
@@ -1556,5 +2054,149 @@ mod tests {
         assert_eq!(StateLedger::verify(&store).await.unwrap().stale_expirations, report.stale_expirations);
         assert_eq!(StateLedger::current_state(&store).await.unwrap().services[key].epoch, 337);
         store.stop().await;
+    }
+
+    #[tokio::test]
+    async fn anchors_state_ledger_block_to_hanzo_network_36963_with_mldsa65_and_0x50_tx() {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, Signature, VerifyingKey};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = open_quasar(dir.path()).await;
+        let b1 = StateLedger::append(
+            &backend,
+            mk_entry("sql", "/hanzo/ha/pg/writer", "grant", 42, "dgx", "192.0.2.19:5432"),
+        )
+        .await
+        .unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut s, _)) = ln.accept() else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = s.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if req.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = header_end else { continue };
+                let req_line = String::from_utf8_lossy(&req[..end])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body: Value = serde_json::from_slice(&req[end..end + content_len]).unwrap();
+                let method = body["method"].as_str().unwrap_or("");
+                let result = if req_line.contains("/v1/chain/hanzo/rpc") {
+                    match method {
+                        "eth_chainId" => json!("0x9063"),
+                        "eth_blockNumber" => json!("0x76"),
+                        "eth_getBalance" => json!("0xde0b6b3a7640000"),
+                        "eth_getTransactionCount" => json!("0x0"),
+                        "eth_sendRawTransaction" => {
+                            let raw_hex = body["params"][0].as_str().unwrap();
+                            let raw = hex::decode(raw_hex.strip_prefix("0x").unwrap()).unwrap();
+                            assert_eq!(raw[0], PQ_TX_TYPE);
+                            let decoded =
+                                lux_evm::pq_tx::SignedPqTx::decode_2718_payload(&mut &raw[1..])
+                                    .unwrap();
+                            decoded.verify_and_recover().unwrap();
+                            json!(format!("0x{}", hex::encode(decoded.tx_hash().as_slice())))
+                        }
+                        other => panic!("unexpected hanzo RPC method {other}"),
+                    }
+                } else if req_line.contains("/v1/chain/A/rpc") && method == "avm.submitAttestation" {
+                    let p = &body["params"];
+                    assert_eq!(p["modelId"], LEDGER_ANCHOR_MODEL_ID);
+                    assert_eq!(p["sigScheme"], "ml-dsa-65");
+                    assert!(!p["workerId"].as_str().unwrap().contains("dgx"));
+                    let input_h = parse_hex_32(p["inputHash"].as_str().unwrap(), "in").unwrap();
+                    let output_h = parse_hex_32(p["outputHash"].as_str().unwrap(), "out").unwrap();
+                    let digest = hanzo_chain::AChainVm::attestation_digest(
+                        p["modelId"].as_str().unwrap(),
+                        p["workerId"].as_str().unwrap(),
+                        &input_h,
+                        &output_h,
+                        p["computeUnits"].as_u64().unwrap(),
+                        p["epoch"].as_u64().unwrap(),
+                        p["nonce"].as_u64().unwrap(),
+                    );
+                    let pk = hex::decode(p["publicKey"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
+                    let sig = hex::decode(p["signature"].as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
+                    let enc_pk: &EncodedVerifyingKey<MlDsa65> = pk.as_slice().try_into().unwrap();
+                    let enc_sig: &EncodedSignature<MlDsa65> = sig.as_slice().try_into().unwrap();
+                    let vk = VerifyingKey::<MlDsa65>::decode(enc_pk);
+                    let s_obj = Signature::<MlDsa65>::decode(enc_sig).unwrap();
+                    assert!(vk.verify_with_context(&digest, &[], &s_obj));
+                    json!({
+                        "accepted": true,
+                        "verified": true,
+                        "attestationId": format!("0x{}", hex::encode(digest)),
+                        "blockHeight": 11,
+                        "blockHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "attestation": { "qchainHeight": 7451 }
+                    })
+                } else {
+                    panic!("unexpected request {req_line} {method}");
+                };
+                let resp_body = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                if req_line.contains("/v1/chain/A/rpc") {
+                    break;
+                }
+            }
+        });
+
+        let rpc_base = format!("http://{addr}");
+        let anchor = StateLedger::anchor_block_to_hanzo_network(&backend, &b1, &rpc_base)
+            .await
+            .unwrap();
+        assert_eq!(anchor.height, 1);
+        assert_eq!(anchor.chain_id, 36963);
+        assert_eq!(anchor.evm_block_number, 0x76);
+        assert_eq!(anchor.pq_tx_type, 0x50);
+        assert!(anchor.evm_tx_submitted);
+        assert_eq!(anchor.achain_block_height, 11);
+        assert_eq!(anchor.qchain_height, 7451);
+        assert_eq!(anchor.sig_scheme, "ml-dsa-65");
+
+        let latest = StateLedger::latest_anchor(&backend).await.unwrap().unwrap();
+        assert_eq!(latest, anchor);
+        let by_height = StateLedger::get_anchor(&backend, 1).await.unwrap().unwrap();
+        assert_eq!(by_height, anchor);
+
+        let _ = server.join();
+        backend.stop().await;
     }
 }
