@@ -155,3 +155,98 @@ against the approved guest and host binaries in an isolated rehearsal.
 
 Keep credentials out of arguments, proof files, seeds, logs and test records.
 Do not migrate a guest with secondary storage using the root-only rehearsal.
+
+## Extra capacity before any owner transition
+
+The existing direct owner cannot transfer a running guest. At `e799751bf`,
+`sync::schedule_self_reload` sends SIGTERM under systemd. Main then calls
+`table.stop_all()`, the cluster subsystem calls `down`, and SystemVm owns
+both the child's stdio and its kill-on-drop handle. A different service
+cannot keep that guest alive through this sequence. A standby host can
+protect application availability during future maintenance but cannot
+preserve a guest being stopped.
+
+1. Keep Van, Evo and DGX on their present owners. Under the no-interruption
+   requirement hold all three restarts. Check `GET /v1/ha/members` and
+   `GET /v1/ha` on each member through approved monitoring. Record member
+   and live sets, term, writer, revision and lease progress. Freeze on
+   disagreement, churn or a pending rollout. Do not queue a plan for a
+   single host. The coordinator sorts followers by ID before the writer,
+   so with DGX writing, Evo precedes Van.
+2. Qualify a spare as a **non-voting worker**, with its own machine and
+   guest identity, fresh Node name and UID, independent storage, IP, tap,
+   admission budget and supervisor. Neither an Isis nor a Ra consensus
+   vote is a substitute for workload capacity. Before any launch require
+   an audited match of manager invocation, service UID, executable, cgroup,
+   open disk and lock identities and the full VM inventory. An orphan,
+   mixed owner, duplicate identifier, competing autostart or incomplete
+   inventory holds the operation. Require a qualified independent
+   supervisor and the native boot checks above. This release does not
+   supply that supervisor.
+3. In a separate disposable environment rehearse forward and rollback
+   daemon changes on the spare. Preserve owner and guest identity through
+   both, with lease and write progress, working ingress, resource
+   accounting and no disk replacement. A failed check keeps the spare
+   unscheduled and every direct owner untouched. Before relying on the
+   spare, independently verify selectors, disruption budgets, volumes,
+   replicas, fences and spare capacity under loss of the next host.
+4. Only if a **separate** change permits stopping a guest, plan one drained
+   host at a time. Re-identify current writers on every step. For Van,
+   prove KV handoff and the previous SQL copy's fence. For Evo, prove Git
+   failover and repository durability. For DGX, prove synchronous SQL
+   replication with replay progress, handoff and single-writer fencing.
+   Preserve local authoritative data and prove the new owner's recovery
+   before proceeding. A failed recovery holds the fleet. Never bring the
+   old owner up against an attached disk or a stale copy.
+
+## Membership and rollback holds
+
+`POST /v1/ha/members` cannot safely add two voters to a live three-voter
+group. Van and Evo form an old majority while DGX, Isis and Ra can form a
+disjoint new majority. One ordinary CAS under the old rules cannot commit
+both views. Even adjacent membership changes are held. A private pristine
+standalone seed is for an empty, previously unused journal only. It seals
+the single-member path before writing the voter pin. A lost reply requires
+journal inspection before recovery. A seeded journal requires the matching
+cohort with authenticated Pure-PQ transport at restart. Never use a fresh
+seed, remove the pin or revert to a singleton to recover an existing fleet.
+Before upgrading an older deployment with a persisted membership key,
+verify its canonical peer IDs and addresses match the configured cohort.
+Local dial overrides do not change the pinned addresses. A release that
+does not honor the seal cannot be a rollback for a seeded store.
+
+A future serial transition would first replicate Isis as a non-voting
+learner. Require verified matching journal history and a durable common
+watermark, then persist and replay a joint configuration before finalizing
+four voters. Writes, read barriers, promotion, compaction and recovery must
+honor the old and new majorities throughout transition. Only after every
+member confirms the final epoch may Ra follow the same procedure. Any
+timeout, partial delivery or ambiguous commit must keep the most restrictive
+durable fence and require reconciliation. Current peer messages have no
+joint epoch or durable learner acknowledgement, so this path stays disabled.
+
+Before the first addition prove actual engine placement. The promotion
+coordinator takes its member set from Quasar. Four and five voters both
+require three fresh, ready engine positions. With engines only on the
+original three hosts, one host loss leaves two positions and promotion
+must stop even if Quasar still has quorum. Qualify the necessary additional
+replicas, reseeding and acknowledgement rules before any transition.
+
+## Independent release checks
+
+Run the [offline interoperability gate](../../../scripts/check-ha-interop.md)
+against the candidate artifacts. Separately require the existing service
+SLOs over the full rollout observation window, including error rate,
+latency, advancing revisions and uninterrupted lease renewal. Missing
+or stale measurements hold the operation. Quorum alone cannot establish
+service health, engine freshness, or VM ownership. Check every member's
+cohort, quorum and reported plan before and after each step. Hold on
+any disagreement, error phase, missing voter or inadequate engine
+promotion coverage. The turn evaluator checks voters and plan readiness
+only. It does not collect workload SLOs or authorize a guest restart.
+
+To reproduce the offline voter and engine loss matrix, run
+`cargo test --release --locked --offline -p hanzod --test ha_serial_membership`.
+It enumerates every vote and host loss subset for the proposed cohorts
+with equal, acknowledged engine history and a common timeline. It cannot
+prove actual engine synchronization or make a live transition safe.

@@ -58,14 +58,13 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
 
+mod membership;
 mod read_latency;
 use read_latency::ReadLatency;
 
 pub const HEALTH_KEY: &str = "/registry/health";
 pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
-/// Consensus-replicated live Quasar cluster membership (`Vec<PeerInfo>` JSON).
-/// Updating this key via `reconfigure_members` smoothly scales the cluster
-/// (`3 <-> 4 <-> 5`, etc.) and recalculates strict >50% majority quorum (`n/2 + 1`).
+/// Reserved durable voter pin. Ordinary writes cannot safely transition voter sets.
 pub const HA_CLUSTER_MEMBERS_KEY: &str = "/hanzo/ha/cluster/members";
 
 /// Most writes one group commit takes; the rest wait for the next.
@@ -1344,6 +1343,7 @@ pub struct QuasarBackend {
     cfg: QuasarConfig,
     membership: StdRwLock<Membership>,
     membership_rev: AtomicI64,
+    membership_hold: AtomicBool,
     peer_addr_overrides: HashMap<String, String>,
     store: Arc<MvccStore>,
     bft: Option<Arc<QuasarBftEngine>>,
@@ -1493,6 +1493,7 @@ impl QuasarBackend {
             cfg: cfg.clone(),
             membership: StdRwLock::new(initial_membership),
             membership_rev: AtomicI64::new(0),
+            membership_hold: AtomicBool::new(false),
             peer_addr_overrides,
             store,
             bft,
@@ -1531,7 +1532,7 @@ impl QuasarBackend {
             expiry_writer: Notify::new(),
             bg_tasks: StdMutex::new(Vec::new()),
         });
-        backend.sync_membership_from_store();
+        backend.verify_membership()?;
 
         if cfg.is_clustered() && !listen_addr.is_empty() {
             let local = transport
@@ -1619,6 +1620,7 @@ impl QuasarBackend {
     /// that holds its term. A broken disk is sticky until restart; one that ran
     /// out of room clears when `recover` finds room again.
     fn halted(&self) -> bool {
+        if self.membership_hold.load(Ordering::Acquire) { return true; }
         if self.halted.load(Ordering::Acquire) {
             return true;
         }
@@ -1825,31 +1827,6 @@ impl QuasarBackend {
         (ids, quorum)
     }
 
-    /// Adopts consensus-committed dynamic membership (`/hanzo/ha/cluster/members`)
-    /// whenever the replicated store has a newer revision.
-    fn sync_membership_from_store(&self) {
-        let Ok((_, Some(kv))) = self.store.get(HA_CLUSTER_MEMBERS_KEY, 0, false) else {
-            return;
-        };
-        if kv.mod_revision <= self.membership_rev.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(peers) = serde_json::from_slice::<Vec<PeerInfo>>(&kv.value) else {
-            return;
-        };
-        if peers.is_empty() {
-            return;
-        }
-        let (ids, q) = self.apply_membership_local(peers, kv.mod_revision);
-        crate::proc::rate_limited_eprintln(
-            "quasar.membership_updated",
-            &format!(
-                "quasar[{}]: adopted dynamic membership rev={} members={:?} majority_quorum={}",
-                self.cfg.node_id, kv.mod_revision, ids, q
-            ),
-        );
-    }
-
     /// A configured member. Only configured members are heard: a frame naming
     /// anyone else is dropped before it can change liveness, the writer or a
     /// term.
@@ -1888,6 +1865,9 @@ impl QuasarBackend {
     }
 
     pub fn cluster_role(&self) -> (bool, String, String, u64, Vec<String>) {
+        if self.membership_hold.load(Ordering::Acquire) {
+            return (false, String::new(), String::new(), self.store.meta().0, Vec::new());
+        }
         if !self.is_clustered() {
             let (t, _, _, _) = self.store.meta();
             return (
@@ -2413,7 +2393,11 @@ impl QuasarBackend {
                     if self.out_of_room() {
                         self.recover().await;
                     }
-                    self.sync_membership_from_store();
+                    if let Err(e) = self.verify_membership() {
+                        self.membership_hold.store(true, Ordering::Release);
+                        self.note_sync(Some(e.to_string()));
+                        return;
+                    }
                     self.probe_peers().await;
                     if last_compact_check.elapsed() >= Duration::from_secs(30) {
                         last_compact_check = Instant::now();
@@ -3666,6 +3650,7 @@ impl QuasarBackend {
     /// partitioned writer cannot gather the answers and fails closed, and a
     /// reader on any node sees every write acknowledged before the read began.
     async fn ensure_linearizable_read(self: &Arc<Self>) -> Result<(), BackendError> {
+        if self.membership_hold.load(Ordering::Acquire) { return Err(BackendError::NoLeader); }
         if !self.is_clustered() {
             return Ok(());
         }
@@ -3964,8 +3949,9 @@ impl QuasarBackend {
         lease: i64,
         allow_forward: bool,
     ) -> Result<i64, BackendError> {
+        membership::ordinary_key(key)?;
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = self.standalone_writer().await?;
             let term = self.store.meta().0.max(1);
             let (rec, _, _) = self
                 .store
@@ -4047,8 +4033,9 @@ impl QuasarBackend {
         lease: i64,
         allow_forward: bool,
     ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        membership::ordinary_key(key)?;
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = self.standalone_writer().await?;
             let term = self.store.meta().0.max(1);
             let (rec_opt, cur_rev, _, kv, ok) =
                 self.store.prepare_update(term, key, value, revision, lease);
@@ -4131,8 +4118,9 @@ impl QuasarBackend {
         revision: i64,
         allow_forward: bool,
     ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
+        membership::ordinary_key(key)?;
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = self.standalone_writer().await?;
             let term = self.store.meta().0.max(1);
             let (rec_opt, cur_rev, _, kv, ok) = self.store.prepare_delete(term, key, revision);
             if !ok {
@@ -4212,7 +4200,7 @@ impl QuasarBackend {
         allow_forward: bool,
     ) -> Result<i64, BackendError> {
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = self.standalone_writer().await?;
             let term = self.store.meta().0.max(1);
             let (rec, cur_rev, _) = self.store.prepare_compact(term, revision)?;
             self.store.commit_records_async(vec![rec]).await?;
@@ -4294,8 +4282,15 @@ impl QuasarBackend {
         ops: Vec<BatchOp>,
         allow_forward: bool,
     ) -> Result<(i64, bool), BackendError> {
+        for op in &ops {
+            match op {
+                BatchOp::Create { key, .. } | BatchOp::PutOrUpdate { key, .. }
+                | BatchOp::Delete { key, .. } => membership::ordinary_key(key)?,
+                BatchOp::CheckRev { .. } => {}
+            }
+        }
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = self.standalone_writer().await?;
             let term = self.store.meta().0.max(1);
             let (records, _, _, ok) = self.store.prepare_batch(term, &ops)?;
             if !ok {
@@ -5549,32 +5544,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             new_peers.push(PeerInfo { id, addr });
         }
         new_peers.sort_by(|a, b| a.id.cmp(&b.id));
-        if self.bft.is_some() && new_peers.len() < MIN_BFT_COMMITTEE {
-            return Err(BackendError::Internal(format!(
-                "quasar-bft: cannot shrink below MIN_BFT_COMMITTEE ({MIN_BFT_COMMITTEE})"
-            )));
-        }
-        let (has_quorum, _, _, _, _) = self.cluster_role();
-        if self.is_clustered() && !has_quorum {
-            return Err(BackendError::NoLeader);
-        }
-        let payload = serde_json::to_vec(&new_peers)
-            .map_err(|e| BackendError::Internal(format!("encode members: {e}")))?;
-        let rev = match self.get(HA_CLUSTER_MEMBERS_KEY, 0, false).await? {
-            (_, None) => self.create(HA_CLUSTER_MEMBERS_KEY, payload, 0).await?,
-            (_, Some(existing)) => {
-                let (r, _, ok) = self
-                    .update(HA_CLUSTER_MEMBERS_KEY, payload, existing.mod_revision, 0)
-                    .await?;
-                if !ok {
-                    return Err(BackendError::Internal(
-                        "quasar: concurrent membership update; retry".into(),
-                    ));
-                }
-                r
-            }
-        };
-        Ok(self.apply_membership_local(new_peers, rev))
+        self.seed_members(new_peers).await
     }
 
     fn has_quorum(&self) -> bool {

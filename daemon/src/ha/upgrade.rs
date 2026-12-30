@@ -356,14 +356,21 @@ pub fn evaluate_upgrade_turn(
     let Some(artifact) = plan.artifacts.get(&target_key) else {
         return UpgradeTurnDecision::NoArtifactForTarget { target: target_key };
     };
-    if !local_binary_sha256.trim().is_empty()
-        && local_binary_sha256
-            .trim()
-            .eq_ignore_ascii_case(artifact.sha256.trim())
-    {
-        return UpgradeTurnDecision::AlreadyUpToDate;
+    // A partial membership rollout may have a unanimous local view yet
+    // disagree with every voter on restart. Neither an old binary nor a
+    // matching artifact may claim readiness in a different cohort.
+    if !expected_members.is_empty() && !status.members.is_empty() {
+        let expected: BTreeSet<_> = expected_members.iter().map(String::as_str)
+            .chain(std::iter::once(local_node_id)).collect();
+        let actual: BTreeSet<_> = status.members.iter().map(String::as_str).collect();
+        if actual != expected || actual.len() != status.members.len()
+            || status.quorum < quorum_size.max(crate::ha::promoter::majority_quorum(actual.len()))
+        {
+            return UpgradeTurnDecision::QuorumDegraded {
+                reason: "configured and serving Quasar membership or quorum disagree".into(),
+            };
+        }
     }
-
     let (all_members, effective_quorum) =
         rollout_voters(status, expected_members, quorum_size, local_node_id);
     let total_members = all_members.len();
@@ -391,6 +398,14 @@ pub fn evaluate_upgrade_turn(
             reason: "waiting for all Quasar voters and an elected member writer".into(),
         };
     }
+    if !local_binary_sha256.trim().is_empty()
+        && local_binary_sha256
+            .trim()
+            .eq_ignore_ascii_case(artifact.sha256.trim())
+    {
+        return UpgradeTurnDecision::AlreadyUpToDate;
+    }
+
     if total_members > 1 && total_members - 1 < effective_quorum {
         return UpgradeTurnDecision::QuorumDegraded {
             reason: format!(
@@ -842,9 +857,16 @@ impl ClusterUpgradeCoordinator {
                     .await;
                 return decision;
             }
+            UpgradeTurnDecision::QuorumDegraded { reason } => {
+                // 'waiting' is a peer readiness acknowledgement. A voter
+                // refusing a turn must not accidentally unblock another.
+                self.report_node_status(
+                    &node_id, is_leader, "error", Some(&plan.id), Some(reason.clone()), false,
+                ).await;
+                return decision;
+            }
             UpgradeTurnDecision::Paused
             | UpgradeTurnDecision::NoArtifactForTarget { .. }
-            | UpgradeTurnDecision::QuorumDegraded { .. }
             | UpgradeTurnDecision::LockHeldByOther { .. }
             | UpgradeTurnDecision::WaitingForPeer { .. }
             | UpgradeTurnDecision::WaitingForPeersBeforeLeader { .. } => {
@@ -1317,6 +1339,32 @@ mod tests {
             ),
             UpgradeTurnDecision::Proceed { .. }
         ));
+    }
+
+    #[test]
+    fn a_partial_voter_transition_neither_rolls_nor_reports_completion() {
+        let old = "0".repeat(64);
+        let new = "1".repeat(64);
+        let plan = make_plan("upg-1", "test", &new, &new);
+        let cohort = ["a", "b", "c", "d", "e"];
+        let reports = cohort.iter().skip(1).map(|id| (
+            id.to_string(), node_st(id, &old, "linux-amd64", *id == "c", "waiting", None),
+        )).collect();
+        for (local, intended) in [(3, 5), (4, 5), (5, 4), (5, 3), (5, 5)] {
+            let status = make_status("a", "c", true, &cohort[..local]);
+            let expected = cohort[..intended].iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            let turn = |sha| evaluate_upgrade_turn(
+                &plan, "a", "linux-amd64", sha, &status, &expected, intended / 2 + 1, &reports, None,
+            );
+            if local == intended {
+                assert!(matches!(turn(&old), UpgradeTurnDecision::Proceed { .. }));
+                assert_eq!(turn(&new), UpgradeTurnDecision::AlreadyUpToDate);
+            } else {
+                for sha in [&old, &new] {
+                    assert!(matches!(turn(sha), UpgradeTurnDecision::QuorumDegraded { .. }));
+                }
+            }
+        }
     }
 
     #[test]
