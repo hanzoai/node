@@ -3173,6 +3173,22 @@ fn parse_quasar_dsn_supports_peer_tls_params() {
     assert_eq!(pt.server_name.as_deref(), Some("quasar.hanzo.internal"));
 }
 
+#[tokio::test]
+async fn failed_snapshot_read_refuses_pull_and_peer_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    b.store.commit_records(&[tail(1, 1, "/a", "1")]).unwrap();
+    let (cut, ..) = b.store.prepare_compact(1, 1).unwrap();
+    b.store.commit_records(&[cut]).unwrap();
+    b.store.close().unwrap();
+
+    assert!(b.prepare_peer_repair(0, AppendReq::default()).await.is_none());
+    let frame = b.handle_sync(&encode_sync_req(&SyncReq::default())).await;
+    assert_eq!(frame.msg_type, MSG_APPEND_RESP);
+    assert!(!decode_append_resp(&frame.payload).unwrap().ok);
+    b.stop().await;
+}
+
 /// A busy disk worker must yield the async worker, and repair must preserve
 /// the original append exactly on snapshot and incremental paths.
 #[test]
@@ -3221,7 +3237,7 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
             worker.await.unwrap();
             let repair = repair.await.unwrap();
             if revision == 0 {
-                let snap = b.store.sync_payload(0, false).snapshot.unwrap();
+                let snap = b.store.sync_payload(0, false).unwrap().snapshot.unwrap();
                 assert_eq!(repair.snapshot.unwrap(), encode_snapshot_payload(&snap));
             } else {
                 assert!(repair.snapshot.is_none());

@@ -1,6 +1,6 @@
 # node
 
-Quasar compaction visits the keys touched through the boundary and retains the boundary revision for replay. ZAPDB deletes the obsolete log prefix in the same batch as the floor changes, using the installed database’s compact revision even after a snapshot replacement. Watches, lease changes and peer comparisons seek actual revisions. A gap in an append suffix requires a snapshot. Replay validates the retained revision keys against their payloads and skips obsolete history below the floor.
+Quasar compaction visits the keys touched through the boundary and retains the boundary revision for replay. ZAPDB deletes the obsolete log prefix in the same batch as the floor changes, using the installed database’s compact revision even after a snapshot replacement. Watches, lease changes and peer comparisons seek actual revisions. A gap in an append suffix requires a snapshot. Peer repair and sync pin the ZAPDB floor and memory index between commits, then read values outside both locks. Missing or inconsistent floor records stop the transfer. Replay validates the retained revision keys against their payloads and skips obsolete history below the floor.
 
 Quasar lease proposals retain one local admission deadline through contention and retries. Renewal also reserves the commit margin on the current epoch. An admitted batch settles normally. Forwarded writes carry no deadline to the peer.
 

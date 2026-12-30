@@ -4123,7 +4123,7 @@ impl QuasarBackend {
     async fn prepare_peer_repair(&self, revision: i64, mut req: AppendReq) -> Option<PeerRepair> {
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
-            let sync = store.sync_payload(revision, false);
+            let sync = store.sync_payload(revision, false).ok()?;
             let snapshot = if sync.is_snapshot {
                 Some(encode_snapshot_payload(&sync.snapshot?))
             } else {
@@ -5731,11 +5731,13 @@ impl QuasarBackend {
             }
         };
         let store = Arc::clone(&self.store);
-        let mut resp = tokio::task::spawn_blocking(move || {
+        let Ok(Ok(mut resp)) = tokio::task::spawn_blocking(move || {
             store.sync_payload(req.from_rev, req.force_snapshot)
         })
         .await
-        .unwrap_or_default();
+        else {
+            return refusal("quasar: synchronization data unavailable");
+        };
         let term = self.state.read().unwrap().term;
         if term > resp.term {
             resp.term = term;

@@ -10,7 +10,7 @@ use crate::ha::backend::{
 use crate::ha::hardstate::{self, Fault, MAX_TERM};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
-use crate::ha::zapdb_store::ZapdbWal;
+use crate::ha::zapdb_store::{FloorSnapshot, ZapdbWal};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::ops::Bound;
@@ -201,6 +201,53 @@ pub(crate) fn snapshot_fits(snap: &SnapshotData) -> bool {
 const SOUND: u8 = 0;
 const FULL: u8 = 1;
 const BROKEN: u8 = 2;
+
+struct SnapshotPlan {
+    term: u64,
+    compact_revision: i64,
+    current_revision: i64,
+    last_entry_term: u64,
+    floor: FloorSnapshot,
+    floor_arcs: Vec<Arc<Entry>>,
+    log_arcs: Vec<Arc<Entry>>,
+}
+
+impl SnapshotPlan {
+    // No store locks while reading values. Only floor entries can be offloaded.
+    fn hydrate(mut self) -> io::Result<SnapshotData> {
+        let mut floor_entries = Vec::with_capacity(self.floor_arcs.len());
+        for e in self.floor_arcs {
+            let mut record = e.to_floor_record();
+            if e.value_on_disk {
+                let disk = self.floor.read(&e.key)?;
+                if disk.key != e.key
+                    || disk.revision != e.revision
+                    || disk.term != e.term
+                    || disk.create_revision != e.create_revision
+                    || disk.version != e.version
+                    || disk.lease != e.lease
+                    || disk.deleted
+                    || disk.value.as_ref().is_none_or(Vec::is_empty)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "quasar: inconsistent snapshot floor",
+                    ));
+                }
+                record.value = disk.value;
+            }
+            floor_entries.push(record);
+        }
+        Ok(SnapshotData {
+            term: self.term,
+            compact_revision: self.compact_revision,
+            current_revision: self.current_revision,
+            last_entry_term: self.last_entry_term,
+            floor_entries,
+            log_entries: self.log_arcs.iter().map(|e| e.to_wal_record()).collect(),
+        })
+    }
+}
 
 struct StoreInner {
     // Local only. A repaired fork may reuse an existing revision for a different key.
@@ -1267,85 +1314,37 @@ impl MvccStore {
         self.wal.sync_writes()
     }
 
-    fn collect_snapshot_arcs(&self, inner: &StoreInner) -> (u64, i64, i64, u64, Vec<Arc<Entry>>, Vec<Arc<Entry>>) {
-        let term = self.term.load(Ordering::Acquire);
-        let compact_rev = self.compact_revision.load(Ordering::Acquire);
-        let cur_rev = self.current_revision.load(Ordering::Acquire);
-        let last_entry_term = self.last_entry_term.load(Ordering::Acquire);
-        let log_start_rev = if compact_rev == 0 { 1 } else { compact_rev };
+    fn snapshot_plan(&self) -> io::Result<SnapshotPlan> {
+        // Compaction publishes memory first, installation publishes disk
+        // first. Pin the disk view and acquire the index between commits.
+        let commit = self.commit_lock()?;
+        if self.failed() || self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::other("quasar: snapshot source unavailable"));
+        }
+        let floor = self.wal.floor_snapshot()?;
+        let inner = self.inner.read().unwrap();
+        drop(commit);
+
+        let compact_revision = self.compact_revision.load(Ordering::Acquire);
         let mut floor_arcs = Vec::new();
-        if compact_rev > 0 {
+        if compact_revision > 0 {
             for hist in inner.keys.values() {
-                for e in hist {
-                    if e.revision < log_start_rev {
-                        if !e.deleted {
-                            floor_arcs.push(Arc::clone(e));
-                        }
-                    } else {
-                        break;
+                for e in hist.iter().take_while(|e| e.revision < compact_revision) {
+                    if !e.deleted {
+                        floor_arcs.push(Arc::clone(e));
                     }
                 }
             }
         }
-        let log_arcs: Vec<Arc<Entry>> = inner.log.iter().map(Arc::clone).collect();
-        (term, compact_rev, cur_rev, last_entry_term, floor_arcs, log_arcs)
-    }
-
-    fn hydrate_snapshot(
-        &self,
-        term: u64,
-        compact_rev: i64,
-        cur_rev: i64,
-        last_entry_term: u64,
-        floor_arcs: Vec<Arc<Entry>>,
-        log_arcs: Vec<Arc<Entry>>,
-    ) -> SnapshotData {
-        let any_offloaded = floor_arcs.iter().any(|e| e.value_on_disk)
-            || log_arcs.iter().any(|e| e.value_on_disk);
-        let floor_vals = if any_offloaded {
-            self.wal.read_all_floor_values().unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
-        };
-        let to_rec = |e: &Arc<Entry>| {
-            if e.value_on_disk {
-                let value = floor_vals
-                    .get(&e.key)
-                    .cloned()
-                    .unwrap_or_else(|| e.resolve_value(&self.wal));
-                WalRecord {
-                    rec_type: MSG_LOG_ENTRY,
-                    term: e.term,
-                    revision: e.revision,
-                    create_revision: e.create_revision,
-                    version: e.version,
-                    lease: e.lease,
-                    created: e.created,
-                    deleted: e.deleted,
-                    key: e.key.clone(),
-                    value,
-                    compact_revision: 0,
-                }
-            } else {
-                e.to_wal_record()
-            }
-        };
-        let floor_entries = floor_arcs
-            .iter()
-            .map(|e| WalRecord {
-                created: !e.deleted,
-                ..to_rec(e)
-            })
-            .collect();
-        let log_entries = log_arcs.iter().map(to_rec).collect();
-        SnapshotData {
-            term,
-            compact_revision: compact_rev,
-            current_revision: cur_rev,
-            last_entry_term,
-            floor_entries,
-            log_entries,
-        }
+        Ok(SnapshotPlan {
+            term: self.term.load(Ordering::Acquire),
+            compact_revision,
+            current_revision: self.current_revision.load(Ordering::Acquire),
+            last_entry_term: self.last_entry_term.load(Ordering::Acquire),
+            floor,
+            floor_arcs,
+            log_arcs: inner.log.clone(),
+        })
     }
 
     /// Compare incoming log entries against this store's retained log.
@@ -1443,104 +1442,48 @@ impl MvccStore {
         self.check_log(records) != LogCheck::Ok
     }
 
-    pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
-        enum Plan {
-            Empty { term: u64, compact_rev: i64, cur_rev: i64 },
-            Entries { term: u64, compact_rev: i64, cur_rev: i64, arcs: Vec<Arc<Entry>> },
-            Snapshot {
-                term: u64,
-                compact_rev: i64,
-                cur_rev: i64,
-                last_entry_term: u64,
-                floor_arcs: Vec<Arc<Entry>>,
-                log_arcs: Vec<Arc<Entry>>,
-            },
-        }
-
-        let plan = {
+    pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> io::Result<SyncResp> {
+        if !force_snapshot {
             let inner = self.inner.read().unwrap();
-            let cur_rev = self.current_revision.load(Ordering::Acquire);
-            let compact_rev = self.compact_revision.load(Ordering::Acquire);
+            let current_revision = self.current_revision.load(Ordering::Acquire);
+            let compact_revision = self.compact_revision.load(Ordering::Acquire);
             let term = self.term.load(Ordering::Acquire);
-
-            if force_snapshot || (compact_rev > 0 && from_rev < compact_rev) {
-                let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
-                    self.collect_snapshot_arcs(&inner);
-                Plan::Snapshot {
-                    term: sterm,
-                    compact_rev: scompact,
-                    cur_rev: scur,
-                    last_entry_term: slast,
-                    floor_arcs,
-                    log_arcs,
-                }
-            } else if from_rev >= cur_rev {
-                Plan::Empty { term, compact_rev, cur_rev }
-            } else {
-                // The receiver accepts contiguous appends only. A gap in
-                // the requested suffix requires the complete snapshot.
-                match inner.log_after(from_rev, compact_rev) {
-                    Ok(delta) if i64::try_from(delta.len()).ok() == Some(cur_rev - from_rev) => {
-                        Plan::Entries { term, compact_rev, cur_rev, arcs: delta.to_vec() }
-                    }
-                    _ => {
-                        let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
-                            self.collect_snapshot_arcs(&inner);
-                        Plan::Snapshot {
-                            term: sterm,
-                            compact_rev: scompact,
-                            cur_rev: scur,
-                            last_entry_term: slast,
-                            floor_arcs,
-                            log_arcs,
-                        }
-                    }
-                }
-            }
-        };
-
-        // Release store.inner RwLock BEFORE hydrating offloaded floor values from zapdb
-        // or cloning entry payloads so live writes/reads never stall behind snapshot I/O.
-        match plan {
-            Plan::Empty { term, compact_rev, cur_rev } => SyncResp {
-                term,
-                compact_revision: compact_rev,
-                current_revision: cur_rev,
-                is_snapshot: false,
-                snapshot: None,
-                entries: Vec::new(),
-            },
-            Plan::Entries { term, compact_rev, cur_rev, arcs } => SyncResp {
-                term,
-                compact_revision: compact_rev,
-                current_revision: cur_rev,
-                is_snapshot: false,
-                snapshot: None,
-                entries: arcs.iter().map(|e| e.to_wal_record_with(&self.wal)).collect(),
-            },
-            Plan::Snapshot {
-                term,
-                compact_rev,
-                cur_rev,
-                last_entry_term,
-                floor_arcs,
-                log_arcs,
-            } => SyncResp {
-                term,
-                compact_revision: compact_rev,
-                current_revision: cur_rev,
-                is_snapshot: true,
-                snapshot: Some(self.hydrate_snapshot(
+            if from_rev >= current_revision {
+                return Ok(SyncResp {
                     term,
-                    compact_rev,
-                    cur_rev,
-                    last_entry_term,
-                    floor_arcs,
-                    log_arcs,
-                )),
-                entries: Vec::new(),
-            },
+                    compact_revision,
+                    current_revision,
+                    ..Default::default()
+                });
+            }
+            // A discontinuous suffix requires a snapshot. Keep the ordinary
+            // append path independent of the commit lock and disk floor.
+            let contiguous = inner.log_after(from_rev, compact_revision).ok().filter(|delta| {
+                from_rev >= compact_revision
+                    && i64::try_from(delta.len()).ok() == Some(current_revision - from_rev)
+            });
+            if let Some(delta) = contiguous {
+                let entries = delta.to_vec();
+                drop(inner);
+                return Ok(SyncResp {
+                    term,
+                    compact_revision,
+                    current_revision,
+                    entries: entries.iter().map(|e| e.to_wal_record()).collect(),
+                    ..Default::default()
+                });
+            }
         }
+
+        let snapshot = self.snapshot_plan()?.hydrate()?;
+        Ok(SyncResp {
+            term: snapshot.term,
+            compact_revision: snapshot.compact_revision,
+            current_revision: snapshot.current_revision,
+            is_snapshot: true,
+            snapshot: Some(snapshot),
+            entries: Vec::new(),
+        })
     }
 
     // ── MVCC Reads ───────────────────────────────────────────────────────────
@@ -2531,7 +2474,7 @@ mod fault_tests {
         };
         assert!(store.install_snapshot(&snapshot).unwrap());
         // A remote at revision 1 cannot append a discontinuous suffix.
-        assert!(store.sync_payload(1, false).is_snapshot);
+        assert!(store.sync_payload(1, false).unwrap().is_snapshot);
         let floor = boundary - 1;
         let (rec, ..) = store.prepare_compact(2, floor).unwrap();
         store.commit_records(&[rec]).unwrap();
@@ -2539,7 +2482,7 @@ mod fault_tests {
         assert_eq!(compact, floor);
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].kv.mod_revision, boundary);
-        let sync = store.sync_payload(floor, false);
+        let sync = store.sync_payload(floor, false).unwrap();
         assert!(!sync.is_snapshot);
         assert_eq!(sync.entries.len(), 2);
         assert_eq!(sync.entries[0].revision, boundary);
@@ -2556,7 +2499,7 @@ mod fault_tests {
 
         let (rec, ..) = store.prepare_compact(2, boundary).unwrap();
         store.commit_records(&[rec]).unwrap();
-        let live = store.sync_payload(0, true).snapshot.unwrap();
+        let live = store.sync_payload(0, true).unwrap().snapshot.unwrap();
         let (disk, _) = store.wal.replay().unwrap();
         for snap in [live, disk] {
             assert_eq!(snap.floor_entries.len(), 1);
@@ -2564,6 +2507,84 @@ mod fault_tests {
             assert_eq!(snap.log_entries.len(), 2);
             assert_eq!(snap.log_entries[0].revision, boundary);
             assert_eq!(snap.log_entries[1].revision, boundary + 1);
+        }
+        store.close().unwrap();
+    }
+
+    fn sparse_lease() -> SnapshotData {
+        let mut lease = entry(1, 1, "/lease", &"a".repeat(4096));
+        lease.lease = 120;
+        SnapshotData {
+            term: 1,
+            compact_revision: 2,
+            current_revision: 4,
+            last_entry_term: 1,
+            floor_entries: vec![lease],
+            log_entries: vec![entry(1, 4, "/tail", "t")],
+        }
+    }
+
+    #[test]
+    fn pending_snapshot_keeps_its_floor_across_replacement_and_compaction() {
+        let (_dir, store) = open_with(0);
+        let mut snap = sparse_lease();
+        assert!(store.install_snapshot(&snap).unwrap());
+        let before_replace = store.snapshot_plan().unwrap();
+        assert!(before_replace.floor_arcs[0].value_on_disk);
+        assert!(store.commit_mu.try_lock().is_ok());
+        assert!(store.inner.try_write().is_ok());
+
+        // Replace even the bytes at the same key, term and revision.
+        snap.floor_entries[0].value = Some(vec![b'b'; 4096]);
+        assert!(store.install_snapshot(&snap).unwrap());
+        let before_compact = store.snapshot_plan().unwrap();
+        let (update, ..) = store.prepare_update(1, "/lease", vec![b'c'; 4096], 1, 60);
+        store
+            .commit_records(&[update.unwrap(), entry(1, 6, "/end", "e")])
+            .unwrap();
+        let (cut, ..) = store.prepare_compact(1, 6).unwrap();
+        store.commit_records(&[cut]).unwrap();
+
+        // No sleeps. Both plans hydrate only after their floor has changed.
+        for (plan, byte) in [(before_replace, b'a'), (before_compact, b'b')] {
+            let pinned = plan.hydrate().unwrap();
+            assert_eq!(pinned.current_revision, 4);
+            let lease = &pinned.floor_entries[0];
+            assert_eq!((lease.revision, lease.lease), (1, 120));
+            assert_eq!(lease.value, Some(vec![byte; 4096]));
+        }
+        let latest = store.sync_payload(0, true).unwrap().snapshot.unwrap();
+        let lease = latest
+            .floor_entries
+            .iter()
+            .find(|r| r.key == "/lease")
+            .unwrap();
+        assert_eq!((lease.revision, lease.lease), (5, 60));
+        assert_eq!(lease.value, Some(vec![b'c'; 4096]));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn sparse_sync_refuses_incomplete_or_inconsistent_floor() {
+        let (_dir, store) = open_with(0);
+        let mut snap = sparse_lease();
+        assert!(store.install_snapshot(&snap).unwrap());
+        assert!(store.sync_payload(2, false).unwrap().is_snapshot);
+
+        // Simulate storage returning a different lease, no value or no key.
+        let original = snap.floor_entries[0].clone();
+        for damaged in [
+            Some(WalRecord { lease: 60, ..original.clone() }),
+            Some(WalRecord { value: None, ..original.clone() }),
+            Some(WalRecord { value: Some(Vec::new()), ..original }),
+            None,
+        ] {
+            snap.floor_entries = damaged.into_iter().collect();
+            store.wal.install_snapshot(&snap).unwrap();
+            for force in [false, true] {
+                let err = store.sync_payload(2, force).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
         }
         store.close().unwrap();
     }
@@ -2607,7 +2628,7 @@ mod fault_tests {
         assert_eq!(batch.events[0].prev_kv.as_ref().expect("previous value").value, b"c");
 
         // The floor goes to disk and to peers as a created entry.
-        let snap = store.sync_payload(0, true).snapshot.unwrap();
+        let snap = store.sync_payload(0, true).unwrap().snapshot.unwrap();
         assert!(snap.floor_entries.iter().all(|r| r.created));
         store.close().unwrap();
     }
@@ -3093,7 +3114,7 @@ mod floor_offload_tests {
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].value, big_v1);
 
-            let sync = store.sync_payload(0, true);
+            let sync = store.sync_payload(0, true).unwrap();
             let snap = sync.snapshot.expect("forced snapshot");
             let snap_big = snap
                 .floor_entries

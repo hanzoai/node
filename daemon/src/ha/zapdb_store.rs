@@ -52,6 +52,28 @@ struct ZapdbInner {
     log: Keyspace,
 }
 
+pub(super) struct FloorSnapshot(zapdb::Iter);
+
+impl FloorSnapshot {
+    /// The MVCC tree and the disk floor use the same bytewise key order.
+    /// Walk once, skipping inline values without copying them into a map.
+    pub(super) fn read(&mut self, key: &str) -> io::Result<WalRecord> {
+        for item in self.0.by_ref() {
+            let (stored, value) = item.into_inner().map_err(zapdb_err)?;
+            let bytes: &[u8] = stored.as_ref();
+            match bytes.cmp(key.as_bytes()) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal => return decode_entry_bytes(value.as_ref()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quasar zapdb: missing snapshot floor key",
+        ))
+    }
+}
+
 pub struct ZapdbWal {
     inner: RwLock<Option<ZapdbInner>>,
     zapdb_dir: PathBuf,
@@ -570,21 +592,13 @@ impl ZapdbWal {
         }
     }
 
-    /// Sequential full scan of `zapdb.floor`, returning `key -> Option<Vec<u8>>`
-    /// in one pass so snapshot hydration reads every SSTable block once instead
-    /// of O(N) point-lookup block-cache thrashing.
-    pub fn read_all_floor_values(&self) -> io::Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
+    /// The iterator pins its ZAPDB sequence number until hydration finishes.
+    pub(super) fn floor_snapshot(&self) -> io::Result<FloorSnapshot> {
         let guard = self.inner.read().unwrap();
         let inner = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
-        let mut out = std::collections::HashMap::new();
-        for item in inner.floor.iter() {
-            let val = item.value().map_err(zapdb_err)?;
-            let rec = decode_entry_bytes(val.as_ref())?;
-            out.insert(rec.key, rec.value);
-        }
-        Ok(out)
+        Ok(FloorSnapshot(inner.floor.iter()))
     }
 
     /// Bounded sequential scan of `zapdb.floor` across `[start, end_inclusive]`
@@ -1099,7 +1113,7 @@ mod tests {
                 .commit_records(&[log_record(2, rev, &format!("/new/{rev}"), "new")])
                 .unwrap();
         }
-        let snap = donor.sync_payload(0, true).snapshot.unwrap();
+        let snap = donor.sync_payload(0, true).unwrap().snapshot.unwrap();
         assert!(store.install_snapshot(&snap).unwrap());
         // The store is still open: the copy is what is on disk, nothing more.
         copy_dir(live.path(), image);

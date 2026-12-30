@@ -4296,7 +4296,7 @@ mod tests {
                 assert!(ok);
                 assert_eq!(rev, 2);
                 assert_eq!(kv.unwrap().value, b"v2");
-                let snap = backend.store().sync_payload(0, true).snapshot.unwrap();
+                let snap = backend.store().sync_payload(0, true).unwrap().snapshot.unwrap();
                 backend.store().install_snapshot_async(snap).await.unwrap();
                 backend.stop().await;
             })
