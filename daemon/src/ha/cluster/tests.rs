@@ -604,27 +604,53 @@ async fn a_read_pulls_the_revision_of_a_write_that_was_given_up() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n0").await;
     end_loops(&b);
+    // A real writer has already claimed its term before it reserves revisions.
+    // Pull this batch back in the same term as the original read barrier.
+    let term = b.claim_term(b.next_term(0)).await.unwrap();
     let addr = sync_peer(SyncResp {
-        term: 1,
+        term,
         current_revision: 1,
-        entries: vec![entry(&b, 1, "/k", "v")],
+        entries: vec![entry(&b, term, "/k", "v")],
         ..Default::default()
     })
     .await;
 
     let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
-    let read = {
-        let b = Arc::clone(&b);
-        tokio::spawn(async move { b.catch_up_confirmed(&addr, 1, read_mode(&b)).await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let read = b.catch_up_confirmed(&addr, 1, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(b.pull_mu.try_lock().is_ok());
     drop(claim);
     tokio::time::timeout(Duration::from_secs(2), read)
         .await
         .expect("the read waited for a write that had ended")
-        .unwrap()
         .unwrap();
     assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"v"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_new_term_during_an_abandoned_write_pull_invalidates_the_read_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let term = b.claim_term(b.next_term(0)).await.unwrap();
+    let addr = sync_peer(SyncResp {
+        term: term + 1,
+        current_revision: 1,
+        entries: vec![entry(&b, term, "/k", "v")],
+        ..Default::default()
+    })
+    .await;
+
+    let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
+    let read = b.catch_up_confirmed(&addr, 1, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    drop(claim);
+    assert!(matches!(read.await, Err(BackendError::NoLeader)));
+    assert_eq!(b.state.read().unwrap().term, term + 1);
+    assert_eq!(b.store.current_revision(), 0);
     StorageBackend::stop(&b).await;
 }
 
