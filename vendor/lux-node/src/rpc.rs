@@ -903,7 +903,7 @@ impl Rpc {
             }
             Route::Chain(ref alias) if self.chain(alias).is_none() && self.archive.is_none() => {
                 let id = serde_json::from_slice::<Value>(body).ok().and_then(|v| v.get("id").cloned());
-                (404, to_bytes(&fail(id, code::CHAIN, &format!("chain {alias} is not hosted on this node"))))
+                (404, to_bytes(&fail(id, code::NO_METHOD, &format!("no such chain: {alias}"))))
             }
             Route::Node | Route::Chain(_) => {
                 if body.len() > BODY_MAX {
