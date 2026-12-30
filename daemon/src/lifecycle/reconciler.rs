@@ -59,6 +59,7 @@ pub struct AppExecOutcome {
 }
 
 pub trait LifecycleExecutor: Send + Sync {
+    fn control_hold(&self) -> Option<&'static str>;
     fn observe<'a>(&'a self, state: &'a LifecycleState) -> Fut<'a, Observation>;
     fn boot_runtime<'a>(&'a self, runtime: &'a RuntimeState) -> Fut<'a, io::Result<BootOutcome>>;
     fn drain_and_stop_runtime<'a>(&'a self, state: &'a LifecycleState) -> Fut<'a, io::Result<()>>;
@@ -107,6 +108,13 @@ pub struct Reconciler {
 }
 
 impl Reconciler {
+    pub(super) fn require_local_control(&self) -> Result<(), (u16, String)> {
+        match self.executor.control_hold() {
+            Some(reason) => Err((409, reason.to_owned())),
+            None => Ok(()),
+        }
+    }
+
     pub fn new(store: StateStore, executor: Arc<dyn LifecycleExecutor>, ledger: Arc<Ledger>) -> Self {
         Self::with_backoff(store, executor, ledger, BackoffPolicy::default())
     }
@@ -128,6 +136,14 @@ impl Reconciler {
     }
 
     pub(super) async fn sync_locked(&self, st: &mut LifecycleState) -> bool {
+        if self.executor.control_hold().is_some() {
+            // External ownership is not proof of liveness, even with stale PID files.
+            st.runtime.actual = "unknown".into();
+            st.runtime.components = RuntimeComponents::default();
+            st.runtime.components.vm = "unknown".into();
+            st.runtime.components.k3s = "unknown".into();
+            return false;
+        }
         let mut drifted = false;
         let ext = self.store.paths.inspect_external();
         let obs = self.executor.observe(st).await;
@@ -217,6 +233,7 @@ impl Reconciler {
         who: &str,
         st: &mut LifecycleState,
     ) -> Result<(), (u16, String)> {
+        self.require_local_control()?;
         if st.runtime.desired == "running" && st.runtime.actual == "running" {
             return Ok(());
         }
@@ -244,7 +261,7 @@ impl Reconciler {
             "daemon": {
                 "name": "hanzod",
                 "running": true,
-                "controller": "desired-state-reconciler",
+                "controller": self.executor.control_hold().unwrap_or("desired-state-reconciler"),
             },
             "runtime": st.runtime,
             "platform": st.platform,
@@ -272,8 +289,10 @@ impl Reconciler {
         self.sync_locked(&mut st).await;
         let checks = build_doctor_checks(&st, &self.store.paths);
         let drift_detected = checks.iter().any(|c| c.status != "ok");
-        let healthy = !checks.iter().any(|c| c.status == "fail");
-        let summary = if !drift_detected {
+        let healthy = self.executor.control_hold().is_none() && !checks.iter().any(|c| c.status == "fail");
+        let summary = if let Some(reason) = self.executor.control_hold() {
+            reason
+        } else if !drift_detected {
             "all lifecycle layers synchronized and healthy"
         } else if healthy {
             "desired-state drift or warnings detected; run `hanzo start` or `hanzo up` to reconcile"
@@ -294,6 +313,7 @@ impl Reconciler {
         who: &str,
         req: RuntimeActionReq,
     ) -> Result<Value, (u16, String)> {
+        self.require_local_control()?;
         let mut st = self.state.lock().await;
         self.sync_locked(&mut st).await;
 
@@ -446,6 +466,7 @@ impl Reconciler {
         who: &str,
         req: EnvironmentActionReq,
     ) -> Result<Value, (u16, String)> {
+        self.require_local_control()?;
         let mut st = self.state.lock().await;
         self.sync_locked(&mut st).await;
 
@@ -617,15 +638,27 @@ impl Reconciler {
         Ok(self.status_json().await)
     }
 
+    // GET routes use a derived default request with an empty action.
+    fn workload_action<'a>(&self, action: &'a str) -> Result<&'a str, (u16, String)> {
+        let action = action.trim();
+        if let Some(reason) = self.executor.control_hold() {
+            return match action {
+                "" | "list" => Ok("list"),
+                _ => Err((409, reason.to_owned())),
+            };
+        }
+        Ok(action)
+    }
+
     pub async fn service_action(
         &self,
         who: &str,
         req: ServiceActionReq,
     ) -> Result<Value, (u16, String)> {
+        let action = self.workload_action(&req.action)?;
         let mut st = self.state.lock().await;
         self.sync_locked(&mut st).await;
 
-        let action = req.action.trim();
         if action == "list" {
             return Ok(json!({
                 "ok": true,
@@ -677,10 +710,10 @@ impl Reconciler {
     }
 
     pub async fn app_action(&self, who: &str, req: AppActionReq) -> Result<Value, (u16, String)> {
+        let action = self.workload_action(&req.action)?;
         let mut st = self.state.lock().await;
         self.sync_locked(&mut st).await;
 
-        let action = req.action.trim();
         if action == "list" {
             return Ok(json!({ "ok": true, "applications": st.applications }));
         }
@@ -774,10 +807,10 @@ impl Reconciler {
         who: &str,
         req: SandboxActionReq,
     ) -> Result<Value, (u16, String)> {
+        let action = self.workload_action(&req.action)?;
         let mut st = self.state.lock().await;
         self.sync_locked(&mut st).await;
 
-        let action = req.action.trim();
         if action == "list" {
             return Ok(json!({ "ok": true, "sandboxes": st.sandboxes }));
         }
@@ -858,6 +891,7 @@ impl Reconciler {
     }
 
     pub async fn reset_action(&self, who: &str, req: ResetReq) -> Result<Value, (u16, String)> {
+        self.require_local_control()?;
         let mut st = self.state.lock().await;
         let _ = self.executor.drain_and_stop_runtime(&st).await;
         self.executor

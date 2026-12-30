@@ -12,7 +12,11 @@ use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
+mod five_voters;
 mod lost_answer;
+mod repair_lane;
+mod read_budget;
+use read_budget::read_mode;
 
 #[tokio::test(start_paused = true)]
 async fn a_partial_reply_stops_the_writer_and_wakes_the_reader() {
@@ -573,7 +577,9 @@ async fn a_read_waits_for_this_members_own_write_instead_of_pulling_it() {
     let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
     let read = {
         let b = Arc::clone(&b);
-        tokio::spawn(async move { b.catch_up_confirmed(&silent, 1, "read").await })
+        tokio::spawn(async move {
+            b.catch_up_confirmed(&silent, 1, read_mode(&b)).await
+        })
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
@@ -598,27 +604,53 @@ async fn a_read_pulls_the_revision_of_a_write_that_was_given_up() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n0").await;
     end_loops(&b);
+    // A real writer has already claimed its term before it reserves revisions.
+    // Pull this batch back in the same term as the original read barrier.
+    let term = b.claim_term(b.next_term(0)).await.unwrap();
     let addr = sync_peer(SyncResp {
-        term: 1,
+        term,
         current_revision: 1,
-        entries: vec![entry(&b, 1, "/k", "v")],
+        entries: vec![entry(&b, term, "/k", "v")],
         ..Default::default()
     })
     .await;
 
     let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
-    let read = {
-        let b = Arc::clone(&b);
-        tokio::spawn(async move { b.catch_up_confirmed(&addr, 1, "read").await })
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let read = b.catch_up_confirmed(&addr, 1, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(b.pull_mu.try_lock().is_ok());
     drop(claim);
     tokio::time::timeout(Duration::from_secs(2), read)
         .await
         .expect("the read waited for a write that had ended")
-        .unwrap()
         .unwrap();
     assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"v"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_new_term_during_an_abandoned_write_pull_invalidates_the_read_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let term = b.claim_term(b.next_term(0)).await.unwrap();
+    let addr = sync_peer(SyncResp {
+        term: term + 1,
+        current_revision: 1,
+        entries: vec![entry(&b, term, "/k", "v")],
+        ..Default::default()
+    })
+    .await;
+
+    let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
+    let read = b.catch_up_confirmed(&addr, 1, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    drop(claim);
+    assert!(matches!(read.await, Err(BackendError::NoLeader)));
+    assert_eq!(b.state.read().unwrap().term, term + 1);
+    assert_eq!(b.store.current_revision(), 0);
     StorageBackend::stop(&b).await;
 }
 
@@ -2900,6 +2932,26 @@ async fn loopback_peer_listener_serves_read_index_over_tcp() {
     assert_eq!(resp.req_id, 4242);
 
     b.stop().await;
+    // A stopped voter must close the existing socket without waiting for
+    // another request. A final affirmative read-index reply can accidentally
+    // complete a minority's read barrier.
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), read_frame_async(&mut sock)).await,
+        Ok(Ok(None) | Err(_))
+    ));
+    assert!(b.transport.inbound.lock().unwrap().is_empty());
+    assert!(!b.has_quorum());
+    assert!(b.get(HEALTH_KEY, 0, false).await.is_err());
+    assert!(b.get(HEALTH_KEY, 1, false).await.is_err());
+    let denied = b
+        .handle_frame(ZapFrame {
+            msg_type: MSG_READ_INDEX_REQ,
+            flags: 0,
+            req_id: 4243,
+            payload: Vec::new(),
+        })
+        .await;
+    assert_ne!(denied.msg_type, MSG_READ_INDEX_RESP);
 }
 
 #[tokio::test]
@@ -3214,7 +3266,7 @@ async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
     let b = open_node(dir.path(), "n2").await;
     assert!(append(&b, "n0", 3, vec![]).await.ok);
     let held = b.pull_mu.lock().await;
-    let read = b.catch_up_read("other-responder", 1);
+    let read = b.catch_up_confirmed("other-responder", 1, read_mode(&b));
     tokio::pin!(read);
     assert!(futures_util::poll!(&mut read).is_pending());
     let rec = entry(&b, 3, "/pushed", "one");
@@ -3229,6 +3281,42 @@ async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
     StorageBackend::stop(&b).await;
 }
 
+/// Model a 60-second unrelated transfer, not a transport timeout. The old
+/// ReadIndex path went straight through catch_up_from; exercise that same
+/// serialized path beside today's confirmed reads on the very same follower.
+#[tokio::test(start_paused = true)]
+async fn a_busy_pull_cannot_strand_two_confirmed_lease_reads_after_their_pushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    let held = b.pull_mu.lock().await;
+    let old_pg = b.catch_up_from("other-responder", 1, false);
+    let old_kv = b.catch_up_from("other-responder", 2, false);
+    let pg = b.catch_up_confirmed("other-responder", 1, read_mode(&b));
+    let kv = b.catch_up_confirmed("other-responder", 2, read_mode(&b));
+    tokio::pin!(old_pg, old_kv, pg, kv);
+    assert!(futures_util::poll!(&mut old_pg).is_pending());
+    assert!(futures_util::poll!(&mut old_kv).is_pending());
+    assert!(futures_util::poll!(&mut pg).is_pending());
+    assert!(futures_util::poll!(&mut kv).is_pending());
+
+    let rec = entry(&b, 3, "/hanzo/ha/pg/writer", "one");
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_secs(1), &mut pg).await.unwrap().unwrap();
+    assert!(futures_util::poll!(&mut kv).is_pending());
+    let rec = entry(&b, 3, "/hanzo/ha/kv/master", "two");
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_secs(1), &mut kv).await.unwrap().unwrap();
+    assert_eq!(b.store.current_revision(), 2);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(futures_util::poll!(&mut old_pg).is_pending());
+    assert!(futures_util::poll!(&mut old_kv).is_pending());
+    drop(held);
+    old_pg.await.unwrap();
+    old_kv.await.unwrap();
+    StorageBackend::stop(&b).await;
+}
+
 #[tokio::test]
 async fn read_index_rejects_a_push_after_a_vote_or_term_change() {
     for (writer, term) in [("n1", 3), ("n0", 4)] {
@@ -3236,7 +3324,7 @@ async fn read_index_rejects_a_push_after_a_vote_or_term_change() {
         let b = open_node(dir.path(), "n2").await;
         assert!(append(&b, "n0", 3, vec![]).await.ok);
         let held = b.pull_mu.lock().await;
-        let read = b.catch_up_read("other-responder", 1);
+        let read = b.catch_up_confirmed("other-responder", 1, read_mode(&b));
         tokio::pin!(read);
         assert!(futures_util::poll!(&mut read).is_pending());
         let rec = entry(&b, term, "/pushed", "one");
@@ -3265,7 +3353,7 @@ async fn read_index_rejects_a_partial_push_followed_by_a_short_pull() {
     })
     .await;
     let held = b.pull_mu.lock().await;
-    let read = b.catch_up_read(&addr, 2);
+    let read = b.catch_up_confirmed(&addr, 2, read_mode(&b));
     tokio::pin!(read);
     assert!(futures_util::poll!(&mut read).is_pending());
     let rec = entry(&b, 3, "/pushed", "one");
@@ -3313,12 +3401,16 @@ async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
         reads.spawn(async move { reader.ensure_linearizable_read().await });
     }
     let mut pending = Vec::new();
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(1), slow.accept())
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         for _ in 0..READ_INDEX_PER_PEER {
-            let (mut sock, _) = slow.accept().await.unwrap();
             let (req, _) = read_frame_async(&mut sock).await.unwrap().unwrap();
             assert_eq!(req.msg_type, MSG_READ_INDEX_REQ);
-            pending.push((sock, req.req_id));
+            assert!(!pending.contains(&req.req_id));
+            pending.push(req.req_id);
         }
         assert!(reads.try_join_next().is_none());
         assert_eq!(slow_slots.available_permits(), 0);
@@ -3339,7 +3431,7 @@ async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
     assert_eq!(slow_slots.available_permits(), 0);
     // These reads have already returned. Drain the admitted loser RPCs, and
     // verify no queued losers can open a socket or retain a permit.
-    for (mut sock, req_id) in pending {
+    for req_id in pending {
         let mut answer = fast.handle_read_index();
         answer.req_id = req_id;
         write_frame_async(&mut sock, &answer).await.unwrap();
@@ -3356,6 +3448,9 @@ async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
             .await
             .is_err()
     );
+    assert!(tokio::time::timeout(Duration::from_millis(20), read_frame_async(&mut sock))
+        .await
+        .is_err());
     drop(all);
     b.stop().await;
     fast.stop().await;
@@ -3499,8 +3594,8 @@ async fn forward_admission_releases_after_a_lost_reply_without_retrying() {
 }
 
 #[tokio::test]
-async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_pull() {
-    for ok in [true, false] {
+async fn forwarded_cas_keeps_the_writers_answer_on_push_or_catch_up_timeout() {
+    for (ok, pushed) in [(true, true), (false, true), (true, false), (false, false)] {
         let dir = tempfile::tempdir().unwrap();
         let b = open_node(dir.path(), "n2").await;
         end_loops(&b);
@@ -3549,8 +3644,17 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         let first = entry(&b, 3, "/a", "one");
         assert!(append(&b, "n0", 3, vec![first]).await.ok);
         assert!(futures_util::poll!(&mut pending).is_pending());
-        let second = entry(&b, 3, "/b", "two");
-        assert!(append(&b, "n0", 3, vec![second]).await.ok);
+        if pushed {
+            let second = entry(&b, 3, "/b", "two");
+            assert!(append(&b, "n0", 3, vec![second]).await.ok);
+        } else {
+            // The remote CAS has a definitive outcome even if the local
+            // replica is stuck one revision behind for the entire budget.
+            tokio::time::pause();
+            tokio::time::advance(b.cfg.rpc_timeout + Duration::from_millis(1)).await;
+            tokio::time::resume();
+            assert_eq!(b.store.current_revision(), 1);
+        }
         let reply = tokio::time::timeout(Duration::from_secs(1), pending)
             .await
             .expect("settled CAS waited behind an unrelated pull")
@@ -3565,6 +3669,742 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         drop(held);
         b.stop().await;
     }
+}
+
+#[test]
+fn stale_handoffs_cannot_depose_a_writer_after_a_long_quiet_period() {
+    let lease = Duration::from_secs(30);
+    let start = Instant::now();
+    let mut writer = Serving::default();
+    // A burst then two widely spaced observations once counted as thirteen
+    // consecutive failures and immediately imposed two eight-lease pauses.
+    for _ in 0..11 {
+        assert!(writer.failed(start, lease, 0).is_none());
+    }
+    for elapsed in [53_864, 54_125] {
+        assert!(writer.failed(start + Duration::from_secs(elapsed), lease, 0).is_none());
+        assert!(writer.until().is_none());
+    }
+    let fresh = start + Duration::from_secs(54_125);
+    assert_eq!(writer.failed(fresh + lease, lease, 0), Some((lease, 2, lease)));
+}
+
+#[test]
+fn backoff_counts_fresh_failure_windows_and_never_concurrent_callers() {
+    let lease = Duration::from_millis(300);
+    let mut now = Instant::now();
+    let mut writer = Serving::default();
+    for factor in [1, 2, 4, 8, 8] {
+        for _ in 0..128 {
+            assert!(writer.failed(now, lease, 0).is_none());
+        }
+        assert!(writer.failed(now + lease - Duration::from_millis(1), lease, 0).is_none());
+        assert!(writer.until().is_none());
+        now += lease;
+        let pause = lease * factor;
+        assert_eq!(writer.failed(now, lease, 0), Some((pause, 130, lease)));
+        let end = now + pause;
+        for _ in 0..128 {
+            assert!(writer.failed(end - Duration::from_millis(1), lease, 0).is_none());
+            assert_eq!(writer.until(), Some(end));
+        }
+        now = end;
+    }
+    // A quiet interval following a long pause also clears the backoff level.
+    now += lease * 2 + Duration::from_millis(1);
+    assert!(writer.failed(now, lease, 0).is_none());
+    let elapsed = Duration::from_millis(350);
+    assert_eq!(writer.failed(now + elapsed, lease, 0), Some((lease, 2, elapsed)));
+}
+
+#[tokio::test]
+async fn late_handoffs_and_commits_respect_explicit_step_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    let now = Instant::now();
+    let end = now + Duration::from_secs(240);
+    {
+        let mut serving = b.serving.lock().unwrap();
+        let writer = serving.entry("n1".into()).or_default();
+        *writer = Serving::PassedOver { since: now, until: end, level: 3, revision: 0 };
+        writer.step_down_until(now + Duration::from_secs(15));
+    }
+    b.depose("n1");
+    b.served("n1");
+    {
+        let mut serving = b.serving.lock().unwrap();
+        let writer = serving.get_mut("n1").unwrap();
+        assert_eq!(writer.until(), Some(end));
+        let lease = Duration::from_secs(30);
+        assert!(writer.failed(end, lease, 0).is_none());
+        assert_eq!(writer.failed(end + lease, lease, 0), Some((lease, 2, lease)));
+    }
+    // An ordinary failure-based pause still clears on success.
+    b.served("n1");
+    assert!(b.serving.lock().unwrap().is_empty());
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn an_acknowledged_advisory_pull_cannot_block_heartbeats_or_a_fully_caught_up_writer() {
+    advisory_pull_fixture(false).await;
+}
+
+#[tokio::test]
+async fn periodic_heartbeats_continue_during_advisory_pull_and_stop_releases_it() {
+    advisory_pull_fixture(true).await;
+}
+
+// Keep the old server socket open without answering. It must be the
+// requester that releases the obsolete transfer, not a peer-side timeout.
+async fn assert_sync_socket_closed(socket: &mut TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut byte = [0u8; 1];
+    match socket.read(&mut byte).await {
+        Ok(0) => {}
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("obsolete transfer socket was reused: {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn matching_pushed_tip_retires_an_acknowledged_periodic_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.peers[1].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    let peer = b.state.read().unwrap().alive["n1"].clone();
+    let pull = tokio::spawn({
+        let b = b.clone();
+        async move {
+            let guard = b.pull_mu.lock().await;
+            let view = AdvisoryView {
+                peer: &peer,
+                membership: 0,
+                term: 1,
+                periodic: true,
+            };
+            b.pull_checked(guard, &peer.addr, peer.revision, false, PullMode::Advisory(view))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut old, _) = listener.accept().await.unwrap();
+        let (mut ack, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(ack.msg_type, MSG_SYNC_REQ);
+        assert_eq!(ack.flags, SYNC_WANT_ACK);
+        assert!(!decode_sync_req(&ack.payload).unwrap().force_snapshot);
+        ack.flags = SYNC_ACCEPTED;
+        ack.payload.clear();
+        write_frame_async(&mut old, &ack).await.unwrap();
+
+        // Hold the response open. No term, membership or heartbeat change
+        // can free the socket. Only the matching append can finish the pull.
+        assert!(b.pull_mu.try_lock().is_err());
+        let pushed = vec![tail(1, 1, "/first", "one"), tail(1, 2, "/tip", "two")];
+        assert!(append(&b, "n1", 1, pushed).await.ok);
+        assert_sync_socket_closed(&mut old).await;
+        pull.await.unwrap().unwrap();
+        assert!(b.pull_mu.try_lock().is_ok());
+        assert_eq!(value_of(&b, "/tip").as_deref(), Some(&b"two"[..]));
+        assert_eq!(promised(dir.path()), (1, "n1".to_string()));
+        assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    })
+    .await
+    .expect("a redundant ACK wait blocked the next pull");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn periodic_retirement_needs_an_exact_idle_durable_writer_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    let peer = b.state.read().unwrap().alive["n1"].clone();
+    let view = AdvisoryView {
+        peer: &peer,
+        membership: 0,
+        term: 1,
+        periodic: true,
+    };
+    let ready = || b.check_advisory(view, true).unwrap();
+    let first = tail(1, 1, "/first", "one");
+    assert!(append(&b, "n1", 1, vec![first]).await.ok);
+    assert!(!ready(), "partial push");
+    let second = tail(1, 2, "/second", "two");
+    assert!(append(&b, "n1", 1, vec![second]).await.ok);
+    assert!(ready());
+    assert!(!b.check_advisory(view, false).unwrap(), "conflict repair");
+    let manual = AdvisoryView {
+        periodic: false,
+        ..view
+    };
+    assert!(!b.check_advisory(manual, true).unwrap());
+    {
+        let _busy = b.store.hold_commits();
+        assert!(!ready(), "busy commit");
+    }
+    let mut compact = beat("n1", 2);
+    compact.compact_revision = 1;
+    b.ingest_heartbeat(compact).await;
+    assert!(!ready(), "missing compaction");
+    b.ingest_heartbeat(beat("n1", 3)).await;
+    assert!(!ready(), "peer moved ahead");
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    assert!(ready());
+    assert!(append(&b, "n0", 1, vec![]).await.ok);
+    assert!(!ready(), "promise moved to another member");
+    let mut fork = beat("n1", 2);
+    fork.last_entry_term = 0;
+    b.ingest_heartbeat(fork).await;
+    assert!(matches!(
+        b.check_advisory(view, true),
+        Err(BackendError::NoLeader)
+    ));
+
+    // At the same height and with a fresh promise, a different local
+    // last-entry term still needs the original read to resolve the fork.
+    let mut higher = beat("n1", 2);
+    higher.term = 2;
+    higher.last_entry_term = 2;
+    b.ingest_heartbeat(higher).await;
+    assert!(append(&b, "n1", 2, vec![]).await.ok);
+    let new_peer = b.state.read().unwrap().alive["n1"].clone();
+    let new_view = AdvisoryView {
+        peer: &new_peer,
+        term: 2,
+        ..view
+    };
+    assert_eq!(b.store.meta(), (2, 2, 1, 0));
+    assert!(!b.check_advisory(new_view, true).unwrap());
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn obsolete_periodic_sync_releases_its_socket_and_fresh_round_applies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers.truncate(2);
+    c.peers[1].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open(c).await.unwrap();
+    let mut revisions = b.store.subscribe_rev();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Only the periodic ticker is running. Its initial heartbeat must
+        // precede the first advisory request.
+        let (mut heartbeat, _) = listener.accept().await.unwrap();
+        let responder = tokio::spawn(async move {
+            while let Ok(Some((mut frame, _))) = read_frame_async(&mut heartbeat).await {
+                assert_eq!(frame.msg_type, MSG_HEARTBEAT_REQ);
+                frame.msg_type = MSG_HEARTBEAT_RESP;
+                frame.payload = encode_heartbeat(&beat("n1", 1));
+                if write_frame_async(&mut heartbeat, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut old, _) = listener.accept().await.unwrap();
+        let (mut ack, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(ack.msg_type, MSG_SYNC_REQ);
+        assert_eq!(ack.flags, SYNC_WANT_ACK);
+        ack.flags = SYNC_ACCEPTED;
+        ack.payload.clear();
+        write_frame_async(&mut old, &ack).await.unwrap();
+        let term = {
+            let mut st = b.state.write().unwrap();
+            let higher = st.term + 1;
+            assert!(b.learn_locked(&mut st, higher));
+            higher
+        };
+        assert_sync_socket_closed(&mut old).await;
+        assert_eq!(b.store.current_revision(), 0);
+        let (mut fresh, _) = listener.accept().await.unwrap();
+        let (mut reply, _) = read_frame_async(&mut fresh).await.unwrap().unwrap();
+        assert_eq!(reply.msg_type, MSG_SYNC_REQ);
+        assert_ne!(reply.req_id, ack.req_id);
+        reply.flags = 0;
+        reply.msg_type = MSG_SYNC_RESP;
+        reply.payload = encode_sync_resp(&SyncResp {
+            term: 1,
+            current_revision: 1,
+            entries: vec![tail(1, 1, "/periodic", "fresh")],
+            ..Default::default()
+        });
+        write_frame_async(&mut fresh, &reply).await.unwrap();
+        revisions.changed().await.unwrap();
+        assert_eq!(value_of(&b, "/periodic").as_deref(), Some(&b"fresh"[..]));
+        {
+            let st = b.state.read().unwrap();
+            assert_eq!(st.term, term);
+            assert!(st.voted_for.is_empty());
+            assert_eq!(st.writer_synced_term, 0);
+        }
+        responder.abort();
+        let _ = responder.await;
+    })
+    .await
+    .expect("an obsolete acknowledged read held the next periodic pull");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn obsolete_periodic_snapshot_yields_to_a_new_writer_tail_without_mux_reuse() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_addr = listener.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.peers[1].addr = old_addr.clone();
+    c.rpc_timeout = SNAPSHOT_TRANSFER_TIMEOUT; // no opt-in ACK
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    let held = tail(1, 1, "/stable", "held");
+    b.store
+        .commit_records_async(vec![held.clone()])
+        .await
+        .unwrap();
+    majority_holds(&b, &old_addr, 2, 2).await;
+    let old_peer = b.state.read().unwrap().alive["n1"].clone();
+    let pull = tokio::spawn({
+        let b = b.clone();
+        async move {
+            let guard = b.pull_mu.lock().await;
+            let pull = AdvisoryPull {
+                guard,
+                peer: old_peer,
+                membership: 0,
+                term: 2,
+            };
+            b.advisory_pull(pull, true).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut old, _) = listener.accept().await.unwrap();
+        let (mut reply, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(reply.msg_type, MSG_SYNC_REQ);
+        assert_eq!(reply.flags, 0);
+        assert!(!decode_sync_req(&reply.payload).unwrap().force_snapshot);
+        // Force the second, snapshot-only RPC through a conflicting tail.
+        reply.msg_type = MSG_SYNC_RESP;
+        reply.payload = encode_sync_resp(&SyncResp {
+            term: 2,
+            current_revision: 2,
+            entries: vec![tail(2, 1, "/stable", "fork"), tail(2, 2, "/old", "fork")],
+            ..Default::default()
+        });
+        write_frame_async(&mut old, &reply).await.unwrap();
+        let (fallback, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(fallback.msg_type, MSG_SYNC_REQ);
+        assert!(decode_sync_req(&fallback.payload).unwrap().force_snapshot);
+        assert!(b.pull_mu.try_lock().is_err());
+        assert!(!b
+            .transport
+            .mux_peers
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|(addr, kind)| addr == &old_addr && *kind != mux::LaneKind::Heartbeat));
+
+        let new_addr = sync_peer(SyncResp {
+            term: 2,
+            current_revision: 2,
+            entries: vec![held, tail(2, 2, "/new", "fresh")],
+            ..Default::default()
+        })
+        .await;
+        // Synthetic view transition only. Production membership validation
+        // still requires the existing pinned voter configuration.
+        let mut peers = b.peers();
+        peers[1].addr = new_addr.clone();
+        b.apply_membership_local(peers, 7);
+        majority_holds(&b, &new_addr, 2, 2).await;
+        let current = b.state.read().unwrap().alive["n1"].clone();
+        b.sync_writer_tail(&current, false).await.unwrap();
+        pull.await.unwrap();
+        assert_sync_socket_closed(&mut old).await;
+        assert_eq!(value_of(&b, "/stable").as_deref(), Some(&b"held"[..]));
+        assert_eq!(value_of(&b, "/new").as_deref(), Some(&b"fresh"[..]));
+        assert!(value_of(&b, "/old").is_none());
+        assert!(b.pull_mu.try_lock().is_ok());
+        assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    })
+    .await
+    .expect("stale fallback snapshot prevented fresh writer admission");
+    StorageBackend::stop(&b).await;
+}
+
+async fn advisory_pull_fixture(periodic: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers.truncate(2);
+    c.peers[1].addr = listener.local_addr().unwrap().to_string();
+    c.rpc_timeout = Duration::from_millis(500);
+    let b = QuasarBackend::open(c).await.unwrap();
+    if !periodic {
+        end_loops(&b);
+    }
+    let beats = Arc::new(Semaphore::new(0));
+    let record = entry(&b, 1, "/pulled", "old");
+    let ready = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let pulls = Arc::new(AtomicU32::new(0));
+    let server = tokio::spawn({
+        let beats = beats.clone();
+        let (ready, finish, pulls) = (ready.clone(), finish.clone(), pulls.clone());
+        async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (ready, finish, pulls) = (ready.clone(), finish.clone(), pulls.clone());
+                let beats = beats.clone();
+                let record = record.clone();
+                tasks.spawn(async move {
+                    while let Ok(Some((mut frame, _))) = read_frame_async(&mut socket).await {
+                        match frame.msg_type {
+                            MSG_HEARTBEAT_REQ => {
+                                if pulls.load(Ordering::SeqCst) > 0 {
+                                    beats.add_permits(1);
+                                }
+                                frame.msg_type = MSG_HEARTBEAT_RESP;
+                                frame.payload = encode_heartbeat(&beat("n1", 1));
+                            }
+                            MSG_SYNC_REQ => {
+                                let number = pulls.fetch_add(1, Ordering::SeqCst) + 1;
+                                frame.flags = SYNC_ACCEPTED;
+                                frame.payload.clear();
+                                write_frame_async(&mut socket, &frame).await.unwrap();
+                                ready.notify_one();
+                                if periodic && number > 1 {
+                                    // The first transfer can already have been
+                                    // revoked when its release signal arrives.
+                                    std::future::pending::<()>().await;
+                                }
+                                finish.notified().await;
+                                frame.flags = 0;
+                                frame.msg_type = MSG_SYNC_RESP;
+                                frame.payload = encode_sync_resp(&SyncResp {
+                                    term: 1,
+                                    compact_revision: 0,
+                                    current_revision: 1,
+                                    is_snapshot: false,
+                                    snapshot: None,
+                                    entries: if periodic { vec![record.clone()] } else { vec![] },
+                                });
+                            }
+                            _ => return,
+                        }
+                        if write_frame_async(&mut socket, &frame).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let limit = Duration::from_secs(3);
+    if periodic {
+        // No manual probe, read or writer calls. Only the actual periodic
+        // ticker can send these heartbeats after the peer accepted a sync.
+        tokio::time::timeout(limit, ready.notified()).await.unwrap();
+        tokio::time::timeout(limit, beats.acquire_many(3))
+            .await
+            .expect("periodic heartbeats stalled behind an acknowledged pull")
+            .unwrap()
+            .forget();
+        assert_eq!(pulls.load(Ordering::SeqCst), 1);
+        assert!(b.pull_mu.try_lock().is_err());
+
+        // A response to the old round must not apply in the new term.
+        {
+            let mut st = b.state.write().unwrap();
+            let higher = st.term + 1;
+            assert!(b.learn_locked(&mut st, higher));
+        }
+        finish.notify_one();
+        tokio::time::timeout(limit, ready.notified())
+            .await
+            .expect("the next round must request a fresh pull");
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
+        assert_eq!(b.store.current_revision(), 0);
+        assert!(b.pull_mu.try_lock().is_err());
+
+        // Never release the second response. Shutdown owns the whole pull.
+        tokio::time::timeout(limit, StorageBackend::stop(&b))
+            .await
+            .expect("shutdown waited for the peer");
+        assert!(b.pull_mu.try_lock().is_ok());
+        assert_eq!(b.store.current_revision(), 0);
+        server.abort();
+        let _ = server.await;
+        return;
+    }
+    let slow = tokio::spawn({
+        let b = b.clone();
+        async move { b.probe_peers().await }
+    });
+    tokio::time::timeout(limit, ready.notified()).await.unwrap();
+    assert!(b.pull_mu.try_lock().is_err());
+    assert!(b.probe_mu.try_lock().is_ok(), "probe gate held across sync");
+    tokio::time::timeout(limit, b.probe_peers()).await.unwrap();
+    let before = b.store.meta().0;
+    let result = tokio::time::timeout(limit, b.ensure_writer_synced()).await.unwrap();
+    assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    assert_eq!(b.store.meta().0, before, "writer claimed a term while behind");
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    let rec = entry(&b, 1, "/pushed", "fresh");
+    assert!(append(&b, "n1", before + 1, vec![rec]).await.ok);
+    let term = tokio::time::timeout(limit, b.ensure_writer_synced()).await.unwrap().unwrap();
+    assert!(term > before);
+    assert_eq!(b.store.current_revision(), 1);
+    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    assert!(!slow.is_finished());
+    finish.notify_one();
+    tokio::time::timeout(limit, slow).await.unwrap().unwrap();
+    assert!(b.pull_mu.try_lock().is_ok());
+    server.abort();
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_writer_rejects_a_sync_reply_short_of_the_advertised_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers.truncate(2);
+    c.peers[1].addr = sync_peer(SyncResp {
+        term: 1,
+        compact_revision: 0,
+        current_revision: 0,
+        is_snapshot: false,
+        snapshot: None,
+        entries: vec![],
+    }).await;
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    let result = b.ensure_writer_synced().await;
+    assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    assert_eq!(b.store.current_revision(), 0);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_changed_membership_invalidates_both_cached_and_queued_writer_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 0)).await;
+    let term = b.next_term(1);
+    b.claim_selected_term(term, 0).await.unwrap();
+    b.state.write().unwrap().writer_synced_term = term;
+    let gate = b.promise_mu.lock().await;
+    let pending = b.claim_selected_term(b.next_term(term), 0);
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let mut peers = b.peers();
+    peers.push(peer("n3", "127.0.0.1:1"));
+    peers.push(peer("n4", "127.0.0.1:1"));
+    b.apply_membership_local(peers, 7);
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    assert!(!b.cluster_role().0);
+    drop(gate);
+    assert!(matches!(pending.await, Err(BackendError::NoLeader)));
+    assert_eq!(b.state.read().unwrap().term, term);
+    assert!(matches!(b.ensure_writer_synced().await, Err(BackendError::NoLeader)));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_queued_writer_yields_after_probe_and_the_selected_writer_can_commit() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a = open_node(a_dir.path(), "n0").await;
+    end_loops(&a);
+    let mut config = cfg(b_dir.path(), "n1");
+    config.peers[0].addr = a.bound_peer_addr().unwrap().to_string();
+    let b = QuasarBackend::open(config).await.unwrap();
+    end_loops(&b);
+    let mut peers = a.peers();
+    peers[1].addr = b.bound_peer_addr().unwrap().to_string();
+    a.apply_membership_local(peers, 1);
+    b.ingest_heartbeat(beat("n2", 0)).await;
+    assert_eq!(b.cluster_role().1, "n1");
+    let before = b.state.read().unwrap().term;
+    let result = b.create_inner("/stale", vec![1], 0, false).await;
+    assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    assert_eq!(b.cluster_role().1, "n0");
+    assert_eq!(b.state.read().unwrap().term, before);
+    assert_eq!(b.store.current_revision(), 0);
+    let rev = a.create_inner("/fresh", vec![2], 0, false).await.unwrap();
+    assert_eq!(rev, 1);
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&a).await;
+    StorageBackend::stop(&b).await;
+}
+
+// Reproduce independently timed forward failures without sleeping through
+// the pause. All subsequent operations use the actual peer protocol.
+fn pass_over_for_test(b: &QuasarBackend, writer: &str) {
+    let since = Instant::now() - b.cfg.lease_timeout;
+    b.serving.lock().unwrap().insert(
+        writer.to_string(),
+        Serving::Failing { since, last: since, count: 1, level: 0 },
+    );
+    b.depose(writer);
+    assert!(b.serving.lock().unwrap()[writer].until().is_some());
+}
+
+#[tokio::test]
+async fn healthy_writes_converge_after_independent_forward_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = Vec::new();
+    let mut members = Vec::new();
+    for id in ["n0", "n1", "n2"] {
+        let b = open_node(&dir.path().join(id), id).await;
+        end_loops(&b);
+        members.push(peer(id, &b.bound_peer_addr().unwrap().to_string()));
+        nodes.push(b);
+    }
+    for b in &nodes {
+        b.apply_membership_local(members.clone(), 1);
+    }
+    for b in &nodes {
+        b.probe_peers().await;
+    }
+    pass_over_for_test(&nodes[1], "n0");
+    pass_over_for_test(&nodes[2], "n0");
+    pass_over_for_test(&nodes[2], "n1");
+    for b in &nodes {
+        assert_eq!(b.cluster_role().1, b.cfg.node_id);
+    }
+
+    let mut terms = Vec::new();
+    for i in 0..12 {
+        let caller = &nodes[i % nodes.len()];
+        let revision = caller.create_inner(&format!("/turn-{i}"), vec![1], 0, true).await.unwrap();
+        assert_eq!(revision, i as i64 + 1);
+        // A client need only wait for the majority. Complete the pending
+        // minority push as well, so no stale replica explains a new term.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while nodes.iter().any(|b| b.store.current_revision() != revision) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.unwrap();
+        terms.push(caller.store.meta().2);
+    }
+    let writers: Vec<_> = nodes.iter().map(|b| b.cluster_role().1).collect();
+    for b in &nodes {
+        StorageBackend::stop(b).await;
+    }
+    assert!(terms.iter().all(|t| *t == terms[0]), "committed terms: {terms:?}, writers: {writers:?}");
+    assert!(writers.iter().all(|id| id == "n0"));
+}
+
+#[tokio::test]
+async fn passover_recovery_requires_a_fresh_direct_writer_and_a_new_majority_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    let mut peers = b.peers();
+    peers.push(peer("n3", "127.0.0.1:1"));
+    peers.push(peer("n4", "127.0.0.1:1"));
+    b.apply_membership_local(peers, 7);
+    let before = Instant::now();
+    pass_over_for_test(&b, "n0");
+    let term = 5;
+    let first = entry(&b, term, "/one", "a");
+    assert!(append(&b, "n0", term, vec![first]).await.ok);
+    let report = |id: &str, revision| HeartbeatMsg {
+        term,
+        last_entry_term: term,
+        writer_id: "n0".into(),
+        ..beat(id, revision)
+    };
+    let writer = report("n0", 1);
+    let other = report("n1", 1);
+    let still_held = || assert!(b.serving.lock().unwrap().contains_key("n0"));
+    let matching = [writer.clone(), other.clone()];
+    b.reconsider_writer(7, before, &matching);
+    still_held();
+    let now = Instant::now();
+    b.reconsider_writer(6, now, &matching);
+    still_held();
+    for replies in [
+        vec![writer.clone(), writer.clone()],
+        vec![writer.clone(), report("outsider", 1)],
+        vec![other.clone(), report("n4", 1)],
+        vec![writer.clone(), report("n1", 2)],
+        vec![writer.clone(), HeartbeatMsg { last_entry_term: 4, ..other.clone() }],
+        vec![HeartbeatMsg { writer_id: "n1".into(), ..writer.clone() }, other.clone()],
+        vec![HeartbeatMsg { alive_count: 2, ..writer.clone() }, other.clone()],
+        vec![HeartbeatMsg { term: 6, ..writer.clone() }, other.clone()],
+    ] {
+        b.reconsider_writer(7, now, &replies);
+        still_held();
+    }
+    let busy = b.sync_mu.lock().await;
+    b.reconsider_writer(7, now, &matching);
+    still_held();
+    drop(busy);
+    b.reconsider_writer(7, now, &matching);
+    assert!(!b.serving.lock().unwrap().contains_key("n0"));
+    // A known old commit cannot rehabilitate the writer on a later pause.
+    pass_over_for_test(&b, "n0");
+    b.reconsider_writer(7, Instant::now(), &matching);
+    still_held();
+    let until = Instant::now() + Duration::from_secs(240);
+    b.serving.lock().unwrap().get_mut("n0").unwrap().step_down_until(until);
+    let second = entry(&b, term, "/two", "b");
+    assert!(append(&b, "n0", term, vec![second]).await.ok);
+    b.reconsider_writer(7, Instant::now(), &[report("n0", 2), report("n1", 2)]);
+    assert_eq!(b.serving.lock().unwrap()["n0"].until(), Some(until));
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_dead_writer_gets_a_full_lease_before_takeover_and_a_minority_cannot_continue() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(&dir.path().join("n1"), "n1").await;
+    let c = open_node(&dir.path().join("n2"), "n2").await;
+    end_loops(&b);
+    end_loops(&c);
+    let mut peers = b.peers();
+    peers[1].addr = b.bound_peer_addr().unwrap().to_string();
+    peers[2].addr = c.bound_peer_addr().unwrap().to_string();
+    b.apply_membership_local(peers.clone(), 1);
+    c.apply_membership_local(peers, 1);
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    b.ingest_heartbeat(beat("n2", 0)).await;
+    let original = b.state.read().unwrap().term;
+    let lease = b.cfg.lease_timeout;
+    let end = Instant::now();
+    let start = end - lease;
+    {
+        let mut serving = b.serving.lock().unwrap();
+        let w = serving.entry("n0".to_owned()).or_default();
+        assert!(w.failed(start, lease, 0).is_none());
+        assert!(w.failed(end - Duration::from_nanos(1), lease, 0).is_none());
+    }
+    assert_eq!(b.cluster_role().1, "n0");
+    assert!(matches!(b.create_inner("/too-early", vec![0], 0, false).await, Err(BackendError::NoLeader)));
+    assert_eq!(b.state.read().unwrap().term, original);
+    assert_eq!(b.serving.lock().unwrap().get_mut("n0").unwrap().failed(end, lease, 0), Some((lease, 3, lease)));
+    assert_eq!(b.cluster_role().1, "n1");
+    assert_eq!(b.create_inner("/after", vec![1], 0, false).await.unwrap(), 1);
+    assert_eq!(c.store.current_revision(), 1);
+    // No response from the former writer may be inferred from our own
+    // successful write to the remaining voter.
+    assert_eq!(b.cluster_role().1, "n1");
+    StorageBackend::stop(&c).await;
+    b.state.write().unwrap().alive.retain(|id, _| id == "n1");
+    assert!(!b.cluster_role().0);
+    assert!(matches!(b.ensure_writer_synced().await, Err(BackendError::NoLeader)));
+    assert_eq!(b.store.current_revision(), 1);
+    StorageBackend::stop(&b).await;
 }
 
 #[test]
@@ -3597,4 +4437,155 @@ fn idle_heartbeat_floor_raises_production_ticks_without_starving_short_test_leas
     )
     .unwrap();
     assert_eq!(cfg.heartbeat_interval, Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn catch_up_confirmed_times_out_within_budget_when_pull_mu_held_and_succeeds_on_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.rpc_timeout = Duration::from_millis(150);
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    assert!(b.read_follower().is_some());
+
+    // 1. Follower branch: pull_mu is held and applied revision never reaches target.
+    // The read's remaining RPC budget bounds the wait on either branch.
+    let held = b.pull_mu.lock().await;
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.catch_up_confirmed("other-responder", 5, read_mode(&b)),
+    )
+    .await
+    .expect("catch_up_confirmed hung instead of timing out within budget");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, Err(BackendError::NoLeader)), "{err:?}");
+    assert!(
+        elapsed >= Duration::from_millis(130) && elapsed < Duration::from_millis(600),
+        "expected timeout near 150ms budget, got {elapsed:?}"
+    );
+    assert!(b.pull_mu.try_lock().is_err());
+
+    // 2. Follower branch: applied >= target arrives via push within budget.
+    // Must succeed immediately without waiting for pull_mu or the deadline.
+    let b_push = Arc::clone(&b);
+    let waiter = tokio::spawn(async move {
+        b_push
+            .catch_up_confirmed("other-responder", 1, read_mode(&b_push))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let rec = entry(&b, 3, "/pushed-fast", "ok");
+    let push_started = Instant::now();
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_millis(200), waiter)
+        .await
+        .expect("catch_up_confirmed did not wake immediately on push")
+        .unwrap()
+        .unwrap();
+    assert!(push_started.elapsed() < Duration::from_millis(100));
+    assert!(b.pull_mu.try_lock().is_err());
+
+    // 3. Non-follower branch (e.g. writer rotated / self has no matching read_follower):
+    // waiting on pull_mu still spends the original round budget.
+    b.state.write().unwrap().current_writer = "n2".to_string();
+    assert!(b.read_follower().is_none());
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.catch_up_confirmed("other-responder", 5, read_mode(&b)),
+    )
+    .await
+    .expect("non-follower catch_up_confirmed hung behind pull_mu");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, Err(BackendError::NoLeader)), "{err:?}");
+    assert!(
+        elapsed >= Duration::from_millis(130) && elapsed < Duration::from_millis(600),
+        "expected non-follower timeout near 150ms budget, got {elapsed:?}"
+    );
+
+    drop(held);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn sync_rpc_against_silent_peer_releases_pull_mu_within_rpc_timeout() {
+    let silent = silent_peer().await;
+
+    // Test both cold (local_rev == 0, want_ack == true) and steady-state
+    // (local_rev > 0, incremental sync) pulls against a silent peer.
+    for seed_rev in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path(), "n2");
+        c.rpc_timeout = Duration::from_millis(200);
+        let b = QuasarBackend::open(c).await.unwrap();
+        end_loops(&b);
+        if seed_rev {
+            let rec = entry(&b, 3, "/seed", "v1");
+            b.store.commit_records_async(vec![rec]).await.unwrap();
+        }
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            b.catch_up_from(&silent, 5, false),
+        )
+        .await
+        .expect("sync_rpc hung past timeout bound");
+        let elapsed = started.elapsed();
+        assert!(matches!(res, Err(BackendError::NoLeader)), "{res:?}");
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "sync_rpc (seed_rev={seed_rev}) held pull_mu for {elapsed:?} (> 1x rpc_timeout=200ms)"
+        );
+        assert!(
+            b.pull_mu.try_lock().is_ok(),
+            "pull_mu remained locked after sync_rpc timed out"
+        );
+        StorageBackend::stop(&b).await;
+    }
+}
+
+#[tokio::test]
+async fn catch_up_confirmed_bounds_own_sync_rpc_even_if_peer_acks_and_stalls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            if let Ok(Some((mut frame, _))) = read_frame_async(&mut socket).await {
+                if frame.flags == SYNC_WANT_ACK {
+                    frame.flags = SYNC_ACCEPTED;
+                    frame.payload.clear();
+                    let _ = write_frame_async(&mut socket, &frame).await;
+                }
+            }
+            held.push(socket);
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.rpc_timeout = Duration::from_millis(200);
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        b.catch_up_confirmed(&addr, 5, read_mode(&b)),
+    )
+    .await
+    .expect("catch_up_confirmed waited for SNAPSHOT_TRANSFER_TIMEOUT instead of rpc_timeout");
+    let elapsed = started.elapsed();
+    assert!(matches!(res, Err(BackendError::NoLeader)), "{res:?}");
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "catch_up_confirmed sync_rpc took {elapsed:?} (rpc_timeout=200ms)"
+    );
+    assert!(b.pull_mu.try_lock().is_ok());
+
+    peer.abort();
+    StorageBackend::stop(&b).await;
 }

@@ -115,6 +115,9 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
         ("HANZO_K3S_VM_TAP", "tap-k3s0"),
         ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9182:9182"),
     ]));
+    // Keep the external-owner check active without colliding with the host guest.
+    let name = format!("svm-test-ready-{}", std::process::id());
+    cfg.name = name.clone();
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
     cfg.initial_backoff = Duration::from_millis(20);
@@ -141,22 +144,22 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     assert_eq!(st.restarts, 0);
     assert!(st.zap_endpoint.as_deref().is_some_and(|e| e.starts_with("zap+unix://")));
 
-    // Verify `job:system-vm:k3s-node` in memory-admission.json records the `hanzo-vm`
+    // Verify `job:system-vm:<name>` in memory-admission.json records the `hanzo-vm`
     // child PID rather than `hanzod`'s PID so `hanzo-engine` credits VM RSS accurately.
     let child_pid = st.pid.unwrap();
     assert_ne!(child_pid, std::process::id());
     let active = memory_admission::active_leases_at(&mem_ledger).unwrap();
     let vm_lease = active
         .iter()
-        .find(|l| l.model_id == "job:system-vm:k3s-node")
+        .find(|l| l.model_id == format!("job:system-vm:{name}"))
         .expect("system-vm lease must be present in memory-admission.json");
     assert_eq!(
         vm_lease.pid, child_pid,
         "system-vm lease must carry hanzo-vm child PID, not hanzod PID"
     );
 
-    let argv = std::fs::read_to_string(dir.path().join("system/k3s-node/argv")).unwrap();
-    assert!(argv.contains("--persist=k3s-node"));
+    let argv = std::fs::read_to_string(dir.path().join("system").join(&name).join("argv")).unwrap();
+    assert!(argv.lines().any(|arg| arg == format!("--persist={name}")));
     assert!(!argv.contains("--no-copy-rootfs"));
     assert!(argv.contains("--allow-absolute-mounts"));
     assert!(argv.contains("--net-tap=tap-k3s0"));
@@ -165,7 +168,7 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
     assert!(stopped.pid.is_none());
-    let events = std::fs::read_to_string(dir.path().join("system/k3s-node/events")).unwrap();
+    let events = std::fs::read_to_string(dir.path().join("system").join(&name).join("events")).unwrap();
     assert!(
         events.contains("eof") || events.contains("sigterm"),
         "expected graceful shutdown event, got {events:?}"
@@ -198,6 +201,8 @@ done
     let mem_ledger = dir.path().join("memory-admission.json");
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
     let mut cfg = SystemVmConfig::default();
+    let name = format!("svm-test-restart-{}", std::process::id());
+    cfg.name = name.clone();
     cfg.enabled = true;
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -229,7 +234,7 @@ done
     let active = memory_admission::active_leases_at(&mem_ledger).unwrap();
     let vm_lease = active
         .iter()
-        .find(|l| l.model_id == "job:system-vm:k3s-node")
+        .find(|l| l.model_id == format!("job:system-vm:{name}"))
         .expect("respawned system-vm lease must exist");
     assert_eq!(
         vm_lease.pid, respawned_pid,
@@ -266,6 +271,7 @@ done
 
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
     let mut cfg = SystemVmConfig::default();
+    cfg.name = format!("svm-test-admission-{}", std::process::id());
     cfg.enabled = true;
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -465,6 +471,8 @@ printf 'eof\n' >> "$ev"
     let mem_ledger = dir.path().join("memory-admission.json");
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
     let mut cfg = SystemVmConfig::default();
+    let name = format!("svm-test-stop-{}", std::process::id());
+    cfg.name = name.clone();
     cfg.enabled = true;
     cfg.boot_cmd = Some("k3s server".into());
     cfg.ready_timeout = Duration::from_secs(5);
@@ -484,7 +492,7 @@ printf 'eof\n' >> "$ev"
     let svm = SystemVm::with_host(ledger, cfg, host);
     svm.start("test").await.unwrap();
 
-    let events_path = dir.path().join("system/k3s-node/events");
+    let events_path = dir.path().join("system").join(&name).join("events");
     let spawned = proc::until(Duration::from_secs(3), || {
         let p = events_path.clone();
         async move {
@@ -643,6 +651,15 @@ fn cmdline_persist_conflict_detection_handles_both_flag_forms() {
 
     assert!(cmdline_holds_persist_disk(split_form, "dgx-k3s"));
     assert!(cmdline_holds_persist_disk(eq_form, "dgx-k3s"));
+    let pinned = b"hanzo-vm\0--require-existing-persist=7:81\0run\0--stdio\0--persist=dgx-k3s\0";
+    let split_pin = b"hanzo-vm\0--require-existing-persist\x007:81\0run\0--persist\0dgx-k3s\0";
+    assert!(cmdline_holds_persist_disk(pinned, "dgx-k3s"));
+    assert!(cmdline_holds_persist_disk(split_pin, "dgx-k3s"));
+    assert!(!cmdline_holds_persist_disk(pinned, "dgx"));
+    assert!(!cmdline_holds_persist_disk(
+        b"hanzo-vm\0other\0run\0--persist=dgx-k3s\0",
+        "dgx-k3s"
+    ));
     assert!(!cmdline_holds_persist_disk(other_disk, "dgx-k3s"));
     assert!(!cmdline_holds_persist_disk(other_bin, "dgx-k3s"));
 }
@@ -662,9 +679,10 @@ done
     );
     let mem_ledger = dir.path().join("memory-admission.json");
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let name = format!("svm-test-lock-{}", std::process::id());
     let mut cfg = SystemVmConfig::from_lookup(lookup_map(&[
         ("HANZO_K3S_VM_ENABLED", "1"),
-        ("HANZO_K3S_VM_NAME", "test-lock-busy-vm"),
+        ("HANZO_K3S_VM_NAME", name.as_str()),
     ]));
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -672,7 +690,7 @@ done
     cfg.max_backoff = Duration::from_millis(80);
 
     // Pre-acquire the exclusive VM lock to prove supervisor refuses duplicate launch and backs off.
-    let vm_dir = dir.path().join("system/test-lock-busy-vm");
+    let vm_dir = dir.path().join("system").join(&name);
     std::fs::create_dir_all(&vm_dir).unwrap();
     let held_lock = VmLock::acquire(&vm_dir.join("vm.lock")).unwrap();
 
@@ -794,7 +812,16 @@ exit 0
                     assert_eq!(list.len(), 3);
                     assert_eq!(list.get(0).unwrap(), "/bin/sh");
                     assert_eq!(list.get(1).unwrap(), "-lc");
-                    assert_eq!(list.get(2).unwrap(), "/opt/hanzo-stage3/boot-k3s-node.sh");
+                    let cmd = list.get(2).unwrap();
+                    assert!(
+                        cmd.starts_with("export GOGC=20 GOMEMLIMIT=768MiB; /opt/hanzo-stage3/boot-k3s-node.sh "),
+                        "unexpected ZAP spawn cmd: {cmd}"
+                    );
+                    assert!(cmd.contains("--kube-controller-manager-arg=leader-elect-lease-duration=120s"));
+                    assert!(cmd.contains("--kube-controller-manager-arg=leader-elect-renew-deadline=90s"));
+                    assert!(cmd.contains("--kube-controller-manager-arg=leader-elect-retry-period=15s"));
+                    assert!(cmd.contains("--kube-scheduler-arg=leader-elect-lease-duration=120s"));
+                    assert!(cmd.contains("--kube-cloud-controller-manager-arg=leader-elect-lease-duration=120s"));
                     got_spawn_srv.store(true, Ordering::Release);
                     let resp = vm_zap::encode_spawn_resp(req_id, 77);
                     vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
@@ -840,4 +867,67 @@ exit 0
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     assert!(got_kill.load(Ordering::Acquire));
     assert!(got_shutdown.load(Ordering::Acquire));
+}
+
+#[test]
+fn k3s_heap_bounds_and_leader_election_hardening_in_effective_boot_cmd() {
+    let mut cfg = SystemVmConfig::default();
+    assert_eq!(cfg.k3s_gogc, DEFAULT_K3S_GOGC);
+    assert_eq!(cfg.k3s_gogc, 20);
+    assert_eq!(cfg.k3s_gomemlimit, "768MiB");
+
+    cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh --node-name evo".into());
+    let rendered = cfg.effective_boot_cmd().unwrap();
+    assert!(rendered.starts_with("export GOGC=20 GOMEMLIMIT=768MiB; /opt/hanzo-stage3/boot-k3s-node.sh --node-name evo "));
+    for expected in [
+        "--kube-controller-manager-arg=leader-elect-lease-duration=120s",
+        "--kube-controller-manager-arg=leader-elect-renew-deadline=90s",
+        "--kube-controller-manager-arg=leader-elect-retry-period=15s",
+        "--kube-scheduler-arg=leader-elect-lease-duration=120s",
+        "--kube-scheduler-arg=leader-elect-renew-deadline=90s",
+        "--kube-scheduler-arg=leader-elect-retry-period=15s",
+        "--kube-cloud-controller-manager-arg=leader-elect-lease-duration=120s",
+        "--kube-cloud-controller-manager-arg=leader-elect-renew-deadline=90s",
+        "--kube-cloud-controller-manager-arg=leader-elect-retry-period=15s",
+    ] {
+        assert!(rendered.contains(expected), "missing {expected} in {rendered}");
+    }
+
+    // Direct `k3s server` also receives hardened leader-election flags.
+    cfg.boot_cmd = Some("k3s server --write-kubeconfig-mode=644".into());
+    let direct = cfg.effective_boot_cmd().unwrap();
+    assert!(direct.contains("export GOGC=20 GOMEMLIMIT=768MiB; k3s server --write-kubeconfig-mode=644 "));
+    assert!(direct.contains("--kube-controller-manager-arg=leader-elect-lease-duration=120s"));
+
+    // Custom / smoke-test / compound scripts still get GOGC + GOMEMLIMIT without injecting flags.
+    cfg.boot_cmd = Some("/run/hanzo-guest/boot-dgx-k3s.sh".into());
+    assert_eq!(
+        cfg.effective_boot_cmd().as_deref(),
+        Some("export GOGC=20 GOMEMLIMIT=768MiB; /run/hanzo-guest/boot-dgx-k3s.sh")
+    );
+    cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh --smoke-test".into());
+    assert_eq!(
+        cfg.effective_boot_cmd().as_deref(),
+        Some("export GOGC=20 GOMEMLIMIT=768MiB; /opt/hanzo-stage3/boot-k3s-node.sh --smoke-test")
+    );
+
+    // Env overrides & strict GOMEMLIMIT validation prevent shell injection.
+    let tuned = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_GOGC", "25"),
+        ("HANZO_K3S_GOMEMLIMIT", "640MiB"),
+        ("HANZO_K3S_VM_BOOT_CMD", "k3s server"),
+    ]));
+    assert!(tuned.validate().is_ok());
+    assert_eq!(tuned.k3s_gogc, 25);
+    assert_eq!(tuned.k3s_gomemlimit, "640MiB");
+    assert!(tuned.effective_boot_cmd().unwrap().starts_with("export GOGC=25 GOMEMLIMIT=640MiB; "));
+
+    for bad in ["", "0MiB", "768MiB; rm -rf /", "abc", "-10MiB"] {
+        let mut invalid = SystemVmConfig::default();
+        invalid.k3s_gomemlimit = bad.into();
+        assert!(invalid.validate().is_err(), "expected '{bad}' to be rejected");
+    }
+    let mut off = SystemVmConfig::default();
+    off.k3s_gomemlimit = "off".into();
+    assert!(off.validate().is_ok());
 }

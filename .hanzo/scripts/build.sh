@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build hanzod and hanzo-chain for the architecture of THIS machine, prove the
-# result runs, and write dist/<arch>/: tarballs, checksums, SBOMs, provenance and
-# (when a signing key is present) detached signatures. Nothing is cross-compiled.
+# result runs, and write local test packages, checksums, SBOMs and provenance.
+# Nothing is cross-compiled or released.
 set -euo pipefail
 
 want=${1:?usage: build.sh amd64|arm64}
@@ -45,7 +45,7 @@ for bin in hanzod hanzo-chain; do
   # Fixed owner, order and mtime: the same tree always packs to the same bytes.
   tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
       -czf "$out/$asset" -C target/release "$bin"
-  (cd "$out" && sha256sum "$asset" > "$asset.sha256")
+  (cd "$out" && sha256sum "$asset" > "$asset.sha256" && sha256sum -c "$asset.sha256")
 done
 
 # SBOM: CycloneDX, one per shipped binary, from the locked dependency graph.
@@ -64,7 +64,7 @@ if git status --porcelain --untracked-files=all | grep -qv '^?? dist/'; then
 fi
 
 bash "$here/provenance.sh" "linux-$want" "$out"
-bash "$here/sign.sh" "$out"
+echo "Source check only. Not for distribution." > "$out/UNSIGNED"
 
 (cd "$out" && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp "SHA256SUMS-$want")
 echo "== artifacts for linux-$want @ $sha"

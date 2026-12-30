@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ha::cluster::{QuasarBackend, QuasarConfig};
-use crate::ha::keeper_adapter::KeeperAdapter;
+use crate::ha::quasar_tree::QuasarTree;
 use crate::ha::quasar_zap::{
     build_pure_pq_client_connector, decode_zap_node_id_handshake, decode_zap_raw,
     encode_zap_node_id_handshake, read_le_frame, unwrap_zap_correlated, write_le_frame,
@@ -175,7 +175,7 @@ async fn pure_pq_zap_kv_and_watch_roundtrip() {
     let qb = QuasarBackend::open(qcfg).await.unwrap();
     qb.start().await.unwrap();
     let backend: Arc<dyn StorageBackend> = Arc::new(qb);
-    let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+    let tree = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
     let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("kv-zap-test");
     let srv_cfg = QuasarZapServerConfig {
@@ -190,7 +190,7 @@ async fn pure_pq_zap_kv_and_watch_roundtrip() {
         },
         ..Default::default()
     };
-    let srv = QuasarZapServer::serve(adapter, "127.0.0.1:0", srv_cfg)
+    let srv = QuasarZapServer::serve(tree, "127.0.0.1:0", srv_cfg)
         .await
         .expect("serve quasar zap");
     assert!(srv.tls_enabled);
@@ -497,22 +497,16 @@ async fn pure_pq_zap_kv_and_watch_roundtrip() {
 #[tokio::test]
 #[ignore]
 async fn live_go_interop_quasar_zap_kv_server() {
-    let cert_dir = std::env::var("QUASAR_ZAP_INTEROP_CERT_DIR")
-        .expect("QUASAR_ZAP_INTEROP_CERT_DIR must be set");
-    let ready_file = std::env::var("QUASAR_ZAP_INTEROP_READY_FILE")
-        .expect("QUASAR_ZAP_INTEROP_READY_FILE must be set");
-    let stop_file = std::env::var("QUASAR_ZAP_INTEROP_STOP_FILE")
-        .expect("QUASAR_ZAP_INTEROP_STOP_FILE must be set");
-
-    std::fs::create_dir_all(&cert_dir).unwrap();
+    let dir = std::path::Path::new("/fixtures/quasar");
+    std::fs::create_dir(dir).unwrap();
+    let cert_dir = dir.join("pki");
+    std::fs::create_dir(&cert_dir).unwrap();
     let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("go-rust-interop");
-    std::fs::write(format!("{cert_dir}/ca.pem"), &pki.ca_cert_pem).unwrap();
-    std::fs::write(format!("{cert_dir}/client.pem"), &pki.client_cert_pem).unwrap();
-    std::fs::write(format!("{cert_dir}/client-key.pem"), &pki.client_key_pem).unwrap();
-
-    let dir = TempDir::new().unwrap();
+    std::fs::write(cert_dir.join("ca.pem"), &pki.ca_cert_pem).unwrap();
+    std::fs::write(cert_dir.join("client.pem"), &pki.client_cert_pem).unwrap();
+    std::fs::write(cert_dir.join("client-key.pem"), &pki.client_key_pem).unwrap();
     let qcfg = QuasarConfig {
-        data_dir: dir.path().join("quasar"),
+        data_dir: dir.join("store"),
         node_id: "hanzod-interop-0".into(),
         listen_addr: String::new(),
         advertise_addr: String::new(),
@@ -528,7 +522,7 @@ async fn live_go_interop_quasar_zap_kv_server() {
     let qb = QuasarBackend::open(qcfg).await.unwrap();
     qb.start().await.unwrap();
     let backend: Arc<dyn StorageBackend> = Arc::new(qb);
-    let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+    let tree = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
     let srv_cfg = QuasarZapServerConfig {
         node_id: "hanzod-interop-0".into(),
@@ -542,15 +536,16 @@ async fn live_go_interop_quasar_zap_kv_server() {
         },
         ..Default::default()
     };
-    let srv = QuasarZapServer::serve(adapter, "127.0.0.1:0", srv_cfg)
+    let srv = QuasarZapServer::serve(tree, "127.0.0.1:0", srv_cfg)
         .await
         .expect("serve interop quasar zap");
 
-    std::fs::write(&ready_file, srv.listen_addr.to_string()).unwrap();
+    std::fs::write(dir.join("address"), srv.listen_addr.to_string()).unwrap();
+    std::fs::rename(dir.join("address"), dir.join("ready")).unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
-        if std::path::Path::new(&stop_file).exists() {
+        if dir.join("stop").exists() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -208,6 +208,10 @@ impl BChainVm {
         Ok(Self { qchain, state: Mutex::new(st) })
     }
 
+    pub(super) fn hold_validator_writes(&self) {
+        self.state.lock().unwrap().core.validator_hold = true;
+    }
+
     /// Current accepted B-Chain height.
     pub fn height(&self) -> u64 {
         self.state.lock().unwrap().core.tip_height
@@ -525,6 +529,9 @@ impl Vm for BChainVm {
     }
 
     fn call(&self, method: &str, params: &Value) -> Result<Value, Error> {
+        if method.starts_with("bvm.submit") {
+            self.state.lock().unwrap().core.require_writable()?;
+        }
         match method {
             "bvm.getHeight" => {
                 let (qh, qtip, _, _) = self.qchain.tip_snapshot();

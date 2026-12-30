@@ -605,6 +605,7 @@ pub(crate) struct NativeChainCore {
     pub(crate) blocks_by_id: BTreeMap<Id, NativeBlock>,
     pub(crate) pending: BTreeMap<Id, NativeBlock>,
     block_log: Option<FlatLog>,
+    validator_hold: bool,
 }
 
 impl NativeChainCore {
@@ -621,6 +622,7 @@ impl NativeChainCore {
             blocks_by_id: BTreeMap::new(),
             pending: BTreeMap::new(),
             block_log: None,
+            validator_hold: false,
         }
     }
 
@@ -694,7 +696,17 @@ impl NativeChainCore {
         Ok(blk)
     }
 
+    // Unavailable is terminal in Rpc::answer. BadRequest/NoMethod/NotFound
+    // may forward the original request to an archive.
+    fn require_writable(&self) -> Result<(), Error> {
+        if self.validator_hold {
+            return Err(Error::Unavailable("native bridge writes held pending consensus".into()));
+        }
+        Ok(())
+    }
+
     pub(crate) fn accept_block(&mut self, blk: NativeBlock) -> Result<Id, Error> {
+        self.require_writable()?;
         if blk.chain_code != self.chain_code {
             return Err(Error::Invalid("wrong native chain_code".into()));
         }
@@ -724,6 +736,7 @@ impl NativeChainCore {
     }
 
     pub(crate) fn parse_into_pending(&mut self, raw: &[u8]) -> Result<Box<dyn Block>, Error> {
+        self.require_writable()?;
         let blk = NativeBlock::unmarshal(raw)?;
         if blk.chain_code != self.chain_code {
             return Err(Error::Invalid("wrong native chain_code".into()));
@@ -882,7 +895,22 @@ pub struct NativeChainSuite {
 }
 
 impl NativeChainSuite {
-    /// Open durable flat-file ledgers for all 6 native chains under `data`.
+    /// MultiNode has validated committee membership before opening this suite.
+    /// Its B and M/T journals currently advance locally, without an agreed block.
+    /// Hold them after replay, before publishing any handles, independent of
+    /// peer connectivity, Q height or reported committee quorum.
+    pub fn open_validator(
+        data: &Path,
+        qchain: Arc<QChainVm>,
+        committee_provider: MpcCommitteeProvider,
+    ) -> Result<Self, String> {
+        let suite = Self::open(data, qchain, committee_provider)?;
+        suite.bchain.hold_validator_writes();
+        suite.mchain.hold_validator_writes();
+        Ok(suite)
+    }
+
+    /// Open standalone durable ledgers. Validators must use `open_validator`.
     pub fn open(
         data: &Path,
         qchain: Arc<QChainVm>,
@@ -950,3 +978,6 @@ impl NativeChainSuite {
         rpc
     }
 }
+
+#[cfg(test)]
+mod validator_tests;

@@ -4,7 +4,7 @@
 //! Private K3s bootstrap transport. Cross-VM connections require a dedicated
 //! mutual TLS identity in addition to the hypervisor's host socket ownership.
 //! These operations use the same flat MVCC keys and consensus as the API server.
-//! They are deliberately unavailable on the network-facing Keeper endpoint.
+//! They are deliberately unavailable on the network-facing Quasar ZAP endpoint.
 
 use super::backend::{BackendError, KeyValue, StorageBackend};
 use super::quasar_zap::{
@@ -432,7 +432,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires a K3S_SOURCE checkout containing the native bootstrap client"]
+    #[ignore = "requires the isolated Hanzo Factory K3s checkout"]
     async fn k3s_go_interop() {
         use crate::ha::quasar_zap::tests::generate_named_pure_pq_pki;
         let dir = tempfile::tempdir().unwrap();
@@ -476,8 +476,7 @@ mod tests {
             .unwrap()
             .is_err());
         let status = tokio::process::Command::new("go")
-            .current_dir(std::env::var("K3S_SOURCE").unwrap())
-            .env("K3S_BOOTSTRAP_ZAP_TEST_SOCKET", path)
+            .current_dir("/k3s")
             .env("K3S_BOOTSTRAP_ZAP_TLS_DIR", client)
             .args([
                 "test",
@@ -487,7 +486,10 @@ mod tests {
                 "-run",
                 "^TestRustInterop$",
                 "-v",
+                "-args",
+                "-bootstrap-fixture",
             ])
+            .arg(dir.path())
             .status()
             .await
             .unwrap();

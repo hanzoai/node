@@ -32,8 +32,9 @@ pub const WINDOWS_TASK_NAME: &str = "HanzoNode";
 
 /// Renders the canonical Linux `hanzo.service` systemd unit file.
 ///
-/// Uses `KillMode=process` so restarting `hanzo.service` during rolling upgrades
-/// never sends SIGTERM/SIGKILL to child or sibling `hanzo-vm` / `k3s-node` processes.
+/// `KillMode=process` limits signals sent by the manager to its main process.
+/// A directly owned SystemVm still stops on daemon shutdown. See
+/// `cluster/external-owner.md` before planning a daemon-only upgrade.
 ///
 /// When `system == true`, `hanzod` is locked down as the dedicated unprivileged
 /// `hanzo` system user jailed in `/home/hanzo` (`ProtectHome=tmpfs` +
@@ -135,8 +136,8 @@ WantedBy={wanted_by}\n"
 
 /// Configuration for the independent Linux `hanzo-vm-k3s.service` systemd unit.
 ///
-/// Decoupling `hanzo-vm` / `k3s-node` into its own unit (matching `dgx`'s layout)
-/// lets `hanzo.service` perform rolling upgrades without disrupting the k3s VM.
+/// Unit configuration alone cannot transfer a running SystemVm. It does
+/// not qualify the guest boot, disk pins, independent ownership or rollback.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxVmUnitConfig {
@@ -184,9 +185,9 @@ fn systemd_quote_arg(arg: &str) -> String {
 
 /// Renders the independent Linux `hanzo-vm-k3s.service` systemd unit file.
 ///
-/// Intentionally orders `After=network-online.target hanzo.service` WITHOUT
-/// `PartOf=` or `BindsTo=` so `systemctl restart hanzo.service` never restarts
-/// or kills the k3s VM.
+/// `After=` orders start jobs. This renderer omits `PartOf=` and `BindsTo=`,
+/// but it does not establish independent ownership or preserve a direct
+/// child through hanzod shutdown. Check the effective units and cgroups.
 #[allow(dead_code)]
 pub fn render_linux_vm_systemd_unit(cfg: &LinuxVmUnitConfig) -> String {
     let home_str = cfg.home.display();

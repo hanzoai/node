@@ -124,6 +124,7 @@ impl Reconciler {
     /// Observe actual runtime/platform/application health and restart crashed desired workloads
     /// subject to per-target bounded exponential backoff.
     pub async fn reconcile_once(&self, who: &str) -> Result<Value, (u16, String)> {
+        self.require_local_control()?;
         let mut st = self.state.lock().await;
         let drifted = self.sync_locked(&mut st).await;
         let now = Instant::now();

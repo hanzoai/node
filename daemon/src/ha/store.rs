@@ -426,6 +426,25 @@ impl MvccStore {
         )
     }
 
+    /// Revision and entry term are published separately. Only an idle,
+    /// healthy store can prove a durable tip without waiting on a write.
+    pub(super) fn matches_durable_tip(&self, revision: i64, term: u64, compact: i64) -> bool {
+        if self.current_revision() != revision {
+            return false;
+        }
+        let Ok(_stable) = self.commit_mu.try_lock() else {
+            return false;
+        };
+        let (local_term, rev, last, compacted) = self.meta();
+        self.durable()
+            && !self.failed()
+            && !self.closed.load(Ordering::Acquire)
+            && local_term == term
+            && rev == revision
+            && last == term
+            && compacted >= compact
+    }
+
     pub fn set_term(&self, new_term: u64) {
         let mut cur = self.term.load(Ordering::Relaxed);
         while new_term > cur {

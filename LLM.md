@@ -2,6 +2,12 @@
 
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
 
+Quasar opens at most one additional multiplexed repair lane per peer address on demand for snapshot pushes and multiplexed syncs. One repair can use this lane at a time. Read barriers share one on-demand connection per peer, separate from heartbeats, appends and repairs. A serial peer waiting on disk cannot hold up a quorum read. A reader observing its own pending write waits only for the remainder of its quorum round. The separate acknowledged sync path is unchanged. A repair still cannot vote for a write. If the other replica refuses, the writer must wait for the snapshot and a positive append response or report the existing failure outcome. The snapshot deadline and durable install are unchanged.
+
+A Quasar read-index catch-up shares the remaining quorum round deadline (RPC timeout capped at two seconds) across queueing, transfer including the snapshot fallback, and waiting to apply. An expired or invalidated round cannot authorize a read. A started durable operation finishes before releasing its gate, even after the deadline. After a forwarded write succeeds, its local catch-up spends at most one RPC timeout capped at ten seconds. The writer’s original answer stands even if catch-up expires. Incremental sync retries share one RPC timeout. Cold, forced and compacted transfers keep the snapshot allowance. A slow replica may need periodic replication to catch up before it can serve linearizable reads.
+
+For HA qualification use a Hanzo Factory Linux VM with isolated user namespaces and a dedicated Go cache. Pass absolute paths to `scripts/check-ha-interop.sh` in order for the hanzod libtest binary, native KV server, ZAP module, HA gateway and K3s checkout. The optional last argument is the matching musl library directory. The checkout must accept `-bootstrap-fixture` and `-quasar-fixture`. The sandbox generates fresh identities and runs the two native KV cases, Go bootstrap and Quasar KV/watch on private loopback. Require four passes and exit zero. The ordinary Rust suite skips these cross-project cases.
+
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
 
 `hanzod` — the single unified Hanzo daemon and sole Desktop, Bot, and Team backend per machine (v0.4.0, HIP-0106 / HIP-1330 / HIP-1400). Rust. One binary.
@@ -238,6 +244,23 @@ backends (python-sdk `pkg/hanzo-research`).
 
 ## Schedulable capacity (`/v1/node/capacity`)
 
+On Linux, a noninteractive research workspace job runs through
+`research::runner::run_command_bounded`. Before the shell starts,
+`capacity::confine` sets the child's nice value to at least 10 and its
+I/O class to idle even without a CPU cap. Descendants inherit that starting
+priority. Failure to apply it fails the spawn. It does not reprioritize
+existing jobs or guarantee a disk bandwidth ceiling. Keep this policy at
+the job boundary. The shared process helpers also launch services, the
+system VM and foreground tools. A process name alone cannot identify a job.
+
+When a writable cgroup v2 job subgroup exists, the daemon opens its
+`cgroup.procs` once before spawning the job. The child moves itself through
+that descriptor before exec. `HANZO_JOB_CGROUP_PROCS` can select a delegated
+subgroup under `/sys/fs/cgroup`. The defaults are `research.slice/jobs` and
+`hanzo-build.slice/jobs`, in that order. If delegation is absent or revoked,
+CPU affinity, nice and idle I/O still apply. This creates no idle runner or
+resource reservation.
+
 `node.capacity` in `hanzod.json` (`daemon/src/capacity.rs`) says how much of the machine the
 schedulers may use: `{"gpu": bool, "cpus": N, "memory_gib": N, "windows": [{"days":
 "mon-fri"|"sat,sun"|"daily"|"fri-mon", "from": "22:00", "to": "07:00", "gpu"|"cpus"|"memory_gib"}]}`.
@@ -406,7 +429,12 @@ primary fenced at the lease epoch, and for no more than five minutes from the fi
 (a working probe restarts the count). Past either, the renewal is withheld and the engine fenced,
 so a process that answers where the server should be, or a certificate left broken, pins nothing.
 The reason is in the hanzod log (`hanzod ha pg probe misconfigured`). Fix the certificate or the
-CA; the next probe recovers.
+CA. The next probe recovers.
+
+When a current writer fails verification, the elector runs its configured demotion hook before
+reporting the withheld renewal to the ledger. It retains the elector lock during that transition.
+A blocked ledger head read consumes at most one renewal interval and a single reporting slot.
+A timed-out read cannot start an append. Once a durable block write begins it must settle.
 
 `HANZO_HA_PG_ADDR` is the address standbys dial: an IP and a port (`10.0.0.57:5432`,
 `[2001:db8::1]:5432`), parsed whole; a name or anything else stops hanzod starting. The hook

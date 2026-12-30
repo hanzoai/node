@@ -4,17 +4,16 @@
 //! Native Pure-PQ ZAP Quasar Coordination Service (`0x39`–`0x3D`) inside `hanzod`.
 //!
 //! Speaks the exact byte-for-byte binary wire contract of:
-//! - Hanzo Datastore C++ `Coordination::QuasarClient` (`src/Common/ZooKeeper/QuasarWire.{h,cpp}`)
+//! - Hanzo Datastore C++ `Coordination::QuasarClient` (`src/Common/QuasarWire.{h,cpp}`)
 //! - `hanzoai/ha/quasar/client_zap.go` (`lux.network/zap` v1.2.14 framing)
 //!
-//! Backed directly by `hanzod`'s shared `QuasarBackend` + `KeeperAdapter` state machine
-//! over fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`), eliminating
-//! any standalone `quasarkeeper` process and legacy ZooKeeper `:9181` Jute framing.
+//! Backed directly by `hanzod`'s shared `QuasarBackend` + `QuasarTree` state machine
+//! over fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`).
 
 use crate::ha::backend::BackendError;
-use crate::ha::keeper_adapter::{
-    Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, WatchEventType,
-    ZNodeStat, SESSION_PASSWORD_LEN,
+use crate::ha::quasar_tree::{
+    Acl, CreateMode, QuasarTree, QuasarTreeError, QuasarTreeOp, QuasarTreeOpResult, WatchEventType,
+    QuasarTreeStat, SESSION_PASSWORD_LEN,
 };
 use crate::ha::zap::configure_low_latency_tcp;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -98,7 +97,7 @@ pub const QUASAR_FIPS_MLDSA_CONTEXT: &[u8] = b"Hanzo/HA/Quasar/v1";
 
 const BLS_QUASAR_DST: &[u8] = b"HANZO_HA_QUASAR_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
-// ZooKeeper / ClickHouse Keeper OpNum values (Coordination::OpNum)
+// LP-0400 / QuasarTree OpNum values (Coordination::OpNum)
 pub const OP_CLOSE: i32 = -11;
 pub const OP_ERROR: i32 = -1;
 pub const OP_CREATE: i32 = 1;
@@ -127,7 +126,7 @@ pub const OP_FILTERED_LIST_WITH_STATS_AND_DATA: i32 = 506;
 pub const OP_LIST_RECURSIVE: i32 = 507;
 pub const OP_LIST_WITH_OPTIONS: i32 = 508;
 
-// ZooKeeper / ClickHouse Keeper Error codes (Coordination::Error)
+// LP-0400 / QuasarTree Error codes (Coordination::Error)
 pub const ZOK: i32 = 0;
 pub const ZSYSTEMERROR: i32 = -1;
 pub const ZRUNTIMEINCONSISTENCY: i32 = -2;
@@ -1120,7 +1119,7 @@ pub(crate) fn verify_negotiated_client_tls(conn: &rustls::ClientConnection) -> R
     Ok(())
 }
 
-// ── Keeper JSON Wire Schema (1-to-1 with QuasarWire.cpp & quasarkeeper) ────────
+// ── QuasarTree JSON Wire Schema (1-to-1 with Datastore QuasarClient) ────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct WireAcl {
@@ -1175,8 +1174,8 @@ struct WireStat {
     pzxid: i64,
 }
 
-impl From<ZNodeStat> for WireStat {
-    fn from(s: ZNodeStat) -> Self {
+impl From<QuasarTreeStat> for WireStat {
+    fn from(s: QuasarTreeStat) -> Self {
         Self {
             czxid: s.czxid,
             mzxid: s.mzxid,
@@ -1193,7 +1192,7 @@ impl From<ZNodeStat> for WireStat {
     }
 }
 
-impl From<WireStat> for ZNodeStat {
+impl From<WireStat> for QuasarTreeStat {
     fn from(w: WireStat) -> Self {
         Self {
             czxid: w.czxid,
@@ -1212,7 +1211,7 @@ impl From<WireStat> for ZNodeStat {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WireKeeperReq {
+struct WireTreeReq {
     #[serde(default)]
     xid: i64,
     #[serde(default)]
@@ -1240,10 +1239,10 @@ struct WireKeeperReq {
     #[serde(default)]
     stat_to_check: Option<WireStat>,
     #[serde(default)]
-    sub_requests: Vec<WireKeeperReq>,
+    sub_requests: Vec<WireTreeReq>,
 }
 
-impl WireKeeperReq {
+impl WireTreeReq {
     fn decoded_data(&self) -> Result<Vec<u8>, String> {
         match &self.data {
             None => Ok(Vec::new()),
@@ -1284,12 +1283,12 @@ struct WireMutation {
     #[serde(default)]
     password: Vec<u8>,
     #[serde(default)]
-    request: Option<WireKeeperReq>,
+    request: Option<WireTreeReq>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[allow(non_snake_case)]
-struct WireKeeperResp {
+struct WireTreeResp {
     XID: i64,
     Zxid: i64,
     Err: i32,
@@ -1302,7 +1301,7 @@ struct WireKeeperResp {
     ChildData: Vec<String>,
     ACLs: Vec<WireAcl>,
     SyncPath: String,
-    SubResps: Vec<WireKeeperResp>,
+    SubResps: Vec<WireTreeResp>,
     MultiFailed: bool,
 }
 
@@ -1318,28 +1317,28 @@ fn batch_failure(applied: usize, total: usize, err: &str) -> String {
     }
 }
 
-fn keeper_err_to_zk(err: &KeeperError) -> i32 {
+fn tree_err_to_code(err: &QuasarTreeError) -> i32 {
     match err {
-        KeeperError::NoNode(_) => ZNONODE,
-        KeeperError::NoAuth(_) => ZNOAUTH,
-        KeeperError::NodeExists(_) => ZNODEEXISTS,
-        KeeperError::NotEmpty(_) => ZNOTEMPTY,
-        KeeperError::BadVersion { .. } => ZBADVERSION,
-        KeeperError::NoChildrenForEphemerals(_) => ZNOCHILDRENFOREPHEMERALS,
-        KeeperError::SessionExpired(_) => ZSESSIONEXPIRED,
-        KeeperError::InvalidAcl(_) => ZINVALIDACL,
-        KeeperError::AuthFailed(_) => ZAUTHFAILED,
-        KeeperError::BadArguments(_) => ZBADARGUMENTS,
-        KeeperError::Backend(BackendError::NoLeader | BackendError::OutcomeUnknown(_)) => ZCONNECTIONLOSS,
-        KeeperError::Backend(_) => ZSYSTEMERROR,
+        QuasarTreeError::NoNode(_) => ZNONODE,
+        QuasarTreeError::NoAuth(_) => ZNOAUTH,
+        QuasarTreeError::NodeExists(_) => ZNODEEXISTS,
+        QuasarTreeError::NotEmpty(_) => ZNOTEMPTY,
+        QuasarTreeError::BadVersion { .. } => ZBADVERSION,
+        QuasarTreeError::NoChildrenForEphemerals(_) => ZNOCHILDRENFOREPHEMERALS,
+        QuasarTreeError::SessionExpired(_) => ZSESSIONEXPIRED,
+        QuasarTreeError::InvalidAcl(_) => ZINVALIDACL,
+        QuasarTreeError::AuthFailed(_) => ZAUTHFAILED,
+        QuasarTreeError::BadArguments(_) => ZBADARGUMENTS,
+        QuasarTreeError::Backend(BackendError::NoLeader | BackendError::OutcomeUnknown(_)) => ZCONNECTIONLOSS,
+        QuasarTreeError::Backend(_) => ZSYSTEMERROR,
     }
 }
 
-fn req_to_keeper_op(req: &WireKeeperReq) -> Result<KeeperOp, i32> {
+fn req_to_tree_op(req: &WireTreeReq) -> Result<QuasarTreeOp, i32> {
     match req.op {
         OP_CREATE | OP_CREATE2 | OP_CREATE_CONTAINER | OP_CREATE_TTL => {
             let data = req.decoded_data().map_err(|_| ZMARSHALLINGERROR)?;
-            Ok(KeeperOp::Create {
+            Ok(QuasarTreeOp::Create {
                 path: req.path.clone(),
                 data,
                 mode: req.create_mode(),
@@ -1348,7 +1347,7 @@ fn req_to_keeper_op(req: &WireKeeperReq) -> Result<KeeperOp, i32> {
         }
         OP_CREATE_IF_NOT_EXISTS => {
             let data = req.decoded_data().map_err(|_| ZMARSHALLINGERROR)?;
-            Ok(KeeperOp::CreateIfNotExists {
+            Ok(QuasarTreeOp::CreateIfNotExists {
                 path: req.path.clone(),
                 data,
                 mode: req.create_mode(),
@@ -1357,42 +1356,42 @@ fn req_to_keeper_op(req: &WireKeeperReq) -> Result<KeeperOp, i32> {
         }
         OP_SET => {
             let data = req.decoded_data().map_err(|_| ZMARSHALLINGERROR)?;
-            Ok(KeeperOp::Set {
+            Ok(QuasarTreeOp::Set {
                 path: req.path.clone(),
                 data,
                 version: req.version,
             })
         }
-        OP_SET_ACL => Ok(KeeperOp::SetAcl {
+        OP_SET_ACL => Ok(QuasarTreeOp::SetAcl {
             path: req.path.clone(),
             acls: req.resolved_acls(),
             version: req.version,
         }),
-        OP_REMOVE => Ok(KeeperOp::Delete {
+        OP_REMOVE => Ok(QuasarTreeOp::Delete {
             path: req.path.clone(),
             version: req.version,
         }),
-        OP_TRY_REMOVE => Ok(KeeperOp::TryDelete {
+        OP_TRY_REMOVE => Ok(QuasarTreeOp::TryDelete {
             path: req.path.clone(),
             version: req.version,
         }),
-        OP_REMOVE_RECURSIVE => Ok(KeeperOp::RemoveRecursive {
+        OP_REMOVE_RECURSIVE => Ok(QuasarTreeOp::RemoveRecursive {
             path: req.path.clone(),
             limit: req.remove_limit,
         }),
-        OP_CHECK => Ok(KeeperOp::CheckVersion {
+        OP_CHECK => Ok(QuasarTreeOp::CheckVersion {
             path: req.path.clone(),
             version: req.version,
         }),
-        OP_CHECK_NOT_EXISTS => Ok(KeeperOp::CheckNotExists {
+        OP_CHECK_NOT_EXISTS => Ok(QuasarTreeOp::CheckNotExists {
             path: req.path.clone(),
         }),
         OP_CHECK_STAT => {
             let stat = req
                 .stat_to_check
                 .clone()
-                .map(ZNodeStat::from)
-                .unwrap_or(ZNodeStat {
+                .map(QuasarTreeStat::from)
+                .unwrap_or(QuasarTreeStat {
                     czxid: -1,
                     mzxid: -1,
                     ctime: -1,
@@ -1405,7 +1404,7 @@ fn req_to_keeper_op(req: &WireKeeperReq) -> Result<KeeperOp, i32> {
                     data_length: -1,
                     num_children: -1,
                 });
-            Ok(KeeperOp::CheckStat {
+            Ok(QuasarTreeOp::CheckStat {
                 path: req.path.clone(),
                 stat,
             })
@@ -1414,22 +1413,22 @@ fn req_to_keeper_op(req: &WireKeeperReq) -> Result<KeeperOp, i32> {
     }
 }
 
-fn op_result_to_wire_resp(op: i32, zxid: i64, res: KeeperOpResult) -> WireKeeperResp {
-    let mut r = WireKeeperResp {
+fn op_result_to_wire_resp(op: i32, zxid: i64, res: QuasarTreeOpResult) -> WireTreeResp {
+    let mut r = WireTreeResp {
         Zxid: zxid,
         Err: ZOK,
         Op: op,
         ..Default::default()
     };
     match res {
-        KeeperOpResult::Create { path, stat } => {
+        QuasarTreeOpResult::Create { path, stat } => {
             r.PathCreated = path;
             r.Stat = WireStat::from(stat);
         }
-        KeeperOpResult::Set { stat } => {
+        QuasarTreeOpResult::Set { stat } => {
             r.Stat = WireStat::from(stat);
         }
-        KeeperOpResult::Delete | KeeperOpResult::Check => {}
+        QuasarTreeOpResult::Delete | QuasarTreeOpResult::Check => {}
     }
     r
 }
@@ -1872,7 +1871,7 @@ pub struct QuasarZapServerHandle {
     pub tls_enabled: bool,
     pub chain_id: u32,
     pub validator_mldsa_pub_key_hex: String,
-    adapter: Arc<KeeperAdapter>,
+    tree: Arc<QuasarTree>,
     chain: Arc<QuasarChainTracker>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     active_connections: Arc<AtomicUsize>,
@@ -1884,8 +1883,8 @@ pub struct QuasarZapServerHandle {
 }
 
 impl QuasarZapServerHandle {
-    pub fn adapter(&self) -> &Arc<KeeperAdapter> {
-        &self.adapter
+    pub fn tree(&self) -> &Arc<QuasarTree> {
+        &self.tree
     }
 
     pub fn last_height(&self) -> u64 {
@@ -1930,12 +1929,12 @@ pub struct QuasarZapServer;
 
 impl QuasarZapServer {
     pub async fn serve(
-        adapter: Arc<KeeperAdapter>,
+        adapter: Arc<QuasarTree>,
         listen_addr: &str,
         cfg: QuasarZapServerConfig,
     ) -> Result<QuasarZapServerHandle, String> {
         adapter
-            .ensure_keeper_system_nodes()
+            .ensure_system_nodes()
             .await
             .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
 
@@ -2056,7 +2055,7 @@ impl QuasarZapServer {
         });
 
         // 2. Cross-node finalized watch bridge -> pushes 0x3C WatchEvent for writes originated
-        //    on peer nodes or other local adapters (e.g. legacy :9181 or cluster replication).
+        //    on peer nodes via cluster replication.
         let mut ev_rx = adapter.subscribe_finalized_events();
         let bridge_adapter = Arc::clone(&adapter);
         let bridge_chain = Arc::clone(&chain);
@@ -2135,7 +2134,7 @@ impl QuasarZapServer {
             tls_enabled,
             chain_id: cfg.chain_id,
             validator_mldsa_pub_key_hex,
-            adapter,
+            tree: adapter,
             chain,
             watch_subs,
             active_connections,
@@ -2313,7 +2312,7 @@ async fn accept_loop(
     tls_acceptor: Option<TlsAcceptor>,
     tls_cfg: QuasarZapTlsConfig,
     server_node_id: String,
-    adapter: Arc<KeeperAdapter>,
+    adapter: Arc<QuasarTree>,
     chain: Arc<QuasarChainTracker>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
@@ -2625,7 +2624,7 @@ async fn serve_connection<R, W>(
     raw_reader: R,
     mut writer: W,
     server_node_id: &str,
-    adapter: Arc<KeeperAdapter>,
+    adapter: Arc<QuasarTree>,
     chain: Arc<QuasarChainTracker>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
@@ -2815,7 +2814,7 @@ async fn serve_connection<R, W>(
         })
     };
 
-    // Per-connection FIFO worker: ZooKeeper / ClickHouse Keeper strictly requires
+    // Per-connection FIFO worker: QuasarTree strictly requires
     // pipelined requests on one session/connection (e.g. parent->child creates and
     // write-then-read) to execute in exact arrival order. Spawning a task per frame
     // violates FIFO under Tokio's LIFO scheduling slot. Immediate 0x39 correlated
@@ -3126,7 +3125,7 @@ async fn serve_connection<R, W>(
 
                 // Immediate correlated ACK on 0x39 so subsequent pipelined writes enter
                 // without head-of-line blocking, while the per-connection FIFO worker
-                // preserves strict ZooKeeper arrival ordering.
+                // preserves strict FIFO arrival ordering.
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
                     ok: true,
                     height: chain.last_height(),
@@ -3582,7 +3581,7 @@ fn extract_lease_epoch(raw: &[u8]) -> Option<u64> {
     v.get("epoch").and_then(|e| e.as_u64())
 }
 
-async fn execute_lease_get(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> LeaseZapResp {
+async fn execute_lease_get(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZapResp {
     let Some(key) = decode_lease_get_req_str(payload) else {
         return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_GET request");
     };
@@ -3610,7 +3609,7 @@ async fn execute_lease_get(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> Leas
     }
 }
 
-async fn execute_lease_create(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> LeaseZapResp {
+async fn execute_lease_create(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZapResp {
     let Some((key, _service, value)) = decode_lease_create_req(payload) else {
         return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_CREATE request");
     };
@@ -3644,7 +3643,7 @@ async fn execute_lease_create(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> L
     }
 }
 
-async fn execute_lease_cas(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> LeaseZapResp {
+async fn execute_lease_cas(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZapResp {
     let Some((key, expected_mod_rev, _service, value)) = decode_lease_cas_req(payload) else {
         return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_CAS request");
     };
@@ -3703,7 +3702,7 @@ async fn execute_lease_cas(adapter: &Arc<KeeperAdapter>, payload: &[u8]) -> Leas
     }
 }
 
-// ── Keeper Mutation & Read Execution over KeeperAdapter ─────────────────────────
+// ── QuasarTree Mutation & Read Execution ────────────────────────────────────────
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -3714,10 +3713,10 @@ fn now_epoch_ms() -> u64 {
 
 /// Throttle session lease heartbeats to at most once per `ttl_ms / 4` (clamped to
 /// `>= 1000ms`), refreshed on BOTH reads and writes. Avoids 2x Quasar write
-/// amplification on every Keeper mutation while preventing read-only connections
+/// amplification on every QuasarTree mutation while preventing read-only connections
 /// from being reaped mid-session.
 async fn maybe_heartbeat_session(
-    adapter: &Arc<KeeperAdapter>,
+    adapter: &Arc<QuasarTree>,
     session_id: i64,
     ttl_ms: u64,
     last_hb_ms: &Arc<AtomicU64>,
@@ -3739,7 +3738,7 @@ async fn maybe_heartbeat_session(
 }
 
 async fn execute_mutation(
-    adapter: &Arc<KeeperAdapter>,
+    adapter: &Arc<QuasarTree>,
     raw_payload: &[u8],
     conn_session_id: &Arc<AtomicU64>,
     conn_session_ttl_ms: &Arc<AtomicU64>,
@@ -3769,7 +3768,7 @@ async fn execute_mutation(
                 conn_session_ttl_ms.store(ttl_ms, Ordering::Release);
                 conn_last_hb_ms.store(now_epoch_ms(), Ordering::Release);
             }
-            let resp = WireKeeperResp {
+            let resp = WireTreeResp {
                 Zxid: zxid,
                 Err: ZOK,
                 ..Default::default()
@@ -3786,7 +3785,7 @@ async fn execute_mutation(
             for p in deleted_paths {
                 watch_payloads.push(encode_synthetic_mutation_json(OP_REMOVE, &p));
             }
-            let resp = WireKeeperResp {
+            let resp = WireTreeResp {
                 Zxid: zxid,
                 Err: ZOK,
                 Op: OP_CLOSE,
@@ -3799,7 +3798,7 @@ async fn execute_mutation(
         1 => {
             let Some(req) = mut_req.request else {
                 let zxid = adapter.last_committed_index();
-                let resp = WireKeeperResp {
+                let resp = WireTreeResp {
                     Zxid: zxid,
                     Err: ZBADARGUMENTS,
                     ..Default::default()
@@ -3830,7 +3829,7 @@ async fn execute_mutation(
                 for p in deleted_paths {
                     watch_payloads.push(encode_synthetic_mutation_json(OP_REMOVE, &p));
                 }
-                let resp = WireKeeperResp {
+                let resp = WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -3845,14 +3844,14 @@ async fn execute_mutation(
                 let mut ops = Vec::with_capacity(req.sub_requests.len());
                 let mut sub_op_nums = Vec::with_capacity(req.sub_requests.len());
                 for sub in &req.sub_requests {
-                    match req_to_keeper_op(sub) {
+                    match req_to_tree_op(sub) {
                         Ok(op) => {
                             ops.push(op);
                             sub_op_nums.push(sub.op);
                         }
                         Err(code) => {
                             let zxid = adapter.last_committed_index();
-                            let resp = WireKeeperResp {
+                            let resp = WireTreeResp {
                                 XID: req.xid,
                                 Zxid: zxid,
                                 Err: code,
@@ -3871,7 +3870,7 @@ async fn execute_mutation(
                         let mut sub_resps = Vec::with_capacity(results.len());
                         let mut synth_subs = Vec::new();
                         for (sub_op, res) in sub_op_nums.into_iter().zip(results.into_iter()) {
-                            if let KeeperOpResult::Create { ref path, .. } = res {
+                            if let QuasarTreeOpResult::Create { ref path, .. } = res {
                                 synth_subs.push(serde_json::json!({"op": sub_op, "path": path}));
                             }
                             sub_resps.push(op_result_to_wire_resp(sub_op, zxid, res));
@@ -3891,7 +3890,7 @@ async fn execute_mutation(
                             });
                             watch_payloads.push(seq_mut.to_string().into_bytes());
                         }
-                        let resp = WireKeeperResp {
+                        let resp = WireTreeResp {
                             XID: req.xid,
                             Zxid: zxid,
                             Err: ZOK,
@@ -3905,7 +3904,7 @@ async fn execute_mutation(
                     }
                     Err((failed_idx, kerr)) => {
                         let zxid = adapter.last_committed_index();
-                        let fail_code = keeper_err_to_zk(&kerr);
+                        let fail_code = tree_err_to_code(&kerr);
                         let mut err_resps = Vec::with_capacity(n);
                         for j in 0..n {
                             let c = if j < failed_idx {
@@ -3915,14 +3914,14 @@ async fn execute_mutation(
                             } else {
                                 ZRUNTIMEINCONSISTENCY
                             };
-                            err_resps.push(WireKeeperResp {
+                            err_resps.push(WireTreeResp {
                                 Zxid: zxid,
                                 Err: c,
                                 Op: OP_ERROR,
                                 ..Default::default()
                             });
                         }
-                        let resp = WireKeeperResp {
+                        let resp = WireTreeResp {
                             XID: req.xid,
                             Zxid: zxid,
                             Err: fail_code,
@@ -3938,11 +3937,11 @@ async fn execute_mutation(
             }
 
             // Single write op.
-            let kop = match req_to_keeper_op(&req) {
+            let kop = match req_to_tree_op(&req) {
                 Ok(o) => o,
                 Err(code) => {
                     let zxid = adapter.last_committed_index();
-                    let resp = WireKeeperResp {
+                    let resp = WireTreeResp {
                         XID: req.xid,
                         Zxid: zxid,
                         Err: code,
@@ -3955,10 +3954,10 @@ async fn execute_mutation(
             };
             match adapter.multi_indexed(vec![kop], sid).await {
                 Ok((results, zxid)) => {
-                    let first = results.into_iter().next().unwrap_or(KeeperOpResult::Check);
+                    let first = results.into_iter().next().unwrap_or(QuasarTreeOpResult::Check);
                     // For sequential creates, emit watch trigger for the actual created path!
                     match &first {
-                        KeeperOpResult::Create { path, .. } if path != &req.path => {
+                        QuasarTreeOpResult::Create { path, .. } if path != &req.path => {
                             watch_payloads.push(encode_synthetic_mutation_json(req.op, path));
                         }
                         _ => {
@@ -3973,8 +3972,8 @@ async fn execute_mutation(
                 }
                 Err((_, kerr)) => {
                     let zxid = adapter.last_committed_index();
-                    let err_code = keeper_err_to_zk(&kerr);
-                    let resp = WireKeeperResp {
+                    let err_code = tree_err_to_code(&kerr);
+                    let resp = WireTreeResp {
                         XID: req.xid,
                         Zxid: zxid,
                         Err: err_code,
@@ -3991,11 +3990,11 @@ async fn execute_mutation(
 }
 
 async fn execute_read_query(
-    adapter: &Arc<KeeperAdapter>,
+    adapter: &Arc<QuasarTree>,
     raw_query: &[u8],
     session_id: Option<i64>,
 ) -> Result<(Vec<u8>, i64, bool), String> {
-    let req: WireKeeperReq = serde_json::from_slice(raw_query)
+    let req: WireTreeReq = serde_json::from_slice(raw_query)
         .map_err(|e| format!("decode Quasar read query JSON: {e}"))?;
     let (resp, zxid) = execute_single_read(adapter, &req, session_id).await;
     let is_expired = resp.Err == ZSESSIONEXPIRED;
@@ -4004,10 +4003,10 @@ async fn execute_read_query(
 }
 
 async fn execute_single_read(
-    adapter: &Arc<KeeperAdapter>,
-    req: &WireKeeperReq,
+    adapter: &Arc<QuasarTree>,
+    req: &WireTreeReq,
     session_id: Option<i64>,
-) -> (WireKeeperResp, i64) {
+) -> (WireTreeResp, i64) {
     let cur_zxid = adapter.last_committed_index();
     match req.op {
         OP_GET => match adapter
@@ -4015,7 +4014,7 @@ async fn execute_single_read(
             .await
         {
             Ok((data, stat, zxid)) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4027,10 +4026,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4042,7 +4041,7 @@ async fn execute_single_read(
             .await
         {
             Ok((Some(stat), zxid)) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4053,7 +4052,7 @@ async fn execute_single_read(
                 zxid,
             ),
             Ok((None, zxid)) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZNONODE,
@@ -4063,10 +4062,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4088,7 +4087,7 @@ async fn execute_single_read(
             .await
         {
             Ok((names, stats, datas, stat, zxid)) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4102,10 +4101,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4117,7 +4116,7 @@ async fn execute_single_read(
             .await
         {
             Ok((children, zxid)) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4128,10 +4127,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4140,7 +4139,7 @@ async fn execute_single_read(
         },
         OP_GET_ACL => match adapter.get_acl(&req.path, session_id).await {
             Ok((acls, stat, zxid)) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4152,10 +4151,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4164,7 +4163,7 @@ async fn execute_single_read(
         },
         OP_SYNC => match adapter.sync_for_session(&req.path, session_id).await {
             Ok(zxid) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4175,10 +4174,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4190,7 +4189,7 @@ async fn execute_single_read(
             .await
         {
             Ok(zxid) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4200,10 +4199,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4212,7 +4211,7 @@ async fn execute_single_read(
         },
         OP_CHECK_NOT_EXISTS => match adapter.check_not_exists(&req.path, session_id).await {
             Ok(zxid) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: zxid,
                     Err: ZOK,
@@ -4222,10 +4221,10 @@ async fn execute_single_read(
                 zxid,
             ),
             Err(e) => (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: cur_zxid,
-                    Err: keeper_err_to_zk(&e),
+                    Err: tree_err_to_code(&e),
                     Op: req.op,
                     ..Default::default()
                 },
@@ -4236,8 +4235,8 @@ async fn execute_single_read(
             let want = req
                 .stat_to_check
                 .clone()
-                .map(ZNodeStat::from)
-                .unwrap_or(ZNodeStat {
+                .map(QuasarTreeStat::from)
+                .unwrap_or(QuasarTreeStat {
                     czxid: -1,
                     mzxid: -1,
                     ctime: -1,
@@ -4252,7 +4251,7 @@ async fn execute_single_read(
                 });
             match adapter.check_stat(&req.path, &want, session_id).await {
                 Ok(zxid) => (
-                    WireKeeperResp {
+                    WireTreeResp {
                         XID: req.xid,
                         Zxid: zxid,
                         Err: ZOK,
@@ -4262,10 +4261,10 @@ async fn execute_single_read(
                     zxid,
                 ),
                 Err(e) => (
-                    WireKeeperResp {
+                    WireTreeResp {
                         XID: req.xid,
                         Zxid: cur_zxid,
-                        Err: keeper_err_to_zk(&e),
+                        Err: tree_err_to_code(&e),
                         Op: req.op,
                         ..Default::default()
                     },
@@ -4282,7 +4281,7 @@ async fn execute_single_read(
                 sub_resps.push(sr);
             }
             (
-                WireKeeperResp {
+                WireTreeResp {
                     XID: req.xid,
                     Zxid: max_zxid,
                     Err: ZOK,
@@ -4294,7 +4293,7 @@ async fn execute_single_read(
             )
         }
         _ => (
-            WireKeeperResp {
+            WireTreeResp {
                 XID: req.xid,
                 Zxid: cur_zxid,
                 Err: ZUNIMPLEMENTED,
@@ -4747,7 +4746,7 @@ pub(crate) mod tests {
             self.apply_batch(vec![mut_json], true).await
         }
 
-        async fn read_query(&mut self, query: serde_json::Value) -> (QuasarReadResponse, WireKeeperResp) {
+        async fn read_query(&mut self, query: serde_json::Value) -> (QuasarReadResponse, WireTreeResp) {
             let cid = self.next_corr;
             self.next_corr += 1;
             let raw = query.to_string().into_bytes();
@@ -4762,7 +4761,7 @@ pub(crate) mod tests {
             let rresp = decode_quasar_read_resp(&payload).unwrap();
             assert!(rresp.ok, "read failed: {}", rresp.err);
             self.verify_monotonic(rresp.epoch, rresp.height, rresp.state_hash);
-            let kr: WireKeeperResp = serde_json::from_slice(&rresp.data).unwrap();
+            let kr: WireTreeResp = serde_json::from_slice(&rresp.data).unwrap();
             (rresp, kr)
         }
     }
@@ -4788,7 +4787,7 @@ pub(crate) mod tests {
         let qb = QuasarBackend::open(qcfg).await.unwrap();
         let backend: Arc<dyn StorageBackend> = Arc::new(qb);
         backend.start().await.unwrap();
-        let adapter = KeeperAdapter::start(Arc::clone(&backend))
+        let adapter = QuasarTree::start(Arc::clone(&backend))
             .await
             .unwrap();
         let handle = QuasarZapServer::serve(adapter, "127.0.0.1:0", cfg)
@@ -5078,7 +5077,7 @@ pub(crate) mod tests {
         assert!(aresp.ok);
         verify_quasar_cert(aresp.cert.as_ref().unwrap(), aresp.epoch, aresp.height, 2, &pubkeys)
             .expect("create QuasarCert valid");
-        let kr: WireKeeperResp = serde_json::from_slice(&aresp.results[0].data).unwrap();
+        let kr: WireTreeResp = serde_json::from_slice(&aresp.results[0].data).unwrap();
         assert_eq!(kr.Err, ZOK);
         assert_eq!(kr.PathCreated, "/pq-test");
 
@@ -5187,7 +5186,7 @@ pub(crate) mod tests {
             let reply = c1.wait_apply_reply(*req_id).await;
             assert!(reply.ok);
             assert!(reply.cert.is_some());
-            let kr: WireKeeperResp = serde_json::from_slice(&reply.results[0].data).unwrap();
+            let kr: WireTreeResp = serde_json::from_slice(&reply.results[0].data).unwrap();
             assert_eq!(kr.Err, ZOK);
         }
         // Watcher c2 must receive all 24 0x3C WatchEvents with monotonic state hashes!
@@ -5217,7 +5216,7 @@ pub(crate) mod tests {
         .into_bytes();
         let mresp = c1.apply_batch(vec![multi_ok], true).await;
         assert!(mresp.ok);
-        let mkr: WireKeeperResp = serde_json::from_slice(&mresp.results[0].data).unwrap();
+        let mkr: WireTreeResp = serde_json::from_slice(&mresp.results[0].data).unwrap();
         assert_eq!(mkr.Err, ZOK);
         assert!(!mkr.MultiFailed);
         assert_eq!(mkr.SubResps.len(), 4);
@@ -5240,7 +5239,7 @@ pub(crate) mod tests {
         .into_bytes();
         let mf_resp = c1.apply_batch(vec![multi_fail], false).await;
         assert!(mf_resp.ok);
-        let mf_kr: WireKeeperResp = serde_json::from_slice(&mf_resp.results[0].data).unwrap();
+        let mf_kr: WireTreeResp = serde_json::from_slice(&mf_resp.results[0].data).unwrap();
         assert!(mf_kr.MultiFailed);
         assert_eq!(mf_kr.Err, ZBADVERSION);
         assert_eq!(mf_kr.SubResps.len(), 3);
@@ -5268,7 +5267,7 @@ pub(crate) mod tests {
         .to_string()
         .into_bytes();
         let seq_r = c1.apply_batch(vec![seq_create], false).await;
-        let seq_kr: WireKeeperResp = serde_json::from_slice(&seq_r.results[0].data).unwrap();
+        let seq_kr: WireTreeResp = serde_json::from_slice(&seq_r.results[0].data).unwrap();
         assert_eq!(seq_kr.Err, ZOK);
         assert!(seq_kr.PathCreated.starts_with("/m/seq-0000000000"));
 
@@ -5388,7 +5387,7 @@ pub(crate) mod tests {
         );
 
         assert_eq!(
-            keeper_err_to_zk(&KeeperError::Backend(BackendError::OutcomeUnknown(
+            tree_err_to_code(&QuasarTreeError::Backend(BackendError::OutcomeUnknown(
                 "x".into()
             ))),
             ZCONNECTIONLOSS
@@ -5443,7 +5442,7 @@ pub(crate) mod tests {
             t.await.unwrap().unwrap();
         }
 
-        // Wait for 3-node Quasar quorum & leader election BEFORE initializing KeeperAdapter.
+        // Wait for 3-node Quasar quorum & leader election BEFORE initializing QuasarTree.
         let mut leader_idx = None;
         for _ in 0..80 {
             for (i, b) in backends.iter().enumerate() {
@@ -5462,7 +5461,7 @@ pub(crate) mod tests {
 
         let mut handles = Vec::new();
         for i in 0..3 {
-            let adapter = KeeperAdapter::start(Arc::clone(&backends[i]))
+            let adapter = QuasarTree::start(Arc::clone(&backends[i]))
                 .await
                 .unwrap();
             let zcfg = QuasarZapServerConfig {
@@ -5709,7 +5708,7 @@ pub(crate) mod tests {
             assert!(decode_quasar_finalized_ack(ack_raw).unwrap().ok);
             let reply = cli.buffered_replies.remove(req_id).expect("missing 0x3D ApplyReply");
             assert!(reply.ok, "write {label} reply failed: {}", reply.err);
-            let kr: WireKeeperResp = serde_json::from_slice(&reply.results[0].data).unwrap();
+            let kr: WireTreeResp = serde_json::from_slice(&reply.results[0].data).unwrap();
             assert_eq!(kr.Err, ZOK, "write {label} returned zk err {}", kr.Err);
         }
 
@@ -5719,7 +5718,7 @@ pub(crate) mod tests {
             assert_eq!(*op, ZAP_OP_CLIENT_READ_LINEARIZABLE);
             let rresp = decode_quasar_read_resp(payload).unwrap();
             assert!(rresp.ok, "read failed: {}", rresp.err);
-            let kr: WireKeeperResp = serde_json::from_slice(&rresp.data).unwrap();
+            let kr: WireTreeResp = serde_json::from_slice(&rresp.data).unwrap();
             assert_eq!(kr.Err, ZOK, "read expected {want} got zk err {}", kr.Err);
             let got = String::from_utf8(B64.decode(kr.Data.unwrap()).unwrap()).unwrap();
             assert_eq!(&got, want);
@@ -5787,7 +5786,7 @@ pub(crate) mod tests {
         // Seed a large directory (/parts with 250 children carrying data) so 0x3A
         // ReadLinearizable produces multi-KB payloads while concurrent writers
         // broadcast 0x3C WatchEvents to the same reader socket.
-        let adapter = handle.adapter();
+        let adapter = handle.tree();
         adapter
             .create("/parts", Vec::new(), CreateMode::Persistent, None)
             .await
@@ -5795,7 +5794,7 @@ pub(crate) mod tests {
         for chunk_start in (0..250).step_by(50) {
             let mut ops = Vec::with_capacity(50);
             for i in chunk_start..(chunk_start + 50) {
-                ops.push(KeeperOp::Create {
+                ops.push(QuasarTreeOp::Create {
                     path: format!("/parts/all_{i:06}_{i:06}_0"),
                     data: vec![b'p'; 256],
                     mode: CreateMode::Persistent,
@@ -5848,7 +5847,7 @@ pub(crate) mod tests {
                     .into_bytes();
                     let aresp = cli.apply_batch(vec![mut_json], true).await;
                     assert!(aresp.ok, "apply failed: {}", aresp.err);
-                    let kr: WireKeeperResp =
+                    let kr: WireTreeResp =
                         serde_json::from_slice(&aresp.results[0].data).unwrap();
                     assert_eq!(kr.Err, ZOK, "sequential write failed: {}", kr.Err);
                     seq += 1;
@@ -5896,7 +5895,7 @@ pub(crate) mod tests {
         );
         let qcfg = crate::ha::parse_quasar_dsn(&dsn).unwrap();
         let backend = Arc::new(crate::ha::cluster::QuasarBackend::open(qcfg).await.unwrap());
-        let adapter = KeeperAdapter::start(Arc::clone(&backend) as Arc<dyn crate::ha::backend::StorageBackend>)
+        let adapter = QuasarTree::start(Arc::clone(&backend) as Arc<dyn crate::ha::backend::StorageBackend>)
             .await
             .unwrap();
         let cfg = QuasarZapServerConfig {
@@ -5996,7 +5995,7 @@ pub(crate) mod tests {
 
         // Seed /parts with 2,500 children carrying 768B payloads so each
         // OP_FILTERED_LIST_WITH_STATS_AND_DATA response exceeds 2.5 MB on the wire.
-        let adapter = handle.adapter();
+        let adapter = handle.tree();
         adapter
             .create("/parts", Vec::new(), CreateMode::Persistent, None)
             .await
@@ -6006,7 +6005,7 @@ pub(crate) mod tests {
         for chunk_start in (0..total_parts).step_by(250) {
             let mut ops = Vec::with_capacity(250);
             for i in chunk_start..(chunk_start + 250).min(total_parts) {
-                ops.push(KeeperOp::Create {
+                ops.push(QuasarTreeOp::Create {
                     path: format!("/parts/all_{i:06}_{i:06}_0"),
                     data: part_payload.clone(),
                     mode: CreateMode::Persistent,
@@ -6232,7 +6231,7 @@ pub(crate) mod tests {
                             let rresp = decode_quasar_read_resp(&payload).unwrap();
                             assert!(rresp.ok, "large getChildren failed: {}", rresp.err);
                             check_mono(rresp.epoch, rresp.height, rresp.state_hash);
-                            let kr: WireKeeperResp = serde_json::from_slice(&rresp.data).unwrap();
+                            let kr: WireTreeResp = serde_json::from_slice(&rresp.data).unwrap();
                             assert_eq!(kr.Err, ZOK);
                             assert_eq!(kr.Children.len(), total_parts);
                             got_large_reads += 1;
@@ -6249,7 +6248,7 @@ pub(crate) mod tests {
                             if resp.req_id == 1 {
                                 got_sess_reply = true;
                             } else {
-                                let kr: WireKeeperResp =
+                                let kr: WireTreeResp =
                                     serde_json::from_slice(&resp.results[0].data).unwrap();
                                 assert_eq!(kr.Err, ZOK);
                                 got_write_replies += 1;
@@ -6361,7 +6360,7 @@ pub(crate) mod tests {
                                 decode_zap_raw(inner)
                             {
                                 let rresp = decode_quasar_read_resp(&payload).unwrap();
-                                let kr: WireKeeperResp =
+                                let kr: WireTreeResp =
                                     serde_json::from_slice(&rresp.data).unwrap();
                                 if kr.Err == ZSESSIONEXPIRED {
                                     saw_session_expired = true;
@@ -6411,14 +6410,14 @@ pub(crate) mod tests {
 
         // Seed /big with ~1.5 MB payload so pipelined unread getChildren requests quickly
         // trigger slow-consumer eviction or write_timeout on a non-reading peer.
-        let adapter = handle.adapter();
+        let adapter = handle.tree();
         adapter
             .create("/big", Vec::new(), CreateMode::Persistent, None)
             .await
             .unwrap();
         let mut ops = Vec::with_capacity(1200);
         for i in 0..1200 {
-            ops.push(KeeperOp::Create {
+            ops.push(QuasarTreeOp::Create {
                 path: format!("/big/item_{i:04}"),
                 data: vec![b'X'; 768],
                 mode: CreateMode::Persistent,
@@ -6561,7 +6560,7 @@ pub(crate) mod tests {
                 .unwrap(),
         );
         backend.start().await.unwrap();
-        let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+        let adapter = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
         // Populate 200 persistent znodes + 1 lease key so reaper benchmark reflects real fleet state
         for i in 0..200u32 {
@@ -6593,7 +6592,7 @@ pub(crate) mod tests {
         }
         let (p50, p95, p99) = summarize_us(&mut reap_ns);
         eprintln!(
-            "BENCH_KEEPER_IDLE_REAP znodes=200 iters={} p50={:.1}us p95={:.1}us p99={:.1}us total={:.1}ms",
+            "BENCH_QUASAR_TREE_IDLE_REAP znodes=200 iters={} p50={:.1}us p95={:.1}us p99={:.1}us total={:.1}ms",
             reap_iters,
             p50,
             p95,
@@ -6803,7 +6802,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let _ = handle
-            .adapter()
+            .tree()
             .create("/bench_node", vec![0x42u8; 256], CreateMode::Persistent, None)
             .await
             .unwrap();
@@ -6969,5 +6968,70 @@ pub(crate) mod tests {
         let pki = generate_ephemeral_pure_pq_pki("provider-check");
         let pq_key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
         assert!(verify_local_key_is_mldsa(&provider, &pq_key).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_linearizable_exists_root_refreshes_session_heartbeat_without_side_effects() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-hb-exists-root".into(),
+            session_reaper_interval: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+
+        let mut cli = TestQuasarClient::handshake(
+            TcpStream::connect(addr).await.unwrap(),
+            "datastore-hb-client",
+        )
+        .await;
+        let sid = 7711i64;
+        assert!(cli.create_session(sid, 2_500).await.ok);
+
+        let before_exp = handle
+            .tree()
+            .session_expires_at_ms(sid)
+            .await
+            .unwrap()
+            .expect("session must exist after create_session");
+        let (_, root_before) = cli
+            .read_query(serde_json::json!({"op": OP_EXISTS, "path": "/", "watch": false}))
+            .await;
+        assert_eq!(root_before.Err, ZOK);
+        assert_eq!(root_before.Op, OP_EXISTS);
+
+        // Wait past maybe_heartbeat_session min_interval = (2500 / 4).max(1000) = 1000ms.
+        tokio::time::sleep(Duration::from_millis(1_150)).await;
+
+        let (rresp, kr) = cli
+            .read_query(serde_json::json!({"op": OP_EXISTS, "path": "/", "watch": false}))
+            .await;
+        assert!(rresp.ok, "OP_EXISTS('/') must return ok=true: {}", rresp.err);
+        assert_eq!(kr.Err, ZOK, "OP_EXISTS('/') must return ZOK");
+        assert_eq!(kr.Op, OP_EXISTS);
+        assert_eq!(
+            kr.Stat.version, root_before.Stat.version,
+            "OP_EXISTS('/') must not mutate root version"
+        );
+        assert_eq!(
+            handle.tree().watch_count(),
+            0,
+            "OP_EXISTS('/', watch=false) must not register watches"
+        );
+
+        let after_exp = handle
+            .tree()
+            .session_expires_at_ms(sid)
+            .await
+            .unwrap()
+            .expect("session must remain alive after heartbeat");
+        assert!(
+            after_exp > before_exp,
+            "OP_EXISTS('/') over 0x3A must refresh session expires_at_ms (before={before_exp}, after={after_exp})"
+        );
+
+        drop(cli);
+        handle.stop().await;
+        backend.stop().await;
     }
 }

@@ -18,8 +18,11 @@ mod config;
 mod disk;
 mod launcher;
 mod mirror;
+// Standalone offline renderer. No launcher consumes this profile yet.
+#[cfg(test)]
+mod native;
 mod probe;
-mod render;
+pub(crate) mod render;
 mod run;
 mod token;
 mod unit;
