@@ -14,6 +14,55 @@ use std::path::Path;
 
 mod lost_answer;
 
+#[tokio::test(start_paused = true)]
+async fn a_partial_reply_stops_the_writer_and_wakes_the_reader() {
+    use tokio::io::AsyncReadExt;
+
+    let (stream, mut peer) = tokio::io::duplex(1);
+    let (mut replies, mut failed) = Replies::new(stream);
+    let frame = ZapFrame {
+        msg_type: MSG_FORWARD_WRITE_RESP,
+        flags: 0,
+        req_id: 1,
+        payload: vec![42],
+    };
+    let budget = Duration::from_secs(1);
+    assert!(!replies.send(&frame, budget, "test").await);
+    failed.try_recv().expect("reader woken on timeout");
+
+    // Make room for another byte. A queued writer must leave it unused.
+    peer.read_u8().await.unwrap();
+    let now = tokio::time::Instant::now();
+    assert!(!replies.send(&frame, budget, "test").await);
+    assert_eq!(tokio::time::Instant::now(), now);
+    drop(replies);
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn healthy_replies_share_the_connection_until_the_peer_leaves() {
+    let (stream, mut peer) = tokio::io::duplex(512);
+    let (mut replies, mut failed) = Replies::new(stream);
+    let mut frame = ZapFrame {
+        msg_type: MSG_SYNC_REQ,
+        flags: SYNC_ACCEPTED,
+        req_id: 1,
+        payload: Vec::new(),
+    };
+    let budget = Duration::from_secs(1);
+    assert!(replies.send(&frame, budget, "test").await);
+    frame.msg_type = MSG_SYNC_RESP;
+    frame.flags = 0;
+    assert!(replies.send(&frame, budget, "test").await);
+    let (ack, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+    let (answer, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+    assert_eq!(ack.flags, SYNC_ACCEPTED);
+    assert_eq!(answer.msg_type, MSG_SYNC_RESP);
+    drop(peer);
+    assert!(!replies.send(&frame, budget, "test").await);
+    failed.try_recv().expect("reader woken on broken pipe");
+}
+
 #[tokio::test]
 async fn acknowledged_snapshot_can_take_longer_than_the_first_response_budget() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
