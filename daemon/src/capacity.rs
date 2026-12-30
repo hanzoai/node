@@ -451,6 +451,26 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout), want);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_keeps_a_stricter_inherited_nice_value() {
+        let mut cmd = crate::proc::bg_tokio_cmd("nice");
+        // Seed the child's inherited priority before confine runs. This
+        // never changes the test process and needs no scheduling privilege.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        confine(&mut cmd);
+        let result = cmd.output().await.unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"19\n");
+    }
+
     const MON: u8 = 0;
     const FRI: u8 = 4;
     const SAT: u8 = 5;

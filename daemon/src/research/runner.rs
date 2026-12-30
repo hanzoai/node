@@ -487,6 +487,35 @@ pub(super) fn explicit_job_result(stdout: &[u8]) -> Option<Value> {
 mod live {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_shell_and_descendants_give_way_without_renicing_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        // Observe the real workspace launcher, not just the capacity helper.
+        // A trailing command keeps the outer shell from exec'ing the inner one.
+        let priorities = || unsafe {
+            (
+                libc::getpriority(libc::PRIO_PROCESS, 0),
+                libc::syscall(libc::SYS_ioprio_get, 1, 0),
+            )
+        };
+        let before = priorities();
+        let (code, out, _, runtime) = run_command_bounded(
+            dir.path(),
+            "set -e; nice; ionice; sh -ec 'nice; ionice'; :",
+            None,
+            10,
+            &[("LC_ALL".into(), "C".into())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(priorities(), before);
+        assert_eq!(runtime, "workspace");
+        assert_eq!(code, 0);
+        let expected = format!("{}\nidle\n", before.0.max(10));
+        assert_eq!(String::from_utf8(out).unwrap(), expected.repeat(2));
+    }
+
     #[tokio::test]
     async fn a_running_commands_output_can_be_read_before_it_ends() {
         let dir = tempfile::tempdir().unwrap();

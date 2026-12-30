@@ -238,6 +238,15 @@ backends (python-sdk `pkg/hanzo-research`).
 
 ## Schedulable capacity (`/v1/node/capacity`)
 
+On Linux, a noninteractive research workspace job runs through
+`research::runner::run_command_bounded`. Before the shell starts,
+`capacity::confine` sets the child's nice value to at least 10 and its
+I/O class to idle even without a CPU cap. Descendants inherit that starting
+priority. Failure to apply it fails the spawn. It does not reprioritize
+existing jobs or guarantee a disk bandwidth ceiling. Keep this policy at
+the job boundary. The shared process helpers also launch services, the
+system VM and foreground tools. A process name alone cannot identify a job.
+
 `node.capacity` in `hanzod.json` (`daemon/src/capacity.rs`) says how much of the machine the
 schedulers may use: `{"gpu": bool, "cpus": N, "memory_gib": N, "windows": [{"days":
 "mon-fri"|"sat,sun"|"daily"|"fri-mon", "from": "22:00", "to": "07:00", "gpu"|"cpus"|"memory_gib"}]}`.
