@@ -372,6 +372,51 @@ fn lines(physical: Capacity, cap: Capacity, window: Option<&Window>) -> Vec<Stri
 /// weights would hold up the quorum's own writes. An idle disk is still all the
 /// job's.
 #[cfg(target_os = "linux")]
+const JOB_CGROUP_CANDIDATES: &[&str] = &[
+    "/sys/fs/cgroup/research.slice/jobs/cgroup.procs",
+    "/sys/fs/cgroup/hanzo-build.slice/jobs/cgroup.procs",
+];
+
+#[cfg(target_os = "linux")]
+fn resolve_job_cgroup_procs() -> Option<std::ffi::CString> {
+    if let Ok(raw) = std::env::var("HANZO_JOB_CGROUP_PROCS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(cstr) = std::ffi::CString::new(trimmed) {
+                if unsafe { libc::access(cstr.as_ptr(), libc::W_OK) } == 0 {
+                    return Some(cstr);
+                }
+            }
+        }
+    }
+    for candidate in JOB_CGROUP_CANDIDATES {
+        if let Ok(cstr) = std::ffi::CString::new(*candidate) {
+            if unsafe { libc::access(cstr.as_ptr(), libc::W_OK) } == 0 {
+                return Some(cstr);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn isolate_job_cgroup_at(cmd: &mut tokio::process::Command, procs_path: std::ffi::CString) {
+    // Safety: `open`, `write`, and `close` are async-signal-safe syscalls.
+    // Best-effort: if moving into the job slice fails inside an unprivileged
+    // namespace, keep running rather than aborting job spawn.
+    unsafe {
+        cmd.pre_exec(move || {
+            let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd >= 0 {
+                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn give_way(cmd: &mut tokio::process::Command) {
     const NICE: libc::c_int = 10;
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
@@ -397,6 +442,9 @@ fn give_way(cmd: &mut tokio::process::Command) {
 pub fn confine(cmd: &mut tokio::process::Command) {
     #[cfg(target_os = "linux")]
     {
+        if let Some(procs_path) = resolve_job_cgroup_procs() {
+            isolate_job_cgroup_at(cmd, procs_path);
+        }
         give_way(cmd);
         let Some(n) = limits().cpus.map(|c| c as usize).filter(|&c| c > 0) else {
             return;
@@ -469,6 +517,29 @@ mod tests {
         let result = cmd.output().await.unwrap();
         assert!(result.status.success());
         assert_eq!(result.stdout, b"19\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolate_job_cgroup_writes_self_marker_in_pre_exec() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hanzo-cgroup-procs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, b"").unwrap();
+        let cstr = std::ffi::CString::new(tmp.to_str().unwrap()).unwrap();
+        let mut cmd = crate::proc::bg_tokio_cmd("sh");
+        cmd.args(["-c", "true"]);
+        isolate_job_cgroup_at(&mut cmd, cstr);
+        let status = cmd.status().await.unwrap();
+        assert!(status.success());
+        let recorded = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(recorded, "0\n");
     }
 
     const MON: u8 = 0;
