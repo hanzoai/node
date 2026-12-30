@@ -940,12 +940,16 @@ impl Visibility {
                 c.is_superadmin()
                     || c.org.eq_ignore_ascii_case(org)
                     || principals.iter().any(|p| {
-                        p.eq_ignore_ascii_case(&c.org) || p.eq_ignore_ascii_case(&c.subject)
+                        p.eq_ignore_ascii_case(&c.org)
+                            || p.eq_ignore_ascii_case(&c.subject)
+                            || p.eq_ignore_ascii_case(&format!("{}/{}", c.org, c.subject))
                     })
             }),
             Self::Private { org, owner } => caller.is_some_and(|c| {
                 c.is_superadmin()
-                    || (c.org.eq_ignore_ascii_case(org) && c.subject.eq_ignore_ascii_case(owner))
+                    || (c.org.eq_ignore_ascii_case(org)
+                        && (c.subject.eq_ignore_ascii_case(owner)
+                            || format!("{}/{}", c.org, c.subject).eq_ignore_ascii_case(owner)))
             }),
         }
     }
@@ -1057,24 +1061,36 @@ pub fn encode_rns_resolve_req(qname: &str) -> Vec<u8> {
     out
 }
 
-/// Encodes an IAM-authenticated `ZAP_OP_MESH_RESOLVE (0x56)` request payload:
-/// `[u16 LE qname_len][utf8 qname][u16 LE caller_json_len][utf8 caller_json]`.
+/// Encodes an IAM-authenticated `ZAP_OP_MESH_RESOLVE (0x56)` request payload in pure zero-JSON binary
+/// (1-to-1 with `hanzoai/dns` `plugin/rnszt/wire.go::encodeMeshResolveReq`):
+/// `[qname_len: u16 LE][qname UTF-8][org_len: u16 LE][org UTF-8][sub_len: u16 LE][sub UTF-8]`.
 pub fn encode_rns_resolve_req_with_caller(qname: &str, caller: &IamPrincipal) -> Vec<u8> {
-    let mut out = encode_rns_resolve_req(qname);
-    let caller_json = serde_json::to_vec(caller).unwrap_or_default();
-    let cn = caller_json.len().min(u16::MAX as usize);
-    out.extend_from_slice(&(cn as u16).to_le_bytes());
-    out.extend_from_slice(&caller_json[..cn]);
+    let qb = qname.as_bytes();
+    let ob = caller.org.as_bytes();
+    let sb = caller.subject.as_bytes();
+    let qn = qb.len().min(u16::MAX as usize);
+    let on = ob.len().min(u16::MAX as usize);
+    let sn = sb.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(2 + qn + 2 + on + 2 + sn);
+    out.extend_from_slice(&(qn as u16).to_le_bytes());
+    out.extend_from_slice(&qb[..qn]);
+    out.extend_from_slice(&(on as u16).to_le_bytes());
+    out.extend_from_slice(&ob[..on]);
+    out.extend_from_slice(&(sn as u16).to_le_bytes());
+    out.extend_from_slice(&sb[..sn]);
     out
 }
 
-/// Decodes a `ZAP_OP_MESH_RESOLVE (0x56)` request payload (with optional IAM principal).
+/// Decodes a `ZAP_OP_MESH_RESOLVE (0x56)` request payload in pure zero-JSON binary:
+/// - Unauthenticated: `[qname_len: u16 LE][qname UTF-8]`
+/// - Authenticated: `[qname_len: u16 LE][qname UTF-8][org_len: u16 LE][org UTF-8][sub_len: u16 LE][sub UTF-8]`
+///   (`org == "admin"` maps to `owner: "admin"` SuperAdmin; otherwise `owner: org`).
 pub fn decode_rns_resolve_req_with_caller(raw: &[u8]) -> Option<(&str, Option<IamPrincipal>)> {
     if raw.len() < 2 {
         return None;
     }
-    let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
-    let q_end = 2usize.checked_add(len)?;
+    let qlen = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    let q_end = 2usize.checked_add(qlen)?;
     if raw.len() < q_end {
         return None;
     }
@@ -1085,13 +1101,29 @@ pub fn decode_rns_resolve_req_with_caller(raw: &[u8]) -> Option<(&str, Option<Ia
     if raw.len() < q_end + 2 {
         return None;
     }
-    let clen = u16::from_le_bytes([raw[q_end], raw[q_end + 1]]) as usize;
-    let c_start = q_end + 2;
-    if raw.len() != c_start.checked_add(clen)? {
+    let olen = u16::from_le_bytes([raw[q_end], raw[q_end + 1]]) as usize;
+    let o_start = q_end + 2;
+    let o_end = o_start.checked_add(olen)?;
+    if raw.len() < o_end + 2 {
         return None;
     }
-    let caller: IamPrincipal = serde_json::from_slice(&raw[c_start..c_start + clen]).ok()?;
-    Some((qname, Some(caller)))
+    let org = std::str::from_utf8(&raw[o_start..o_end]).ok()?;
+    let slen = u16::from_le_bytes([raw[o_end], raw[o_end + 1]]) as usize;
+    let s_start = o_end + 2;
+    let s_end = s_start.checked_add(slen)?;
+    if raw.len() != s_end {
+        return None;
+    }
+    let sub = std::str::from_utf8(&raw[s_start..s_end]).ok()?;
+    if org.is_empty() && sub.is_empty() {
+        return Some((qname, None));
+    }
+    let owner = if org.eq_ignore_ascii_case("admin") {
+        "admin".to_string()
+    } else {
+        org.to_string()
+    };
+    Some((qname, Some(IamPrincipal::new(owner, org, sub))))
 }
 
 /// Decodes a bare `ZAP_OP_MESH_RESOLVE (0x56)` qname payload.
@@ -3919,11 +3951,63 @@ mod tests {
             1
         );
 
-        // ZAP 0x56 authenticated caller codec round-trip.
+        // ZAP 0x56 pure-binary authenticated caller codec round-trip & cross-boundary
+        // byte-vector parity with `hanzoai/dns` `plugin/rnszt/wire.go::encodeMeshResolveReq`.
         let wire = encode_rns_resolve_req_with_caller("app.acme.hanzo.zt", &cust_a);
         let (q, decoded_caller) = decode_rns_resolve_req_with_caller(&wire).unwrap();
         assert_eq!(q, "app.acme.hanzo.zt");
         assert_eq!(decoded_caller.as_ref(), Some(&cust_a));
+    }
+
+    #[test]
+    fn zap_0x56_resolve_req_exact_binary_wire_parity_with_hanzo_dns() {
+        // Exact Go `encodeMeshResolveReq("app.acme.hanzo.zt", org="acme", sub="alice")`:
+        // [qname_len=17 LE][b"app.acme.hanzo.zt"][org_len=4 LE][b"acme"][sub_len=5 LE][b"alice"]
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0x11, 0x00]);
+        expected.extend_from_slice(b"app.acme.hanzo.zt");
+        expected.extend_from_slice(&[0x04, 0x00]);
+        expected.extend_from_slice(b"acme");
+        expected.extend_from_slice(&[0x05, 0x00]);
+        expected.extend_from_slice(b"alice");
+
+        let caller = IamPrincipal::new("acme", "acme", "alice");
+        assert_eq!(
+            encode_rns_resolve_req_with_caller("app.acme.hanzo.zt", &caller),
+            expected
+        );
+
+        let (qname, decoded) = decode_rns_resolve_req_with_caller(&expected).unwrap();
+        assert_eq!(qname, "app.acme.hanzo.zt");
+        let p = decoded.expect("authenticated principal");
+        assert_eq!(p.owner, "acme");
+        assert_eq!(p.org, "acme");
+        assert_eq!(p.subject, "alice");
+        assert!(!p.is_superadmin());
+
+        // SuperAdmin wire check: `org="admin"` maps strictly to `owner="admin"`.
+        let mut admin_wire = Vec::new();
+        admin_wire.extend_from_slice(&[0x0c, 0x00]);
+        admin_wire.extend_from_slice(b"sql.hanzo.zt");
+        admin_wire.extend_from_slice(&[0x05, 0x00]);
+        admin_wire.extend_from_slice(b"admin");
+        admin_wire.extend_from_slice(&[0x04, 0x00]);
+        admin_wire.extend_from_slice(b"root");
+        let (aq, ap) = decode_rns_resolve_req_with_caller(&admin_wire).unwrap();
+        assert_eq!(aq, "sql.hanzo.zt");
+        let ap = ap.unwrap();
+        assert_eq!(ap.owner, "admin");
+        assert_eq!(ap.org, "admin");
+        assert_eq!(ap.subject, "root");
+        assert!(ap.is_superadmin());
+
+        // Unauthenticated wire check: `[qname_len LE][qname]` -> caller == None.
+        let unauth = encode_rns_resolve_req("dgx.zt");
+        assert_eq!(
+            decode_rns_resolve_req_with_caller(&unauth),
+            Some(("dgx.zt", None))
+        );
+        assert_eq!(decode_rns_resolve_req(&unauth), Some("dgx.zt"));
     }
 
     #[tokio::test]
