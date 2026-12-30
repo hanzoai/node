@@ -228,7 +228,8 @@ impl EmbeddedMultiConfig {
             .parse::<SocketAddr>()
             .map_err(|e| format!("invalid HANZO_CHAIN_MESH {mesh_str:?}: {e}"))?;
 
-        let brands = get("HANZO_CHAIN_BRANDS")
+        let brands = get("CHAIN_BRANDS")
+            .or_else(|| get("HANZO_CHAIN_BRANDS"))
             .map(|raw| {
                 raw.split(',')
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -237,7 +238,8 @@ impl EmbeddedMultiConfig {
             })
             .unwrap_or_default();
 
-        let networks = get("HANZO_CHAIN_NETWORKS")
+        let networks = get("CHAIN_NETWORKS")
+            .or_else(|| get("HANZO_CHAIN_NETWORKS"))
             .map(|raw| {
                 raw.split(',')
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -427,12 +429,13 @@ impl EmbeddedMultiChain {
                 flags.strict_sealed = bg_cfg.strict_sealed;
 
                 eprintln!(
-                    "{}: starting embedded 9-chain validator (data={} rpc={} mesh={} peers={} strict_sealed={} pq_finality={:?}/{:?})",
+                    "{}: starting embedded multi-chain validator (data={} rpc={} mesh={} peers={} networks={:?} strict_sealed={} pq_finality={:?}/{:?})",
                     brand.daemon_name(),
                     bg_cfg.data.display(),
                     bg_cfg.rpc,
                     bg_cfg.mesh,
                     bg_cfg.peers.len(),
+                    bg_cfg.networks,
                     bg_cfg.strict_sealed,
                     bg_cfg.pq_finality_height,
                     bg_cfg.pq_finality_heights.len()
@@ -811,5 +814,30 @@ mod tests {
                 "127.0.0.1:29680".parse::<SocketAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn parses_flat_chain_networks_filter_with_legacy_fallback() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "1".into());
+        env.insert("CHAIN_NETWORKS".into(), "Mainnet".into());
+        let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg.networks, vec!["mainnet"]);
+
+        // Flat CHAIN_NETWORKS takes precedence over legacy HANZO_CHAIN_NETWORKS.
+        env.insert("HANZO_CHAIN_NETWORKS".into(), "testnet,devnet".into());
+        let cfg2 = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg2.networks, vec!["mainnet"]);
+
+        // Legacy fallback still works when CHAIN_NETWORKS is absent.
+        env.remove("CHAIN_NETWORKS");
+        let cfg3 = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert_eq!(cfg3.networks, vec!["testnet", "devnet"]);
     }
 }

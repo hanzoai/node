@@ -29,6 +29,7 @@ pub(super) fn cost(frame: &ZapFrame) -> u32 {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum LaneKind {
     Ordinary,
+    ReadIndex,
     Heartbeat,
     Repair,
 }
@@ -36,6 +37,9 @@ pub(super) enum LaneKind {
 impl LaneKind {
     fn for_message(kind: u8) -> Self {
         match kind {
+            // A serial peer can block on disk or quorum while processing an
+            // append or forward. Share reads with other reads only.
+            MSG_READ_INDEX_REQ => Self::ReadIndex,
             MSG_HEARTBEAT_REQ => Self::Heartbeat,
             MSG_SNAPSHOT | MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => Self::Repair,
             _ => Self::Ordinary,

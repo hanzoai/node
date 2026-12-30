@@ -28,7 +28,7 @@ async fn append_answer(stream: &mut TcpStream, response: AppendResp) {
 
 // Two serial peer fixtures. One refuses the CAS and cannot supply a read
 // barrier. The other requests repair and stalls the snapshot response. Only
-// its independent ordinary connection can supply the missing read vote.
+// its independent read connection can supply the missing read vote.
 #[tokio::test]
 async fn three_voters_can_read_during_snapshot_repair_without_acking_the_pending_cas() {
     let dir = tempfile::tempdir().unwrap();
@@ -97,14 +97,15 @@ async fn three_voters_can_read_during_snapshot_repair_without_acking_the_pending
             assert!(b.cluster_role().0);
 
             let barrier = async {
-                let req = request(&mut normal, MSG_READ_INDEX_REQ).await;
+                let mut reads = lagging.accept().await.unwrap().0;
+                let req = request(&mut reads, MSG_READ_INDEX_REQ).await;
                 let payload = encode_read_index_resp(&ReadIndexResp {
                     ok: true,
                     term,
                     revision: 0,
                     writer_id: "n0".into(),
                 });
-                answer(&mut normal, req, MSG_READ_INDEX_RESP, payload).await;
+                answer(&mut reads, req, MSG_READ_INDEX_RESP, payload).await;
             };
             let ((), read) = tokio::join!(barrier, b.ensure_linearizable_read());
             read.unwrap();

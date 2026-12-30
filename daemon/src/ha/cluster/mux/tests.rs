@@ -37,7 +37,7 @@ fn start(
 async fn cancelling_a_queued_or_sent_read_releases_only_its_registration() {
     let (l, addr) = listener().await;
     let t = ZapTransport::new(LIMIT);
-    let lane = t.mux_slot(&addr, LaneKind::Ordinary);
+    let lane = t.mux_slot(&addr, LaneKind::ReadIndex);
     let first = start(&t, &addr, MSG_READ_INDEX_REQ, LIMIT);
     let mut s = accept(&l).await;
     let mut late = next(&mut s).await;
@@ -132,7 +132,7 @@ async fn timed_out_retry_preserves_unrelated_pending_write_and_ignores_late_repl
         async move {
             t.call(
                 &addr,
-                MSG_READ_INDEX_REQ,
+                MSG_APPEND_REQ,
                 vec![],
                 Duration::from_millis(500),
             )
@@ -143,13 +143,13 @@ async fn timed_out_retry_preserves_unrelated_pending_write_and_ignores_late_repl
     let mut fresh = accept(&l).await;
     let mut new = next(&mut fresh).await;
     assert_ne!(late.req_id, new.req_id);
-    assert_eq!(new.msg_type, MSG_READ_INDEX_REQ);
-    late.msg_type = MSG_READ_INDEX_RESP;
+    assert_eq!(new.msg_type, MSG_APPEND_REQ);
+    late.msg_type = MSG_APPEND_RESP;
     write_frame_async(&mut old, &late).await.unwrap();
     write.msg_type = MSG_FORWARD_WRITE_RESP;
     write_frame_async(&mut old, &write).await.unwrap();
     assert_eq!(pending.await.unwrap().ok().unwrap().req_id, write.req_id);
-    new.msg_type = MSG_READ_INDEX_RESP;
+    new.msg_type = MSG_APPEND_RESP;
     write_frame_async(&mut fresh, &new).await.unwrap();
     assert_eq!(retry.await.unwrap().unwrap().req_id, new.req_id);
     t.close().await;
@@ -221,4 +221,28 @@ async fn snapshot_admission_is_single_flight_and_separate_from_ordinary_work() {
     assert_eq!(t.mux_peers.lock().unwrap().len(), 2);
     t.close().await;
     assert!(t.mux_peers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_read_barrier_does_not_queue_behind_a_serial_peers_disk() {
+    let (l, addr) = listener().await;
+    let t = ZapTransport::new(LIMIT);
+    let pending = start(&t, &addr, MSG_APPEND_REQ, LIMIT);
+    let mut disk = accept(&l).await;
+    let mut append = next(&mut disk).await;
+    assert_eq!(append.msg_type, MSG_APPEND_REQ);
+
+    let read = start(&t, &addr, MSG_READ_INDEX_REQ, LIMIT);
+    let mut reads = accept(&l).await;
+    let mut barrier = next(&mut reads).await;
+    assert_eq!(barrier.msg_type, MSG_READ_INDEX_REQ);
+    barrier.msg_type = MSG_READ_INDEX_RESP;
+    write_frame_async(&mut reads, &barrier).await.unwrap();
+    assert_eq!(read.await.unwrap().ok().unwrap().req_id, barrier.req_id);
+    assert!(!pending.is_finished());
+
+    append.msg_type = MSG_APPEND_RESP;
+    write_frame_async(&mut disk, &append).await.unwrap();
+    assert_eq!(pending.await.unwrap().ok().unwrap().req_id, append.req_id);
+    t.close().await;
 }

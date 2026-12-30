@@ -221,3 +221,23 @@ async fn read_index_snapshot_queued_for_apply_cannot_install_after_deadline() {
     assert!(value_of(&b, "/held").is_none());
     b.stop().await;
 }
+
+#[tokio::test]
+async fn a_read_waiting_for_its_own_write_uses_only_the_remaining_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let claim = InflightClaim::new(&b.inflight, Some((1, 1)));
+    let read = b.catch_up_confirmed("unreached", 1, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(b.pull_mu.try_lock().is_ok());
+    pause();
+    advance(Duration::from_secs(3)).await;
+    resume();
+    assert!(matches!(read.await, Err(BackendError::NoLeader)));
+    assert!(b.writing(1));
+    drop(claim);
+    assert!(!b.writing(1));
+    b.stop().await;
+}

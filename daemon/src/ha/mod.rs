@@ -901,6 +901,30 @@ fn ha_engines_key(node: &str) -> String {
     format!("{HA_ENGINES_PREFIX}{node}")
 }
 
+const DEFAULT_HA_WORKER_THREADS: usize = 2;
+const DEFAULT_HA_MAX_BLOCKING_THREADS: usize = 4;
+
+fn parse_ha_runtime_thread_limits(
+    workers_env: Option<&str>,
+    blocking_env: Option<&str>,
+) -> (usize, usize) {
+    let workers = workers_env
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(DEFAULT_HA_WORKER_THREADS);
+    let max_blocking = blocking_env
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(DEFAULT_HA_MAX_BLOCKING_THREADS);
+    (workers, max_blocking)
+}
+
+fn ha_runtime_thread_limits() -> (usize, usize) {
+    let workers_env = std::env::var("HA_WORKER_THREADS").ok();
+    let blocking_env = std::env::var("HA_MAX_BLOCKING_THREADS").ok();
+    parse_ha_runtime_thread_limits(workers_env.as_deref(), blocking_env.as_deref())
+}
+
 impl Ha {
     pub fn new(ledger: Arc<Ledger>) -> Arc<Self> {
         Self::with_config(ledger, HaConfig::load())
@@ -1063,15 +1087,13 @@ impl Ha {
 
         // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
-        // Cap worker threads to match `main.rs::optimal_worker_threads` and shrink
-        // idle blocking threads promptly to bound per-thread stack/heap overhead.
-        let ha_workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(4, 6))
-            .unwrap_or(4);
+        // Keep defaults lean (2 workers, 4 blocking threads) to minimize idle CPU and
+        // per-thread memory overhead; override via `HA_WORKER_THREADS` / `HA_MAX_BLOCKING_THREADS`.
+        let (ha_workers, ha_max_blocking) = ha_runtime_thread_limits();
         let dedicated_rt = DedicatedHaRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(ha_workers)
-                .max_blocking_threads(16)
+                .max_blocking_threads(ha_max_blocking)
                 .thread_keep_alive(std::time::Duration::from_secs(10))
                 .thread_name("hanzo-ha-rt")
                 .enable_all()
@@ -4996,5 +5018,14 @@ mod tests {
         assert_eq!(st["metrics"], Value::Null);
         assert_eq!(st["listen"], Value::Null);
         ha.stop_embedded().await;
+    }
+
+    #[test]
+    fn ha_runtime_thread_limits_default_to_2_workers_and_4_blocking() {
+        assert_eq!(parse_ha_runtime_thread_limits(None, None), (2, 4));
+        assert_eq!(parse_ha_runtime_thread_limits(Some("0"), Some("0")), (1, 1));
+        assert_eq!(parse_ha_runtime_thread_limits(Some("6"), Some("12")), (6, 12));
+        assert_eq!(parse_ha_runtime_thread_limits(Some("99"), Some("200")), (16, 64));
+        assert_eq!(parse_ha_runtime_thread_limits(Some("bad"), Some("")), (2, 4));
     }
 }

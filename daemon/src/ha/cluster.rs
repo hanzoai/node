@@ -54,7 +54,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -297,6 +297,21 @@ pub fn parse_go_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
+/// Minimum idle heartbeat interval for production leases (`>= 250ms`).
+/// When a caller configures a very tight `lease_timeout` (e.g. fast
+/// leader-election tests with `lease_timeout < 1s`), cap the floor at
+/// `lease_timeout / 4` so at least 4 heartbeats fit in one lease window.
+const IDLE_HEARTBEAT_FLOOR: Duration = Duration::from_millis(250);
+
+fn effective_heartbeat_interval(heartbeat: Duration, lease_timeout: Duration) -> Duration {
+    let safe_floor = if lease_timeout.is_zero() {
+        IDLE_HEARTBEAT_FLOOR
+    } else {
+        IDLE_HEARTBEAT_FLOOR.min(lease_timeout / 4)
+    };
+    heartbeat.max(safe_floor)
+}
+
 /// Parses a `quasar:///path/to/dir?node-id=...&listen=...&advertise=...&peers=...` DSN.
 pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
     let rest = dsn
@@ -405,14 +420,15 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         ));
     }
 
-    let heartbeat_interval = match params.get("heartbeat-interval").filter(|s| !s.is_empty()) {
+    let raw_heartbeat = match params.get("heartbeat-interval").filter(|s| !s.is_empty()) {
         Some(v) => parse_go_duration(v)?,
         None => Duration::from_millis(500),
     };
     let lease_timeout = match params.get("lease-timeout").filter(|s| !s.is_empty()) {
         Some(v) => parse_go_duration(v)?,
-        None => heartbeat_interval * 6,
+        None => raw_heartbeat.max(IDLE_HEARTBEAT_FLOOR) * 6,
     };
+    let heartbeat_interval = effective_heartbeat_interval(raw_heartbeat, lease_timeout);
     let rpc_timeout = match params.get("rpc-timeout").filter(|s| !s.is_empty()) {
         Some(v) => parse_go_duration(v)?,
         None => Duration::from_secs(5),
@@ -852,12 +868,14 @@ impl ZapTransport {
         *self.bound_addr.lock().unwrap() = Some(local);
         let tr = Arc::clone(self);
         let handle = tokio::spawn(async move {
+            let mut err_backoff = Duration::from_millis(50);
             loop {
                 if tr.closed.load(Ordering::Acquire) {
                     break;
                 }
                 match ln.accept().await {
                     Ok((stream, _peer)) => {
+                        err_backoff = Duration::from_millis(50);
                         configure_low_latency_tcp(&stream);
                         let tr_conn = Arc::clone(&tr);
                         let b_conn = Arc::clone(&backend);
@@ -869,7 +887,8 @@ impl ZapTransport {
                         if tr.closed.load(Ordering::Acquire) {
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::time::sleep(err_backoff).await;
+                        err_backoff = (err_backoff * 2).min(Duration::from_millis(500));
                     }
                 }
             }
@@ -1351,18 +1370,18 @@ fn open_hard_state(dir: &std::path::Path, seen_in_log: u64) -> io::Result<HardSt
 
 /// Marks the revisions this node has proposed and not yet committed, and clears
 /// the mark however the write ends, including when its future is dropped.
-struct InflightClaim<'a>(&'a StdMutex<Option<(i64, i64)>>);
+struct InflightClaim<'a>(&'a watch::Sender<Option<(i64, i64)>>);
 
 impl<'a> InflightClaim<'a> {
-    fn new(slot: &'a StdMutex<Option<(i64, i64)>>, range: Option<(i64, i64)>) -> Self {
-        *slot.lock().unwrap() = range;
+    fn new(slot: &'a watch::Sender<Option<(i64, i64)>>, range: Option<(i64, i64)>) -> Self {
+        slot.send_replace(range);
         Self(slot)
     }
 }
 
 impl Drop for InflightClaim<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        self.0.send_replace(None);
     }
 }
 
@@ -1490,7 +1509,7 @@ pub struct QuasarBackend {
     state: StdRwLock<ClusterState>,
     write_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
-    inflight: StdMutex<Option<(i64, i64)>>,
+    inflight: watch::Sender<Option<(i64, i64)>>,
     /// Writes waiting for the next group commit.
     group: StdMutex<Vec<GroupSlot>>,
     group_seq: AtomicU64,
@@ -1654,7 +1673,7 @@ impl QuasarBackend {
                 writer_synced_term: 0,
             }),
             write_mu: AsyncMutex::new(()),
-            inflight: StdMutex::new(None),
+            inflight: watch::Sender::new(None),
             group: StdMutex::new(Vec::new()),
             group_seq: AtomicU64::new(0),
             group_max: std::sync::atomic::AtomicUsize::new(group_max),
@@ -2528,8 +2547,9 @@ impl QuasarBackend {
     /// A member alone sends no heartbeats. This is what it needs of that loop,
     /// for as long as somebody holds the member.
     async fn room_loop(member: Weak<Self>, every: Duration) {
+        let period = every.max(IDLE_HEARTBEAT_FLOOR);
         loop {
-            tokio::time::sleep(every.max(Duration::from_millis(50))).await;
+            tokio::time::sleep(period).await;
             let Some(me) = member.upgrade() else { return };
             if me.closed.load(Ordering::Acquire) {
                 return;
@@ -2556,7 +2576,9 @@ impl QuasarBackend {
 
     async fn heartbeat_ticks<'a>(self: &'a Arc<Self>, tx: &mpsc::Sender<AdvisoryPull<'a>>) {
         self.probe_round(false, Some(tx)).await;
-        let mut interval = tokio::time::interval(self.cfg.heartbeat_interval);
+        let hb_period =
+            effective_heartbeat_interval(self.cfg.heartbeat_interval, self.cfg.lease_timeout);
+        let mut interval = tokio::time::interval(hb_period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         const AUTO_COMPACT_RETAIN_REVS: i64 = 8_192;
         let compact_in_flight = Arc::new(AtomicBool::new(false));
@@ -2784,7 +2806,10 @@ impl QuasarBackend {
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            if self.bft.is_some() || force_snap {
+            if self.writing(bp.revision) {
+                // This peer is holding our uncommitted batch. Let the writer
+                // finish before considering any reconciliation on a later tick.
+            } else if self.bft.is_some() || force_snap {
                 // Keep certified and conflicting-tail reconciliation serialized.
                 let _ = self.catch_up_from(&bp.addr, bp.revision, force_snap).await;
             } else if !writer_sync && !bp.addr.is_empty() {
@@ -2913,6 +2938,27 @@ impl QuasarBackend {
             .then_some((writer, term))
     }
 
+    /// Whether this node is writing `rev` now. Replicas hold a batch before
+    /// its writer commits it, so a peer can report a revision that is this
+    /// node's own.
+    fn writing(&self, rev: i64) -> bool {
+        self.inflight
+            .borrow()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&rev))
+    }
+
+    /// Waits until this node's own write of `target` has ended, and tells
+    /// whether the store then reaches it. False at once when there is none.
+    async fn own_write(&self, target: i64) -> bool {
+        let mut claim = self.inflight.subscribe();
+        while self.writing(target) {
+            if claim.changed().await.is_err() {
+                return false;
+            }
+        }
+        self.store.current_revision() >= target
+    }
+
     // Only a quorum read or an answered writer handoff supplies a confirmed
     // target. A pushed revision can satisfy it while another pull owns the
     // gate, provided we still follow the same durable vote.
@@ -2926,7 +2972,11 @@ impl QuasarBackend {
         if peer_addr.is_empty() {
             return Err(BackendError::NoLeader);
         }
-        if let Some(bft) = &self.bft {
+        // Only the wait for the claim is cancellable. Do not cancel the
+        // durable write or refresh the quorum round's original deadline.
+        if mode.wait(self, self.own_write(target)).await? {
+            // The commit reached the store. Recheck the read below.
+        } else if let Some(bft) = &self.bft {
             self.catch_up_bft_from(bft, peer_addr, target, mode).await?;
         } else {
             let guard = mode.wait(self, self.confirmed_gate(target, mode)).await??;
@@ -4280,7 +4330,7 @@ impl QuasarBackend {
         let base_ms = self
             .cfg
             .heartbeat_interval
-            .min(Duration::from_millis(200))
+            .min(IDLE_HEARTBEAT_FLOOR)
             .as_millis()
             .max(20) as u64;
         let nanos = std::time::SystemTime::now()
@@ -5289,7 +5339,7 @@ impl QuasarBackend {
             };
         }
 
-        let rival = match *self.inflight.lock().unwrap() {
+        let rival = match *self.inflight.borrow() {
             Some((lo, hi)) => {
                 req.writer_id != self.cfg.node_id
                     && req.records.iter().any(|r| {

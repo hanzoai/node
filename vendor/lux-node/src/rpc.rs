@@ -36,9 +36,11 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -229,6 +231,12 @@ mod code {
 /// because a log query can be; bounded, because an archive that claimed a
 /// terabyte would otherwise be believed.
 const ARCHIVE_MAX: usize = 16 * 1024 * 1024;
+
+/// Maximum time to establish a TCP connection to an upstream archive.
+const ARCHIVE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum time to write a request or read a response from an upstream archive.
+const ARCHIVE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The longest chain name a path may carry. A CB58 blockchain id is 50.
 const ALIAS_MAX: usize = 64;
@@ -481,7 +489,10 @@ impl Rpc {
     pub fn listen(self, bind: SocketAddr) -> std::io::Result<Serving> {
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
+        #[cfg(unix)]
         listener.set_nonblocking(true)?;
+        #[cfg(unix)]
+        let (wake_rd, wake_wr) = make_wake_pipe()?;
 
         let running = Arc::new(AtomicBool::new(true));
         let live = Arc::new(AtomicUsize::new(0));
@@ -489,39 +500,114 @@ impl Rpc {
 
         let stop = running.clone();
         let thread = std::thread::spawn(move || {
-            while stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        // The listener polls, so it is non-blocking, and on BSD
-                        // and macOS a socket accepted from it inherits that;
-                        // on Linux it does not. Inherited, the first read of
-                        // the request returns EAGAIN, which `read_request`
-                        // cannot tell from a request it could not parse — so a
-                        // valid call whose bytes had not landed yet was
-                        // answered "400 malformed request", on one platform,
-                        // depending on timing.
-                        let _ = stream.set_nonblocking(false);
-                        // A flood costs a bounded number of threads. Past the
-                        // cap the socket is closed at once rather than queued,
-                        // because a queue is just a slower way to run out.
-                        if live.load(Ordering::Relaxed) >= CONNECTIONS_MAX {
-                            drop(stream);
+            #[cfg(unix)]
+            {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_rd.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                while stop.load(Ordering::Acquire) {
+                    pfds[0].revents = 0;
+                    pfds[1].revents = 0;
+                    // SAFETY: `pfds` holds 2 valid open FDs (`listener` and `wake_rd`).
+                    // Blocking in `poll(-1)` keeps idle CPU at 0% while waking immediately
+                    // on incoming sockets or `Serving::stop()`.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if !stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
                             continue;
                         }
-                        live.fetch_add(1, Ordering::Relaxed);
-                        let node = node.clone();
-                        let live = live.clone();
-                        std::thread::spawn(move || {
-                            let _ = serve(&node, stream);
-                            live.fetch_sub(1, Ordering::Relaxed);
-                        });
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                        break;
+                    }
+                    if (pfds[0].revents & libc::POLLIN) != 0 {
+                        loop {
+                            if !stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            match listener.accept() {
+                                Ok((stream, _)) => {
+                                    // Accepted sockets inherit non-blocking mode on BSD/macOS.
+                                    let _ = stream.set_nonblocking(false);
+                                    if live.load(Ordering::Relaxed) >= CONNECTIONS_MAX {
+                                        drop(stream);
+                                        continue;
+                                    }
+                                    live.fetch_add(1, Ordering::Relaxed);
+                                    let node = node.clone();
+                                    let live = live.clone();
+                                    std::thread::spawn(move || {
+                                        let _ = serve(&node, stream);
+                                        live.fetch_sub(1, Ordering::Relaxed);
+                                    });
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    std::thread::sleep(Duration::from_millis(50));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                while stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if !stop.load(Ordering::Acquire) {
+                                drop(stream);
+                                break;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            if live.load(Ordering::Relaxed) >= CONNECTIONS_MAX {
+                                drop(stream);
+                                continue;
+                            }
+                            live.fetch_add(1, Ordering::Relaxed);
+                            let node = node.clone();
+                            let live = live.clone();
+                            std::thread::spawn(move || {
+                                let _ = serve(&node, stream);
+                                live.fetch_sub(1, Ordering::Relaxed);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            if !stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                 }
             }
         });
 
-        Ok(Serving { addr, running, thread: Some(thread) })
+        Ok(Serving {
+            addr,
+            running,
+            #[cfg(unix)]
+            wake_wr: Some(wake_wr),
+            thread: Some(thread),
+        })
     }
 
     /// Answer one JSON-RPC request. `alias` is the chain the URL named, or
@@ -783,11 +869,39 @@ fn fail(id: Option<Value>, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+#[cfg(unix)]
+fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element stack buffer for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two newly opened unique FDs.
+    let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [&rd, &wr] {
+        // SAFETY: Setting CLOEXEC and NONBLOCK on our freshly created pipe FDs.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+            let status = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if status >= 0 {
+                let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, status | libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok((rd, wr))
+}
+
 /// A running server. Dropping it stops the listener and joins its thread, so a
 /// server cannot outlive the thing that started it.
 pub struct Serving {
     addr: SocketAddr,
     running: Arc<AtomicBool>,
+    #[cfg(unix)]
+    wake_wr: Option<OwnedFd>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -797,7 +911,28 @@ impl Serving {
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        if !self.running.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(ref fd) = self.wake_wr {
+            let byte: u8 = 1;
+            // SAFETY: `fd` is an open non-blocking pipe write end; writing 1 byte wakes `poll`.
+            let _ = unsafe { libc::write(fd.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+        }
+        #[cfg(not(unix))]
+        {
+            let wake = if self.addr.ip().is_unspecified() {
+                if self.addr.is_ipv4() {
+                    SocketAddr::from(([127, 0, 0, 1], self.addr.port()))
+                } else {
+                    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], self.addr.port()))
+                }
+            } else {
+                self.addr
+            };
+            let _ = TcpStream::connect_timeout(&wake, Duration::from_millis(200));
+        }
     }
 }
 
@@ -861,9 +996,13 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
             respond(&stream, 405, &json!({"error": "use POST"}))
         }
         // A chain this node does not serve and no archive to ask is not a
-        // chain here — and a brand's node is not Lux's C-chain.
+        // chain here — return a fast HTTP 404 JSON-RPC error without touching
+        // any upstream socket.
         Route::Chain(ref alias) if node.chain(alias).is_none() && node.archive.is_none() => {
-            respond(&stream, 404, &json!({"error": format!("no such chain: {alias}")}))
+            let id = serde_json::from_slice::<Value>(&request.body)
+                .ok()
+                .and_then(|v| v.get("id").cloned());
+            respond(&stream, 404, &fail(id, code::NO_METHOD, &format!("no such chain: {alias}")))
         }
         Route::Node | Route::Chain(_) => {
             let alias = match &target {
@@ -1001,6 +1140,7 @@ fn read_request(stream: &TcpStream) -> Result<Request, u16> {
 fn reason(status: u16) -> &'static str {
     match status {
         400 => "malformed request",
+        404 => "not found",
         405 => "use POST",
         413 => "request too large",
         431 => "headers too large",
@@ -1026,15 +1166,30 @@ fn respond(mut stream: &TcpStream, status: u16, body: &Value) -> std::io::Result
 /// `None` is every way this can fail — the archive is down, slow, or answered
 /// something that is not JSON — and the caller answers with its own refusal.
 fn proxy(archive: &Archive, name: &str, request: &Value) -> Option<Value> {
+    proxy_with_timeouts(archive, name, request, ARCHIVE_CONNECT_TIMEOUT, ARCHIVE_IO_TIMEOUT)
+}
+
+fn proxy_with_timeouts(
+    archive: &Archive,
+    name: &str,
+    request: &Value,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Option<Value> {
     let path = format!("/v1/chain/{}", name.to_ascii_lowercase());
     let body = serde_json::to_vec(request).ok()?;
     let host = archive.host.trim_start_matches('[').trim_end_matches(']');
-    let mut stream = (host, archive.port)
-        .to_socket_addrs()
-        .ok()?
-        .find_map(|a| TcpStream::connect_timeout(&a, Duration::from_secs(4)).ok())?;
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(10))).ok()?;
+    let connect_deadline = Instant::now() + connect_timeout;
+    let mut stream = (host, archive.port).to_socket_addrs().ok()?.find_map(|a| {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        TcpStream::connect_timeout(&a, remaining).ok()
+    })?;
+    stream.set_read_timeout(Some(io_timeout)).ok()?;
+    stream.set_write_timeout(Some(io_timeout)).ok()?;
+    let io_deadline = Instant::now() + io_timeout;
 
     write!(
         stream,
@@ -1053,6 +1208,9 @@ fn proxy(archive: &Archive, name: &str, request: &Value) -> Option<Value> {
     let mut length = None;
     let mut chunked = false;
     loop {
+        if Instant::now() >= io_deadline {
+            return None;
+        }
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 || line.trim().is_empty() {
             break;
@@ -1070,6 +1228,9 @@ fn proxy(archive: &Archive, name: &str, request: &Value) -> Option<Value> {
     let mut body = Vec::new();
     if chunked {
         loop {
+            if Instant::now() >= io_deadline {
+                return None;
+            }
             line.clear();
             if reader.read_line(&mut line).ok()? == 0 {
                 break;
@@ -1409,5 +1570,64 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(cloud_rpc["result"]["epoch"], 176);
         assert!(!cloud_rpc.to_string().contains("10.0.0."));
+    }
+
+    #[test]
+    fn unhosted_chain_without_archive_returns_fast_404_jsonrpc_error() {
+        let serving = Rpc::new(1, "hanzod/test")
+            .listen("127.0.0.1:0".parse().expect("addr"))
+            .expect("listen");
+        let start = Instant::now();
+        let (code, body) = call(
+            serving.addr(),
+            "POST",
+            "/v1/chain/missing/rpc",
+            r#"{"jsonrpc":"2.0","id":42,"method":"eth_blockNumber","params":[]}"#,
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(code, 404);
+        assert_eq!(body["jsonrpc"], "2.0");
+        assert_eq!(body["id"], 42);
+        assert_eq!(body["error"]["code"], code::NO_METHOD);
+        assert!(body["error"]["message"].as_str().unwrap_or("").contains("no such chain: MISSING"));
+    }
+
+    #[test]
+    fn archive_proxy_enforces_connect_and_read_timeouts() {
+        assert_eq!(ARCHIVE_CONNECT_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(ARCHIVE_IO_TIMEOUT, Duration::from_secs(5));
+
+        // Archive accepts TCP and stalls without replying; proxy must time out promptly.
+        let stall = TcpListener::bind("127.0.0.1:0").expect("bind stall");
+        let at = stall.local_addr().expect("addr");
+        let holder = std::thread::spawn(move || {
+            let _accepted = stall.accept();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let archive = Archive::parse(&format!("http://{at}")).expect("archive");
+        let req = json!({"jsonrpc": "2.0", "id": 7, "method": "eth_blockNumber", "params": []});
+        let start = Instant::now();
+        let resp = proxy_with_timeouts(
+            &archive,
+            "c",
+            &req,
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        );
+        let elapsed = start.elapsed();
+        assert!(resp.is_none(), "stalled archive must fail on timeout");
+        assert!(elapsed < Duration::from_millis(450), "proxy stalled for {elapsed:?}");
+        let _ = holder.join();
+    }
+
+    #[test]
+    fn serving_stop_exits_promptly_without_polling() {
+        let serving = Rpc::new(1337, "test")
+            .listen("127.0.0.1:0".parse().expect("addr"))
+            .expect("listen");
+        let start = Instant::now();
+        drop(serving);
+        assert!(start.elapsed() < Duration::from_millis(200));
     }
 }
