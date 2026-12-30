@@ -2214,7 +2214,18 @@ fn apply_compact_into(
     let mut promoted_floor = Vec::new();
     let mut removed_floor_keys = Vec::new();
 
-    for (k, hist) in inner.keys.iter_mut() {
+    // A key changes its floor only when this prefix contains one of its
+    // revisions. Include the boundary key to retire its old floor, but keep
+    // the boundary record in the log. A snapshot may have sparse revisions.
+    let cut = inner.log.partition_point(|e| e.revision < revision);
+    let through = inner.log.partition_point(|e| e.revision <= revision);
+    let mut changed: Vec<&str> = inner.log[..through].iter().map(|e| e.key.as_str()).collect();
+    changed.sort_unstable();
+    changed.dedup();
+    for k in changed {
+        let Some(hist) = inner.keys.get_mut(k) else {
+            continue;
+        };
         // Immutable Quasar HA ledger block keys (`/hanzo/ha/ledger/blocks/...`) are
         // never compacted away or deleted: preserve their full history in memory and
         // promote live blocks to the durable floor before log entries `< revision`
@@ -2242,7 +2253,7 @@ fn apply_compact_into(
             && (hist.is_empty()
                 || (hist.len() == 1 && hist[0].deleted && hist[0].revision < revision))
         {
-            to_remove.push(k.clone());
+            to_remove.push(k.to_owned());
         } else if !hist.is_empty() {
             // The entry after the floor points at the floor: replacing the floor
             // would take the previous value from that entry's watchers.
@@ -2259,11 +2270,11 @@ fn apply_compact_into(
                         promoted_floor.push(first.to_floor_record());
                     }
                 } else if !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
-                    removed_floor_keys.push(k.clone());
+                    removed_floor_keys.push(k.to_owned());
                 }
             } else if start > 0 && !k.starts_with(LEDGER_IMMUTABLE_PREFIX) {
                 // Earliest surviving entry is now in `log` (>= revision); remove superseded floor entry.
-                removed_floor_keys.push(k.clone());
+                removed_floor_keys.push(k.to_owned());
             }
         }
     }
@@ -2272,13 +2283,10 @@ fn apply_compact_into(
         removed_floor_keys.push(k);
     }
 
-    if let Ok(idx) = log_index_after(revision, *compact_rev) {
-        if idx > 1 {
-            let cut = (idx - 1).min(inner.log.len());
-            inner.log.drain(0..cut);
-            if inner.log.capacity() > inner.log.len().max(1024) * 2 {
-                inner.log.shrink_to_fit();
-            }
+    if cut > 0 {
+        inner.log.drain(..cut);
+        if inner.log.capacity() > inner.log.len().max(1024) * 2 {
+            inner.log.shrink_to_fit();
         }
     }
     *compact_rev = revision;
@@ -2469,6 +2477,74 @@ mod fault_tests {
             store.commit_records(&[record]).unwrap();
         }
         (dir, store)
+    }
+
+    #[test]
+    fn compaction_keeps_untouched_keys_and_retires_replaced_floors() {
+        let (dir, store) = open_with_updates();
+        let (delete, ..) = store.prepare_delete(1, "/k1", 1);
+        store.commit_records(&[delete.unwrap(), entry(1, 11, "/tail", "end")]).unwrap();
+
+        // Both /k2 updates at 6 and 7 belong to the second cut. The /k3
+        // replacement at 8 stays in the log and supersedes the old floor.
+        for target in [5, 8] {
+            let (rec, ..) = store.prepare_compact(1, target).unwrap();
+            store.commit_records(&[rec]).unwrap();
+        }
+        let floor = |key| store.wal.read_floor_value(key).unwrap();
+        assert_eq!(floor("/k2").unwrap(), b"c");
+        assert_eq!(floor("/k3"), None);
+        assert_eq!(floor("/k4").unwrap(), b"v4");
+
+        // The tombstone at 10 is retained once, then compacted away.
+        for target in [10, 11] {
+            let (rec, ..) = store.prepare_compact(1, target).unwrap();
+            store.commit_records(&[rec]).unwrap();
+            assert_eq!(floor("/k1"), None);
+            let inner = store.inner.read().unwrap();
+            assert_eq!(inner.keys.contains_key("/k1"), target == 10);
+            assert_eq!(inner.log[0].revision, target);
+        }
+        store.close().unwrap();
+        let reopened = MvccStore::open(dir.path(), true).unwrap();
+        assert!(reopened.get("/k1", 0, false).unwrap().1.is_none());
+        for (key, value) in [("/k2", "d"), ("/k3", "x"), ("/k4", "v4"), ("/tail", "end")] {
+            assert_eq!(reopened.get(key, 0, false).unwrap().1.unwrap().value, value.as_bytes());
+        }
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn compaction_uses_the_replacement_snapshot_log_across_a_gap() {
+        let (_dir, store) = open_with(3);
+        let (rec, ..) = store.prepare_compact(1, 3).unwrap();
+        store.commit_records(&[rec]).unwrap();
+        let boundary = 1_i64 << 40;
+        let snapshot = SnapshotData {
+            term: 2,
+            compact_revision: 1,
+            current_revision: boundary + 1,
+            last_entry_term: 2,
+            floor_entries: Vec::new(),
+            log_entries: vec![
+                entry(2, 1, "/replaced", "new"),
+                entry(2, boundary, "/boundary", "b"),
+                entry(2, boundary + 1, "/tail", "t"),
+            ],
+        };
+        assert!(store.install_snapshot(&snapshot).unwrap());
+        let (rec, ..) = store.prepare_compact(2, boundary).unwrap();
+        store.commit_records(&[rec]).unwrap();
+        let live = store.sync_payload(0, true).snapshot.unwrap();
+        let (disk, _) = store.wal.replay().unwrap();
+        for snap in [live, disk] {
+            assert_eq!(snap.floor_entries.len(), 1);
+            assert_eq!(snap.floor_entries[0].key, "/replaced");
+            assert_eq!(snap.log_entries.len(), 2);
+            assert_eq!(snap.log_entries[0].revision, boundary);
+            assert_eq!(snap.log_entries[1].revision, boundary + 1);
+        }
+        store.close().unwrap();
     }
 
     #[test]

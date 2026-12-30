@@ -675,7 +675,7 @@ impl ZapdbWal {
         }
 
         let mut log_entries = Vec::new();
-        for item in inner.log.iter() {
+        for item in inner.log.range(compact_revision.to_be_bytes()..) {
             let val = item.value().map_err(zapdb_err)?;
             let rec = decode_entry_bytes(val.as_ref())?;
             if rec.revision == current_revision {
@@ -788,8 +788,17 @@ impl ZapdbWal {
             batch.remove(&inner.floor, key.as_bytes());
         }
 
-        let end_key = compact_rev.to_be_bytes();
-        for item in inner.log.range(..end_key) {
+        // The floor belongs to this database image. A snapshot can replace it
+        // with an earlier one even at the same current revision. Seek actual
+        // keys, never manufacture a delete per revision across a gap.
+        let previous = read_i64_be(&inner.meta, META_COMPACT_REV)?.unwrap_or(0);
+        if previous < 0 || compact_rev <= previous {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quasar zapdb: compaction must advance the current floor",
+            ));
+        }
+        for item in inner.log.range(previous.to_be_bytes()..compact_rev.to_be_bytes()) {
             let key = item.key().map_err(zapdb_err)?;
             batch.remove(&inner.log, key);
         }
@@ -961,6 +970,36 @@ mod tests {
             value: Some(value.as_bytes().to_vec()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pruning_removes_only_the_obsolete_prefix_and_replay_starts_at_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        let records = [
+            log_record(1, 1, "/a", "a"),
+            log_record(1, 2, "/b", "b"),
+            log_record(1, 3, "/c", "c"),
+        ];
+        wal.append_records(&records, 1, 3, 1).unwrap();
+        wal.compact_prune(2, &records[..1], &[]).unwrap();
+        wal.compact_prune(3, &records[1..2], &[]).unwrap();
+        assert!(wal.compact_prune(2, &[], &[]).is_err());
+        {
+            // Inspect the actual keyspace before applying the replay filter.
+            let guard = wal.inner.read().unwrap();
+            let log = &guard.as_ref().unwrap().log;
+            assert_eq!(log.iter().count(), 1);
+            assert!(log.get(3_i64.to_be_bytes()).unwrap().is_some());
+        }
+        // Even a residual physical record must not revive compacted history.
+        wal.append_records(&records[..1], 1, 3, 1).unwrap();
+        wal.reopen().unwrap();
+        let (snap, _) = wal.replay().unwrap();
+        assert_eq!(snap.floor_entries.len(), 2);
+        assert_eq!(snap.log_entries.len(), 1);
+        assert_eq!(snap.log_entries[0].revision, 3);
+        wal.close().unwrap();
     }
 
     fn copy_dir(from: &Path, to: &Path) {

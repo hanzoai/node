@@ -1,5 +1,7 @@
 # node
 
+Quasar compaction visits the keys touched through the boundary and retains the boundary revision for replay. ZAPDB deletes the obsolete log prefix in the same batch as the floor changes, using the installed database’s compact revision even after a snapshot replacement.
+
 Quasar lease proposals retain one local admission deadline through contention and retries. Renewal also reserves the commit margin on the current epoch. An admitted batch settles normally. Forwarded writes carry no deadline to the peer.
 
 Quasar coalesces advisory peer repair on one worker outside the heartbeat lock. Writer recovery still waits for durability and rechecks the term, self-vote, live quorum and highest reported revision before publication. HA health includes each local lease elector’s phase and elapsed milliseconds, including before its first decision.
