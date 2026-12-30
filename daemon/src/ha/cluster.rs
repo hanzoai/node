@@ -1124,6 +1124,19 @@ impl ZapTransport {
         timeout: Duration,
         attempts: usize,
     ) -> Result<Answer, CallFail> {
+        self.exchange_inner(addr, msg_type, payload, timeout, attempts, false)
+            .await
+    }
+
+    async fn exchange_inner(
+        &self,
+        addr: &str,
+        msg_type: u8,
+        payload: Vec<u8>,
+        timeout: Duration,
+        attempts: usize,
+        periodic_sync: bool,
+    ) -> Result<Answer, CallFail> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CallFail {
                 fate: Fate::NotSent,
@@ -1150,7 +1163,11 @@ impl ZapTransport {
             MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => timeout.min(self.rpc_timeout),
             _ => timeout,
         };
-        if !want_ack {
+        // A periodic sync can be revoked mid-frame. Give it sole ownership
+        // of the normal authenticated pooled socket even when rpc_timeout
+        // is long enough to suppress the ACK. Only complete responses go
+        // back in the pool. Cancellation drops the socket, never a mux lane.
+        if !(want_ack || periodic_sync && msg_type == MSG_SYNC_REQ) {
             return self.exchange_mux(addr, frame, timeout, attempts).await;
         }
 
@@ -1406,6 +1423,14 @@ struct AdvisoryPull<'a> {
     peer: PeerState,
     membership: i64,
     term: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AdvisoryView<'a> {
+    peer: &'a PeerState,
+    membership: i64,
+    term: u64,
+    periodic: bool,
 }
 
 struct ClusterState {
@@ -2521,7 +2546,7 @@ impl QuasarBackend {
             _ = self.heartbeat_ticks(&tx) => {}
             _ = async {
                 while let Some(pull) = rx.recv().await {
-                    self.advisory_pull(pull).await;
+                    self.advisory_pull(pull, true).await;
                 }
             } => {}
         }
@@ -2775,7 +2800,7 @@ impl QuasarBackend {
                     if let Some(tx) = periodic {
                         let _ = tx.try_send(pull);
                     } else {
-                        self.advisory_pull(pull).await;
+                        self.advisory_pull(pull, false).await;
                     }
                 }
             }
@@ -2791,7 +2816,7 @@ impl QuasarBackend {
         }
     }
 
-    async fn advisory_pull(&self, pull: AdvisoryPull<'_>) {
+    async fn advisory_pull(&self, pull: AdvisoryPull<'_>, periodic: bool) {
         let AdvisoryPull {
             guard,
             peer,
@@ -2805,7 +2830,12 @@ impl QuasarBackend {
                 &peer.addr,
                 peer.revision,
                 false,
-                Some((&peer, membership, term)),
+                Some(AdvisoryView {
+                    peer: &peer,
+                    membership,
+                    term,
+                    periodic,
+                }),
             )
             .await;
         if started.elapsed() >= Duration::from_secs(1) {
@@ -2963,12 +2993,18 @@ impl QuasarBackend {
         peer_addr: &str,
         min_rev: i64,
         force_snapshot: bool,
-        advisory: Option<(&PeerState, i64, u64)>,
+        advisory: Option<AdvisoryView<'_>>,
     ) -> Result<(), BackendError> {
         // A new round can change the view while the peer or application
         // lock is pending. Discard out-of-date advisory work at each boundary.
         let check = || {
-            if let Some((peer, membership, term)) = advisory {
+            if let Some(AdvisoryView {
+                peer,
+                membership,
+                term,
+                ..
+            }) = advisory
+            {
                 if self.closed.load(Ordering::Acquire) || self.halted() {
                     return Err(BackendError::NoLeader);
                 }
@@ -3001,8 +3037,14 @@ impl QuasarBackend {
         // Ask from one revision back: the entry this node holds at its own tip
         // comes back with the rest, so a peer whose log forked from this one is
         // seen before anything is applied.
+        let periodic = advisory.is_some_and(|view| view.periodic).then_some(&check);
         let resp = self
-            .sync_rpc(peer_addr, local_rev.saturating_sub(1), force_snapshot)
+            .sync_rpc(
+                peer_addr,
+                local_rev.saturating_sub(1),
+                force_snapshot,
+                periodic,
+            )
             .await?;
         check()?;
         let reach = hardstate::reach(self.state.read().unwrap().term);
@@ -3062,7 +3104,7 @@ impl QuasarBackend {
                 }
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
-                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true).await {
+                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true, periodic).await {
                     Ok(r) => r,
                     Err(_) => return Err(commit_err),
                 };
@@ -3147,25 +3189,51 @@ impl QuasarBackend {
         self.store.install_snapshot_async(snap).await
     }
 
-    async fn sync_rpc(
+    async fn sync_rpc<F>(
         &self,
         peer_addr: &str,
         from_rev: i64,
         force_snapshot: bool,
-    ) -> Result<SyncResp, BackendError> {
-        let resp_frame = self
-            .transport
-            .call(
-                peer_addr,
-                MSG_SYNC_REQ,
-                encode_sync_req(&SyncReq {
-                    from_rev,
-                    force_snapshot,
-                }),
-                self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT),
-            )
-            .await
-            .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {e}")))?;
+        periodic: Option<&F>,
+    ) -> Result<SyncResp, BackendError>
+    where
+        F: Fn() -> Result<(), BackendError> + Sync,
+    {
+        let rpc = self.transport.exchange_inner(
+            peer_addr,
+            MSG_SYNC_REQ,
+            encode_sync_req(&SyncReq {
+                from_rev,
+                force_snapshot,
+            }),
+            self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT),
+            2,
+            periodic.is_some(),
+        );
+        // Revalidate only during a periodic read. A removed peer or an
+        // obsolete term must not occupy pull_mu for the snapshot timeout.
+        // Pin one RPC across all checks. Never restart it on a tick, race
+        // mandatory catch-up, or cancel any promise or durable apply.
+        let result = if let Some(current) = periodic {
+            let admission = self.cfg.rpc_timeout.min(Duration::from_secs(2));
+            let every = self
+                .cfg
+                .heartbeat_interval
+                .min(admission / 2)
+                .max(Duration::from_millis(1));
+            tokio::pin!(rpc);
+            loop {
+                tokio::select! {
+                    response = &mut rpc => break response,
+                    _ = tokio::time::sleep(every) => current()?,
+                }
+            }
+        } else {
+            rpc.await
+        };
+        let resp_frame = result
+            .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {}", e.err)))?
+            .frame;
         if resp_frame.msg_type != MSG_SYNC_RESP {
             return Err(BackendError::Internal(
                 "quasar: unexpected sync response frame type".into(),

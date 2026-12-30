@@ -3487,6 +3487,170 @@ async fn periodic_heartbeats_continue_during_advisory_pull_and_stop_releases_it(
     advisory_pull_fixture(true).await;
 }
 
+// Keep the old server socket open without answering. It must be the
+// requester that releases the obsolete transfer, not a peer-side timeout.
+async fn assert_sync_socket_closed(socket: &mut TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut byte = [0u8; 1];
+    match socket.read(&mut byte).await {
+        Ok(0) => {}
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+        result => panic!("obsolete transfer socket was reused: {result:?}"),
+    }
+}
+
+#[tokio::test]
+async fn obsolete_periodic_sync_releases_its_socket_and_fresh_round_applies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers.truncate(2);
+    c.peers[1].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open(c).await.unwrap();
+    let mut revisions = b.store.subscribe_rev();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Only the periodic ticker is running. Its initial heartbeat must
+        // precede the first advisory request.
+        let (mut heartbeat, _) = listener.accept().await.unwrap();
+        let responder = tokio::spawn(async move {
+            while let Ok(Some((mut frame, _))) = read_frame_async(&mut heartbeat).await {
+                assert_eq!(frame.msg_type, MSG_HEARTBEAT_REQ);
+                frame.msg_type = MSG_HEARTBEAT_RESP;
+                frame.payload = encode_heartbeat(&beat("n1", 1));
+                if write_frame_async(&mut heartbeat, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (mut old, _) = listener.accept().await.unwrap();
+        let (mut ack, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(ack.msg_type, MSG_SYNC_REQ);
+        assert_eq!(ack.flags, SYNC_WANT_ACK);
+        ack.flags = SYNC_ACCEPTED;
+        ack.payload.clear();
+        write_frame_async(&mut old, &ack).await.unwrap();
+        let term = {
+            let mut st = b.state.write().unwrap();
+            let higher = st.term + 1;
+            assert!(b.learn_locked(&mut st, higher));
+            higher
+        };
+        assert_sync_socket_closed(&mut old).await;
+        assert_eq!(b.store.current_revision(), 0);
+        let (mut fresh, _) = listener.accept().await.unwrap();
+        let (mut reply, _) = read_frame_async(&mut fresh).await.unwrap().unwrap();
+        assert_eq!(reply.msg_type, MSG_SYNC_REQ);
+        assert_ne!(reply.req_id, ack.req_id);
+        reply.flags = 0;
+        reply.msg_type = MSG_SYNC_RESP;
+        reply.payload = encode_sync_resp(&SyncResp {
+            term: 1,
+            current_revision: 1,
+            entries: vec![tail(1, 1, "/periodic", "fresh")],
+            ..Default::default()
+        });
+        write_frame_async(&mut fresh, &reply).await.unwrap();
+        revisions.changed().await.unwrap();
+        assert_eq!(value_of(&b, "/periodic").as_deref(), Some(&b"fresh"[..]));
+        {
+            let st = b.state.read().unwrap();
+            assert_eq!(st.term, term);
+            assert!(st.voted_for.is_empty());
+            assert_eq!(st.writer_synced_term, 0);
+        }
+        responder.abort();
+        let _ = responder.await;
+    })
+    .await
+    .expect("an obsolete acknowledged read held the next periodic pull");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn obsolete_periodic_snapshot_yields_to_a_new_writer_tail_without_mux_reuse() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let old_addr = listener.local_addr().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.peers[1].addr = old_addr.clone();
+    c.rpc_timeout = SNAPSHOT_TRANSFER_TIMEOUT; // no opt-in ACK
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    let held = tail(1, 1, "/stable", "held");
+    b.store
+        .commit_records_async(vec![held.clone()])
+        .await
+        .unwrap();
+    majority_holds(&b, &old_addr, 2, 2).await;
+    let old_peer = b.state.read().unwrap().alive["n1"].clone();
+    let pull = tokio::spawn({
+        let b = b.clone();
+        async move {
+            let guard = b.pull_mu.lock().await;
+            let pull = AdvisoryPull {
+                guard,
+                peer: old_peer,
+                membership: 0,
+                term: 2,
+            };
+            b.advisory_pull(pull, true).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut old, _) = listener.accept().await.unwrap();
+        let (mut reply, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(reply.msg_type, MSG_SYNC_REQ);
+        assert_eq!(reply.flags, 0);
+        assert!(!decode_sync_req(&reply.payload).unwrap().force_snapshot);
+        // Force the second, snapshot-only RPC through a conflicting tail.
+        reply.msg_type = MSG_SYNC_RESP;
+        reply.payload = encode_sync_resp(&SyncResp {
+            term: 2,
+            current_revision: 2,
+            entries: vec![tail(2, 1, "/stable", "fork"), tail(2, 2, "/old", "fork")],
+            ..Default::default()
+        });
+        write_frame_async(&mut old, &reply).await.unwrap();
+        let (fallback, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(fallback.msg_type, MSG_SYNC_REQ);
+        assert!(decode_sync_req(&fallback.payload).unwrap().force_snapshot);
+        assert!(b.pull_mu.try_lock().is_err());
+        assert!(!b
+            .transport
+            .mux_peers
+            .lock()
+            .unwrap()
+            .contains_key(&(old_addr, false)));
+
+        let new_addr = sync_peer(SyncResp {
+            term: 2,
+            current_revision: 2,
+            entries: vec![held, tail(2, 2, "/new", "fresh")],
+            ..Default::default()
+        })
+        .await;
+        // Synthetic view transition only. Production membership validation
+        // still requires the existing pinned voter configuration.
+        let mut peers = b.peers();
+        peers[1].addr = new_addr.clone();
+        b.apply_membership_local(peers, 7);
+        majority_holds(&b, &new_addr, 2, 2).await;
+        let current = b.state.read().unwrap().alive["n1"].clone();
+        b.sync_writer_tail(&current, false).await.unwrap();
+        pull.await.unwrap();
+        assert_sync_socket_closed(&mut old).await;
+        assert_eq!(value_of(&b, "/stable").as_deref(), Some(&b"held"[..]));
+        assert_eq!(value_of(&b, "/new").as_deref(), Some(&b"fresh"[..]));
+        assert!(value_of(&b, "/old").is_none());
+        assert!(b.pull_mu.try_lock().is_ok());
+        assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    })
+    .await
+    .expect("stale fallback snapshot prevented fresh writer admission");
+    StorageBackend::stop(&b).await;
+}
+
 async fn advisory_pull_fixture(periodic: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -3523,11 +3687,16 @@ async fn advisory_pull_fixture(periodic: bool) {
                                 frame.payload = encode_heartbeat(&beat("n1", 1));
                             }
                             MSG_SYNC_REQ => {
-                                pulls.fetch_add(1, Ordering::SeqCst);
+                                let number = pulls.fetch_add(1, Ordering::SeqCst) + 1;
                                 frame.flags = SYNC_ACCEPTED;
                                 frame.payload.clear();
                                 write_frame_async(&mut socket, &frame).await.unwrap();
                                 ready.notify_one();
+                                if periodic && number > 1 {
+                                    // The first transfer can already have been
+                                    // revoked when its release signal arrives.
+                                    std::future::pending::<()>().await;
+                                }
                                 finish.notified().await;
                                 frame.flags = 0;
                                 frame.msg_type = MSG_SYNC_RESP;
