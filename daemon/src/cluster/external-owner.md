@@ -329,3 +329,84 @@ above cannot stage Van first with DGX writing. The
 [ordered protocol](../ha/upgrade/README.md) requires support and current
 reports from every voter before its Van-only first revision. Neither
 protocol can bootstrap independent ownership on a running direct guest.
+
+## Exercising real Linux process ownership offline
+
+Run [the subprocess rehearsal](../../../scripts/check-owner-continuity.sh)
+as an unprivileged user from a delegated cgroup v2 user scope with Rust,
+Bash and GNU coreutils. It needs a writable temporary directory that
+permits execution. It accepts no arguments. Never run it under a production
+unit. If the user scope cannot create child groups, use a disposable test
+host. Do not change a service's delegation or kill policy to run this test.
+
+The rehearsal compiles two small Rust programs from the same fixture.
+Four existing continuity tests exercise synthetic service and lease records.
+The Linux exercise creates two sibling groups under the caller's own scope
+and places only freshly spawned children in them. A supervisor owns the
+worker's input and output pipes. The observer stops, starts the other build,
+then stops and starts the original build again. A request stays open over
+each replacement. The worker answers on the same stream during both
+observer gaps. A changed executable digest, incorrect parent, shared group
+or incorrect pipe owner fails verification. Both temporary group removals
+are checked before success.
+
+PID, start ticks, executable digests, group membership, pipe identity and
+stream progress are real observations of these disposable processes.
+The model substitutes process identities for manager invocations and boot
+IDs, a fixed fixture Node ID and local heartbeats for a lease. It supplies
+no systemd, VM, K3s, SQL, Quasar or production availability evidence.
+
+## First cold handoff and service continuity
+
+A first cold handoff necessarily changes the guest boot ID. Hold it while
+the requirement is uninterrupted **guest** operation. The following
+topology targets uninterrupted **application** service during a separately
+authorized maintenance window. It is a qualification plan. The current
+release has no qualified production supervisor.
+
+| Participant | Required state during a Van handoff |
+| --- | --- |
+| DGX | Retain the original VM and its healthy fenced SQL writer. Require new acknowledged commits and uninterrupted lease renewal on one epoch. |
+| Evo | Retain its original VM and healthy Git writer. Verify independent repository durability and keep isolated SQL recovery data fenced. |
+| Standby worker | Separate capacity with a qualified independent guest, new Node identity and storage. Carry evacuated services after end-to-end checks. No new Quasar vote. |
+| Van | Leave all writer roles before the drain. Keep the old SQL copy fenced. Permit one cold shutdown only after its replacement capacity is serving. |
+
+1. Re-read the actual assignments. On any difference, re-evaluate the
+   topology. Verify the surviving voter majority and independent fresh
+   engine positions required for promotion. An offline replay or stale
+   standby cannot fill a missing engine position. Verify actual compatible
+   replication, single-writer fencing and recovery after a lost host.
+   Require PG, KV and Git leases on other enrolled voters with more than
+   ten seconds remaining and continuing renewal. Keep membership fixed.
+2. Qualify a spare through a complete rollback rehearsal with disposable
+   data. Verify native registry, bootstrap, CRI, IAM and routing while its
+   daemon is absent. Rehearse failure of the independent supervisor too.
+   Pin the entire approved launch inventory, including all writable and
+   read-only shares, boot options, disk identities, both daemon releases
+   and the VMM resolved behind any launcher. An offline mount check and a
+   descriptor-backed inode test cannot qualify share attachment at boot
+   or snapshot restore. Hold until those paths preserve the pinned
+   descriptors or otherwise prove the same identities through all opens.
+3. Move eligible workloads one at a time, respecting disruption budgets
+   and local volume placement. Confirm actual clients succeed on surviving
+   paths with no errors or stalls and advancing writes. Leave Van running
+   if any workload, credential refresh, ingress or datastore still needs it.
+4. At the approved stop, prevent competing starts and drain the old
+   supervisor cleanly. Check shutdown and exclusive release of disks,
+   locks, sockets, tap and memory accounting. Only then provision the
+   immutable ownership reservation and matching external profile for
+   both observer builds. Verify the new independent supervisor starts
+   exactly one guest and acquires every required resource. Validate the
+   fresh boot, storage, Node lease and SQL fence before routing traffic.
+5. Establish two fresh baseline observations. From this point the guest
+   and supervisor must stay unchanged across observer upgrade and rollback.
+   If an observer fails, keep the independent owner and restore only the
+   qualified external observer. If guest recovery fails, keep the workload
+   on the survivors and Van out of service. Returning to direct ownership
+   needs a separate cold handoff with verified resource release and data
+   reconciliation. Do not start the old daemon on a live external guest.
+
+The first handoff cannot rely on a submitted upgrade plan. After each
+voter supports the ordered protocol and its recovery path is proven,
+recheck voter reports, protected leases and service health before a
+Van-only plan. A successful Van turn never authorizes Evo or DGX.

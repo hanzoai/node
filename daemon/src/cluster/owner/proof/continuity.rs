@@ -65,6 +65,7 @@ impl Observation {
     }
 }
 
+#[cfg(test)]
 pub(super) fn sample(observer: i32, observer_invocation: [u8; 16], observed: u64) -> Observation {
     Observation {
         guest: Guest {
