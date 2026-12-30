@@ -377,6 +377,7 @@ const JOB_CGROUP_CANDIDATES: &[&str] = &[
     "/sys/fs/cgroup/hanzo-build.slice/jobs/cgroup.procs",
 ];
 
+#[cfg(target_os = "linux")]
 fn resolve_job_cgroup_procs() -> Option<std::ffi::CString> {
     if let Ok(raw) = std::env::var("HANZO_JOB_CGROUP_PROCS") {
         let trimmed = raw.trim();
@@ -398,6 +399,7 @@ fn resolve_job_cgroup_procs() -> Option<std::ffi::CString> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn isolate_job_cgroup_at(cmd: &mut tokio::process::Command, procs_path: std::ffi::CString) {
     // Safety: `open`, `write`, and `close` are async-signal-safe syscalls.
     // Best-effort: if moving into the job slice fails inside an unprivileged
@@ -414,6 +416,7 @@ fn isolate_job_cgroup_at(cmd: &mut tokio::process::Command, procs_path: std::ffi
     }
 }
 
+#[cfg(target_os = "linux")]
 fn give_way(cmd: &mut tokio::process::Command) {
     const NICE: libc::c_int = 10;
     const IOPRIO_WHO_PROCESS: libc::c_int = 1;
