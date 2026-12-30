@@ -32,13 +32,13 @@ use crate::ha::zap::{
     encode_records_bundle, encode_snapshot_payload, encode_sync_req, encode_sync_resp,
     error_to_code, read_frame_async, write_frame_async_with_buf, AppendReq, AppendResp,
     BftCommitReq, BftSyncReq, BftSyncResp, BftVoteReq, BftVoteResp, ForwardWriteReq,
-    ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SnapshotData, SyncReq, SyncResp, WalRecord,
-    ZapFrame, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ, MSG_APPEND_RESP,
-    MSG_BFT_COMMIT_REQ, MSG_BFT_COMMIT_RESP, MSG_BFT_SYNC_REQ, MSG_BFT_SYNC_RESP, MSG_BFT_VOTE_REQ,
-    MSG_BFT_VOTE_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ, MSG_FORWARD_WRITE_RESP,
-    MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ, MSG_READ_INDEX_RESP, MSG_SNAPSHOT,
-    MSG_SYNC_REQ, MSG_SYNC_RESP, WRITE_OP_BATCH, WRITE_OP_COMPACT, WRITE_OP_CREATE,
-    WRITE_OP_DELETE, WRITE_OP_UPDATE,
+    ForwardWriteResp, HeartbeatMsg, ReadIndexResp, SnapshotData, Stamp, SyncReq, SyncResp,
+    WalRecord, ZapFrame, ERR_CODE_EXPIRED, ERR_CODE_NONE, ERR_CODE_NO_LEADER, MSG_APPEND_REQ,
+    MSG_APPEND_RESP, MSG_BFT_COMMIT_REQ, MSG_BFT_COMMIT_RESP, MSG_BFT_SYNC_REQ, MSG_BFT_SYNC_RESP,
+    MSG_BFT_VOTE_REQ, MSG_BFT_VOTE_RESP, MSG_COMPACT, MSG_FORWARD_WRITE_REQ,
+    MSG_FORWARD_WRITE_RESP, MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP, MSG_READ_INDEX_REQ,
+    MSG_READ_INDEX_RESP, MSG_SNAPSHOT, MSG_SYNC_REQ, MSG_SYNC_RESP, WRITE_OP_BATCH,
+    WRITE_OP_COMPACT, WRITE_OP_CREATE, WRITE_OP_DELETE, WRITE_OP_UPDATE,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use lux_consensus::vote::SignedVote;
@@ -74,6 +74,65 @@ const SNAPSHOT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 const CATCH_UP_MAX_WAIT: Duration = Duration::from_secs(10);
 
 type Admission = Option<tokio::time::Instant>;
+
+// A heartbeat carries the writer's own monotonic time. Reopening a
+// member invalidates earlier samples.
+struct Clock {
+    instance: u64,
+    start: tokio::time::Instant,
+}
+
+impl Clock {
+    fn open() -> Result<Self, BackendError> {
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        let mut bytes = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| BackendError::Internal("quasar clock unavailable".into()))?;
+        Ok(Self {
+            instance: u64::from_le_bytes(bytes),
+            start: tokio::time::Instant::now(),
+        })
+    }
+
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            instance: self.instance,
+            tick_ms: self.start.elapsed().as_millis() as u64,
+        }
+    }
+
+    fn receive(&self, limit: Stamp) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        if limit.instance != self.instance {
+            return now;
+        }
+        self.start
+            .checked_add(Duration::from_millis(limit.tick_ms))
+            .filter(|at| at.saturating_duration_since(now) <= MAX_ADMISSION)
+            .unwrap_or(now)
+    }
+}
+
+const MAX_ADMISSION: Duration =
+    Duration::from_millis(crate::ha::lease_coordinator::MAX_POLICY_LEASE_TTL_MS);
+
+impl Stamp {
+    // Add only time still available at send. A stale sample may shorten
+    // admission. It must never turn elapsed time into extra writer time.
+    fn until(self, deadline: tokio::time::Instant) -> Result<Self, BackendError> {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.as_millis() == 0 || left > MAX_ADMISSION {
+            return Err(BackendError::NoLeader);
+        }
+        let tick_ms = self
+            .tick_ms
+            .checked_add(left.as_millis() as u64)
+            .ok_or(BackendError::NoLeader)?;
+        Ok(Self { tick_ms, ..self })
+    }
+}
 
 fn expired(deadline: Admission) -> bool {
     deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
@@ -1631,6 +1690,7 @@ enum PeerReply {
 
 #[derive(Debug, Clone)]
 struct PeerState {
+    sample: Option<Stamp>,
     id: String,
     addr: String,
     last_seen: Instant,
@@ -1693,6 +1753,7 @@ fn resolve_peer_addr_overrides_from_env(self_node: &str) -> HashMap<String, Stri
 }
 
 pub struct QuasarBackend {
+    clock: Clock,
     cfg: QuasarConfig,
     membership: StdRwLock<Membership>,
     membership_rev: AtomicI64,
@@ -1817,6 +1878,7 @@ impl QuasarBackend {
         alive.insert(
             cfg.node_id.clone(),
             PeerState {
+                sample: None,
                 id: cfg.node_id.clone(),
                 addr: cfg.advertise_addr.clone(),
                 last_seen: now,
@@ -1849,6 +1911,7 @@ impl QuasarBackend {
 
         // Placeholder before listener binds if port 0 was requested.
         let backend = Arc::new(Self {
+            clock: Clock::open()?,
             cfg: cfg.clone(),
             membership: StdRwLock::new(initial_membership),
             membership_rev: AtomicI64::new(0),
@@ -2237,6 +2300,7 @@ impl QuasarBackend {
         st.alive.insert(
             self.cfg.node_id.clone(),
             PeerState {
+                sample: None,
                 id: self.cfg.node_id.clone(),
                 addr: self.cfg.advertise_addr.clone(),
                 last_seen: Instant::now(),
@@ -2312,6 +2376,7 @@ impl QuasarBackend {
             .alive
             .entry(writer.to_string())
             .or_insert_with(|| PeerState {
+                sample: None,
                 id: writer.to_string(),
                 addr: fallback_addr.clone(),
                 last_seen: Instant::now(),
@@ -2679,6 +2744,7 @@ impl QuasarBackend {
             st.alive.insert(
                 msg.node_id.clone(),
                 PeerState {
+                    sample: msg.clock,
                     id: msg.node_id.clone(),
                     addr,
                     last_seen: Instant::now(),
@@ -2785,6 +2851,7 @@ impl QuasarBackend {
             let (_, local_rev, local_last_term, local_compact) = self.store.meta();
             encode_heartbeat(&HeartbeatMsg {
                 node_id: self.cfg.node_id.clone(),
+                clock: Some(self.clock.stamp()),
                 addr: self.cfg.advertise_addr.clone(),
                 term: st.term,
                 revision: local_rev,
@@ -4368,8 +4435,9 @@ impl QuasarBackend {
         &self,
         writer_addr: &str,
         req: ForwardWriteReq,
-        deadline: Admission,
+        timed: Option<(&str, tokio::time::Instant)>,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
+        let deadline = timed.map(|(_, at)| at);
         // There is one elected writer. Bound all handoffs together, even
         // across a change of writer, without borrowing a replication slot.
         // Local contention is not evidence against a peer: fail before the
@@ -4407,10 +4475,27 @@ impl QuasarBackend {
         if expired(deadline) {
             return Err(BackendError::NoLeader);
         }
+        let limit = if let Some((id, at)) = timed {
+            let sample = self
+                .state
+                .read()
+                .unwrap()
+                .alive
+                .get(id)
+                .filter(|peer| peer.addr == writer_addr)
+                .and_then(|peer| peer.sample)
+                .ok_or(BackendError::NoLeader)?;
+            Some(sample.until(at)?)
+        } else {
+            None
+        };
+        let payload = encode_forward_write_req(&req, limit);
         let handed = self
-            .hand_to_writer(writer_addr, req, permit, remaining, deadline)
+            .hand_to_writer(writer_addr, payload, permit, remaining, deadline)
             .await;
-        if matches!(&handed, Ok(None)) && expired(deadline) {
+        if matches!(&handed, Err(BackendError::NoLeader))
+            || (matches!(&handed, Ok(None)) && expired(deadline))
+        {
             return Err(BackendError::NoLeader);
         }
         if let Some(writer) = self.peers().into_iter().find(|p| p.addr == writer_addr) {
@@ -4425,7 +4510,7 @@ impl QuasarBackend {
     async fn hand_to_writer(
         &self,
         writer_addr: &str,
-        req: ForwardWriteReq,
+        payload: Vec<u8>,
         permit: tokio::sync::SemaphorePermit<'_>,
         timeout: Duration,
         deadline: Admission,
@@ -4435,7 +4520,7 @@ impl QuasarBackend {
             .call_once(
                 writer_addr,
                 MSG_FORWARD_WRITE_REQ,
-                encode_forward_write_req(&req),
+                payload,
                 timeout,
                 deadline,
             )
@@ -4462,6 +4547,10 @@ impl QuasarBackend {
                 )))
             }
         };
+        // A refused window never implicates the peer's leadership.
+        if resp.err_code == ERR_CODE_EXPIRED {
+            return Err(BackendError::NoLeader);
+        }
         if resp.err_code == ERR_CODE_NO_LEADER {
             return Ok(None);
         }
@@ -4684,7 +4773,7 @@ impl QuasarBackend {
                             revision: 0,
                             lease,
                         },
-                        deadline,
+                        deadline.map(|at| (writer_id.as_str(), at)),
                     )
                     .await?
                 {
@@ -4781,7 +4870,7 @@ impl QuasarBackend {
                             revision,
                             lease,
                         },
-                        deadline,
+                        deadline.map(|at| (writer_id.as_str(), at)),
                     )
                     .await?
                 {
@@ -5134,6 +5223,7 @@ impl QuasarBackend {
             req_id: 0,
             payload: encode_heartbeat(&HeartbeatMsg {
                 node_id: self.cfg.node_id.clone(),
+                clock: Some(self.clock.stamp()),
                 addr: self.cfg.advertise_addr.clone(),
                 term,
                 revision: rev,
@@ -5771,7 +5861,7 @@ impl QuasarBackend {
     }
 
     async fn handle_forward_write(self: &Arc<Self>, payload: &[u8]) -> ZapFrame {
-        let req = match decode_forward_write_req(payload) {
+        let (req, limit) = match decode_forward_write_req(payload) {
             Ok(r) => r,
             Err(e) => {
                 let err = BackendError::Internal(e.to_string());
@@ -5789,6 +5879,7 @@ impl QuasarBackend {
             }
         };
 
+        let deadline = limit.map(|d| self.clock.receive(d));
         let mut resp = ForwardWriteResp::default();
         let op_err: Option<BackendError> = match req.op {
             WRITE_OP_CREATE => {
@@ -5798,7 +5889,7 @@ impl QuasarBackend {
                         req.value.unwrap_or_default(),
                         req.lease,
                         false,
-                        None,
+                        deadline,
                     )
                     .await
                 {
@@ -5818,7 +5909,7 @@ impl QuasarBackend {
                         req.revision,
                         req.lease,
                         false,
-                        None,
+                        deadline,
                     )
                     .await
                 {
@@ -5867,7 +5958,11 @@ impl QuasarBackend {
         };
 
         let (code, msg) = error_to_code(op_err.as_ref());
-        resp.err_code = code;
+        resp.err_code = if code == ERR_CODE_NO_LEADER && expired(deadline) {
+            ERR_CODE_EXPIRED
+        } else {
+            code
+        };
         resp.err_msg = msg;
         ZapFrame {
             msg_type: MSG_FORWARD_WRITE_RESP,

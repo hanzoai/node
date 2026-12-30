@@ -2,7 +2,7 @@
 
 Quasar compaction visits the keys touched through the boundary and retains the boundary revision for replay. ZAPDB deletes the obsolete log prefix in the same batch as the floor changes, using the installed database’s compact revision even after a snapshot replacement. Watches, lease changes and peer comparisons seek actual revisions. A gap in an append suffix requires a snapshot. Peer repair and sync pin the ZAPDB floor and memory index between commits, then read values outside both locks. Missing or inconsistent floor records stop the transfer. Replay validates the retained revision keys against their payloads and skips obsolete history below the floor.
 
-Quasar lease proposals retain one local admission deadline through contention and retries. Renewal also reserves the commit margin on the current epoch. An admitted batch settles normally. Forwarded writes carry no deadline to the peer.
+Quasar keeps lease requests withdrawable through writer synchronization. For timed writes the sender projects its remaining interval onto the writer’s monotonic clock using the last heartbeat. The writer refuses requests for another instance or a closed window. No wall clock comparison, extra round trip or repeated lookup is needed. Renewals reserve the commit margin on the held epoch. Replication already in flight settles normally.
 
 Quasar coalesces advisory peer repair on one worker outside the heartbeat lock. Writer recovery still waits for durability and rechecks the term, self-vote, live quorum and highest reported revision before publication. HA health includes each local lease elector’s phase and elapsed milliseconds, including before its first decision.
 

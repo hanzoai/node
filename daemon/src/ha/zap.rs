@@ -110,6 +110,7 @@ pub const ERR_CODE_FUTURE_REV: u8 = 3;
 pub const ERR_CODE_NO_LEADER: u8 = 4;
 pub const ERR_CODE_INTERNAL: u8 = 5;
 pub const ERR_CODE_OUTCOME_UNKNOWN: u8 = 6;
+pub const ERR_CODE_EXPIRED: u8 = 7;
 
 #[derive(Debug, Clone)]
 pub struct ZapFrame {
@@ -830,6 +831,7 @@ pub fn decode_snapshot_payload(payload: &[u8]) -> io::Result<SnapshotData> {
 #[derive(Debug, Clone, Default)]
 pub struct HeartbeatMsg {
     pub node_id: String,
+    pub clock: Option<Stamp>,
     pub addr: String,
     pub term: u64,
     pub revision: i64,
@@ -849,6 +851,9 @@ pub fn encode_heartbeat(m: &HeartbeatMsg) -> Vec<u8> {
     w.i64(m.compact_revision);
     w.str(&m.writer_id);
     w.u32(m.alive_count);
+    if let Some(clock) = m.clock {
+        clock.encode(&mut w);
+    }
     w.buf
 }
 
@@ -863,6 +868,16 @@ pub fn decode_heartbeat(b: &[u8]) -> io::Result<HeartbeatMsg> {
         compact_revision: r.i64()?,
         writer_id: r.str()?,
         alive_count: r.u32()?,
+        clock: match b.len() - r.off {
+            0 => None,
+            16 => Some(Stamp::decode(&mut r)?),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid heartbeat clock",
+                ))
+            }
+        },
     })
 }
 
@@ -1060,26 +1075,76 @@ pub struct ForwardWriteReq {
     pub lease: i64,
 }
 
-pub fn encode_forward_write_req(req: &ForwardWriteReq) -> Vec<u8> {
+// Timed CAS operations have a distinct opcode. A writer that does not
+// understand deadlines must reject the operation, never queue it unbounded.
+const WRITE_TIMED: u8 = 1 << 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub instance: u64,
+    pub tick_ms: u64,
+}
+
+impl Stamp {
+    fn encode(self, w: &mut BinWriter) {
+        w.u64(self.instance);
+        w.u64(self.tick_ms);
+    }
+
+    fn decode(r: &mut BinReader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            instance: r.u64()?,
+            tick_ms: r.u64()?,
+        })
+    }
+}
+
+pub fn encode_forward_write_req(req: &ForwardWriteReq, deadline: Option<Stamp>) -> Vec<u8> {
     let val_len = req.value.as_ref().map_or(0, Vec::len);
-    let mut w = BinWriter::with_capacity(32 + req.key.len() + val_len);
-    w.u8(req.op);
+    let mut w = BinWriter::with_capacity(48 + req.key.len() + val_len);
+    w.u8(if deadline.is_some() {
+        req.op | WRITE_TIMED
+    } else {
+        req.op
+    });
     w.str(&req.key);
     w.opt_bytes(req.value.as_deref());
     w.i64(req.revision);
     w.i64(req.lease);
+    if let Some(d) = deadline {
+        d.encode(&mut w);
+    }
     w.buf
 }
 
-pub fn decode_forward_write_req(b: &[u8]) -> io::Result<ForwardWriteReq> {
+pub fn decode_forward_write_req(b: &[u8]) -> io::Result<(ForwardWriteReq, Option<Stamp>)> {
     let mut r = BinReader::new(b);
-    Ok(ForwardWriteReq {
-        op: r.u8()?,
+    let tag = r.u8()?;
+    let req = ForwardWriteReq {
+        op: tag & !WRITE_TIMED,
         key: r.str()?,
         value: r.opt_bytes()?,
         revision: r.i64()?,
         lease: r.i64()?,
-    })
+    };
+    let deadline = if tag & WRITE_TIMED != 0 {
+        if !matches!(req.op, WRITE_OP_CREATE | WRITE_OP_UPDATE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid timed write",
+            ));
+        }
+        Some(Stamp::decode(&mut r)?)
+    } else {
+        None
+    };
+    if r.off != b.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing write data",
+        ));
+    }
+    Ok((req, deadline))
 }
 
 #[derive(Debug, Clone, Default)]

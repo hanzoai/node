@@ -435,6 +435,7 @@ async fn a_term_out_of_reach_is_neither_followed_nor_learned() {
         compact_revision: 0,
         writer_id: String::new(),
         alive_count: 2,
+        clock: None,
     })
     .await;
     assert_eq!(b.status().term, 0);
@@ -1070,6 +1071,7 @@ fn hello(id: &str, addr: &str) -> HeartbeatMsg {
         compact_revision: 0,
         writer_id: id.into(),
         alive_count: 3,
+        clock: None,
     }
 }
 
@@ -1101,6 +1103,7 @@ async fn majority_holds(
             compact_revision: 0,
             writer_id: "n0".into(),
             alive_count: 3,
+            clock: None,
         })
         .await;
     }
@@ -1607,6 +1610,7 @@ async fn a_tail_that_no_majority_holds_never_replaces_this_members() {
         compact_revision: 0,
         writer_id: "n1".into(),
         alive_count: 3,
+        clock: None,
     })
     .await;
     assert!(b.catch_up_from(&addr, 1, true).await.is_err());
@@ -1646,6 +1650,7 @@ async fn a_fork_in_the_pull_is_not_replaced_by_a_tail_only_the_peer_holds() {
         compact_revision: 0,
         writer_id: "n1".into(),
         alive_count: 3,
+        clock: None,
     })
     .await;
     assert!(b.catch_up_from(&addr, 2, false).await.is_err());
@@ -1735,13 +1740,16 @@ async fn a_member_whose_storage_failed_stops_heartbeating_and_steps_down() {
         msg_type: MSG_FORWARD_WRITE_REQ,
         flags: 0,
         req_id: 2,
-        payload: encode_forward_write_req(&ForwardWriteReq {
-            op: WRITE_OP_CREATE,
-            key: "/k".into(),
-            value: Some(b"v".to_vec()),
-            revision: 0,
-            lease: 0,
-        }),
+        payload: encode_forward_write_req(
+            &ForwardWriteReq {
+                op: WRITE_OP_CREATE,
+                key: "/k".into(),
+                value: Some(b"v".to_vec()),
+                revision: 0,
+                lease: 0,
+            },
+            None,
+        ),
     };
     let reply = b.handle_frame(fw).await;
     assert_eq!(reply.msg_type, MSG_FORWARD_WRITE_RESP);
@@ -2006,6 +2014,7 @@ fn beat(id: &str, revision: i64) -> HeartbeatMsg {
         compact_revision: 0,
         writer_id: String::new(),
         alive_count: 3,
+        clock: None,
     }
 }
 
@@ -3184,7 +3193,10 @@ async fn failed_snapshot_read_refuses_pull_and_peer_repair() {
     b.store.commit_records(&[cut]).unwrap();
     b.store.close().unwrap();
 
-    assert!(b.prepare_peer_repair(0, AppendReq::default()).await.is_none());
+    assert!(b
+        .prepare_peer_repair(0, AppendReq::default())
+        .await
+        .is_none());
     let frame = b.handle_sync(&encode_sync_req(&SyncReq::default())).await;
     assert_eq!(frame.msg_type, MSG_APPEND_RESP);
     assert!(!decode_append_resp(&frame.payload).unwrap().ok);
@@ -3975,6 +3987,164 @@ async fn forward_admission_timeout_sends_nothing_and_does_not_depose() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_remote_deadline_uses_the_writers_incarnation_and_includes_transit() {
+    let start = tokio::time::Instant::now();
+    let clock = Clock {
+        instance: 42,
+        start,
+    };
+    let mut msg = beat("n0", 1);
+    assert_eq!(
+        decode_heartbeat(&encode_heartbeat(&msg)).unwrap().clock,
+        None
+    );
+    msg.clock = Some(clock.stamp());
+    let mut data = encode_heartbeat(&msg);
+    let sample = decode_heartbeat(&data).unwrap().clock.unwrap();
+    assert!(decode_heartbeat(&data[..data.len() - 1]).is_err());
+    data.push(0);
+    assert!(decode_heartbeat(&data).is_err());
+    // 20 ms for the heartbeat, then a lease with 50 ms left on the requester.
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let requested = tokio::time::Instant::now() + Duration::from_millis(50);
+    let limit = sample.until(requested).unwrap();
+    assert_eq!(clock.receive(limit), start + Duration::from_millis(50));
+    assert!(clock.receive(limit) < requested);
+    let restarted = Clock {
+        instance: 43,
+        start,
+    };
+    assert!(expired(Some(restarted.receive(limit))));
+    assert!(expired(Some(clock.receive(Stamp {
+        tick_ms: u64::MAX,
+        ..limit
+    }))));
+    assert!(sample.until(requested + MAX_ADMISSION).is_err());
+    tokio::time::advance(Duration::from_millis(70)).await;
+    assert!(expired(Some(clock.receive(limit))));
+    assert!(sample.until(requested).is_err());
+    // A paused writer has not observed the age of its own heartbeat.
+    tokio::time::advance(Duration::from_secs(30)).await;
+    let short = tokio::time::Instant::now() + Duration::from_secs(1);
+    let aged = sample.until(short).unwrap();
+    assert_eq!(aged.tick_ms, sample.tick_ms + 1_000);
+    assert!(expired(Some(clock.receive(aged))));
+    assert!(Stamp {
+        tick_ms: u64::MAX,
+        ..sample
+    }
+    .until(short)
+    .is_err());
+    let mut req = ForwardWriteReq {
+        op: WRITE_OP_CREATE,
+        ..Default::default()
+    };
+    let mut payload = encode_forward_write_req(&req, Some(limit));
+    assert_ne!(payload[0], WRITE_OP_CREATE);
+    assert_eq!(decode_forward_write_req(&payload).unwrap().1, Some(limit));
+    payload.pop();
+    assert!(decode_forward_write_req(&payload).is_err());
+    let mut plain = encode_forward_write_req(&req, None);
+    assert_eq!(plain[0], WRITE_OP_CREATE);
+    assert_eq!(decode_forward_write_req(&plain).unwrap().1, None);
+    plain.push(0);
+    assert!(decode_forward_write_req(&plain).is_err());
+    req.op = WRITE_OP_DELETE;
+    assert!(decode_forward_write_req(&encode_forward_write_req(&req, Some(limit))).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forwarded_lease_withdraws_from_an_elected_writers_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 0)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    assert!(b.is_clustered());
+    let held = b.write_mu.lock().await;
+    for (op, revision) in [(WRITE_OP_CREATE, 0), (WRITE_OP_UPDATE, 1)] {
+        let req = ForwardWriteReq {
+            op,
+            key: "/writer".into(),
+            revision,
+            value: Some(vec![2]),
+            ..Default::default()
+        };
+        let window = Duration::from_secs(1);
+        let limit = b
+            .clock
+            .stamp()
+            .until(tokio::time::Instant::now() + window)
+            .unwrap();
+        let payload = encode_forward_write_req(&req, Some(limit));
+        let mut answer = Box::pin(b.handle_forward_write(&payload));
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        assert_eq!(b.group.lock().unwrap().len(), 1);
+        tokio::time::advance(window).await;
+        let frame = tokio::time::timeout(Duration::from_secs(1), answer)
+            .await
+            .expect("expired CAS still waiting for the writer");
+        let reply = decode_forward_write_resp(&frame.payload).unwrap();
+        assert_eq!(reply.err_code, ERR_CODE_EXPIRED);
+        assert!(!reply.ok);
+        assert!(b.group.lock().unwrap().is_empty());
+    }
+    drop(held);
+    assert_eq!(b.store.current_revision(), 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_sample_or_expired_handoff_never_deposes_the_writer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n1");
+    c.peers[0].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    let mut msg = beat("n0", 0);
+    b.ingest_heartbeat(msg.clone()).await;
+    let at = tokio::time::Instant::now() + Duration::from_secs(5);
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    assert!(matches!(
+        b.compare_before("/writer", vec![1], None, at).await,
+        Err(BackendError::NoLeader)
+    ));
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+    msg.clock = Some(Stamp {
+        instance: 42,
+        tick_ms: 9,
+    });
+    b.ingest_heartbeat(msg).await;
+    let receive = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (mut frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+        let (req, limit) = decode_forward_write_req(&frame.payload).unwrap();
+        assert_eq!(req.key, "/writer");
+        let limit = limit.unwrap();
+        assert_eq!(limit.instance, 42);
+        assert!((9..=5009).contains(&limit.tick_ms));
+        frame.msg_type = MSG_FORWARD_WRITE_RESP;
+        frame.payload = encode_forward_write_resp(&ForwardWriteResp {
+            err_code: ERR_CODE_EXPIRED,
+            ..Default::default()
+        });
+        write_frame_async(&mut socket, &frame).await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(b.compare_before("/writer", vec![2], None, at), receive)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert!(b.serving.lock().unwrap().is_empty());
+    assert_eq!(b.cluster_role().1, "n0");
+    b.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_expired_cas_leaves_the_probe_queue_without_sending() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n0").await;
@@ -4070,7 +4240,7 @@ async fn forward_admission_releases_after_a_lost_reply_without_retrying() {
         let (frame, _) = read_frame_async(&mut sock).await.unwrap().unwrap();
         assert_eq!(frame.msg_type, MSG_FORWARD_WRITE_REQ);
         assert_eq!(
-            decode_forward_write_req(&frame.payload).unwrap().key,
+            decode_forward_write_req(&frame.payload).unwrap().0.key,
             "/once"
         );
         drop(sock);
@@ -4183,10 +4353,9 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
             let (mut socket, _) = listener.accept().await.unwrap();
             let (mut frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
             assert_eq!(frame.msg_type, MSG_FORWARD_WRITE_REQ);
-            assert_eq!(
-                decode_forward_write_req(&frame.payload).unwrap().revision,
-                1
-            );
+            let (request, limit) = decode_forward_write_req(&frame.payload).unwrap();
+            assert_eq!(request.revision, 1);
+            assert!(limit.is_none());
             frame.msg_type = MSG_FORWARD_WRITE_RESP;
             frame.payload = encode_forward_write_resp(&ForwardWriteResp {
                 rev: 2,
@@ -4205,7 +4374,8 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         };
         let seq = b.transport.req_seq.load(Ordering::Relaxed);
         let permit = b.forward_slots.try_acquire().unwrap();
-        let pending = b.hand_to_writer(&addr, req, permit, Duration::from_secs(1), None);
+        let payload = encode_forward_write_req(&req, None);
+        let pending = b.hand_to_writer(&addr, payload, permit, Duration::from_secs(1), None);
         tokio::pin!(pending);
         // Either another pull owns the lock or the writer has received
         // our own sync request but has yet to return its snapshot.
