@@ -22,6 +22,8 @@ mod bridge_plugin;
 mod capacity;
 mod catalog;
 mod chain;
+#[allow(dead_code)]
+mod chain_native_zap;
 mod cloud;
 mod cluster;
 mod coding;
