@@ -7,13 +7,13 @@
 //! - Durable commit state before ack (`PersistMode::SyncData` + crash recovery)
 //! - Replay / duplicate / forged `QuorumCert` rejection & uncertified append rejection
 //! - Asymmetric partition & stale writer fencing
-//! - LP-0400 Keeper transactions, sessions, ephemeral expiry, watches, and read barriers
+//! - LP-0400 QuasarTree transactions, sessions, ephemeral expiry, watches, and read barriers
 
 use crate::ha::backend::{BackendError, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, PeerInfo, QuasarBackend, QuasarConfig};
-use crate::ha::keeper_adapter::{
-    Acl, CreateMode, KeeperAdapter, KeeperError, KeeperOp, KeeperOpResult, ManifestPartCommitment,
-    WatchEventType,
+use crate::ha::quasar_tree::{
+    Acl, CreateMode, ManifestPartCommitment, QuasarTree, QuasarTreeError, QuasarTreeOp,
+    QuasarTreeOpResult, WatchEventType,
 };
 use crate::ha::quasar_bft::{
     bft_quorum_count, compute_records_digest, derive_chain_id, encode_quorum_cert,
@@ -943,7 +943,7 @@ async fn asymmetric_partition_fences_stale_writer_and_prevents_split_brain() {
 }
 
 #[tokio::test]
-async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
+async fn lp0400_quasar_tree_over_four_voter_quasar_bft() {
     let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
     let addrs: Vec<String> = (0..4).map(|_| free_addr()).collect();
     let names = ["k0", "k1", "k2", "k3"];
@@ -964,17 +964,17 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     r2.unwrap();
     r3.unwrap();
 
-    // Attach KeeperAdapter to follower k2 and another to writer k0 (zero NuRaft underneath).
-    let keeper_writer = KeeperAdapter::start(Arc::clone(&nodes[0]) as Arc<dyn StorageBackend>)
+    // Attach QuasarTree to follower k2 and another to writer k0 (zero NuRaft underneath).
+    let tree_writer = QuasarTree::start(Arc::clone(&nodes[0]) as Arc<dyn StorageBackend>)
         .await
         .unwrap();
-    let keeper_follower = KeeperAdapter::start(Arc::clone(&nodes[2]) as Arc<dyn StorageBackend>)
+    let tree_follower = QuasarTree::start(Arc::clone(&nodes[2]) as Arc<dyn StorageBackend>)
         .await
         .unwrap();
 
     // 1. Watches + Create + Get + Set (CAS) + Sequential + Children.
-    let (_, _, exists_rx) = keeper_writer.exists("/clickhouse", true).await.unwrap();
-    let (p, stat_p, z1) = keeper_writer
+    let (_, _, exists_rx) = tree_writer.exists("/clickhouse", true).await.unwrap();
+    let (p, stat_p, z1) = tree_writer
         .create("/clickhouse", b"root".to_vec(), CreateMode::Persistent, None)
         .await
         .unwrap();
@@ -988,19 +988,19 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     assert_eq!(ev_created.path, "/clickhouse");
 
     // Read barrier on follower observes z1 deterministically.
-    let follower_zxid = keeper_follower.read_barrier(Some(z1)).await.unwrap();
+    let follower_zxid = tree_follower.read_barrier(Some(z1)).await.unwrap();
     assert!(follower_zxid >= z1);
-    let (data_f, stat_f, _, data_rx) = keeper_follower.get("/clickhouse", true).await.unwrap();
+    let (data_f, stat_f, _, data_rx) = tree_follower.get("/clickhouse", true).await.unwrap();
     assert_eq!(data_f, b"root");
     assert_eq!(stat_f.version, 0);
 
     // BadVersion CAS fails cleanly; matching version succeeds and fires NodeDataChanged watch.
-    let bad_ver = keeper_writer
+    let bad_ver = tree_writer
         .set("/clickhouse", b"bad".to_vec(), 99)
         .await
         .unwrap_err();
-    assert!(matches!(bad_ver, KeeperError::BadVersion { .. }));
-    let (stat_set, z2) = keeper_writer
+    assert!(matches!(bad_ver, QuasarTreeError::BadVersion { .. }));
+    let (stat_set, z2) = tree_writer
         .set("/clickhouse", b"updated".to_vec(), 0)
         .await
         .unwrap();
@@ -1013,7 +1013,7 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     assert_eq!(ev_changed.event_type, WatchEventType::NodeDataChanged);
 
     // Sequential znode creation.
-    let (seq1, _, _) = keeper_writer
+    let (seq1, _, _) = tree_writer
         .create(
             "/clickhouse/part-",
             b"p1".to_vec(),
@@ -1022,7 +1022,7 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         )
         .await
         .unwrap();
-    let (seq2, _, _) = keeper_writer
+    let (seq2, _, _) = tree_writer
         .create(
             "/clickhouse/part-",
             b"p2".to_vec(),
@@ -1035,16 +1035,16 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     assert_eq!(seq2, "/clickhouse/part-0000000001");
 
     // 2. Atomic Multi-Op Transaction: failing CheckVersion aborts entire batch; succeeding multi commits atomically.
-    let abort_err = keeper_writer
+    let abort_err = tree_writer
         .multi(
             vec![
-                KeeperOp::Create {
+                QuasarTreeOp::Create {
                     path: "/clickhouse/never-created".into(),
                     data: b"nope".to_vec(),
                     mode: CreateMode::Persistent,
                     acls: vec![Acl::world_anyone_all()],
                 },
-                KeeperOp::CheckVersion {
+                QuasarTreeOp::CheckVersion {
                     path: "/clickhouse".into(),
                     version: 999,
                 },
@@ -1053,8 +1053,8 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(abort_err, KeeperError::BadVersion { .. }));
-    assert!(keeper_writer
+    assert!(matches!(abort_err, QuasarTreeError::BadVersion { .. }));
+    assert!(tree_writer
         .exists("/clickhouse/never-created", false)
         .await
         .unwrap()
@@ -1073,25 +1073,25 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     assert!(!manifest.verify_object_bytes(b"tampered-bytes"));
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
 
-    let (multi_res, z_multi) = keeper_follower
+    let (multi_res, z_multi) = tree_follower
         .multi(
             vec![
-                KeeperOp::CheckVersion {
+                QuasarTreeOp::CheckVersion {
                     path: "/clickhouse".into(),
                     version: 1,
                 },
-                KeeperOp::Create {
+                QuasarTreeOp::Create {
                     path: "/clickhouse/manifest".into(),
                     data: manifest_bytes.clone(),
                     mode: CreateMode::Persistent,
                     acls: vec![Acl::world_anyone_all()],
                 },
-                KeeperOp::Set {
+                QuasarTreeOp::Set {
                     path: "/clickhouse".into(),
                     data: b"committed-v2".to_vec(),
                     version: 1,
                 },
-                KeeperOp::Delete {
+                QuasarTreeOp::Delete {
                     path: seq1.clone(),
                     version: 0,
                 },
@@ -1101,21 +1101,21 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         .await
         .unwrap();
     assert_eq!(multi_res.len(), 4);
-    assert!(matches!(multi_res[0], KeeperOpResult::Check));
-    assert!(matches!(multi_res[3], KeeperOpResult::Delete));
-    assert!(keeper_writer.read_barrier(Some(z_multi)).await.unwrap() >= z_multi);
-    let (children, _, _, children_rx) = keeper_writer
+    assert!(matches!(multi_res[0], QuasarTreeOpResult::Check));
+    assert!(matches!(multi_res[3], QuasarTreeOpResult::Delete));
+    assert!(tree_writer.read_barrier(Some(z_multi)).await.unwrap() >= z_multi);
+    let (children, _, _, children_rx) = tree_writer
         .get_children("/clickhouse", true)
         .await
         .unwrap();
     assert_eq!(children, vec!["manifest", "part-0000000001"]);
 
     // 3. Sessions, Ephemeral Nodes, Close & Expiry Cleanup + Watches.
-    let sess = keeper_writer
+    let sess = tree_writer
         .create_session(Duration::from_secs(1))
         .await
         .unwrap();
-    let (eph_path, _, _) = keeper_writer
+    let (eph_path, _, _) = tree_writer
         .create(
             "/clickhouse/active-replica",
             b"replica-1".to_vec(),
@@ -1132,7 +1132,7 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
     assert_eq!(ev_children.event_type, WatchEventType::NodeChildrenChanged);
 
     // Ephemeral node cannot have children.
-    let eph_child_err = keeper_writer
+    let eph_child_err = tree_writer
         .create(
             "/clickhouse/active-replica/sub",
             b"bad".to_vec(),
@@ -1143,20 +1143,20 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         .unwrap_err();
     assert!(matches!(
         eph_child_err,
-        KeeperError::NoChildrenForEphemerals(_)
+        QuasarTreeError::NoChildrenForEphemerals(_)
     ));
 
     // Watch ephemeral deletion and wait for 1s session TTL expiration + reap.
-    let (_, _, _, eph_del_rx) = keeper_writer.get(&eph_path, true).await.unwrap();
+    let (_, _, _, eph_del_rx) = tree_writer.get(&eph_path, true).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let reaped = keeper_writer.reap_expired_sessions().await.unwrap();
+    let reaped = tree_writer.reap_expired_sessions().await.unwrap();
     assert!(reaped.contains(&sess.session_id));
     let ev_deleted = tokio::time::timeout(Duration::from_secs(2), eph_del_rx.unwrap())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(ev_deleted.event_type, WatchEventType::NodeDeleted);
-    assert!(keeper_follower
+    assert!(tree_follower
         .exists(&eph_path, false)
         .await
         .unwrap()
@@ -1164,11 +1164,11 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         .is_none());
 
     // Explicit close_session also atomically removes ephemeral znodes.
-    let sess2 = keeper_writer
+    let sess2 = tree_writer
         .create_session(Duration::from_secs(30))
         .await
         .unwrap();
-    keeper_writer
+    tree_writer
         .create(
             "/clickhouse/eph2",
             b"r2".to_vec(),
@@ -1177,8 +1177,8 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         )
         .await
         .unwrap();
-    keeper_writer.close_session(sess2.session_id).await.unwrap();
-    assert!(keeper_writer
+    tree_writer.close_session(sess2.session_id).await.unwrap();
+    assert!(tree_writer
         .exists("/clickhouse/eph2", false)
         .await
         .unwrap()
@@ -1187,24 +1187,24 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
 
     // Verify every mutation was certified by real 4-voter Quasar QuorumCerts.
     assert!(nodes[0].bft().unwrap().committed_tip().0 >= 6);
-    assert!(keeper_writer.last_committed_index() >= z_multi);
+    assert!(tree_writer.last_committed_index() >= z_multi);
 
-    // Verify Keeper delete (NotEmpty, BadVersion, valid delete) and session heartbeat.
+    // Verify QuasarTree delete (NotEmpty, BadVersion, valid delete) and session heartbeat.
     assert!(matches!(
-        keeper_writer.delete("/clickhouse", -1).await.unwrap_err(),
-        KeeperError::NotEmpty(_)
+        tree_writer.delete("/clickhouse", -1).await.unwrap_err(),
+        QuasarTreeError::NotEmpty(_)
     ));
-    let sess3 = keeper_writer
+    let sess3 = tree_writer
         .create_session(Duration::from_secs(2))
         .await
         .unwrap();
     assert_eq!(sess3.ttl, Duration::from_secs(2));
     assert!(sess3.created_zxid > 0);
-    keeper_writer
+    tree_writer
         .heartbeat_session(sess3.session_id, Duration::from_secs(10))
         .await
         .unwrap();
-    keeper_writer
+    tree_writer
         .create(
             "/clickhouse/temp-del",
             b"tmp".to_vec(),
@@ -1214,20 +1214,20 @@ async fn lp0400_keeper_adapter_over_four_voter_quasar_bft() {
         .await
         .unwrap();
     assert!(matches!(
-        keeper_writer.delete("/clickhouse/temp-del", 9).await.unwrap_err(),
-        KeeperError::BadVersion { .. }
+        tree_writer.delete("/clickhouse/temp-del", 9).await.unwrap_err(),
+        QuasarTreeError::BadVersion { .. }
     ));
-    keeper_writer.delete("/clickhouse/temp-del", 0).await.unwrap();
-    assert!(keeper_writer
+    tree_writer.delete("/clickhouse/temp-del", 0).await.unwrap();
+    assert!(tree_writer
         .exists("/clickhouse/temp-del", false)
         .await
         .unwrap()
         .0
         .is_none());
-    keeper_writer.close_session(sess3.session_id).await.unwrap();
+    tree_writer.close_session(sess3.session_id).await.unwrap();
 
-    keeper_writer.stop();
-    keeper_follower.stop();
+    tree_writer.stop();
+    tree_follower.stop();
     for n in nodes {
         n.stop().await;
     }

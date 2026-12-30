@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ha::cluster::{QuasarBackend, QuasarConfig};
-use crate::ha::keeper_adapter::KeeperAdapter;
+use crate::ha::quasar_tree::QuasarTree;
 use crate::ha::quasar_zap::{
     build_pure_pq_client_connector, decode_zap_node_id_handshake, decode_zap_raw,
     encode_zap_node_id_handshake, read_le_frame, unwrap_zap_correlated, write_le_frame,
@@ -175,7 +175,7 @@ async fn pure_pq_zap_kv_and_watch_roundtrip() {
     let qb = QuasarBackend::open(qcfg).await.unwrap();
     qb.start().await.unwrap();
     let backend: Arc<dyn StorageBackend> = Arc::new(qb);
-    let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+    let tree = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
     let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("kv-zap-test");
     let srv_cfg = QuasarZapServerConfig {
@@ -190,7 +190,7 @@ async fn pure_pq_zap_kv_and_watch_roundtrip() {
         },
         ..Default::default()
     };
-    let srv = QuasarZapServer::serve(adapter, "127.0.0.1:0", srv_cfg)
+    let srv = QuasarZapServer::serve(tree, "127.0.0.1:0", srv_cfg)
         .await
         .expect("serve quasar zap");
     assert!(srv.tls_enabled);
@@ -528,7 +528,7 @@ async fn live_go_interop_quasar_zap_kv_server() {
     let qb = QuasarBackend::open(qcfg).await.unwrap();
     qb.start().await.unwrap();
     let backend: Arc<dyn StorageBackend> = Arc::new(qb);
-    let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+    let tree = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
     let srv_cfg = QuasarZapServerConfig {
         node_id: "hanzod-interop-0".into(),
@@ -542,7 +542,7 @@ async fn live_go_interop_quasar_zap_kv_server() {
         },
         ..Default::default()
     };
-    let srv = QuasarZapServer::serve(adapter, "127.0.0.1:0", srv_cfg)
+    let srv = QuasarZapServer::serve(tree, "127.0.0.1:0", srv_cfg)
         .await
         .expect("serve interop quasar zap");
 

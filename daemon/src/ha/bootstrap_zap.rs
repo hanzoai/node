@@ -4,7 +4,7 @@
 //! Private K3s bootstrap transport. Cross-VM connections require a dedicated
 //! mutual TLS identity in addition to the hypervisor's host socket ownership.
 //! These operations use the same flat MVCC keys and consensus as the API server.
-//! They are deliberately unavailable on the network-facing Keeper endpoint.
+//! They are deliberately unavailable on the network-facing Quasar ZAP endpoint.
 
 use super::backend::{BackendError, KeyValue, StorageBackend};
 use super::quasar_zap::{
