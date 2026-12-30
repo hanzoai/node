@@ -3501,6 +3501,123 @@ async fn assert_sync_socket_closed(socket: &mut TcpStream) {
 }
 
 #[tokio::test]
+async fn matching_pushed_tip_retires_an_acknowledged_periodic_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.peers[1].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    let peer = b.state.read().unwrap().alive["n1"].clone();
+    let pull = tokio::spawn({
+        let b = b.clone();
+        async move {
+            let guard = b.pull_mu.lock().await;
+            let view = AdvisoryView {
+                peer: &peer,
+                membership: 0,
+                term: 1,
+                periodic: true,
+            };
+            b.pull_checked(guard, &peer.addr, peer.revision, false, Some(view))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut old, _) = listener.accept().await.unwrap();
+        let (mut ack, _) = read_frame_async(&mut old).await.unwrap().unwrap();
+        assert_eq!(ack.msg_type, MSG_SYNC_REQ);
+        assert_eq!(ack.flags, SYNC_WANT_ACK);
+        assert!(!decode_sync_req(&ack.payload).unwrap().force_snapshot);
+        ack.flags = SYNC_ACCEPTED;
+        ack.payload.clear();
+        write_frame_async(&mut old, &ack).await.unwrap();
+
+        // Hold the response open. No term, membership or heartbeat change
+        // can free the socket. Only the matching append can finish the pull.
+        assert!(b.pull_mu.try_lock().is_err());
+        let pushed = vec![tail(1, 1, "/first", "one"), tail(1, 2, "/tip", "two")];
+        assert!(append(&b, "n1", 1, pushed).await.ok);
+        assert_sync_socket_closed(&mut old).await;
+        pull.await.unwrap().unwrap();
+        assert!(b.pull_mu.try_lock().is_ok());
+        assert_eq!(value_of(&b, "/tip").as_deref(), Some(&b"two"[..]));
+        assert_eq!(promised(dir.path()), (1, "n1".to_string()));
+        assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    })
+    .await
+    .expect("a redundant ACK wait blocked the next pull");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn periodic_retirement_needs_an_exact_idle_durable_writer_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    let peer = b.state.read().unwrap().alive["n1"].clone();
+    let view = AdvisoryView {
+        peer: &peer,
+        membership: 0,
+        term: 1,
+        periodic: true,
+    };
+    let ready = || b.check_advisory(view, true).unwrap();
+    let first = tail(1, 1, "/first", "one");
+    assert!(append(&b, "n1", 1, vec![first]).await.ok);
+    assert!(!ready(), "partial push");
+    let second = tail(1, 2, "/second", "two");
+    assert!(append(&b, "n1", 1, vec![second]).await.ok);
+    assert!(ready());
+    assert!(!b.check_advisory(view, false).unwrap(), "conflict repair");
+    let manual = AdvisoryView {
+        periodic: false,
+        ..view
+    };
+    assert!(!b.check_advisory(manual, true).unwrap());
+    {
+        let _busy = b.store.hold_commits();
+        assert!(!ready(), "busy commit");
+    }
+    let mut compact = beat("n1", 2);
+    compact.compact_revision = 1;
+    b.ingest_heartbeat(compact).await;
+    assert!(!ready(), "missing compaction");
+    b.ingest_heartbeat(beat("n1", 3)).await;
+    assert!(!ready(), "peer moved ahead");
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    assert!(ready());
+    assert!(append(&b, "n0", 1, vec![]).await.ok);
+    assert!(!ready(), "promise moved to another member");
+    let mut fork = beat("n1", 2);
+    fork.last_entry_term = 0;
+    b.ingest_heartbeat(fork).await;
+    assert!(matches!(
+        b.check_advisory(view, true),
+        Err(BackendError::NoLeader)
+    ));
+
+    // At the same height and with a fresh promise, a different local
+    // last-entry term still needs the original read to resolve the fork.
+    let mut higher = beat("n1", 2);
+    higher.term = 2;
+    higher.last_entry_term = 2;
+    b.ingest_heartbeat(higher).await;
+    assert!(append(&b, "n1", 2, vec![]).await.ok);
+    let new_peer = b.state.read().unwrap().alive["n1"].clone();
+    let new_view = AdvisoryView {
+        peer: &new_peer,
+        term: 2,
+        ..view
+    };
+    assert_eq!(b.store.meta(), (2, 2, 1, 0));
+    assert!(!b.check_advisory(new_view, true).unwrap());
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
 async fn obsolete_periodic_sync_releases_its_socket_and_fresh_round_applies() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();

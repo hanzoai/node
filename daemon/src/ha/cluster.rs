@@ -2987,6 +2987,56 @@ impl QuasarBackend {
             .await
     }
 
+    /// Reject an obsolete view at every boundary. Only the original periodic
+    /// network wait may also finish early when a push has supplied this tip.
+    fn check_advisory(
+        &self,
+        view: AdvisoryView<'_>,
+        may_retire: bool,
+    ) -> Result<bool, BackendError> {
+        let peer = view.peer;
+        if self.closed.load(Ordering::Acquire) || self.halted() {
+            return Err(BackendError::NoLeader);
+        }
+        let st = self.state.read().unwrap();
+        let Some(current) = st.alive.get(&peer.id) else {
+            return Err(BackendError::NoLeader);
+        };
+        if self.membership_rev.load(Ordering::Acquire) != view.membership
+            || st.term != view.term
+            || self.peer_addr(&peer.id).as_deref() != Some(peer.addr.as_str())
+            || current.addr != peer.addr
+            || current.last_seen.elapsed() > self.cfg.lease_timeout
+            || current.revision < peer.revision
+            || (current.revision == peer.revision
+                && current.last_entry_term != peer.last_entry_term)
+        {
+            return Err(BackendError::NoLeader);
+        }
+        // A revision alone says nothing about a divergent tail. Require the
+        // same live writer, its durable promise and the exact advertised tip
+        // in this term. Keep waiting on any uncertainty or pending compaction.
+        Ok(may_retire
+            && view.periodic
+            && self.bft.is_none()
+            && !self.membership_hold.load(Ordering::Acquire)
+            && view.term != 0
+            && peer.term == view.term
+            && peer.last_entry_term == view.term
+            && current.term == view.term
+            && st.voted_for == peer.id
+            && (st.current_writer.is_empty() || st.current_writer == peer.id)
+            && peer.revision > 0
+            && current.revision == peer.revision
+            && peer.compact_revision >= 0
+            && current.compact_revision >= 0
+            && self.store.matches_durable_tip(
+                peer.revision,
+                view.term,
+                current.compact_revision.max(peer.compact_revision),
+            ))
+    }
+
     async fn pull_checked(
         &self,
         _pull: tokio::sync::MutexGuard<'_, ()>,
@@ -2998,30 +3048,11 @@ impl QuasarBackend {
         // A new round can change the view while the peer or application
         // lock is pending. Discard out-of-date advisory work at each boundary.
         let check = || {
-            if let Some(AdvisoryView {
-                peer,
-                membership,
-                term,
-                ..
-            }) = advisory
-            {
-                if self.closed.load(Ordering::Acquire) || self.halted() {
+            if let Some(view) = advisory {
+                if view.peer.addr != peer_addr || view.peer.revision != min_rev {
                     return Err(BackendError::NoLeader);
                 }
-                let st = self.state.read().unwrap();
-                if self.membership_rev.load(Ordering::Acquire) != membership
-                    || st.term != term
-                    || self.peer_addr(&peer.id).as_deref() != Some(peer_addr)
-                    || !st.alive.get(&peer.id).is_some_and(|current| {
-                        current.addr == peer_addr
-                            && current.last_seen.elapsed() <= self.cfg.lease_timeout
-                            && current.revision >= min_rev
-                            && (current.revision != min_rev
-                                || current.last_entry_term == peer.last_entry_term)
-                    })
-                {
-                    return Err(BackendError::NoLeader);
-                }
+                self.check_advisory(view, false)?;
             }
             Ok(())
         };
@@ -3037,15 +3068,18 @@ impl QuasarBackend {
         // Ask from one revision back: the entry this node holds at its own tip
         // comes back with the rest, so a peer whose log forked from this one is
         // seen before anything is applied.
-        let periodic = advisory.is_some_and(|view| view.periodic).then_some(&check);
-        let resp = self
+        let periodic = advisory.filter(|view| view.periodic);
+        let Some(resp) = self
             .sync_rpc(
                 peer_addr,
                 local_rev.saturating_sub(1),
                 force_snapshot,
                 periodic,
             )
-            .await?;
+            .await?
+        else {
+            return Ok(());
+        };
         check()?;
         let reach = hardstate::reach(self.state.read().unwrap().term);
         let in_bounds = resp.term <= reach
@@ -3105,8 +3139,8 @@ impl QuasarBackend {
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
                 let snap_resp = match self.sync_rpc(peer_addr, local_rev, true, periodic).await {
-                    Ok(r) => r,
-                    Err(_) => return Err(commit_err),
+                    Ok(Some(r)) => r,
+                    _ => return Err(commit_err),
                 };
                 return match snap_resp.snapshot {
                     Some(snap)
@@ -3189,16 +3223,15 @@ impl QuasarBackend {
         self.store.install_snapshot_async(snap).await
     }
 
-    async fn sync_rpc<F>(
+    /// None is only possible when an ordinary periodic fetch became
+    /// redundant during the wait. No response or term is synthesized.
+    async fn sync_rpc(
         &self,
         peer_addr: &str,
         from_rev: i64,
         force_snapshot: bool,
-        periodic: Option<&F>,
-    ) -> Result<SyncResp, BackendError>
-    where
-        F: Fn() -> Result<(), BackendError> + Sync,
-    {
+        periodic: Option<AdvisoryView<'_>>,
+    ) -> Result<Option<SyncResp>, BackendError> {
         let rpc = self.transport.exchange_inner(
             peer_addr,
             MSG_SYNC_REQ,
@@ -3214,7 +3247,7 @@ impl QuasarBackend {
         // obsolete term must not occupy pull_mu for the snapshot timeout.
         // Pin one RPC across all checks. Never restart it on a tick, race
         // mandatory catch-up, or cancel any promise or durable apply.
-        let result = if let Some(current) = periodic {
+        let result = if let Some(view) = periodic {
             let admission = self.cfg.rpc_timeout.min(Duration::from_secs(2));
             let every = self
                 .cfg
@@ -3225,7 +3258,12 @@ impl QuasarBackend {
             loop {
                 tokio::select! {
                     response = &mut rpc => break response,
-                    _ = tokio::time::sleep(every) => current()?,
+                    _ = tokio::time::sleep(every) => {
+                        // A known fork still needs its force-snapshot repair.
+                        if self.check_advisory(view, !force_snapshot)? {
+                            return Ok(None);
+                        }
+                    }
                 }
             }
         } else {
@@ -3240,6 +3278,7 @@ impl QuasarBackend {
             ));
         }
         decode_sync_resp(&resp_frame.payload)
+            .map(Some)
             .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))
     }
 
