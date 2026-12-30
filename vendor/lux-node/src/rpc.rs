@@ -486,6 +486,7 @@ impl Rpc {
         let running = Arc::new(AtomicBool::new(true));
         let live = Arc::new(AtomicUsize::new(0));
         let node = Arc::new(self);
+        let rpc = node.clone();
 
         let stop = running.clone();
         let thread = std::thread::spawn(move || {
@@ -521,7 +522,7 @@ impl Rpc {
             }
         });
 
-        Ok(Serving { addr, running, thread: Some(thread) })
+        Ok(Serving { addr, running, rpc, thread: Some(thread) })
     }
 
     /// Answer one JSON-RPC request. `alias` is the chain the URL named, or
@@ -757,6 +758,81 @@ impl Rpc {
             (503, json!({"healthy": false, "failing": sick}))
         }
     }
+
+    /// Direct in-process RPC dispatch used by both the loopback HTTP listener and
+    /// the Pure-PQ native binary ZAP listener (zero HTTP on the wire).
+    ///
+    /// Returns `(status, payload_bytes)`. Status `204` with empty bytes indicates
+    /// a JSON-RPC notification / all-notification batch with no response body.
+    pub fn dispatch(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let to_bytes = |v: &Value| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+        let target = route(path);
+        match target {
+            Route::Directory => (200, to_bytes(&self.directory())),
+            Route::Chains => (200, to_bytes(&self.chains_json())),
+            Route::Health => {
+                let (status, body) = self.health();
+                (status, to_bytes(&body))
+            }
+            Route::Committee => (200, to_bytes(&self.committee_json())),
+            Route::CloudState => (200, to_bytes(&self.cloud_state_json())),
+            Route::ChainHealth(ref alias) => {
+                if let Some(vm) = self.chain(alias) {
+                    let healthy = vm.health().is_ok();
+                    let status = if healthy { 200 } else { 503 };
+                    (
+                        status,
+                        to_bytes(&json!({
+                            "chain": alias,
+                            "healthy": healthy,
+                        })),
+                    )
+                } else {
+                    (404, to_bytes(&json!({"error": format!("no such chain: {alias}")})))
+                }
+            }
+            Route::Node | Route::Chain(_) if !method.eq_ignore_ascii_case("POST") => {
+                (405, to_bytes(&json!({"error": "use POST"})))
+            }
+            Route::Chain(ref alias) if self.chain(alias).is_none() && self.archive.is_none() => {
+                (404, to_bytes(&json!({"error": format!("no such chain: {alias}")})))
+            }
+            Route::Node | Route::Chain(_) => {
+                if body.len() > BODY_MAX {
+                    return (413, to_bytes(&json!({"error": reason(413)})));
+                }
+                let alias = match &target {
+                    Route::Chain(a) => Some(a.clone()),
+                    _ => None,
+                };
+                let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+                    return (200, to_bytes(&fail(None, code::PARSE, "not JSON")));
+                };
+                let answer = match &parsed {
+                    Value::Array(batch) if batch.len() > BATCH_MAX => {
+                        fail(None, code::REQUEST, "batch too large")
+                    }
+                    Value::Array(batch) => {
+                        let answers: Vec<Value> = batch
+                            .iter()
+                            .filter_map(|one| self.answer(alias.as_deref(), one))
+                            .collect();
+                        if answers.is_empty() {
+                            return (204, Vec::new());
+                        }
+                        Value::Array(answers)
+                    }
+                    Value::Object(_) => match self.answer(alias.as_deref(), &parsed) {
+                        Some(a) => a,
+                        None => return (204, Vec::new()),
+                    },
+                    _ => fail(None, code::REQUEST, "a request is an object or an array"),
+                };
+                (200, to_bytes(&answer))
+            }
+            Route::Unknown => (404, to_bytes(&json!({"error": "no such endpoint"}))),
+        }
+    }
 }
 
 fn fail(id: Option<Value>, code: i64, message: &str) -> Value {
@@ -768,12 +844,18 @@ fn fail(id: Option<Value>, code: i64, message: &str) -> Value {
 pub struct Serving {
     addr: SocketAddr,
     running: Arc<AtomicBool>,
+    rpc: Arc<Rpc>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Serving {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Shared in-process RPC dispatcher backing this server.
+    pub fn rpc(&self) -> Arc<Rpc> {
+        self.rpc.clone()
     }
 
     pub fn stop(&self) {
@@ -811,72 +893,11 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
         Err(status) => return respond(&stream, status, &json!({"error": reason(status)})),
     };
 
-    let target = route(&request.path);
-    match target {
-        Route::Directory => respond(&stream, 200, &node.directory()),
-        Route::Chains => respond(&stream, 200, &node.chains_json()),
-        Route::Health => {
-            let (status, body) = node.health();
-            respond(&stream, status, &body)
-        }
-        Route::Committee => respond(&stream, 200, &node.committee_json()),
-        Route::CloudState => respond(&stream, 200, &node.cloud_state_json()),
-        Route::ChainHealth(ref alias) => {
-            if let Some(vm) = node.chain(alias) {
-                let healthy = vm.health().is_ok();
-                let status = if healthy { 200 } else { 503 };
-                respond(
-                    &stream,
-                    status,
-                    &json!({
-                        "chain": alias,
-                        "healthy": healthy,
-                    }),
-                )
-            } else {
-                respond(&stream, 404, &json!({"error": format!("no such chain: {alias}")}))
-            }
-        }
-        Route::Node | Route::Chain(_) if request.method != "POST" => {
-            respond(&stream, 405, &json!({"error": "use POST"}))
-        }
-        // A chain this node does not serve and no archive to ask is not a
-        // chain here — and a brand's node is not Lux's C-chain.
-        Route::Chain(ref alias) if node.chain(alias).is_none() && node.archive.is_none() => {
-            respond(&stream, 404, &json!({"error": format!("no such chain: {alias}")}))
-        }
-        Route::Node | Route::Chain(_) => {
-            let alias = match &target {
-                Route::Chain(a) => Some(a.clone()),
-                _ => None,
-            };
-            let Ok(parsed) = serde_json::from_slice::<Value>(&request.body) else {
-                return respond(&stream, 200, &fail(None, code::PARSE, "not JSON"));
-            };
-            let answer = match &parsed {
-                Value::Array(batch) if batch.len() > BATCH_MAX => {
-                    fail(None, code::REQUEST, "batch too large")
-                }
-                Value::Array(batch) => {
-                    let answers: Vec<Value> =
-                        batch.iter().filter_map(|one| node.answer(alias.as_deref(), one)).collect();
-                    // An all-notification batch is answered with nothing, per
-                    // the specification.
-                    if answers.is_empty() {
-                        return respond_empty(&stream);
-                    }
-                    Value::Array(answers)
-                }
-                Value::Object(_) => match node.answer(alias.as_deref(), &parsed) {
-                    Some(a) => a,
-                    None => return respond_empty(&stream),
-                },
-                _ => fail(None, code::REQUEST, "a request is an object or an array"),
-            };
-            respond(&stream, 200, &answer)
-        }
-        Route::Unknown => respond(&stream, 404, &json!({"error": "no such endpoint"})),
+    let (status, body) = node.dispatch(&request.method, &request.path, &request.body);
+    if status == 204 && body.is_empty() {
+        return respond_empty(&stream);
     }
+    respond_bytes(&stream, status, &body)
 }
 
 /// Where a path points.
@@ -989,15 +1010,19 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-fn respond(mut stream: &TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
+fn respond(stream: &TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
     let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    respond_bytes(stream, status, &body)
+}
+
+fn respond_bytes(mut stream: &TcpStream, status: u16, body: &[u8]) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         reason(status),
         body.len()
     )?;
-    stream.write_all(&body)?;
+    stream.write_all(body)?;
     stream.flush()
 }
 

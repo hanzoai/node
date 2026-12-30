@@ -1151,6 +1151,11 @@ impl MultiNode {
         self.serving.addr()
     }
 
+    /// Shared in-process RPC dispatcher backing this running multi-chain node.
+    pub fn rpc_handler(&self) -> Arc<crate::rpc::Rpc> {
+        self.serving.rpc()
+    }
+
     /// Bound mesh address for each slot, keyed by `<brand>/<network>`.
     pub fn mesh_addrs(&self) -> BTreeMap<String, SocketAddr> {
         self.slots.iter().map(|s| (s.key.clone(), s.host.addr())).collect()
