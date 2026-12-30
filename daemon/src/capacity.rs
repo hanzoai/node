@@ -405,7 +405,8 @@ fn open_job_cgroup(path: &std::path::Path) -> Option<std::fs::File> {
         return None;
     }
     let stats = unsafe { stats.assume_init() };
-    (stats.f_type == libc::CGROUP2_SUPER_MAGIC as _).then_some(file)
+    // libc exposes signed and unsigned filesystem magic types across Linux ABIs.
+    (stats.f_type as u64 == libc::CGROUP2_SUPER_MAGIC as u64).then_some(file)
 }
 
 #[cfg(target_os = "linux")]
