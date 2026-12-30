@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 mod membership;
@@ -635,6 +635,7 @@ struct ZapTransport {
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,
     accept_task: StdMutex<Option<JoinHandle<()>>>,
+    inbound: StdMutex<JoinSet<()>>,
     allowed_sources: StdMutex<Option<(Instant, HashSet<IpAddr>)>>,
     tls_acceptor: Option<(TlsAcceptor, QuasarZapTlsConfig)>,
     tls_connector: Option<TlsConnector>,
@@ -746,6 +747,7 @@ impl ZapTransport {
             closed: AtomicBool::new(false),
             bound_addr: StdMutex::new(None),
             accept_task: StdMutex::new(None),
+            inbound: StdMutex::new(JoinSet::new()),
             allowed_sources: StdMutex::new(None),
             tls_acceptor,
             tls_connector,
@@ -782,6 +784,20 @@ impl ZapTransport {
         resolved
     }
 
+    // The listener, sessions and multiplexed handlers belong to one member
+    // generation. An idle session can be blocked in read_frame_async when
+    // stop runs. Dropping the listener alone leaves a final vote available
+    // on every established connection. Serialize admission with shutdown,
+    // but never hold the registry lock while polling a handler or doing I/O.
+    fn spawn_inbound(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut inbound = self.inbound.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        while inbound.try_join_next().is_some() {}
+        inbound.spawn(task);
+    }
+
     async fn start_listener(
         self: &Arc<Self>,
         listen_addr: &str,
@@ -801,7 +817,7 @@ impl ZapTransport {
                         configure_low_latency_tcp(&stream);
                         let tr_conn = Arc::clone(&tr);
                         let b_conn = Arc::clone(&backend);
-                        tokio::spawn(async move {
+                        tr.spawn_inbound(async move {
                             tr_conn.serve_conn(stream, b_conn).await;
                         });
                     }
@@ -888,13 +904,18 @@ impl ZapTransport {
             let Ok(permit) = sem.clone().acquire_many_owned(mux::cost(&req)).await else {
                 return;
             };
-            if conn_dead.load(Ordering::Acquire) { return; }
+            if self.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
+                return;
+            }
             let backend = Arc::clone(&backend);
             let writer = Arc::clone(&writer);
             let conn_dead = Arc::clone(&conn_dead);
             let rpc_timeout = self.rpc_timeout;
-            tokio::spawn(async move {
+            self.spawn_inbound(async move {
                 let _permit = permit;
+                if backend.closed.load(Ordering::Acquire) {
+                    return;
+                }
                 if req.flags == SYNC_WANT_ACK
                     && matches!(req.msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ)
                 {
@@ -906,7 +927,9 @@ impl ZapTransport {
                     };
                     {
                         let mut guard = writer.lock().await;
-                        if conn_dead.load(Ordering::Acquire) { return; }
+                        if backend.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
+                            return;
+                        }
                         let (wh, buf) = &mut *guard;
                         if !matches!(
                             tokio::time::timeout(
@@ -931,7 +954,9 @@ impl ZapTransport {
                 };
                 let write_res = {
                     let mut guard = writer.lock().await;
-                    if conn_dead.load(Ordering::Acquire) { return; }
+                    if backend.closed.load(Ordering::Acquire) || conn_dead.load(Ordering::Acquire) {
+                        return;
+                    }
                     let (wh, buf) = &mut *guard;
                     let result = tokio::time::timeout(write_timeout, write_frame_async_with_buf(wh, &resp, buf))
                         .await;
@@ -1240,8 +1265,10 @@ impl ZapTransport {
         let h = self.accept_task.lock().unwrap().take();
         if let Some(h) = h {
             h.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
+            let _ = h.await;
         }
+        let mut inbound = std::mem::take(&mut *self.inbound.lock().unwrap());
+        inbound.shutdown().await;
         self.pools.lock().unwrap().clear();
         let slots: Vec<MuxPeerSlot> = self
             .mux_peers
@@ -1946,7 +1973,7 @@ impl QuasarBackend {
     }
 
     pub fn cluster_role(&self) -> (bool, String, String, u64, Vec<String>) {
-        if self.membership_hold.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.membership_hold.load(Ordering::Acquire) {
             return (false, String::new(), String::new(), self.store.meta().0, Vec::new());
         }
         if !self.is_clustered() {
@@ -3797,7 +3824,9 @@ impl QuasarBackend {
     /// partitioned writer cannot gather the answers and fails closed, and a
     /// reader on any node sees every write acknowledged before the read began.
     async fn ensure_linearizable_read(self: &Arc<Self>) -> Result<(), BackendError> {
-        if self.membership_hold.load(Ordering::Acquire) { return Err(BackendError::NoLeader); }
+        if self.closed.load(Ordering::Acquire) || self.membership_hold.load(Ordering::Acquire) {
+            return Err(BackendError::NoLeader);
+        }
         if !self.is_clustered() {
             return Ok(());
         }
@@ -3839,6 +3868,10 @@ impl QuasarBackend {
             // Release queued permits before persisting a term or catching up.
             drop(replies);
             timing.round(started, timeout, acks);
+            if self.closed.load(Ordering::Acquire) {
+                timing.report(false);
+                return Err(BackendError::NoLeader);
+            }
             if acks >= needed {
                 if max_term > 0 {
                     let raised = {
@@ -3881,6 +3914,9 @@ impl QuasarBackend {
     }
 
     async fn ensure_revision(&self, min_rev: i64) -> Result<(), BackendError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(BackendError::NoLeader);
+        }
         if !self.cfg.is_clustered() || min_rev <= 0 || self.store.current_revision() >= min_rev {
             return Ok(());
         }
@@ -4569,7 +4605,7 @@ impl QuasarBackend {
     // ── Inbound ZAP Peer RPC Handlers ────────────────────────────────────────
 
     async fn handle_frame(self: &Arc<Self>, req: ZapFrame) -> ZapFrame {
-        if self.halted() {
+        if self.closed.load(Ordering::Acquire) || self.halted() {
             return self.halted_reply(&req);
         }
         match req.msg_type {

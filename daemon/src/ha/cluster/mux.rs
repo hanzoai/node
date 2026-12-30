@@ -31,6 +31,7 @@ pub(super) struct Lane {
 
 impl Lane {
     pub(super) async fn close(&self) {
+        self.budget.close();
         if let Some(conn) = self.stream.lock().await.take() {
             conn.mark_dead();
         }
@@ -160,6 +161,9 @@ impl ZapTransport {
             .checked_duration_since(Deadline::now())
             .ok_or(io::ErrorKind::TimedOut)?;
         let peer = self.dial_peer_stream(addr, remaining).await?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let c = MuxPeerConn::from_stream(peer);
         *guard = Some(Arc::clone(&c));
         Ok(c)

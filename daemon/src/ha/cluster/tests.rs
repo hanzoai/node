@@ -2624,6 +2624,26 @@ async fn loopback_peer_listener_serves_read_index_over_tcp() {
     assert_eq!(resp.req_id, 4242);
 
     b.stop().await;
+    // A stopped voter must close the existing socket without waiting for
+    // another request. A final affirmative read-index reply can accidentally
+    // complete a minority's read barrier.
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), read_frame_async(&mut sock)).await,
+        Ok(Ok(None) | Err(_))
+    ));
+    assert!(b.transport.inbound.lock().unwrap().is_empty());
+    assert!(!b.has_quorum());
+    assert!(b.get(HEALTH_KEY, 0, false).await.is_err());
+    assert!(b.get(HEALTH_KEY, 1, false).await.is_err());
+    let denied = b
+        .handle_frame(ZapFrame {
+            msg_type: MSG_READ_INDEX_REQ,
+            flags: 0,
+            req_id: 4243,
+            payload: Vec::new(),
+        })
+        .await;
+    assert_ne!(denied.msg_type, MSG_READ_INDEX_RESP);
 }
 
 #[tokio::test]
