@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cross-build hanzod for Windows x86_64 on a Linux runner and write
-# dist/windows-amd64/: tarball, checksum, SBOM, provenance and (when a signing key
-# is present) detached signatures. Zig supplies the MinGW-w64 C toolchain and
+# dist/windows-amd64/: tarball, checksum, SBOM and unsigned provenance.
+# Zig supplies the MinGW-w64 C toolchain and
 # linker for x86_64-pc-windows-gnu. The binary cannot run on this host, so nothing
 # is smoke-tested here: the same commit's native builds ran the same tests, and a
 # PE header check stands in for a launch.
@@ -37,7 +37,7 @@ test -f "$bin"
 asset=hanzod-windows-amd64.tar.gz
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     -czf "$out/$asset" -C "target/$target/release" hanzod.exe
-(cd "$out" && sha256sum "$asset" > "$asset.sha256")
+(cd "$out" && sha256sum "$asset" > "$asset.sha256" && sha256sum -c "$asset.sha256")
 
 tools=${HANZO_CI_TOOLS:-$HOME/.cache/hanzo-ci/tools}
 cdx=0.5.10
@@ -53,7 +53,7 @@ if git status --porcelain --untracked-files=all | grep -qv '^?? dist/'; then
 fi
 
 bash "$here/provenance.sh" windows-amd64 "$out" "cargo zigbuild --release --locked --target $target -p hanzod --bin hanzod"
-bash "$here/sign.sh" "$out"
+echo "Source check only. Not for distribution." > "$out/UNSIGNED"
 
 (cd "$out" && sha256sum -- * > SHA256SUMS.tmp && mv SHA256SUMS.tmp SHA256SUMS-windows-amd64)
 echo "== artifacts for windows-amd64 @ $sha"

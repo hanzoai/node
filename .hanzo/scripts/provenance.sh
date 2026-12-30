@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SLSA v1 provenance (in-toto statement) for every tarball in <dir>. It names the
 # source revision, the lockfile, the toolchain and the runner that produced the
-# bytes. The statement is as trustworthy as the signature sign.sh puts on it.
+# bytes. This unsigned diagnostic is not a release attestation.
 set -euo pipefail
 target=${1:?target}; dir=${2:?dir}
 command=${3:-"cargo build --release --locked -p hanzod -p hanzo-chain"}
