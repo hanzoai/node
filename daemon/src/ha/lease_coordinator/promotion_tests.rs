@@ -214,6 +214,7 @@ async fn seed_lease(b: &Arc<dyn StorageBackend>, holder: &str, epoch: u64, at: S
         node: holder.into(),
         addr: format!("192.0.2.{}:5432", holder.as_bytes()[0] - b'a' + 1),
         ip: String::new(),
+        arch: String::new(),
         epoch,
         ttl_seconds: 30,
         updated_at: system_time_to_rfc3339(at),

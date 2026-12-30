@@ -849,7 +849,6 @@ async fn run() -> std::io::Result<()> {
     cluster_core.autostart_if_enabled().await;
     let _ha_handle = ha_sub.spawn_supervisor();
     let o11y_handle = o11y::maybe_spawn(&config());
-    let zt_handle = zt::maybe_spawn(&config());
     let _worker_handle = tasks_worker.spawn();
     let _network_worker_handle = network_worker.spawn();
     cluster_core.spawn_vm_node();
@@ -863,6 +862,7 @@ async fn run() -> std::io::Result<()> {
     let http = paths::resolve_http_addr(&config());
     let events_bus =
         events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
+    let zt_handle = zt::maybe_spawn(&config(), Some(events_bus.notifier()));
     tokio::spawn(events_bus.clone().follow(agents));
     let (bus, mut link) = (events_bus.clone(), sync::link_changes());
     tokio::spawn(async move {

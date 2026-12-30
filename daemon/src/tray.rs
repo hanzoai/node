@@ -93,6 +93,61 @@ fn desktop_binary() -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn zt_is_active_or_connecting(zt: &crate::zt::ZtTraySummary) -> bool {
+    !zt.paused
+        && matches!(
+            zt.status.as_str(),
+            "running" | "starting" | "connecting" | "reconnecting"
+        )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn zt_menu_status_label(zt: &crate::zt::ZtTraySummary) -> String {
+    if !zt.paused && zt.status == "running" {
+        "● Hanzo Link (ZT): Connected".into()
+    } else if !zt.paused
+        && matches!(zt.status.as_str(), "starting" | "connecting" | "reconnecting")
+    {
+        "◐ Hanzo Link (ZT): Connecting…".into()
+    } else {
+        "○ Hanzo Link (ZT): Disconnected".into()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn zt_tooltip_label(zt: &crate::zt::ZtTraySummary) -> &'static str {
+    if !zt.paused && zt.status == "running" {
+        "Hanzo Link: Connected"
+    } else if !zt.paused
+        && matches!(zt.status.as_str(), "starting" | "connecting" | "reconnecting")
+    {
+        "Hanzo Link: Connecting"
+    } else {
+        "Hanzo Link: Disconnected"
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn zt_endpoint_details(zt: &crate::zt::ZtTraySummary) -> Vec<String> {
+    let mut lines = Vec::new();
+    if zt.git_proxy {
+        lines.push("git.zt → 127.0.0.1:2224".into());
+    }
+    if let Some(socks) = zt.socks_addr.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("*.zt SSH/SOCKS5 → {socks}"));
+    }
+    if let Some(pid) = zt.pid {
+        lines.push(format!("Proxies: {} · PID {pid}", zt.proxy_count));
+    } else {
+        lines.push(format!("Proxies: {} · State: {}", zt.proxy_count, zt.status));
+    }
+    if let Some(err) = zt.last_error.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(format!("Last error: {err}"));
+    }
+    lines
+}
+
 #[cfg(target_os = "linux")]
 struct HanzoTray {
     node: String,
@@ -147,9 +202,15 @@ impl ksni::Tray for HanzoTray {
         let chain_summary = crate::chain::active_embedded()
             .map(|e| format!(" · {}", e.summary_line()))
             .unwrap_or_default();
+        let zt = self
+            .snapshot
+            .zt
+            .clone()
+            .unwrap_or_else(crate::zt::tray_summary);
+        let zt_summary = format!(" · {}", zt_tooltip_label(&zt));
         ksni::ToolTip {
             title: format!("{} — {}", brand.display_name(), self.node),
-            description: format!("{model_summary}{mem_summary}{chain_summary}"),
+            description: format!("{model_summary}{mem_summary}{chain_summary}{zt_summary}"),
             ..Default::default()
         }
     }
@@ -213,6 +274,61 @@ impl ksni::Tray for HanzoTray {
                 .into(),
             );
         }
+
+        items.push(MenuItem::Separator);
+
+        // Hanzo Link (ZT) unified tunnel status & controls
+        let zt = self
+            .snapshot
+            .zt
+            .clone()
+            .unwrap_or_else(crate::zt::tray_summary);
+        let zt_active = zt_is_active_or_connecting(&zt);
+        let zt_toggle_label = if zt_active {
+            "Disconnect Hanzo Link (ZT)"
+        } else {
+            "Connect Hanzo Link (ZT)"
+        };
+        let next_paused = zt_active;
+        let mut zt_sub: Vec<MenuItem<Self>> = vec![
+            StandardItem {
+                label: zt_toggle_label.into(),
+                activate: Box::new(move |this: &mut Self| {
+                    crate::zt::set_paused(next_paused);
+                    this.refresh_notify.notify_one();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Reconnect ZT Tunnel".into(),
+                activate: Box::new(|this: &mut Self| {
+                    crate::zt::reconnect();
+                    this.refresh_notify.notify_one();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+        ];
+        for detail in zt_endpoint_details(&zt) {
+            zt_sub.push(
+                StandardItem {
+                    label: detail,
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(
+            SubMenu {
+                label: zt_menu_status_label(&zt),
+                submenu: zt_sub,
+                ..Default::default()
+            }
+            .into(),
+        );
 
         items.push(MenuItem::Separator);
 
@@ -728,6 +844,57 @@ mod tests {
             normalize_endpoint_models("engine", vec!["zen7".into(), "zen7-mini".into()]),
             vec!["zen-7", "zen-7-mini"]
         );
+    }
+
+    #[test]
+    fn zt_tray_labels_and_details_reflect_connection_state() {
+        let connected = crate::zt::ZtTraySummary {
+            status: "running".into(),
+            paused: false,
+            socks_addr: Some("127.0.0.1:1085".into()),
+            git_proxy: true,
+            proxy_count: 5,
+            pid: Some(1234),
+            last_error: None,
+        };
+        assert!(zt_is_active_or_connecting(&connected));
+        assert_eq!(zt_menu_status_label(&connected), "● Hanzo Link (ZT): Connected");
+        assert_eq!(zt_tooltip_label(&connected), "Hanzo Link: Connected");
+        let details = zt_endpoint_details(&connected);
+        assert!(details.contains(&"git.zt → 127.0.0.1:2224".to_string()));
+        assert!(details.contains(&"*.zt SSH/SOCKS5 → 127.0.0.1:1085".to_string()));
+        assert!(details.contains(&"Proxies: 5 · PID 1234".to_string()));
+
+        let connecting = crate::zt::ZtTraySummary {
+            status: "reconnecting".into(),
+            paused: false,
+            socks_addr: Some("127.0.0.1:1085".into()),
+            git_proxy: true,
+            proxy_count: 1,
+            pid: None,
+            last_error: Some("exited with 1".into()),
+        };
+        assert!(zt_is_active_or_connecting(&connecting));
+        assert_eq!(zt_menu_status_label(&connecting), "◐ Hanzo Link (ZT): Connecting…");
+        assert_eq!(zt_tooltip_label(&connecting), "Hanzo Link: Connecting");
+        assert!(zt_endpoint_details(&connecting)
+            .contains(&"Last error: exited with 1".to_string()));
+
+        let disconnected = crate::zt::ZtTraySummary {
+            status: "disconnected".into(),
+            paused: true,
+            socks_addr: None,
+            git_proxy: false,
+            proxy_count: 0,
+            pid: None,
+            last_error: None,
+        };
+        assert!(!zt_is_active_or_connecting(&disconnected));
+        assert_eq!(
+            zt_menu_status_label(&disconnected),
+            "○ Hanzo Link (ZT): Disconnected"
+        );
+        assert_eq!(zt_tooltip_label(&disconnected), "Hanzo Link: Disconnected");
     }
 
     #[test]

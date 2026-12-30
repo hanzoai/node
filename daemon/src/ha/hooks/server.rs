@@ -260,11 +260,30 @@ impl HookConfig {
                 let follow = get("HANZO_HA_PG_FOLLOW_CONNINFO")
                     .map(|v| FollowTemplate::parse(&v).map_err(|e| format!("HANZO_HA_PG_FOLLOW_CONNINFO: {e}")))
                     .transpose()?;
+                let mode = match get("HANZO_HA_PG_REPLICATION_MODE")
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|v| !v.is_empty())
+                    .as_deref()
+                {
+                    None | Some("physical") => super::ReplicationMode::Physical,
+                    Some("logical") => super::ReplicationMode::Logical,
+                    Some(other) => {
+                        return Err(format!(
+                            "HANZO_HA_PG_REPLICATION_MODE: unsupported mode {other:?} (want \"physical\" or \"logical\")"
+                        ));
+                    }
+                };
+                let arch = get("HANZO_HA_NODE_ARCH")
+                    .or_else(|| get("HANZO_NODE_ARCH"))
+                    .unwrap_or_else(super::local_arch);
                 let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(5) };
                 Ok(Arc::new(Hook::new(
                     &self.node,
                     fence,
-                    PgBackend::new(sql, sync, follow).with_replication_slots(slots),
+                    PgBackend::new(sql, sync, follow)
+                        .with_replication_slots(slots)
+                        .with_arch(arch)
+                        .with_replication_mode(mode),
                 )))
             }
             s => Err(format!("no hook for service {s} (HANZO_HA_{svc}_HOOK_URL)")),

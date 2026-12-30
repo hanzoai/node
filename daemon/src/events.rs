@@ -100,6 +100,9 @@ pub struct NodeEventSnapshot {
     /// Why this computer is not linked; absent while it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlinked: Option<String>,
+    /// Live Hanzo Link (ZT) tunnel summary for the system tray & SSE consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zt: Option<crate::zt::ZtTraySummary>,
     #[serde(skip)]
     pub binary_peers: Vec<(String, String, String, String)>,
     #[serde(skip)]
@@ -135,6 +138,7 @@ impl NodeEventSnapshot {
             && self.ci_labels == other.ci_labels
             && self.agents == other.agents
             && self.unlinked == other.unlinked
+            && self.zt == other.zt
             && self.binary_peers == other.binary_peers
             && self.binary_active_models == other.binary_active_models
             && stable_card(&self.self_card) == stable_card(&other.self_card)
@@ -611,6 +615,7 @@ fn collect_snapshot(
         // Told by their runner through `follow`, not measured.
         agents: Vec::new(),
         unlinked: crate::sync::unlinked(),
+        zt: Some(crate::zt::tray_summary()),
         binary_peers,
         binary_active_models,
     }

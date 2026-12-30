@@ -1132,6 +1132,7 @@ impl Elector {
             node: self.node_id.clone(),
             addr: self.service.addr.clone(),
             ip: String::new(),
+            arch: crate::ha::hooks::local_arch(),
             epoch,
             ttl_seconds: lease_ttl.as_secs(),
             updated_at: system_time_to_rfc3339(now),
@@ -1415,7 +1416,8 @@ impl Elector {
                     let follow_addr = lease.effective_addr(self.service.default_port);
                     let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
                         .then_some(follow_addr.as_str());
-                    if let Err(e) = hook.demote(name, lease.epoch, &lease.node, key, follow).await {
+                    let writer_arch = (!lease.arch.is_empty()).then_some(lease.arch.as_str());
+                    if let Err(e) = hook.demote_with_arch(name, lease.epoch, &lease.node, key, follow, writer_arch).await {
                         self.hook_failed("demote", &e);
                     }
                 }
@@ -2003,6 +2005,8 @@ pub struct HaWriterLease {
     pub addr: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arch: String,
     pub epoch: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub ttl_seconds: u64,
@@ -2113,6 +2117,7 @@ mod tests {
             node: "a".to_string(),
             addr: A_PG.to_string(),
             ip: "192.0.2.1".to_string(),
+            arch: String::new(),
             epoch: 3,
             ttl_seconds: 15,
             expires_at: "2026-12-11T22:00:00Z".to_string(),
@@ -2599,6 +2604,7 @@ mod tests {
                 node: "a".into(),
                 addr: A_PG.into(),
                 ip: String::new(),
+                arch: String::new(),
                 epoch: 293,
                 ttl_seconds: 30,
                 expires_at: system_time_to_rfc3339(expiry),
@@ -2637,6 +2643,7 @@ mod tests {
             node: node.into(),
             addr: addr.into(),
             ip: String::new(),
+            arch: String::new(),
             epoch,
             ttl_seconds: 15,
             expires_at: expires,
@@ -3226,6 +3233,7 @@ mod tests {
             node: "a".into(),
             addr: A_PG.into(),
             ip: String::new(),
+            arch: String::new(),
             epoch: 5,
             ttl_seconds: 15,
             expires_at: at(15),
