@@ -3402,12 +3402,15 @@ impl QuasarBackend {
                 return Err(e);
             }
         }
-        self.note_sync(None);
-
-        // Every term this node writes under is on disk before an append
-        // carries it.
-        let new_term = self.claim_term(self.next_term(max_term)).await?;
+        // Clear a failed takeover only once this term is durable.
+        let new_term = self
+            .claim_term(self.next_term(max_term))
+            .await
+            .inspect_err(|e| {
+                self.note_sync(Some(format!("cannot become writer: term claim failed: {e}")));
+            })?;
         self.state.write().unwrap().writer_synced_term = new_term;
+        self.note_sync(None);
         Ok(new_term)
     }
 
@@ -6062,6 +6065,12 @@ impl StorageBackend for Arc<QuasarBackend> {
     }
 
     fn status(&self) -> BackendStatus {
+        let mut status = self.role_status();
+        status.db_size = self.store.db_size();
+        status
+    }
+
+    fn role_status(&self) -> BackendStatus {
         let (has_quorum, writer_id, _, term, alive_peers) = self.cluster_role();
         let (_, current_revision, _, compact_revision) = self.store.meta();
         BackendStatus {
@@ -6076,7 +6085,7 @@ impl StorageBackend for Arc<QuasarBackend> {
             alive_peers,
             members: self.member_ids(),
             quorum: self.quorum(),
-            db_size: self.store.db_size(),
+            db_size: 0,
             last_sync_error: self.sync_error.lock().unwrap().clone(),
             sync_failures: self.sync_failures.load(Ordering::Relaxed),
         }

@@ -127,13 +127,18 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
             };
             let (status_line, content_type, body) = match path {
                 "/healthz" | "/readyz" => {
-                    let code = if st.has_quorum {
+                    let ok = if path == "/readyz" {
+                        st.ready()
+                    } else {
+                        st.has_quorum
+                    };
+                    let code = if ok {
                         "200 OK"
                     } else {
                         "503 Service Unavailable"
                     };
                     let json = serde_json::json!({
-                        "ok": st.has_quorum,
+                        "ok": ok,
                         "backend": st.backend,
                         "storage_engine": if st.storage_engine.is_empty() { "zapdb-3" } else { st.storage_engine.as_str() },
                         "node_id": st.node_id,
@@ -159,6 +164,8 @@ hanzo_ha_compact_revision {}\n\
 hanzo_ha_term {}\n\
 # TYPE hanzo_ha_quorum gauge\n\
 hanzo_ha_quorum {}\n\
+# TYPE hanzo_ha_ready gauge\n\
+hanzo_ha_ready {}\n\
 # TYPE hanzo_ha_alive_peers gauge\n\
 hanzo_ha_alive_peers {}\n\
 # TYPE hanzo_ha_db_size_bytes gauge\n\
@@ -169,6 +176,7 @@ hanzo_ha_sync_failures_total {}\n",
                         st.compact_revision,
                         st.term,
                         if st.has_quorum { 1 } else { 0 },
+                        u8::from(st.ready()),
                         st.alive_peers.len(),
                         st.db_size,
                         st.sync_failures,

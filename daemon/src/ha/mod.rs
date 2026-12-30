@@ -1446,8 +1446,10 @@ impl Ha {
         };
 
         json!({
-            "ok": true,
+            "ok": native && bstat.ready(),
             "running": native,
+            "last_sync_error": bstat.last_sync_error,
+            "sync_failures": bstat.sync_failures,
             "mode": mode,
             "backend": self.cfg.backend.as_str(),
             "storage_engine": if bstat.storage_engine.is_empty() {
@@ -2768,7 +2770,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let cfg = HaConfig::from_sources(&Value::Null, &HashMap::new());
             let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
-            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+            let starting = ha.probe_status().await.unwrap();
+            assert_eq!(starting, ha.status());
+            assert_eq!(starting["running"], false);
+            assert_eq!(starting["ok"], false);
 
             let dsn = format!("quasar://{}?node-id=status-test&sync=false", dir.path().display());
             let backend = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
