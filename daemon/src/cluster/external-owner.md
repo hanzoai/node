@@ -250,3 +250,40 @@ To reproduce the offline voter and engine loss matrix, run
 It enumerates every vote and host loss subset for the proposed cohorts
 with equal, acknowledged engine history and a common timeline. It cannot
 prove actual engine synchronization or make a live transition safe.
+
+## Linux daemon cutover decision
+
+Review the running release first. The incoming daemon cannot change the
+shutdown path of the process it replaces. Resolve the following from
+approved read-only supervisor and deployment evidence. Do not record
+environment contents, command lines, credentials or VM payloads.
+
+| Evidence | Decision |
+| --- | --- |
+| Direct SystemVm parent, shared service cgroup, or hanzod owns the VMM control pipes | Hold. A daemon replacement can stop the guest even if the other voters stay available. |
+| Manager metadata only, unknown pipe owner, mixed lifecycle, or unverified launch paths | Hold. Neither a matching PID nor an installed unit proves supervision. |
+| Verified independent owner and cgroup, but registry or bootstrap depends on the local daemon | Hold until a disposable rehearsal proves the required service continuity during a daemon outage. |
+| Independent ownership and continuity proven for both releases | Eligible for the separate quorum, placement, fencing and rollout checks above. |
+
+For the direct owner at node revision `e799751bf` the paths are cumulative:
+
+* With effective `KillMode=control-group`, systemd can terminate the VMM
+  with its unit. The example renderer in `service.rs` cannot establish
+  the effective manager configuration on an installed host.
+* Even with `KillMode=process`, `sync::schedule_self_reload` under systemd
+  requests a graceful termination. Main stops embedded HA and the subsystem
+  table. The cluster stop handler calls `down`, which stops SystemVm.
+  Its supervisor explicitly stops the boot process and requests shutdown.
+* `system_vm.rs` also owns a Tokio kill-on-drop child and two stdio pipes.
+  Dropping that handle can kill the child. Independently, the native
+  stdio implementation at VM revision `18a1cb80` exits its input loop on
+  EOF and stops the sandbox (`crates/vm-cli/src/stdio.rs`). Losing that
+  connection is not an ownership transfer. Forced exit is unsafe too.
+
+The independent unit renderer in `service.rs` only describes a possible
+new service. Its default arguments do not implement the existing-only
+disk contract or the admission proofs above. Avoid coupling future
+rollback to an automatically updated VMM path. `sync::apply_now` defers
+the `hanzod` artifact when HA-gated, but that check does not reserve
+other component paths. Verify independent immutable executable placement
+and digest retention through both daemon turns, including cold recovery.
