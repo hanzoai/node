@@ -76,6 +76,8 @@ mod pins;
 mod plugin;
 mod proc;
 mod profiles;
+#[allow(dead_code)]
+mod public_rlvr;
 mod queue;
 mod reconcile;
 mod research;
@@ -147,6 +149,7 @@ With no command, runs the daemon.
   harden        harden this host
   tap-up        create the network device the cluster VM uses
   si-at-home    contribute this machine
+  public-rlvr   run the sandboxed public RLVR community worker
   install       install the service
   uninstall     remove the service";
 
@@ -164,6 +167,7 @@ enum CliAction {
     Worker,
     Admit(Vec<String>),
     SiAtHome(Vec<String>),
+    PublicRlvr(Vec<String>),
     Harden(Vec<String>),
     Posture(Vec<String>),
     TapUp(Vec<String>),
@@ -221,6 +225,7 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
         },
         "admit" => CliAction::Admit(rest.to_vec()),
         "si-at-home" => CliAction::SiAtHome(rest.to_vec()),
+        "public-rlvr" => CliAction::PublicRlvr(rest.to_vec()),
         "harden" => CliAction::Harden(rest.to_vec()),
         "posture" => CliAction::Posture(rest.to_vec()),
         "tap-up" => CliAction::TapUp(rest.to_vec()),
@@ -381,6 +386,19 @@ fn main() -> ExitCode {
         }
         CliAction::SiAtHome(rest) => {
             return ExitCode::from(si_at_home_cli::run(&rest) as u8);
+        }
+        CliAction::PublicRlvr(rest) => {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("hanzod public-rlvr: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            return ExitCode::from(rt.block_on(public_rlvr::run_cli(&rest)) as u8);
         }
         CliAction::Harden(rest) => {
             return ExitCode::from(hardening::run_harden(&rest) as u8);
@@ -1004,6 +1022,18 @@ mod cli_tests {
                 cmd: "ha-preflight",
                 arg: "--extra".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn public_rlvr_subcommand_routes_args_cleanly() {
+        assert_eq!(
+            parse_cli_args(&s(&["public-rlvr", "--help"]), false),
+            CliAction::PublicRlvr(s(&["--help"]))
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["public-rlvr", "--model-sha", "abc", "--once"]), false),
+            CliAction::PublicRlvr(s(&["--model-sha", "abc", "--once"]))
         );
     }
 }
