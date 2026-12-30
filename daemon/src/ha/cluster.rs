@@ -90,14 +90,16 @@ struct Serving {
 /// Takes a write back out of the queue if its caller goes away before a batch
 /// has taken it: a write nobody waits for is never applied.
 struct Queued<'a> {
-    queue: &'a StdMutex<Vec<GroupSlot>>,
+    queue: Option<&'a StdMutex<Vec<GroupSlot>>>,
     id: u64,
 }
 
 impl Drop for Queued<'_> {
     fn drop(&mut self) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.retain(|s| s.id != self.id);
+        if let Some(queue) = self.queue {
+            if let Ok(mut q) = queue.lock() {
+                q.retain(|s| s.id != self.id);
+            }
         }
     }
 }
@@ -1653,7 +1655,7 @@ pub struct QuasarBackend {
     bft: Option<Arc<QuasarBftEngine>>,
     transport: Arc<ZapTransport>,
     state: StdRwLock<ClusterState>,
-    write_mu: AsyncMutex<()>,
+    write_mu: Arc<AsyncMutex<()>>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: watch::Sender<Option<(i64, i64)>>,
     /// Writes waiting for the next group commit.
@@ -1819,7 +1821,7 @@ impl QuasarBackend {
                 current_writer: String::new(),
                 writer_synced_term: 0,
             }),
-            write_mu: AsyncMutex::new(()),
+            write_mu: Arc::new(AsyncMutex::new(())),
             inflight: watch::Sender::new(None),
             group: StdMutex::new(Vec::new()),
             group_seq: AtomicU64::new(0),
@@ -3228,7 +3230,15 @@ impl QuasarBackend {
             // Dropping this read discards its socket, never a durable apply.
             tokio::select! {
                 biased;
-                reply = rpc => reply?,
+                reply = rpc => match reply {
+                    Err(BackendError::NoLeader)
+                        if self.store.current_revision() >= min_rev
+                            && self.read_follower().as_ref() == Some(expected) =>
+                    {
+                        return Ok(());
+                    }
+                    reply => reply?,
+                },
                 result = self.applied(min_rev) => {
                     result?;
                     if self.read_follower().as_ref() != Some(expected) {
@@ -4101,16 +4111,24 @@ impl QuasarBackend {
 
         // The peer lags: bring it up to date, then send the records again. Until
         // the second append leaves, the records are applied nowhere new.
+        let stopped = self.stop_notify.notified();
+        if self.closed.load(Ordering::Acquire) {
+            return PeerReply::Refused;
+        }
         let Some(repair) = self.prepare_peer_repair(resp.revision, req).await else {
             return PeerReply::Refused;
         };
         if let Some(snapshot) = repair.snapshot {
+            // Only the committed prefix is in this snapshot. Before the retry
+            // there is no new proposal in flight. Earlier uncertainty stays
+            // with the caller in replicate_one_peer_records.
             let snap_timeout = timeout.max(SNAPSHOT_TRANSFER_TIMEOUT);
-            let snap_resp = match self
-                .transport
-                .call(&peer.addr, MSG_SNAPSHOT, snapshot, snap_timeout)
-                .await
-            {
+            let reply = tokio::select! {
+                biased;
+                _ = stopped => return PeerReply::Refused,
+                reply = self.transport.call(&peer.addr, MSG_SNAPSHOT, snapshot, snap_timeout) => reply,
+            };
+            let snap_resp = match reply {
                 Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
                 _ => return PeerReply::Refused,
             };
@@ -4124,6 +4142,9 @@ impl QuasarBackend {
                     PeerReply::Refused
                 };
             }
+        }
+        if self.closed.load(Ordering::Acquire) {
+            return PeerReply::Refused;
         }
         match self
             .transport
@@ -4415,34 +4436,32 @@ impl QuasarBackend {
     /// answered only by the batch that took it, and a caller that goes away
     /// before then takes its write back.
     async fn grouped(self: &Arc<Self>, op: GroupOp) -> GroupResult {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(BackendError::NoLeader);
+        }
         let (tx, mut rx) = oneshot::channel();
         let id = self.group_seq.fetch_add(1, Ordering::Relaxed);
         self.group.lock().unwrap().push(GroupSlot { id, op, tx });
-        let queued = Queued {
-            queue: &self.group,
+        let mut queued = Queued {
+            queue: Some(&self.group),
             id,
         };
-        // Another batch can take this operation while we wait. Its reply is
-        // final; waiting for unrelated writes to release the mutex can time
-        // out an already committed lease renewal. Keep the guard for callers
-        // cancelled before their operation is taken.
-        let _wg = tokio::select! {
-            biased;
-            answer = &mut rx => return answer.unwrap_or_else(|_| {
-                Err(BackendError::OutcomeUnknown("group commit abandoned".into()))
-            }),
-            guard = self.write_mu.lock() => guard,
-        };
-        loop {
+        let answer = loop {
+            // A batch that took this write can reply before it releases
+            // the mutex. Never wait behind a later writer for that result.
+            let guard = tokio::select! {
+                biased;
+                answer = &mut rx => break answer.ok(),
+                guard = Arc::clone(&self.write_mu).lock_owned() => guard,
+            };
+            // The previous owner may have replied between the two polls.
             match rx.try_recv() {
-                Ok(done) => return done,
-                // The batch that took this write was abandoned part-way.
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    return Err(BackendError::OutcomeUnknown(
-                        "group commit abandoned".into(),
-                    ))
-                }
+                Ok(done) => break Some(done),
+                Err(oneshot::error::TryRecvError::Closed) => break None,
                 Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(BackendError::NoLeader);
             }
             let batch = {
                 let mut q = self.group.lock().unwrap();
@@ -4450,13 +4469,23 @@ impl QuasarBackend {
                 q.drain(..n).collect::<Vec<_>>()
             };
             if batch.is_empty() {
-                // This write is not queued and has no answer: it was never
-                // taken, so it was never applied.
-                drop(queued);
                 return Err(BackendError::NoLeader);
             }
-            self.commit_group(batch).await;
-        }
+            // Once taken, the batch owns the lock until every proposal
+            // settles. Dropping a caller only discards that caller's reply.
+            let writer = Arc::clone(self);
+            tokio::spawn(async move {
+                let _guard = guard;
+                writer.commit_group(batch).await;
+            });
+        };
+        // A replied or abandoned slot is already out of the queue.
+        queued.queue = None;
+        answer.unwrap_or_else(|| {
+            Err(BackendError::OutcomeUnknown(
+                "group commit abandoned".into(),
+            ))
+        })
     }
 
     #[cfg(test)]
@@ -5882,6 +5911,9 @@ impl StorageBackend for Arc<QuasarBackend> {
             // stop_notify interrupts waits; an apply in progress must drain.
             let _ = task.await;
         }
+        // A caller can disconnect while its batch is still replicating.
+        // Let its owner finish before closing transport or storage.
+        drop(self.write_mu.lock().await);
         self.transport.close().await;
         // A promise on its way to the disk ends before the folder is given up.
         drop(self.promise_mu.lock().await);

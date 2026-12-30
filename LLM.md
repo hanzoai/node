@@ -8,6 +8,8 @@ Quasar Tree expiry checks the observed session revision in the same commit as it
 
 After a quorum read or a settled writer reply, a follower may finish waiting when a durable append reaches the target under the same vote and term. Applying a response or installing a snapshot remains uninterrupted.
 
+A grouped write stays cancellable until a batch takes it. The batch then owns its writer lock through replication and local commit. Shutdown stops unsent repair retries and drains the active batch before closing storage.
+
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
 
 `hanzod` — the single unified Hanzo daemon and sole Desktop, Bot, and Team backend per machine (v0.4.0, HIP-0106 / HIP-1330 / HIP-1400). Rust. One binary.

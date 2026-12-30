@@ -462,45 +462,110 @@ async fn a_clustered_member_syncs_every_write_whatever_the_config_says() {
 // ── Locks and claims ─────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn an_abandoned_write_releases_its_claim_on_the_revisions() {
+async fn cancelling_the_submitter_cannot_abandon_other_writes_in_its_batch() {
     let dir = tempfile::tempdir().unwrap();
-    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
     let mut c = cfg(dir.path(), "n0");
-    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
-    let b = QuasarBackend::open(c).await.unwrap();
-    b.ingest_heartbeat(HeartbeatMsg {
-        node_id: "n1".into(),
-        addr: s1.clone(),
-        term: 0,
-        revision: 0,
-        last_entry_term: 0,
-        compact_revision: 0,
-        writer_id: String::new(),
-        alive_count: 2,
-    })
-    .await;
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &addr)];
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(hello("n1", &addr)).await;
+    let term = b.claim_term(b.next_term(1)).await.unwrap();
+    b.finish_writer_sync(term).unwrap();
 
-    let write = {
-        let b = Arc::clone(&b);
-        tokio::spawn(async move { b.create("/k", b"v".to_vec(), 0).await })
+    let held = b.write_mu.lock().await;
+    let create = |key: &str| GroupOp::Create {
+        key: key.into(),
+        value: b"v".to_vec(),
+        lease: 0,
     };
-    let mut claimed = false;
-    for _ in 0..250 {
-        if b.inflight.borrow().is_some() {
-            claimed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(claimed, "the write never reached replication");
+    let mut first = Box::pin(b.grouped(create("/first")));
+    let mut other = Box::pin(b.grouped(create("/other")));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(&mut other).is_pending());
+    drop(held);
 
-    write.abort();
-    let _ = write.await;
-    assert!(
-        b.inflight.borrow().is_none(),
-        "a dropped write left its revisions marked: every later append would be refused as a rival"
-    );
-    StorageBackend::stop(&b).await;
+    // Drop the caller only after both proposals have reached the replica.
+    let (mut socket, frame) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = &mut first => panic!("answered before replication"),
+            pair = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+                (socket, frame)
+            } => pair,
+        }
+    })
+    .await
+    .expect("append did not reach the replica");
+    assert_eq!(frame.msg_type, MSG_APPEND_REQ);
+    let req = decode_append_req(&frame.payload).unwrap();
+    assert_eq!(req.records.len(), 2);
+    drop(first);
+    assert!(b.write_mu.try_lock().is_err());
+    assert!(b.writing(1) && b.writing(2));
+    assert!(futures_util::poll!(&mut other).is_pending());
+
+    let ack = ZapFrame {
+        msg_type: MSG_APPEND_RESP,
+        flags: 0,
+        req_id: frame.req_id,
+        payload: encode_append_resp(&AppendResp {
+            ok: true,
+            term: req.term,
+            revision: 2,
+            ..Default::default()
+        }),
+    };
+    write_frame_async(&mut socket, &ack).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), other)
+        .await
+        .expect("batch never answered")
+        .unwrap();
+    assert!(matches!(result, GroupOut::Created(2)));
+    assert_eq!(value_of(&b, "/first"), Some(b"v".to_vec()));
+    assert_eq!(value_of(&b, "/other"), Some(b"v".to_vec()));
+    assert!(b.inflight.borrow().is_none());
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn stopping_a_member_drains_a_taken_batch_even_if_the_caller_disconnected() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = silent_peer().await;
+    let mut c = cfg(dir.path(), "n0");
+    c.rpc_timeout = Duration::from_millis(300);
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &addr)];
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(hello("n1", &addr)).await;
+    let term = b.claim_term(b.next_term(1)).await.unwrap();
+    b.finish_writer_sync(term).unwrap();
+    let mut claimed = b.inflight.subscribe();
+    let mut write = Box::pin(b.create("/k", b"v".to_vec(), 0));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            _ = &mut write => panic!("answered before replication"),
+            result = claimed.wait_for(Option::is_some) => { drop(result.unwrap()); }
+        }
+    })
+    .await
+    .expect("proposal was never claimed");
+    drop(write);
+    assert!(b.writing(1));
+    let stop = b.stop();
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), stop)
+        .await
+        .unwrap();
+    assert!(b.inflight.borrow().is_none());
+    assert!(b.write_mu.try_lock().is_ok());
 }
 
 #[tokio::test]
@@ -3164,6 +3229,64 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
         }
         b.stop().await;
     });
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_snapshot_repair_before_retry_without_losing_prior_uncertainty() {
+    for (error, expected) in [("", PeerReply::Refused), ("disk", PeerReply::Unknown)] {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let b = open_beside(dir.path(), "n0", &addr).await;
+        end_loops(&b);
+        let log = [
+            tail(1, 1, "/a", "1"),
+            tail(1, 2, "/b", "2"),
+            tail(1, 3, "/c", "3"),
+        ];
+        b.store.commit_records(&log).unwrap();
+        let (compact, _, _) = b.store.prepare_compact(1, 2).unwrap();
+        b.store.commit_records(&[compact]).unwrap();
+        let writer = Arc::clone(&b);
+        let repair = tokio::spawn(async move {
+            let _guard = writer.write_mu.lock().await;
+            writer
+                .replicate_one_peer_records(
+                    &peer("n1", &addr),
+                    3,
+                    3,
+                    1,
+                    vec![tail(3, 4, "/d", "4")],
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        let _stalled = tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+            assert_eq!(frame.msg_type, MSG_APPEND_REQ);
+            let reply = ZapFrame {
+                msg_type: MSG_APPEND_RESP,
+                flags: 0,
+                req_id: frame.req_id,
+                payload: encode_append_resp(&AppendResp {
+                    need_sync: true,
+                    err_msg: error.into(),
+                    ..Default::default()
+                }),
+            };
+            write_frame_async(&mut socket, &reply).await.unwrap();
+            let (snapshot, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
+            assert_eq!(snapshot.msg_type, MSG_SNAPSHOT);
+            socket
+        })
+        .await
+        .expect("the peer did not receive the snapshot");
+        tokio::time::timeout(Duration::from_secs(2), b.stop())
+            .await
+            .expect("shutdown waited for the snapshot transfer timeout");
+        assert_eq!(repair.await.unwrap(), expected);
+    }
 }
 
 #[tokio::test]
