@@ -1,12 +1,11 @@
 use super::*;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-const CHILD: &str = "HANZO_TEST_ONLY_HELD_VM_PIN";
 const DISK: &str = "vm/disks/test.ext4";
 
 fn config() -> SystemVmConfig {
@@ -125,8 +124,9 @@ impl Manager for Mock {
 
 #[test]
 fn independent_process_proves_guard_and_exclusive_admission() {
-    if let Some(path) = std::env::var_os(CHILD) {
-        let root = File::open(path).unwrap();
+    let role = std::env::args_os().next().unwrap();
+    if role == "vm-observer" {
+        let root = File::open(".").unwrap();
         let _lease = site(&root, &config()).publish(Owner::External).unwrap();
         // Bound even the child side if the parent test stalls.
         let mut poll = libc::pollfd {
@@ -141,7 +141,6 @@ fn independent_process_proves_guard_and_exclusive_admission() {
     // A concurrent fork in another test can temporarily inherit a locked
     // descriptor until exec, even with CLOEXEC. Exercise the whole sequence
     // in its own process so the only forks here are the real observers.
-    const SUPERVISOR: &str = "HANZO_TEST_ONLY_VM_SUPERVISOR";
     let command = || {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([
@@ -158,8 +157,8 @@ fn independent_process_proves_guard_and_exclusive_admission() {
         .env_clear();
         cmd
     };
-    if std::env::var_os(SUPERVISOR).is_none() {
-        let result = command().env(SUPERVISOR, "1").output().unwrap();
+    if role != "vm-supervisor" {
+        let result = command().arg0("vm-supervisor").output().unwrap();
         assert!(
             result.status.success()
                 && String::from_utf8_lossy(&result.stdout).contains("test result: ok. 1 passed;"),
@@ -172,7 +171,8 @@ fn independent_process_proves_guard_and_exclusive_admission() {
     let s = site(&root, &cfg);
     let spawn_observer = || {
         command()
-            .env(CHILD, tmp.path())
+            .arg0("vm-observer")
+            .current_dir(tmp.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
