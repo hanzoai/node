@@ -476,7 +476,11 @@ fn pid_usage(pid: u32) -> Usage {
             .and_then(|kb| kb.parse::<usize>().ok())
             .map_or(0, |kb| kb.saturating_mul(1024))
     };
-    let fdinfos: Vec<String> = fs::read_dir(format!("/proc/{pid}/fdinfo"))
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+    // A machine's supervisor holds hundreds of thousands of files: only a GPU's client is asked.
+    let fdinfos: Vec<String> = maps_a_gpu(&maps)
+        .then(|| fs::read_dir(format!("/proc/{pid}/fdinfo")).ok())
+        .flatten()
         .into_iter()
         .flatten()
         .flatten()
@@ -489,6 +493,12 @@ fn pid_usage(pid: u32) -> Usage {
         used,
         peak: field("VmHWM:").saturating_add(gpu).max(used),
     }
+}
+
+/// Whether a process has a GPU's device mapped, as every DRM and KFD client does.
+#[cfg(any(target_os = "linux", test))]
+fn maps_a_gpu(maps: &str) -> bool {
+    maps.contains("/dev/dri/") || maps.contains("/dev/kfd")
 }
 
 /// GTT a process holds, from its DRM `fdinfo` entries, each client counted once.

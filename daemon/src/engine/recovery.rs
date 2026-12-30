@@ -39,6 +39,11 @@ impl Recovery {
         self.due = Some(now + delay);
     }
 
+    /// What held the next start back is gone: it may be tried now.
+    pub(super) fn at_once(&mut self) {
+        self.due = None;
+    }
+
     /// An engine serves again.
     pub(super) fn ready(&mut self, now: Instant) {
         self.serving_since = Some(now);
