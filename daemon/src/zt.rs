@@ -13,7 +13,8 @@
 //!   (explicitly disabled if `HANZOD_ZT=0|false|off|no` or `zt.enabled == false`).
 //! - Hosting: `zt.host` or `HANZOD_ZT_HOST` yes serves every service the identity
 //!   may bind, no serves none. With neither, a computer a person linked serves
-//!   its own service only, and any other node serves none.
+//!   its own service only, and any other node serves none. A node with proxies
+//!   serves beside them whatever the choice.
 //! - Resolves `zt` binary (`HANZO_ZT_BIN`, `PATH`, `~/.local/bin/zt`, `~/.hanzo/bin/zt`)
 //!   and token command (`HANZOD_ZT_TOKEN_COMMAND`, `HANZO_TOKEN_COMMAND`, or
 //!   executable `~/.hanzo/link/token`).
@@ -174,12 +175,10 @@ pub fn host_args(controller: &str, token_command: &str) -> Vec<String> {
 ///   serving this computer's own service only.
 /// - no proxies otherwise: `zt tunnel proxy --bind 127.0.0.1 --dial-only`.
 /// - proxies: `zt tunnel proxy --bind 127.0.0.1 [--dial-only] <service:port...>`.
-///   It hosts too, so it is dial-only when `host` is no, and when `host` is unset
-///   and the token is a person's.
+///   It hosts too, whatever `host` and `person` say: a node's peers are served by it.
 ///
 /// `dial_only` always hosts nothing.
 pub fn tunnel_args(cfg: &ZtConfig, person: Option<&Person>) -> Vec<String> {
-    let refused = cfg.host == Some(false) || (cfg.host.is_none() && person.is_some());
     if cfg.proxies.is_empty() && !cfg.dial_only {
         if cfg.host == Some(true) {
             return host_args(&cfg.controller, &cfg.token_command);
@@ -197,7 +196,7 @@ pub fn tunnel_args(cfg: &ZtConfig, person: Option<&Person>) -> Vec<String> {
         "--bind".into(),
         "127.0.0.1".into(),
     ];
-    if cfg.proxies.is_empty() || cfg.dial_only || refused {
+    if cfg.proxies.is_empty() || cfg.dial_only {
         args.push("--dial-only".into());
     }
     args.extend([
@@ -1093,8 +1092,6 @@ mod tests {
             let args = tunnel_args(&choosing(None, &[]), who.as_ref());
             assert_eq!(mode(&args), "dial-only");
         }
-        let args = tunnel_args(&choosing(None, &["db:5432"]), Some(&mine()));
-        assert_eq!(mode(&args), "dial-only");
     }
 
     #[test]
@@ -1108,11 +1105,12 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_no_serves_nothing_beside_proxies() {
-        for who in [None, Some(&mine())] {
-            let args = tunnel_args(&choosing(Some(false), &["db:5432"]), who);
-            assert_eq!(mode(&args), "dial-only");
+    fn a_node_with_proxies_serves_its_peers_whatever_the_choice() {
+        for host in [None, Some(false), Some(true)] {
+            for who in [None, Some(&mine())] {
+                let args = tunnel_args(&choosing(host, &["db:5432"]), who);
+                assert_eq!(mode(&args), "proxy+host");
+            }
         }
-        assert_eq!(mode(&tunnel_args(&choosing(None, &["db:5432"]), None)), "proxy+host");
     }
 }
