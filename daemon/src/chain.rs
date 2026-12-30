@@ -333,6 +333,8 @@ pub struct EmbeddedMultiChain {
     config: EmbeddedMultiConfig,
     running: Arc<AtomicBool>,
     state: Arc<RwLock<EmbeddedState>>,
+    rpc_slot: Arc<RwLock<Option<Arc<hanzo_chain::Rpc>>>>,
+    native_zap: Mutex<Option<crate::chain_native_zap::ChainNativeZapHandle>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -391,7 +393,9 @@ impl EmbeddedMultiChain {
         };
 
         let state = Arc::new(RwLock::new(EmbeddedState::Starting));
+        let rpc_slot: Arc<RwLock<Option<Arc<hanzo_chain::Rpc>>>> = Arc::new(RwLock::new(None));
         let bg_state = state.clone();
+        let bg_rpc_slot = rpc_slot.clone();
         let bg_running = running.clone();
         let bg_cfg = cfg.clone();
 
@@ -438,6 +442,10 @@ impl EmbeddedMultiChain {
                 match hanzo_chain::MultiNode::start(spec, flags) {
                     Ok(node) => {
                         let metrics = node.metrics();
+                        let rpc_handler = node.rpc_handler();
+                        if let Ok(mut w) = bg_rpc_slot.write() {
+                            *w = Some(rpc_handler);
+                        }
                         if let Ok(mut w) = bg_state.write() {
                             *w = EmbeddedState::Running(metrics);
                         }
@@ -481,11 +489,48 @@ impl EmbeddedMultiChain {
             }
         };
 
+        let native_zap = match crate::chain_native_zap::ChainNativeZapConfig::from_env() {
+            Ok(Some(zap_cfg)) => {
+                let dispatch = crate::chain_native_zap::dispatch_from_rpc_slot(rpc_slot.clone());
+                match crate::chain_native_zap::ChainNativeZapServer::spawn_background(
+                    zap_cfg,
+                    dispatch,
+                    running.clone(),
+                ) {
+                    Ok(zh) => {
+                        eprintln!(
+                            "{}: chain native Pure-PQ binary ZAP listening on {} (ML-KEM-1024 + ML-DSA-65 mTLS, zero-HTTP)",
+                            brand.daemon_name(),
+                            zh.listen_addr()
+                        );
+                        Some(zh)
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "{}: failed to start chain native Pure-PQ ZAP listener: {e}",
+                            brand.daemon_name()
+                        );
+                        None
+                    }
+                }
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!(
+                    "{}: chain native Pure-PQ ZAP config error (fail-closed): {e}",
+                    brand.daemon_name()
+                );
+                None
+            }
+        };
+
         let emb = Arc::new(Self {
             brand,
             config: cfg,
             running,
             state,
+            rpc_slot,
+            native_zap: Mutex::new(native_zap),
             thread: Mutex::new(Some(handle)),
         });
         if let Ok(mut g) = active_cell().write() {
@@ -500,11 +545,27 @@ impl EmbeddedMultiChain {
         if let Ok(mut g) = active_cell().write() {
             *g = None;
         }
+        if let Ok(mut g) = self.rpc_slot.write() {
+            *g = None;
+        }
+        if let Ok(mut guard) = self.native_zap.lock() {
+            if let Some(zh) = guard.take() {
+                zh.stop();
+            }
+        }
         if let Ok(mut guard) = self.thread.lock() {
             if let Some(h) = guard.take() {
                 let _ = h.join();
             }
         }
+    }
+
+    /// Address of the active Pure-PQ native binary ZAP listener, if running.
+    pub fn native_zap_addr(&self) -> Option<SocketAddr> {
+        self.native_zap
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.listen_addr()))
     }
 
     /// Zero-JSON chain summary counts for binary ZAP push frames:
@@ -590,6 +651,7 @@ impl EmbeddedMultiChain {
                     "brand": self.brand.id(),
                     "node_id": hex::encode(m.node_id),
                     "rpc": m.rpc.to_string(),
+                    "native_zap": self.native_zap_addr().map(|a| a.to_string()),
                     "mesh": self.config.mesh.to_string(),
                     "chain_count": m.slots.len(),
                     "peers_connected": m.total_peers_connected(),
