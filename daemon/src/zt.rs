@@ -21,18 +21,20 @@
 use crate::paths;
 use crate::pins::Pins;
 use crate::proc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
 pub const DEFAULT_CONTROLLER: &str = "https://api.hanzo.ai/v1/zt";
 pub const DEFAULT_ZT_ORG: &str = "hanzo";
+pub const DEFAULT_SOCKS_ADDR: &str = "127.0.0.1:1085";
+pub const DEFAULT_GIT_PROXY: &str = "git.hanzo:2224";
 pub const QUASAR_PEER_PORT_BASE: u16 = 22380;
 pub const QUASAR_ZAP_PORT_BASE: u16 = 29180;
 pub const CHAIN_RPC_PORT_BASE: u16 = 29630;
@@ -49,6 +51,8 @@ struct ZtSection {
     bin: Option<PathBuf>,
     token_command: Option<String>,
     proxies: Option<Vec<String>>,
+    socks: Option<Value>,
+    git_proxy: Option<bool>,
     dial_only: Option<bool>,
     host: Option<bool>,
     org: Option<String>,
@@ -62,9 +66,21 @@ pub struct ZtConfig {
     pub bin: PathBuf,
     pub token_command: String,
     pub proxies: Vec<String>,
+    pub socks_addr: Option<String>,
     pub dial_only: bool,
     pub host: bool,
     pub consensus_peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZtTraySummary {
+    pub status: String,
+    pub paused: bool,
+    pub socks_addr: Option<String>,
+    pub git_proxy: bool,
+    pub proxy_count: usize,
+    pub pid: Option<u32>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,12 +92,17 @@ struct ZtRuntimeStatus {
     pid: Option<u32>,
     restarts: u64,
     proxies: Vec<String>,
+    socks_addr: Option<String>,
     dial_only: bool,
     consensus_peers: Vec<String>,
     last_error: Option<String>,
 }
 
 static STATUS: OnceLock<Mutex<ZtRuntimeStatus>> = OnceLock::new();
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static RECONNECT_GEN: AtomicU64 = AtomicU64::new(0);
+static CONTROL_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+static REFRESH_NOTIFY: OnceLock<Mutex<Option<Arc<Notify>>>> = OnceLock::new();
 
 fn status_cell() -> &'static Mutex<ZtRuntimeStatus> {
     STATUS.get_or_init(|| {
@@ -93,11 +114,34 @@ fn status_cell() -> &'static Mutex<ZtRuntimeStatus> {
             pid: None,
             restarts: 0,
             proxies: Vec::new(),
+            socks_addr: None,
             dial_only: false,
             consensus_peers: Vec::new(),
             last_error: None,
         })
     })
+}
+
+fn control_notify() -> Arc<Notify> {
+    CONTROL_NOTIFY.get_or_init(|| Arc::new(Notify::new())).clone()
+}
+
+fn refresh_cell() -> &'static Mutex<Option<Arc<Notify>>> {
+    REFRESH_NOTIFY.get_or_init(|| Mutex::new(None))
+}
+
+fn notify_refresh() {
+    let notify = refresh_cell().lock().ok().and_then(|g| g.clone());
+    if let Some(n) = notify {
+        n.notify_one();
+    }
+}
+
+/// Register a `StateBus` refresh notifier woken whenever ZT status changes.
+pub fn set_refresh_notify(notify: Arc<Notify>) {
+    if let Ok(mut g) = refresh_cell().lock() {
+        *g = Some(notify);
+    }
 }
 
 fn set_status(f: impl FnOnce(&mut ZtRuntimeStatus)) {
@@ -106,11 +150,76 @@ fn set_status(f: impl FnOnce(&mut ZtRuntimeStatus)) {
     }
 }
 
+fn has_git_proxy(proxies: &[String]) -> bool {
+    proxies
+        .iter()
+        .any(|p| p == DEFAULT_GIT_PROXY || p.starts_with("git.hanzo:"))
+}
+
+/// Returns whether the unified Hanzo Link ZT supervisor is currently paused/disconnected.
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::Acquire)
+}
+
+/// Pause (`true`, disconnecting the `zt` child) or resume (`false`, connecting
+/// immediately) the supervised Hanzo Link ZT tunnel, waking both the supervisor
+/// loop and any attached `StateBus` / tray subscribers.
+pub fn set_paused(paused: bool) {
+    let prev = PAUSED.swap(paused, Ordering::SeqCst);
+    set_status(|s| {
+        if paused {
+            if s.status != "disabled" && s.status != "refused" {
+                s.status = "disconnected".into();
+                s.pid = None;
+            }
+        } else if s.status == "disconnected" {
+            s.status = "connecting".into();
+            s.last_error = None;
+        }
+    });
+    if prev != paused || paused {
+        control_notify().notify_waiters();
+    }
+    notify_refresh();
+}
+
+/// Request an immediate clean restart of the supervised Hanzo Link ZT tunnel
+/// (resuming if paused and resetting backoff).
+pub fn reconnect() {
+    PAUSED.store(false, Ordering::SeqCst);
+    RECONNECT_GEN.fetch_add(1, Ordering::SeqCst);
+    set_status(|s| {
+        if s.status != "disabled" && s.status != "refused" {
+            s.status = "reconnecting".into();
+            s.last_error = None;
+        }
+    });
+    control_notify().notify_waiters();
+    notify_refresh();
+}
+
+/// Compact summary of the supervised Hanzo Link ZT tunnel for the native tray
+/// and `StateBus` snapshots.
+pub fn tray_summary() -> ZtTraySummary {
+    let g = status_cell().lock().unwrap_or_else(|e| e.into_inner());
+    ZtTraySummary {
+        status: g.status.clone(),
+        paused: is_paused(),
+        socks_addr: g.socks_addr.clone(),
+        git_proxy: has_git_proxy(&g.proxies),
+        proxy_count: g.proxies.len(),
+        pid: g.pid,
+        last_error: g.last_error.clone(),
+    }
+}
+
 pub fn status_json() -> Value {
     let g = status_cell().lock().unwrap_or_else(|e| e.into_inner());
     json!({
         "status": g.status,
         "mode": g.mode,
+        "paused": is_paused(),
+        "socks_addr": g.socks_addr,
         "controller": g.controller,
         "bin": g.bin,
         "pid": g.pid,
@@ -134,16 +243,24 @@ pub fn host_args(controller: &str, token_command: &str) -> Vec<String> {
     ]
 }
 
+fn mode_label(cfg: &ZtConfig) -> &'static str {
+    if cfg.proxies.is_empty() && cfg.socks_addr.is_none() && cfg.host && !cfg.dial_only {
+        "host"
+    } else if (cfg.proxies.is_empty() && !cfg.host) || cfg.dial_only {
+        "dial-only"
+    } else {
+        "proxy+host"
+    }
+}
+
 /// Build the argv passed to `zt`:
-/// - when `proxies` is empty and `host` is explicitly true (without `dial_only`):
-///   `zt tunnel host ...` for dedicated bare-metal service hosting.
-/// - when `proxies` is empty by default (`!host` or `dial_only`):
-///   `zt tunnel proxy --bind 127.0.0.1 --dial-only ...` so bare-metal nodes never
-///   bind `#all` cluster-internal `.svc.cluster.local` services.
-/// - when `proxies` is non-empty: `zt tunnel proxy --bind 127.0.0.1 [--dial-only] ... <service:port...>`
-///   exposing dialed peer services strictly on loopback (`127.0.0.1`).
+/// - when `proxies` is empty, `socks_addr` is `None`, and `host` is explicitly true
+///   (without `dial_only`): `zt tunnel host ...` for dedicated bare-metal service hosting.
+/// - otherwise: `zt tunnel proxy --bind 127.0.0.1 [--socks <addr>] [--dial-only] ... <service:port...>`
+///   unifying SOCKS5 (`*.zt`), `git.hanzo:2224` (`git.zt`), consensus proxies, and
+///   authorized hosted services in one loopback-bound process.
 pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
-    if cfg.proxies.is_empty() && cfg.host && !cfg.dial_only {
+    if cfg.proxies.is_empty() && cfg.socks_addr.is_none() && cfg.host && !cfg.dial_only {
         return host_args(&cfg.controller, &cfg.token_command);
     }
     let mut args = vec![
@@ -152,7 +269,16 @@ pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
         "--bind".into(),
         "127.0.0.1".into(),
     ];
-    if cfg.proxies.is_empty() || cfg.dial_only {
+    if let Some(socks) = cfg
+        .socks_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--socks".into());
+        args.push(socks.into());
+    }
+    if (cfg.proxies.is_empty() && !cfg.host) || cfg.dial_only {
         args.push("--dial-only".into());
     }
     args.extend([
@@ -171,6 +297,28 @@ fn env_enabled(var: Option<&str>) -> Option<bool> {
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     })
+}
+
+fn parse_socks_str(raw: Option<&str>) -> Option<Option<String>> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "0" | "off" | "none" | "false" | "no" => Some(None),
+        "1" | "on" | "true" | "yes" => Some(Some(DEFAULT_SOCKS_ADDR.to_string())),
+        _ => Some(Some(s.to_string())),
+    }
+}
+
+fn parse_socks_value(val: Option<&Value>) -> Option<Option<String>> {
+    match val? {
+        Value::Bool(false) => Some(None),
+        Value::Bool(true) => Some(Some(DEFAULT_SOCKS_ADDR.to_string())),
+        Value::String(s) => parse_socks_str(Some(s)),
+        Value::Null => None,
+        _ => None,
+    }
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -411,6 +559,8 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
     let env_zt_cmd = std::env::var("HANZOD_ZT_TOKEN_COMMAND").ok();
     let env_hanzo_cmd = std::env::var("HANZO_TOKEN_COMMAND").ok();
     let env_proxies = std::env::var("HANZOD_ZT_PROXIES").ok();
+    let env_socks = std::env::var("HANZOD_ZT_SOCKS").ok();
+    let env_git_proxy = std::env::var("HANZOD_ZT_GIT_PROXY").ok();
     let env_dial_only = std::env::var("HANZOD_ZT_DIAL_ONLY").ok();
     let env_host = std::env::var("HANZOD_ZT_HOST").ok();
     let env_consensus_peers = std::env::var("HANZOD_ZT_CONSENSUS_PEERS").ok();
@@ -429,6 +579,8 @@ pub fn resolve_config(root_cfg: &Value) -> Option<ZtConfig> {
         env_zt_cmd.as_deref(),
         env_hanzo_cmd.as_deref(),
         env_proxies.as_deref(),
+        env_socks.as_deref(),
+        env_git_proxy.as_deref(),
         env_dial_only.as_deref(),
         env_host.as_deref(),
         env_consensus_peers.as_deref(),
@@ -447,6 +599,8 @@ fn resolve_config_with(
     env_zt_cmd: Option<&str>,
     env_hanzo_cmd: Option<&str>,
     env_proxies: Option<&str>,
+    env_socks: Option<&str>,
+    env_git_proxy: Option<&str>,
     env_dial_only: Option<&str>,
     env_host: Option<&str>,
     env_consensus_peers: Option<&str>,
@@ -485,6 +639,9 @@ fn resolve_config_with(
         .to_string();
     let dial_only = env_enabled(env_dial_only).or(section.dial_only).unwrap_or(false);
     let host = env_enabled(env_host).or(section.host).unwrap_or(false);
+    let socks_addr = parse_socks_str(env_socks)
+        .or_else(|| parse_socks_value(section.socks.as_ref()))
+        .unwrap_or_else(|| Some(DEFAULT_SOCKS_ADDR.to_string()));
     let consensus_peers =
         parse_consensus_peers(env_consensus_peers, section.consensus_peers.as_deref());
     let self_node = env_node
@@ -503,16 +660,46 @@ fn resolve_config_with(
             proxies.push(p);
         }
     }
+    let git_proxy_enabled = env_enabled(env_git_proxy)
+        .or(section.git_proxy)
+        .unwrap_or(true);
+    if git_proxy_enabled && !has_git_proxy(&proxies) {
+        proxies.push(DEFAULT_GIT_PROXY.to_string());
+    }
 
     Some(ZtConfig {
         controller,
         bin,
         token_command,
         proxies,
+        socks_addr,
         dial_only,
         host,
         consensus_peers,
     })
+}
+
+/// Probe `zt tunnel proxy --help` once (with a 2s timeout) so older `zt`
+/// binaries without `--socks` smoothly omit the flag instead of crash-looping.
+async fn probe_socks_support(bin: &Path) -> bool {
+    let mut cmd = proc::bg_tokio_cmd(bin);
+    cmd.args(["tunnel", "proxy", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    match tokio::time::timeout(Duration::from_secs(2), child.wait_with_output()).await {
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stdout.contains("--socks") || stderr.contains("--socks")
+        }
+        _ => false,
+    }
 }
 
 pub struct ZtHandle {
@@ -544,9 +731,12 @@ fn verify_zt_pin_with(bin: &Path, pins: &Pins, allow_unpinned: Option<&str>) -> 
         .or_else(|err| pins.verify("hanzo-zt-slim", bin).map_err(|_| err))
 }
 
-/// Spawn the outbound-only `zt` supervisor (`tunnel host` or loopback
-/// `tunnel proxy --bind 127.0.0.1`) after verifying its pinned sha256 digest.
-pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
+/// Spawn the unified outbound-only `zt` supervisor (`--socks 127.0.0.1:1085` +
+/// `git.hanzo:2224` + host/consensus proxies) after verifying its pinned sha256 digest.
+pub fn maybe_spawn(root_cfg: &Value, refresh: Option<Arc<Notify>>) -> Option<ZtHandle> {
+    if let Some(n) = refresh {
+        set_refresh_notify(n);
+    }
     let cfg = resolve_config(root_cfg)?;
     if let Err(err) = verify_zt_pin(&cfg.bin) {
         set_status(|s| {
@@ -556,6 +746,7 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
             s.pid = None;
             s.last_error = Some(err.clone());
         });
+        notify_refresh();
         eprintln!("hanzod: refusing unpinned hanzo-zt binary {}: {err}", cfg.bin.display());
         return None;
     }
@@ -564,31 +755,82 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
     let stopped_bg = Arc::clone(&stopped);
     let wake_bg = Arc::clone(&wake);
 
-    let mode = if cfg.proxies.is_empty() && cfg.host && !cfg.dial_only {
-        "host"
-    } else if cfg.proxies.is_empty() || cfg.dial_only {
-        "dial-only"
-    } else {
-        "proxy+host"
-    };
+    let initial_mode = mode_label(&cfg);
     set_status(|s| {
-        s.status = "starting".into();
-        s.mode = mode.into();
+        s.status = if is_paused() { "disconnected" } else { "starting" }.into();
+        s.mode = initial_mode.into();
         s.controller = cfg.controller.clone();
         s.bin = cfg.bin.display().to_string();
         s.pid = None;
         s.proxies = cfg.proxies.clone();
-        s.dial_only = cfg.proxies.is_empty() || cfg.dial_only;
+        s.socks_addr = cfg.socks_addr.clone();
+        s.dial_only = (cfg.proxies.is_empty() && !cfg.host) || cfg.dial_only;
         s.consensus_peers = cfg.consensus_peers.clone();
         s.last_error = None;
     });
+    notify_refresh();
 
     let task = tokio::spawn(async move {
         let mut backoff = FIRST_BACKOFF;
-        let args = tunnel_args(&cfg);
+        let ctrl = control_notify();
 
-        while !stopped_bg.load(Ordering::Relaxed) {
-            let mut cmd = proc::bg_tokio_cmd(&cfg.bin);
+        let mut effective_cfg = cfg;
+        if effective_cfg.socks_addr.is_some() && !probe_socks_support(&effective_cfg.bin).await {
+            eprintln!(
+                "hanzod: zt binary {} does not advertise --socks; omitting SOCKS5 listener",
+                effective_cfg.bin.display()
+            );
+            effective_cfg.socks_addr = None;
+            let new_mode = mode_label(&effective_cfg);
+            set_status(|s| {
+                s.socks_addr = None;
+                s.mode = new_mode.into();
+            });
+            notify_refresh();
+        }
+        let mode = mode_label(&effective_cfg);
+        let args = tunnel_args(&effective_cfg);
+
+        while !stopped_bg.load(Ordering::SeqCst) {
+            if is_paused() {
+                set_status(|s| {
+                    s.status = "disconnected".into();
+                    s.pid = None;
+                });
+                notify_refresh();
+
+                let ctrl_fut = ctrl.notified();
+                tokio::pin!(ctrl_fut);
+                ctrl_fut.as_mut().enable();
+                let wake_fut = wake_bg.notified();
+                tokio::pin!(wake_fut);
+                wake_fut.as_mut().enable();
+
+                if stopped_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !is_paused() {
+                    backoff = FIRST_BACKOFF;
+                    continue;
+                }
+                tokio::select! {
+                    _ = wake_fut => break,
+                    _ = ctrl_fut => {
+                        backoff = FIRST_BACKOFF;
+                        continue;
+                    }
+                }
+            }
+
+            let seen_gen = RECONNECT_GEN.load(Ordering::SeqCst);
+            set_status(|s| {
+                s.status = "connecting".into();
+                s.pid = None;
+                s.last_error = None;
+            });
+            notify_refresh();
+
+            let mut cmd = proc::bg_tokio_cmd(&effective_cfg.bin);
             cmd.args(&args).stdin(Stdio::null()).kill_on_drop(true);
             let log_path = paths::data().join("zt.log");
             if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
@@ -607,32 +849,85 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
                         s.pid = pid;
                         s.last_error = None;
                     });
+                    notify_refresh();
                     eprintln!(
                         "hanzod: zt fabric {mode} started (pid={:?}, controller={})",
-                        pid, cfg.controller
+                        pid, effective_cfg.controller
                     );
                     let started_at = std::time::Instant::now();
-                    tokio::select! {
-                        status = child.wait() => {
-                            let msg = match status {
-                                Ok(st) => format!("exited with {st}"),
-                                Err(e) => format!("wait error: {e}"),
-                            };
-                            if started_at.elapsed() >= Duration::from_secs(30) {
-                                backoff = FIRST_BACKOFF;
-                            }
-                            set_status(|s| {
-                                s.status = "reconnecting".into();
-                                s.pid = None;
-                                s.restarts = s.restarts.saturating_add(1);
-                                s.last_error = Some(msg.clone());
-                            });
-                            proc::rate_limited_eprintln("zt.exit", &format!("hanzod: zt {mode} {msg}; retrying in {}s", backoff.as_secs()));
-                        }
-                        _ = wake_bg.notified() => {
+                    let mut immediate_retry = false;
+
+                    loop {
+                        let ctrl_fut = ctrl.notified();
+                        tokio::pin!(ctrl_fut);
+                        ctrl_fut.as_mut().enable();
+                        let wake_fut = wake_bg.notified();
+                        tokio::pin!(wake_fut);
+                        wake_fut.as_mut().enable();
+
+                        if stopped_bg.load(Ordering::SeqCst) {
                             crate::proc::terminate(&mut child, Duration::from_secs(2)).await;
                             break;
                         }
+                        if is_paused() {
+                            crate::proc::terminate(&mut child, Duration::from_secs(2)).await;
+                            set_status(|s| {
+                                s.status = "disconnected".into();
+                                s.pid = None;
+                                s.last_error = None;
+                            });
+                            notify_refresh();
+                            backoff = FIRST_BACKOFF;
+                            immediate_retry = true;
+                            break;
+                        }
+                        if RECONNECT_GEN.load(Ordering::SeqCst) != seen_gen {
+                            crate::proc::terminate(&mut child, Duration::from_secs(2)).await;
+                            set_status(|s| {
+                                s.status = "reconnecting".into();
+                                s.pid = None;
+                                s.last_error = None;
+                            });
+                            notify_refresh();
+                            backoff = FIRST_BACKOFF;
+                            immediate_retry = true;
+                            break;
+                        }
+
+                        tokio::select! {
+                            status = child.wait() => {
+                                let msg = match status {
+                                    Ok(st) => format!("exited with {st}"),
+                                    Err(e) => format!("wait error: {e}"),
+                                };
+                                if started_at.elapsed() >= Duration::from_secs(30) {
+                                    backoff = FIRST_BACKOFF;
+                                }
+                                set_status(|s| {
+                                    s.status = "reconnecting".into();
+                                    s.pid = None;
+                                    s.restarts = s.restarts.saturating_add(1);
+                                    s.last_error = Some(msg.clone());
+                                });
+                                notify_refresh();
+                                proc::rate_limited_eprintln("zt.exit", &format!("hanzod: zt {mode} {msg}; retrying in {}s", backoff.as_secs()));
+                                break;
+                            }
+                            _ = wake_fut => {
+                                crate::proc::terminate(&mut child, Duration::from_secs(2)).await;
+                                break;
+                            }
+                            _ = ctrl_fut => {
+                                continue;
+                            }
+                        }
+                    }
+
+                    if stopped_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if immediate_retry {
+                        continue;
                     }
                 }
                 Err(e) => {
@@ -643,15 +938,43 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
                         s.restarts = s.restarts.saturating_add(1);
                         s.last_error = Some(msg.clone());
                     });
+                    notify_refresh();
                     proc::rate_limited_eprintln("zt.spawn", &format!("hanzod: zt {mode} {msg}"));
                 }
             }
 
-            if stopped_bg.load(Ordering::Relaxed) {
+            if stopped_bg.load(Ordering::SeqCst) {
                 break;
             }
+            if is_paused() {
+                continue;
+            }
+            if RECONNECT_GEN.load(Ordering::SeqCst) != seen_gen {
+                backoff = FIRST_BACKOFF;
+                continue;
+            }
+
+            let ctrl_fut = ctrl.notified();
+            tokio::pin!(ctrl_fut);
+            ctrl_fut.as_mut().enable();
+            let wake_fut = wake_bg.notified();
+            tokio::pin!(wake_fut);
+            wake_fut.as_mut().enable();
+
+            if stopped_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            if is_paused() || RECONNECT_GEN.load(Ordering::SeqCst) != seen_gen {
+                backoff = FIRST_BACKOFF;
+                continue;
+            }
+
             tokio::select! {
-                _ = wake_bg.notified() => break,
+                _ = wake_fut => break,
+                _ = ctrl_fut => {
+                    backoff = FIRST_BACKOFF;
+                    continue;
+                }
                 _ = tokio::time::sleep(backoff) => {}
             }
             backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -661,10 +984,14 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
             s.status = "stopped".into();
             s.pid = None;
         });
+        notify_refresh();
     });
 
     Some(ZtHandle { stopped, wake, task })
 }
+
+#[cfg(test)]
+pub(crate) static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -704,7 +1031,23 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(&disabled_cfg, None, None, None, None, None, None, None, None, None, None, None, Some(dir.path())),
+            resolve_config_with(
+                &disabled_cfg,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(dir.path()),
+            ),
             None
         );
 
@@ -717,7 +1060,23 @@ mod tests {
             }
         });
         assert_eq!(
-            resolve_config_with(&enabled_cfg, Some("0"), None, None, None, None, None, None, None, None, None, None, Some(dir.path())),
+            resolve_config_with(
+                &enabled_cfg,
+                Some("0"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(dir.path()),
+            ),
             None
         );
         let resolved = resolve_config_with(
@@ -733,15 +1092,68 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             Some(dir.path()),
         )
         .expect("resolves when bin and token command exist");
         assert_eq!(resolved.controller, DEFAULT_CONTROLLER);
         assert_eq!(resolved.token_command, "/bin/echo tok");
         assert!(!resolved.dial_only);
-        assert_eq!(resolved.proxies, vec!["chain-dgx-0.hanzo:29650", "chain-evo-0.hanzo:29640"]);
+        assert_eq!(resolved.socks_addr.as_deref(), Some(DEFAULT_SOCKS_ADDR));
+        assert_eq!(
+            resolved.proxies,
+            vec![
+                "chain-dgx-0.hanzo:29650",
+                "chain-evo-0.hanzo:29640",
+                DEFAULT_GIT_PROXY,
+            ]
+        );
         assert_eq!(
             tunnel_args(&resolved),
+            vec![
+                "tunnel",
+                "proxy",
+                "--bind",
+                "127.0.0.1",
+                "--socks",
+                DEFAULT_SOCKS_ADDR,
+                "--controller",
+                DEFAULT_CONTROLLER,
+                "--token-command",
+                "/bin/echo tok",
+                "chain-dgx-0.hanzo:29650",
+                "chain-evo-0.hanzo:29640",
+                DEFAULT_GIT_PROXY,
+            ]
+        );
+
+        // Explicitly disabling socks & git proxy omits both cleanly.
+        let no_socks_or_git = resolve_config_with(
+            &enabled_cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("chain-dgx-0.hanzo:29650"),
+            Some("off"),
+            Some("0"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(dir.path()),
+        )
+        .expect("resolves with socks and git proxy disabled");
+        assert_eq!(no_socks_or_git.socks_addr, None);
+        assert_eq!(
+            no_socks_or_git.proxies,
+            vec!["chain-dgx-0.hanzo:29650", "chain-evo-0.hanzo:29640"]
+        );
+        assert_eq!(
+            tunnel_args(&no_socks_or_git),
             vec![
                 "tunnel",
                 "proxy",
@@ -783,6 +1195,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             Some("1"),
             None,
             Some("evo,dgx,van,isis,ra"),
@@ -793,9 +1207,11 @@ mod tests {
         .expect("resolves 5-node consensus ZT mesh");
 
         assert!(resolved.dial_only);
+        assert_eq!(resolved.socks_addr.as_deref(), Some(DEFAULT_SOCKS_ADDR));
         assert_eq!(resolved.consensus_peers, vec!["evo", "dgx", "van", "isis", "ra"]);
-        // 4 remote peers x (1 quasar + 1 quasar-zap + 1 chain-rpc + 9 chain slots) = 48 proxies.
-        assert_eq!(resolved.proxies.len(), 48);
+        // 4 remote peers x (1 quasar + 1 quasar-zap + 1 chain-rpc + 9 chain slots) + default git.hanzo:2224 = 49 proxies.
+        assert_eq!(resolved.proxies.len(), 49);
+        assert!(resolved.proxies.contains(&DEFAULT_GIT_PROXY.to_string()));
         assert!(resolved.proxies.contains(&"quasar-evo.hanzo:22380".to_string()));
         assert!(resolved.proxies.contains(&"quasar-dgx.hanzo:22381".to_string()));
         assert!(resolved.proxies.contains(&"quasar-van.hanzo:22382".to_string()));
@@ -807,8 +1223,11 @@ mod tests {
         assert!(!resolved.proxies.iter().any(|p| p.contains("-isis")));
 
         let args = tunnel_args(&resolved);
+        assert!(args.contains(&"--socks".to_string()));
+        assert!(args.contains(&DEFAULT_SOCKS_ADDR.to_string()));
         assert!(args.contains(&"--dial-only".to_string()));
         assert!(args.contains(&"https://api.hanzo.ai/v1/zt".to_string()));
+        assert!(args.contains(&DEFAULT_GIT_PROXY.to_string()));
 
         let overrides = consensus_quasar_overrides(&resolved.consensus_peers, Some("isis"));
         assert_eq!(
@@ -837,10 +1256,184 @@ mod tests {
 
     #[test]
     fn status_json_has_expected_fields() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let v = status_json();
         assert_eq!(v["mode"], "host");
         assert!(v.get("status").is_some());
         assert!(v.get("controller").is_some());
+        assert!(v.get("paused").is_some());
+        assert!(v.get("socks_addr").is_some());
+    }
+
+    #[test]
+    fn pause_reconnect_and_tray_summary_transitions() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_status = status_cell().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let saved_paused = is_paused();
+
+        set_status(|s| {
+            s.status = "running".into();
+            s.socks_addr = Some(DEFAULT_SOCKS_ADDR.into());
+            s.proxies = vec![DEFAULT_GIT_PROXY.into(), "quasar-evo.hanzo:22380".into()];
+            s.pid = Some(4242);
+            s.last_error = None;
+        });
+        PAUSED.store(false, Ordering::SeqCst);
+
+        let running = tray_summary();
+        assert_eq!(running.status, "running");
+        assert!(!running.paused);
+        assert_eq!(running.socks_addr.as_deref(), Some(DEFAULT_SOCKS_ADDR));
+        assert!(running.git_proxy);
+        assert_eq!(running.proxy_count, 2);
+        assert_eq!(running.pid, Some(4242));
+
+        let j_running = status_json();
+        assert_eq!(j_running["paused"], false);
+        assert_eq!(j_running["socks_addr"], DEFAULT_SOCKS_ADDR);
+
+        // Pausing disconnects cleanly and flips paused=true.
+        set_paused(true);
+        assert!(is_paused());
+        let paused_sum = tray_summary();
+        assert!(paused_sum.paused);
+        assert_eq!(paused_sum.status, "disconnected");
+        assert_eq!(paused_sum.pid, None);
+        assert_eq!(status_json()["paused"], true);
+
+        // Resuming transitions back to connecting and clears paused.
+        set_paused(false);
+        assert!(!is_paused());
+        let resumed = tray_summary();
+        assert!(!resumed.paused);
+        assert_eq!(resumed.status, "connecting");
+        assert_eq!(status_json()["paused"], false);
+
+        // Reconnect bumps generation, clears pause even when paused, and marks reconnecting.
+        set_paused(true);
+        let gen_before = RECONNECT_GEN.load(Ordering::SeqCst);
+        reconnect();
+        assert!(!is_paused());
+        assert_eq!(RECONNECT_GEN.load(Ordering::SeqCst), gen_before + 1);
+        assert_eq!(tray_summary().status, "reconnecting");
+
+        // Restore global test state so parallel tests remain isolated.
+        PAUSED.store(saved_paused, Ordering::SeqCst);
+        set_status(|s| *s = saved_status);
+    }
+
+    #[test]
+    fn tunnel_args_include_socks_and_git_proxy_and_honor_disable_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("zt");
+        std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        for disable in ["0", "off", "none", "false"] {
+            let cfg = json!({
+                "zt": {
+                    "enabled": true,
+                    "bin": fake_bin,
+                    "token_command": "/bin/echo tok",
+                    "socks": disable
+                }
+            });
+            let resolved = resolve_config_with(
+                &cfg,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(dir.path()),
+            )
+            .expect("resolves with disabled socks");
+            assert_eq!(resolved.socks_addr, None, "disable token {disable}");
+            assert_eq!(resolved.proxies, vec![DEFAULT_GIT_PROXY]);
+            let args = tunnel_args(&resolved);
+            assert!(!args.contains(&"--socks".to_string()));
+            assert!(args.contains(&DEFAULT_GIT_PROXY.to_string()));
+        }
+
+        // Custom SOCKS address in hanzod.json and deduplicated git.hanzo:2224.
+        let custom_cfg = json!({
+            "zt": {
+                "enabled": true,
+                "bin": fake_bin,
+                "token_command": "/bin/echo tok",
+                "socks": "127.0.0.1:1099",
+                "proxies": ["git.hanzo:2224"]
+            }
+        });
+        let custom = resolve_config_with(
+            &custom_cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(dir.path()),
+        )
+        .expect("resolves custom socks");
+        assert_eq!(custom.socks_addr.as_deref(), Some("127.0.0.1:1099"));
+        assert_eq!(custom.proxies, vec![DEFAULT_GIT_PROXY]);
+        assert_eq!(
+            tunnel_args(&custom),
+            vec![
+                "tunnel",
+                "proxy",
+                "--bind",
+                "127.0.0.1",
+                "--socks",
+                "127.0.0.1:1099",
+                "--controller",
+                DEFAULT_CONTROLLER,
+                "--token-command",
+                "/bin/echo tok",
+                DEFAULT_GIT_PROXY,
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_socks_support_detects_flag_and_handles_legacy_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let modern = dir.path().join("zt-modern");
+        std::fs::write(
+            &modern,
+            "#!/bin/sh\necho '  --socks string   SOCKS5 listen addr'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&modern, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_socks_support(&modern).await);
+
+        let legacy = dir.path().join("zt-legacy");
+        std::fs::write(&legacy, "#!/bin/sh\necho '  --bind string   Bind IP'\n").unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!probe_socks_support(&legacy).await);
     }
 
     #[test]
@@ -892,11 +1485,15 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             Some(dir.path()),
         )
         .expect("zt auto-discovers without HANZOD_ZT env");
         assert_eq!(cfg.token_command, fake_tok.to_str().unwrap());
         assert!(!cfg.host);
+        assert_eq!(cfg.socks_addr.as_deref(), Some(DEFAULT_SOCKS_ADDR));
+        assert_eq!(cfg.proxies, vec![DEFAULT_GIT_PROXY]);
         assert_eq!(
             tunnel_args(&cfg),
             vec![
@@ -904,14 +1501,17 @@ mod tests {
                 "proxy",
                 "--bind",
                 "127.0.0.1",
-                "--dial-only",
+                "--socks",
+                DEFAULT_SOCKS_ADDR,
                 "--controller",
                 DEFAULT_CONTROLLER,
                 "--token-command",
                 fake_tok.to_str().unwrap(),
+                DEFAULT_GIT_PROXY,
             ]
         );
 
+        // Explicit pure host opt-in with socks & git proxy disabled uses `tunnel host`.
         let hosted = resolve_config_with(
             &json!({}),
             None,
@@ -920,6 +1520,8 @@ mod tests {
             None,
             None,
             None,
+            Some("0"),
+            Some("0"),
             None,
             Some("1"),
             None,

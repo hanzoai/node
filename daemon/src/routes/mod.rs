@@ -296,7 +296,66 @@ impl Subsystem for Hanzod {
             if req.path() == "/v1/node/zt" {
                 return match req.method.as_str() {
                     "GET" => Ok(Reply::Whole(Response::json(200, &crate::zt::status_json()))),
-                    _ => Ok(Reply::Whole(Response::error(405, "GET /v1/node/zt"))),
+                    "POST" => {
+                        let action = if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+                            "toggle".to_string()
+                        } else {
+                            let parsed: serde_json::Value = match serde_json::from_slice(&req.body) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return Ok(Reply::Whole(Response::error(
+                                        400,
+                                        &format!("invalid JSON: {e}"),
+                                    )))
+                                }
+                            };
+                            parsed
+                                .get("action")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .unwrap_or_else(|| "toggle".to_string())
+                        };
+                        match action.as_str() {
+                            "connect" | "resume" | "start" => {
+                                crate::zt::set_paused(false);
+                                self.ledger.record(who, "zt.connect", "hanzo-link");
+                            }
+                            "disconnect" | "pause" | "stop" => {
+                                crate::zt::set_paused(true);
+                                self.ledger.record(who, "zt.disconnect", "hanzo-link");
+                            }
+                            "reconnect" | "restart" => {
+                                crate::zt::reconnect();
+                                self.ledger.record(who, "zt.reconnect", "hanzo-link");
+                            }
+                            "toggle" => {
+                                let next_paused = !crate::zt::is_paused();
+                                crate::zt::set_paused(next_paused);
+                                self.ledger.record(
+                                    who,
+                                    if next_paused {
+                                        "zt.disconnect"
+                                    } else {
+                                        "zt.connect"
+                                    },
+                                    "hanzo-link",
+                                );
+                            }
+                            other => {
+                                return Ok(Reply::Whole(Response::error(
+                                    400,
+                                    &format!(
+                                        "unknown action {other:?}; expected connect, disconnect, reconnect, or toggle"
+                                    ),
+                                )))
+                            }
+                        }
+                        Ok(Reply::Whole(Response::json(200, &crate::zt::status_json())))
+                    }
+                    _ => Ok(Reply::Whole(Response::error(
+                        405,
+                        "GET or POST /v1/node/zt",
+                    ))),
                 };
             }
             if req.path() == "/v1/node/capabilities" {

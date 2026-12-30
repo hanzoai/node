@@ -593,3 +593,74 @@ async fn node_capabilities_endpoint_returns_universal_qualification_and_rejects_
     assert_eq!(health_doc["kem"], "ML-KEM-1024");
     assert_eq!(health_doc["sig"], "ML-DSA-65");
 }
+
+#[test]
+fn node_zt_endpoint_supports_get_and_control_actions() {
+    let _guard = crate::zt::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_paused = crate::zt::is_paused();
+
+    let dir = tempfile::tempdir().unwrap();
+    let _data = crate::paths::TestData::at(dir.path());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (node, _table) = build_routes(dir.path());
+
+        let get_resp = call_sub(node.as_ref(), "GET", "/v1/node/zt", vec![]).await;
+        assert_eq!(get_resp.status, 200);
+        let get_doc: serde_json::Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert!(get_doc.get("paused").is_some());
+        assert!(get_doc.get("socks_addr").is_some());
+
+        // Disconnect via JSON action.
+        let disc = call_sub(
+            node.as_ref(),
+            "POST",
+            "/v1/node/zt",
+            br#"{"action":"disconnect"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(disc.status, 200);
+        let disc_doc: serde_json::Value = serde_json::from_slice(&disc.body).unwrap();
+        assert_eq!(disc_doc["paused"], true);
+        assert!(crate::zt::is_paused());
+
+        // Empty body toggles back to connected (paused = false).
+        let tog = call_sub(node.as_ref(), "POST", "/v1/node/zt", vec![]).await;
+        assert_eq!(tog.status, 200);
+        let tog_doc: serde_json::Value = serde_json::from_slice(&tog.body).unwrap();
+        assert_eq!(tog_doc["paused"], false);
+        assert!(!crate::zt::is_paused());
+
+        // Explicit reconnect succeeds and leaves paused = false.
+        let reconn = call_sub(
+            node.as_ref(),
+            "POST",
+            "/v1/node/zt",
+            br#"{"action":"reconnect"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(reconn.status, 200);
+        let reconn_doc: serde_json::Value = serde_json::from_slice(&reconn.body).unwrap();
+        assert_eq!(reconn_doc["paused"], false);
+
+        // Invalid action -> 400; unsupported method -> 405.
+        let bad = call_sub(
+            node.as_ref(),
+            "POST",
+            "/v1/node/zt",
+            br#"{"action":"bogus"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(bad.status, 400);
+        let bad_method = call_sub(node.as_ref(), "DELETE", "/v1/node/zt", vec![]).await;
+        assert_eq!(bad_method.status, 405);
+    });
+
+    // Restore prior paused flag.
+    crate::zt::set_paused(prev_paused);
+}

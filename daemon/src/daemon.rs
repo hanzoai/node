@@ -301,6 +301,7 @@ impl Daemon {
                     | "/v1/node/network-worker"
                     | "/v1/node/share-policy"
                     | "/v1/node/tee"
+                    | "/v1/node/zt"
                     | "/v1/dev/health"
                     | "/v1/agent/health"
                     | "/v1/agents/health"
@@ -439,6 +440,7 @@ impl Daemon {
                 || path == "/v1/node/capacity"
                 || path == "/v1/node/worker"
                 || path.starts_with("/v1/node/worker/")
+                || path == "/v1/node/zt"
                 || path.starts_with("/v1/si-at-home/"));
         let (sub, busy) = match self.table.route(&path).await {
             Ok(r) => r,
