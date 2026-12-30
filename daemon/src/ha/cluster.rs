@@ -672,7 +672,7 @@ fn pooled_conn_is_live(pc: &PooledConn) -> bool {
 struct ZapTransport {
     rpc_timeout: Duration,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
-    mux_peers: StdMutex<HashMap<(String, bool), MuxPeerSlot>>,
+    mux_peers: StdMutex<HashMap<(String, mux::LaneKind), MuxPeerSlot>>,
     req_seq: AtomicU32,
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,

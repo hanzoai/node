@@ -7,7 +7,7 @@ use super::*;
 use std::collections::hash_map::Entry;
 use tokio::time::{timeout_at, Instant as Deadline};
 
-// Admit at most 64 small requests or 16 MiB of concurrent payloads. Preserve
+// Per lane, admit at most 64 small requests or 16 MiB of concurrent payloads. Preserve
 // the protocol limit for a single larger operation. Sync replies may contain
 // a full snapshot even when their requests are tiny.
 pub(super) fn cost(frame: &ZapFrame) -> u32 {
@@ -19,6 +19,28 @@ pub(super) fn cost(frame: &ZapFrame) -> u32 {
         .len()
         .div_ceil(256 * 1024)
         .clamp(1, MAX_CONN_IN_FLIGHT) as u32
+}
+
+// Exactly one extra slot per peer that needs repair. A large snapshot
+// takes every permit, and even a tiny snapshot can block an older serial
+// peer until it finishes installation. Keep both off the stream needed
+// for read barriers and normal appends. The append following a snapshot
+// still waits for the positive snapshot reply on the repair connection.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum LaneKind {
+    Ordinary,
+    Heartbeat,
+    Repair,
+}
+
+impl LaneKind {
+    fn for_message(kind: u8) -> Self {
+        match kind {
+            MSG_HEARTBEAT_REQ => Self::Heartbeat,
+            MSG_SNAPSHOT | MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => Self::Repair,
+            _ => Self::Ordinary,
+        }
+    }
 }
 
 pub(super) type MuxPeerSlot = Arc<Lane>;
@@ -131,9 +153,9 @@ impl Drop for Pending<'_> {
 }
 
 impl ZapTransport {
-    fn mux_slot(&self, addr: &str, heartbeat: bool) -> MuxPeerSlot {
+    fn mux_slot(&self, addr: &str, kind: LaneKind) -> MuxPeerSlot {
         let mut map = self.mux_peers.lock().unwrap();
-        Arc::clone(map.entry((addr.to_string(), heartbeat)).or_insert_with(|| {
+        Arc::clone(map.entry((addr.to_string(), kind)).or_insert_with(|| {
             Arc::new(Lane {
                 budget: Semaphore::new(MAX_CONN_IN_FLIGHT),
                 stream: AsyncMutex::new(None),
@@ -178,12 +200,19 @@ impl ZapTransport {
     ) -> Result<Answer, CallFail> {
         // Older peers process one frame at a time. Keep heartbeat traffic
         // independent of an outstanding forward, repair or slow append.
-        let lane = self.mux_slot(addr, frame.msg_type == MSG_HEARTBEAT_REQ);
+        let kind = LaneKind::for_message(frame.msg_type);
+        let lane = self.mux_slot(addr, kind);
+        // One outbound repair per peer even for small snapshots. Do not
+        // change inbound accounting on mixed-version connections.
+        let permits = if kind == LaneKind::Repair {
+            MAX_CONN_IN_FLIGHT as u32
+        } else {
+            cost(&frame)
+        };
         let mut fate = Fate::NotSent;
         let mut err: io::Error = io::ErrorKind::TimedOut.into();
         let first = Deadline::now() + timeout;
-        let Ok(Ok(_admission)) = timeout_at(first, lane.budget.acquire_many(cost(&frame))).await
-        else {
+        let Ok(Ok(_admission)) = timeout_at(first, lane.budget.acquire_many(permits)).await else {
             return Err(CallFail { fate, err });
         };
         // A forwarded operation must not be replayed even if a future caller

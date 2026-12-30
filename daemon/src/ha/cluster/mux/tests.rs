@@ -37,7 +37,7 @@ fn start(
 async fn cancelling_a_queued_or_sent_read_releases_only_its_registration() {
     let (l, addr) = listener().await;
     let t = ZapTransport::new(LIMIT);
-    let lane = t.mux_slot(&addr, false);
+    let lane = t.mux_slot(&addr, LaneKind::Ordinary);
     let first = start(&t, &addr, MSG_READ_INDEX_REQ, LIMIT);
     let mut s = accept(&l).await;
     let mut late = next(&mut s).await;
@@ -159,7 +159,7 @@ async fn timed_out_retry_preserves_unrelated_pending_write_and_ignores_late_repl
 async fn large_requests_take_exclusive_budget_and_waiters_cannot_dial() {
     let (l, addr) = listener().await;
     let t = ZapTransport::new(LIMIT);
-    let lane = t.mux_slot(&addr, false);
+    let lane = t.mux_slot(&addr, LaneKind::Ordinary);
     let mut req = ZapFrame {
         msg_type: MSG_SYNC_REQ,
         flags: 0,
@@ -189,4 +189,36 @@ async fn large_requests_take_exclusive_budget_and_waiters_cannot_dial() {
         .is_err());
     drop(held);
     t.close().await;
+}
+
+#[tokio::test]
+async fn snapshot_admission_is_single_flight_and_separate_from_ordinary_work() {
+    let (l, addr) = listener().await;
+    let t = ZapTransport::new(LIMIT);
+    let pending = start(&t, &addr, MSG_SNAPSHOT, LIMIT);
+    let mut repair = accept(&l).await;
+    let mut snapshot = next(&mut repair).await;
+    assert_eq!(snapshot.msg_type, MSG_SNAPSHOT);
+    let lane = t.mux_slot(&addr, LaneKind::Repair);
+    assert_eq!(lane.budget.available_permits(), 0);
+    let other = t
+        .call_once(&addr, MSG_SNAPSHOT, vec![], Duration::from_millis(20))
+        .await
+        .unwrap_err();
+    assert_eq!(other.fate, Fate::NotSent);
+    let append = start(&t, &addr, MSG_APPEND_REQ, LIMIT);
+    let mut regular = accept(&l).await;
+    let mut req = next(&mut regular).await;
+    assert_eq!(req.msg_type, MSG_APPEND_REQ);
+    req.msg_type = MSG_APPEND_RESP;
+    write_frame_async(&mut regular, &req).await.unwrap();
+    assert!(append.await.unwrap().is_ok());
+    assert!(!pending.is_finished());
+    snapshot.msg_type = MSG_APPEND_RESP;
+    write_frame_async(&mut repair, &snapshot).await.unwrap();
+    assert!(pending.await.unwrap().is_ok());
+    assert_eq!(lane.budget.available_permits(), MAX_CONN_IN_FLIGHT);
+    assert_eq!(t.mux_peers.lock().unwrap().len(), 2);
+    t.close().await;
+    assert!(t.mux_peers.lock().unwrap().is_empty());
 }

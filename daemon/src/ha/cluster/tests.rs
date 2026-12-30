@@ -14,6 +14,7 @@ use std::path::Path;
 
 mod five_voters;
 mod lost_answer;
+mod repair_lane;
 
 #[tokio::test(start_paused = true)]
 async fn a_partial_reply_stops_the_writer_and_wakes_the_reader() {
@@ -3738,7 +3739,8 @@ async fn obsolete_periodic_snapshot_yields_to_a_new_writer_tail_without_mux_reus
             .mux_peers
             .lock()
             .unwrap()
-            .contains_key(&(old_addr, false)));
+            .keys()
+            .any(|(addr, kind)| addr == &old_addr && *kind != mux::LaneKind::Heartbeat));
 
         let new_addr = sync_peer(SyncResp {
             term: 2,
