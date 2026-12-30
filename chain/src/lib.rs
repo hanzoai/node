@@ -22,8 +22,10 @@ pub use lux_node::native_chains::{
 };
 pub use lux_node::qchain::{EpochCommitment, QBlock, QChainVm};
 pub use lux_node::vm::Vm;
+pub use lux_node::explorer;
 pub use lux_node::rpc::{
     register_cloud_state_provider, sanitize_public_value, ChainMeta, PublicStateProvider, Rpc,
+    RpcResponse,
 };
 pub use lux_node::run::{Command, Flags};
 pub use lux_node::spec::{
@@ -258,5 +260,22 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn embedded_explorer_resolves_brands_and_serves_zero_js_ssr() {
+        let rpc = Rpc::new(36963, "hanzod/test");
+        let resp = rpc.dispatch_http("GET", "/", Some("explore.hanzo.ai"), b"");
+        assert_eq!(resp.status, 200);
+        assert!(resp.is_html());
+        let html = String::from_utf8(resp.body).unwrap();
+        assert!(html.contains("Hanzo Explorer"));
+        assert!(!html.to_ascii_lowercase().contains("<script"));
+        assert!(!html.to_ascii_lowercase().contains("lux"));
+        assert!(!html.to_ascii_lowercase().contains("zoo"));
+
+        let api = rpc.dispatch_http("GET", "/v1/explore/chains", Some("explore.hanzo.ai"), b"");
+        assert_eq!(api.status, 200);
+        assert_eq!(api.content_type, "application/json");
     }
 }

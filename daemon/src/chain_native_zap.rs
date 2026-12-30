@@ -733,18 +733,20 @@ fn verify_accepted_pure_pq_tls(conn: &rustls::ServerConnection) -> Result<(), St
 
 // ── In-Process Chain RPC Dispatch & Persistent Pure-PQ Server ───────────────────
 
-/// Synchronous in-process chain RPC dispatcher: `(method, path, body) -> (status, response_body)`.
-pub type ChainRpcDispatch = Arc<dyn Fn(&str, &str, &[u8]) -> (u16, Vec<u8>) + Send + Sync>;
+/// Synchronous in-process chain RPC dispatcher:
+/// `(method, path, host, body) -> hanzo_chain::RpcResponse`.
+pub type ChainRpcDispatch =
+    Arc<dyn Fn(&str, &str, Option<&str>, &[u8]) -> hanzo_chain::RpcResponse + Send + Sync>;
 
 /// Adapts the live embedded `hanzo_chain::Rpc` slot into a zero-HTTP in-process dispatcher.
 pub fn dispatch_from_rpc_slot(
     rpc_slot: Arc<RwLock<Option<Arc<hanzo_chain::Rpc>>>>,
 ) -> ChainRpcDispatch {
-    Arc::new(move |method: &str, path: &str, body: &[u8]| {
+    Arc::new(move |method: &str, path: &str, host: Option<&str>, body: &[u8]| {
         let maybe_rpc = rpc_slot.read().ok().and_then(|g| g.clone());
         match maybe_rpc {
-            Some(rpc) => rpc.dispatch(method, path, body),
-            None => (
+            Some(rpc) => rpc.dispatch_http(method, path, host, body),
+            None => hanzo_chain::RpcResponse::json(
                 503,
                 br#"{"healthy":false,"error":"embedded chain validator starting"}"#.to_vec(),
             ),
@@ -1030,25 +1032,38 @@ async fn handle_connection(
         }
 
         let req = decode_op_request(&rbuf)?;
-        let (status, payload) = match parse_op_id(req.op_id, req.payload) {
+        let req_headers = req.headers()?;
+        let host = req_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-host"))
+            .or_else(|| req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")))
+            .map(|(_, v)| (*v).to_string());
+        let resp = match parse_op_id(req.op_id, req.payload) {
             Some((method, path)) => {
                 let method = method.to_string();
                 let path = path.to_string();
                 let body = req.payload.to_vec();
                 let d = dispatch.clone();
-                tokio::task::spawn_blocking(move || d(&method, &path, &body))
+                tokio::task::spawn_blocking(move || d(&method, &path, host.as_deref(), &body))
                     .await
                     .map_err(|e| format!("chain-native-zap: dispatch join error: {e}"))?
             }
-            None => (400u16, br#"{"error":"invalid or missing op_id"}"#.to_vec()),
+            None => hanzo_chain::RpcResponse::json(
+                400,
+                br#"{"error":"invalid or missing op_id"}"#.to_vec(),
+            ),
         };
 
-        let headers: &[(&str, &str)] = if payload.is_empty() {
-            &[]
-        } else {
-            &[("Content-Type", "application/json")]
-        };
-        encode_op_response_into(&mut resp_msg, u32::from(status), 0, headers, &payload);
+        let mut resp_headers: Vec<(&str, &str)> = Vec::with_capacity(4);
+        if !resp.body.is_empty() {
+            resp_headers.push(("Content-Type", resp.content_type));
+            if resp.is_html() {
+                resp_headers.push(("X-Content-Type-Options", "nosniff"));
+                resp_headers.push(("Content-Security-Policy", hanzo_chain::explorer::HTML_CSP));
+                resp_headers.push(("Referrer-Policy", "no-referrer"));
+            }
+        }
+        encode_op_response_into(&mut resp_msg, u32::from(resp.status), 0, &resp_headers, &resp.body);
         write_zap_frame(&mut tls, &mut wbuf, &resp_msg).await?;
         requests_served.fetch_add(1, Ordering::Relaxed);
     }
@@ -1367,9 +1382,53 @@ mod tests {
         let resp4 = decode_op_response(&rbuf).unwrap();
         assert_eq!(resp4.status, 405);
 
+        // 1e. GET / with Host: explore.hanzo.ai -> SSR HTML explorer with zero JS over Pure-PQ ZAP
+        let req5 = encode_op_request(
+            false,
+            0,
+            0,
+            "GET /",
+            "hanzo",
+            "",
+            "",
+            &[("Host", "explore.hanzo.ai")],
+            &[],
+        );
+        write_zap_frame(&mut tls_stream, &mut wbuf, &req5).await.unwrap();
+        assert!(read_zap_frame(&mut tls_stream, &mut rbuf).await.unwrap());
+        let resp5 = decode_op_response(&rbuf).unwrap();
+        assert_eq!(resp5.status, 200);
+        let resp5_hdrs = resp5.headers().unwrap();
+        assert!(resp5_hdrs.contains(&("Content-Type", "text/html; charset=utf-8")));
+        assert!(resp5_hdrs.contains(&("X-Content-Type-Options", "nosniff")));
+        let html5 = String::from_utf8(resp5.payload.to_vec()).unwrap();
+        assert!(html5.contains("Hanzo Explorer"));
+        assert!(!html5.to_ascii_lowercase().contains("<script"));
+        assert!(!html5.to_ascii_lowercase().contains("lux"));
+
+        // 1f. GET /v1/explore/chains with Host: explore.lux.network -> JSON brand-scoped list
+        let req6 = encode_op_request(
+            false,
+            0,
+            0,
+            "GET /v1/explore/chains",
+            "lux",
+            "",
+            "",
+            &[("Host", "explore.lux.network")],
+            &[],
+        );
+        write_zap_frame(&mut tls_stream, &mut wbuf, &req6).await.unwrap();
+        assert!(read_zap_frame(&mut tls_stream, &mut rbuf).await.unwrap());
+        let resp6 = decode_op_response(&rbuf).unwrap();
+        assert_eq!(resp6.status, 200);
+        assert_eq!(resp6.headers().unwrap(), vec![("Content-Type", "application/json")]);
+        let body6: Value = serde_json::from_slice(resp6.payload).unwrap();
+        assert_eq!(body6["brand"], json!("lux"));
+
         // Close persistent connection cleanly.
         drop(tls_stream);
-        assert_eq!(handle.requests_served(), 4);
+        assert_eq!(handle.requests_served(), 6);
 
         // 2. Negative: NIST P-256 (SECP256R1), classical X25519, and hybrid X25519MLKEM768
         //    MUST ALL BE REJECTED fail-closed!
