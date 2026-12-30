@@ -14,6 +14,7 @@ use std::path::{Component, Path};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Denied {
+    Continuity,
     Identity,
     Profile,
     File,
@@ -249,6 +250,7 @@ trait Manager {
 }
 
 struct Admission {
+    observed: Option<continuity::Observation>,
     lock: File,
     profile: Pinned,
     daemon: Daemon,
@@ -270,6 +272,7 @@ impl Site<'_> {
         let lock = self.lock()?;
         exclusive(&lock)?;
         let gate = Admission {
+            observed: None,
             lock,
             profile: self.pinned()?,
             daemon: manager.running()?,
@@ -280,15 +283,50 @@ impl Site<'_> {
 }
 
 impl Admission {
+    // Establish the baseline under the original observer, while both the
+    // manager and the lock holder still attest to that invocation.
+    fn baseline(
+        &mut self,
+        site: &Site<'_>,
+        manager: &impl Manager,
+        first: continuity::Observation,
+        second: continuity::Observation,
+    ) -> Check<()> {
+        self.recheck(site, manager)?;
+        require(
+            self.observed.is_none()
+                && [first, second].iter().all(|obs| {
+                    obs.observer == self.daemon.pid
+                        && obs.observer_invocation == self.daemon.invocation
+                })
+                && second.follows(first),
+            Denied::Continuity,
+        )?;
+        self.observed = Some(second);
+        Ok(())
+    }
+
     // A daemon-only roll never releases the supervisor lock or repins
     // disks. A failed renewal leaves the original, stale admission intact.
-    fn rebind(&mut self, site: &Site<'_>, manager: &impl Manager) -> Check<()> {
+    fn rebind(
+        &mut self,
+        site: &Site<'_>,
+        manager: &impl Manager,
+        next: continuity::Observation,
+    ) -> Check<()> {
         let replacement = manager.running()?;
         require(
             replacement.pid != self.daemon.pid && replacement.invocation != self.daemon.invocation,
             Denied::Daemon,
         )?;
         self.verify(site, manager, replacement)?;
+        require(
+            next.observer == replacement.pid
+                && next.observer_invocation == replacement.invocation
+                && self.observed.is_some_and(|old| next.follows(old)),
+            Denied::Continuity,
+        )?;
+        self.observed = Some(next);
         self.daemon = replacement;
         Ok(())
     }
@@ -331,4 +369,5 @@ impl Admission {
     }
 }
 
+mod continuity;
 mod tests;

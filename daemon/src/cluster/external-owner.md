@@ -121,6 +121,18 @@ exercise actual kernel lock ownership. Unit observations and release digests
 are synthetic. No guest runs in this test. A running guest must remain with
 its existing owner during daemon changes.
 
+The test-only continuity check in `owner/proof/continuity.rs` requires a
+baseline pair of fresh, advancing Node lease observations bound to the
+original daemon invocation. Forward and rollback each require a subsequent
+observation under the new daemon before the old lease interval expires.
+The independently supervised VM must retain its parent and stdio owner,
+supervisor invocation, process start, boot ID and Node UID. Unknown unit
+separation or a direct guest is a hold even with fresh leases. These samples
+assume a trusted common clock and a manager that proves disjoint cgroups
+and independent lifecycles. The rehearsal supplies synthetic observations.
+Neither this check nor a successful daemon rebind proves that the guest
+served continuously between samples or that its data is replicated.
+
 A real manager adapter, authenticated binary and payload verification,
 same-UID shared memory admission, identity checks for every attachment,
 a pinned existing-only disk open through the VMM and an independent
