@@ -206,13 +206,7 @@ impl EmbeddedMultiConfig {
             }
         };
 
-        let rpc_str = get("HANZO_CHAIN_RPC").unwrap_or_else(|| {
-            if auto_discovered && !peers.is_empty() {
-                "0.0.0.0:19630".to_string()
-            } else {
-                DEFAULT_MULTI_RPC.to_string()
-            }
-        });
+        let rpc_str = get("HANZO_CHAIN_RPC").unwrap_or_else(|| DEFAULT_MULTI_RPC.to_string());
         let rpc = rpc_str
             .parse::<SocketAddr>()
             .map_err(|e| format!("invalid HANZO_CHAIN_RPC {rpc_str:?}: {e}"))?;
@@ -787,7 +781,7 @@ mod tests {
             .expect("auto-enabled without any HANZO_CHAIN_* env");
         assert_eq!(cfg.data, fleet);
         assert_eq!(cfg.peers.len(), 3);
-        assert_eq!(cfg.rpc, "0.0.0.0:19630".parse::<SocketAddr>().unwrap());
+        assert_eq!(cfg.rpc, "127.0.0.1:19630".parse::<SocketAddr>().unwrap());
         assert_eq!(cfg.mesh, "0.0.0.0:19640".parse::<SocketAddr>().unwrap());
         assert!(cfg.strict_sealed);
         assert_eq!(cfg.pq_finality_heights.get("hanzo/mainnet"), Some(&1));

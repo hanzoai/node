@@ -3,7 +3,7 @@
 
 //! `/v1/ha`: Pure native Rust Hanzo HA Quasar+ZAP consensus subsystem with
 //! pluggable `StorageBackend` trait (`quasar` default, `base` reserved) and
-//! etcd v3 gRPC adapter (`kine`) for Kubernetes / k3s. Zero Go FFI.
+//! Pure-PQ binary Quasar ZAP (`:9182`). Zero Go FFI, zero etcd/kine gRPC.
 
 #[cfg(test)]
 mod bft_tests;
@@ -11,13 +11,9 @@ mod bft_tests;
 mod chaos_tests;
 pub mod backend;
 pub mod cluster;
-#[cfg(feature = "k3s-etcd-compat")]
-pub mod etcd_proto;
 pub mod hardstate;
 pub mod hooks;
 pub mod keeper_adapter;
-#[cfg(feature = "k3s-etcd-compat")]
-pub mod kine;
 pub mod kv_zap;
 pub mod metrics;
 #[cfg(unix)]
@@ -39,8 +35,6 @@ pub mod zap;
 use crate::ha::backend::{BackendError, BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend, QuasarPeerTlsConfig};
 use crate::ha::keeper_adapter::KeeperAdapter;
-#[cfg(feature = "k3s-etcd-compat")]
-use crate::ha::kine::KineAdapter;
 use crate::ha::metrics::{is_metrics_addr_disabled, HaServerHandle};
 use crate::ha::lease_coordinator::{
     ha_config_key, validate_service_name, HaWriterLease, LeaseCoordinatorConfig,
@@ -52,7 +46,7 @@ use crate::ha::quasar_zap::{
     QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle, QuasarZapTlsConfig,
     CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
 };
-use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
+use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
 use crate::ha::upgrade::{
     ClusterUpgradeConfig, ClusterUpgradeCoordinator, ClusterUpgradeHandle, ClusterUpgradePlan,
     DefaultUpgradeInstallOps,
@@ -357,13 +351,8 @@ impl HaConfig {
             str_opt(&["HANZO_HA_BACKEND"], "backend").unwrap_or_else(|| "quasar".to_string());
         let backend = BackendKind::parse(&backend_raw).unwrap_or(BackendKind::Quasar);
 
-        let adapter = str_opt(&["HANZO_HA_ADAPTER"], "adapter").unwrap_or_else(|| {
-            if cfg!(feature = "k3s-etcd-compat") {
-                "kine".to_string()
-            } else {
-                "native".to_string()
-            }
-        });
+        let adapter = str_opt(&["HANZO_HA_ADAPTER"], "adapter")
+            .unwrap_or_else(|| "native".to_string());
         let peers = str_opt(&["HANZO_HA_PEERS"], "peers").unwrap_or_default();
         let clustered = !peers.is_empty();
 
@@ -710,6 +699,15 @@ impl HaConfig {
                 keeper_config_errors.push("bootstrap ZAP requires an absolute Unix socket path".into());
             }
         }
+        if matches!(adapter.to_ascii_lowercase().as_str(), "kine" | "etcd") {
+            keeper_config_errors.push(format!(
+                "HANZO_HA_ADAPTER={adapter} is retired: etcd/kine (:2379 gRPC) has been removed; use native Pure-PQ Quasar ZAP (:9182, HANZO_HA_ADAPTER=zap-only)"
+            ));
+        } else if !matches!(adapter.as_str(), "zap-only" | "native") {
+            keeper_config_errors.push(format!(
+                "unsupported HANZO_HA_ADAPTER={adapter:?}; only Pure-PQ Quasar ZAP (`zap-only` or `native`) is supported"
+            ));
+        }
         if adapter == "zap-only" && quasar_zap_listen.is_none() && bootstrap_zap_socket.is_none() {
             keeper_config_errors
                 .push("zap-only requires a Quasar ZAP listener or bootstrap socket".into());
@@ -891,6 +889,7 @@ pub struct Ha {
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
+    latest_anchor_cache: Arc<StdMutex<Option<StateLedgerAnchor>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
 }
 
@@ -959,6 +958,7 @@ impl Ha {
             upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
             public_state_cache: Arc::new(StdMutex::new(None)),
+            latest_anchor_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
         })
     }
@@ -1023,6 +1023,7 @@ impl Ha {
         None
     }
 
+    #[allow(dead_code)]
     async fn probe_addr_open(addr: SocketAddr) -> bool {
         tokio::time::timeout(
             Duration::from_millis(250),
@@ -1053,17 +1054,6 @@ impl Ha {
         let mut rt = self.runtime.lock().await;
         if rt.is_some() {
             return Ok(true);
-        }
-
-        let no_grpc = self.cfg.adapter == "zap-only" || self.cfg.adapter == "native";
-        if !no_grpc && Self::probe_addr_open(self.cfg.probe_addr()).await {
-            let msg = format!(
-                "{} is held by another process; the store on it is not this daemon's",
-                self.cfg.probe_addr()
-            );
-            *self.last_error.lock().unwrap() = Some(msg.clone());
-            *self.mode.lock().unwrap() = "error".into();
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, msg));
         }
 
         *self.mode.lock().unwrap() = "starting".into();
@@ -1108,8 +1098,6 @@ impl Ha {
         let ha_handle = dedicated_rt
             .handle()
             .expect("dedicated ha runtime initialized");
-        let listen_addr = self.cfg.listen_addr.clone();
-        let no_grpc = self.cfg.adapter == "zap-only" || self.cfg.adapter == "native";
         #[cfg(unix)]
         let bootstrap = self.cfg.bootstrap_zap_socket.clone().map(|p| (p, self.cfg.node_id.clone()));
         #[cfg(unix)]
@@ -1151,24 +1139,8 @@ impl Ha {
                     backend.stop().await;
                     return Err(e.to_string());
                 }
-                let listener = if no_grpc {
-                    HaServerHandle::metrics_only(Arc::clone(&backend), &metrics_addr).await
-                } else {
-                    #[cfg(feature = "k3s-etcd-compat")]
-                    {
-                        KineAdapter::new(Arc::clone(&backend))
-                            .serve(&listen_addr, &metrics_addr)
-                            .await
-                    }
-                    #[cfg(not(feature = "k3s-etcd-compat"))]
-                    {
-                        let _ = &listen_addr;
-                        Err(
-                            "HANZO_HA_ADAPTER=kine requires hanzod compiled with feature `k3s-etcd-compat`; set HANZO_HA_ADAPTER=zap-only for Pure-PQ ZAP mode"
-                                .to_string(),
-                        )
-                    }
-                };
+                let listener =
+                    HaServerHandle::metrics_only(Arc::clone(&backend), &metrics_addr).await;
                 let mut server = match listener {
                     Ok(h) => h,
                     Err(e) => {
@@ -1484,7 +1456,7 @@ impl Ha {
             "members": bstat.members,
             "quorum": bstat.quorum,
             "db_size": bstat.db_size,
-            "listen": (self.cfg.adapter != "zap-only").then_some(&self.cfg.listen_addr),
+            "listen": Value::Null,
             "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
             "metrics": (!is_metrics_addr_disabled(&self.cfg.metrics_addr)).then_some(&self.cfg.metrics_addr),
             "quasar_zap_listen": self.cfg.quasar_zap_listen,
@@ -1541,6 +1513,13 @@ impl Ha {
             "last_error": self.last_error.lock().unwrap().clone(),
             "leases": coord.as_ref().map(|c| c.decisions()),
             "lease_progress": coord.as_ref().map(|c| c.progress()),
+            "latest_anchor": self
+                .latest_anchor_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|a| json!(a))
+                .unwrap_or(Value::Null),
         })
     }
 
@@ -1603,6 +1582,7 @@ impl Ha {
             Ok(b) => b,
             Err(e) => return Response::error(500, &e),
         };
+        let latest_anchor = StateLedger::latest_anchor(&backend).await.ok().flatten();
         Response::json(
             200,
             &json!({
@@ -1612,6 +1592,7 @@ impl Ha {
                     "state_root": snap.state_root,
                 },
                 "state_root": snap.state_root,
+                "latest_anchor": latest_anchor,
                 "blocks": blocks,
             }),
         )
@@ -1671,6 +1652,22 @@ impl Ha {
     }
 
     pub async fn refresh_public_state_cache(&self) {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        if let Some(backend) = backend {
+            match StateLedger::anchor_head_if_needed(&backend).await {
+                Ok(anchor) => {
+                    if let Ok(mut w) = self.latest_anchor_cache.lock() {
+                        *w = anchor;
+                    }
+                }
+                Err(e) => {
+                    crate::proc::rate_limited_eprintln(
+                        "ha.state_ledger.anchor",
+                        &format!("hanzod ha ledger catch-up anchor to hanzo.network (36963): {e}"),
+                    );
+                }
+            }
+        }
         if let Ok(val) = self.build_public_state_value().await {
             if let Ok(mut w) = self.public_state_cache.lock() {
                 *w = Some(val);
@@ -2731,127 +2728,13 @@ mod tests {
     use super::*;
     use crate::ha::backend::{run_conformance_suite, StorageBackend};
     use crate::ha::cluster::{PeerInfo, QuasarConfig};
-    #[cfg(feature = "k3s-etcd-compat")]
-    use crate::ha::etcd_proto::{
-        CompactionRequest, CompactionResponse, Compare, CompareTargetUnion, DeleteRangeRequest,
-        HealthCheckRequest, HealthCheckResponse, LeaseGrantRequest, LeaseGrantResponse,
-        MemberListRequest, MemberListResponse, PutRequest, PutResponse, RangeRequest,
-        RangeResponse, RequestOp, RequestOpKind, StatusRequest, StatusResponse, TxnRequest,
-        TxnResponse, WatchCreateRequest, WatchProgressRequest, WatchRequest, WatchRequestUnion,
-        WatchResponse, COMPARE_EQUAL, COMPARE_MOD, HEALTH_SERVING,
-    };
     use crate::ha::store::MvccStore;
     use std::collections::HashMap;
     use std::net::TcpListener;
-    #[cfg(feature = "k3s-etcd-compat")]
-    use tokio_stream::wrappers::ReceiverStream;
-    #[cfg(feature = "k3s-etcd-compat")]
-    use tokio_stream::StreamExt;
 
     fn free_addr() -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
-    }
-
-    #[cfg(feature = "k3s-etcd-compat")]
-    #[tokio::test]
-    async fn watch_progress_advances_across_unrelated_prefixes() {
-        let dir = tempfile::tempdir().unwrap();
-        let dsn = format!("quasar://{}?node-id=prog-test&sync=false", dir.path().display());
-        let qcfg = parse_quasar_dsn(&dsn).unwrap();
-        let backend: Arc<dyn StorageBackend> = Arc::new(QuasarBackend::open(qcfg).await.unwrap());
-        let adapter = KineAdapter::new(Arc::clone(&backend));
-        let handle = adapter.serve("127.0.0.1:0", "0").await.unwrap();
-        let endpoint = format!("http://{}", handle.grpc_addr.unwrap());
-        let ch = tonic::transport::Endpoint::from_shared(endpoint).unwrap().connect().await.unwrap();
-
-        let mut kv_client = tonic::client::Grpc::new(ch.clone());
-        let mut watch_client = tonic::client::Grpc::new(ch);
-
-        // Open watch on /prefix-a/ with progress_notify=true
-        let (req_tx, req_rx) = tokio::sync::mpsc::channel::<etcd_proto::WatchRequest>(8);
-        let req_stream = tokio_stream::wrappers::ReceiverStream::new(req_rx);
-        watch_client.ready().await.unwrap();
-        let codec = tonic::codec::ProstCodec::<etcd_proto::WatchRequest, etcd_proto::WatchResponse>::default();
-        let mut resp_stream = watch_client
-            .streaming(
-                tonic::Request::new(req_stream),
-                tonic::codegen::http::uri::PathAndQuery::from_static("/etcdserverpb.Watch/Watch"),
-                codec,
-            )
-            .await
-            .unwrap()
-            .into_inner();
-
-        req_tx
-            .send(etcd_proto::WatchRequest {
-                request_union: Some(etcd_proto::WatchRequestUnion::CreateRequest(
-                    etcd_proto::WatchCreateRequest {
-                        key: b"/prefix-a/".to_vec(),
-                        range_end: b"/prefix-a0".to_vec(),
-                        progress_notify: true,
-                        ..Default::default()
-                    },
-                )),
-            })
-            .await
-            .unwrap();
-
-        let created = tokio::time::timeout(Duration::from_secs(3), resp_stream.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(created.created);
-        let rev_before = created.header.unwrap().revision;
-
-        // Write to UNRELATED /prefix-b/ key
-        kv_client.ready().await.unwrap();
-        let put_codec = tonic::codec::ProstCodec::<etcd_proto::PutRequest, etcd_proto::PutResponse>::default();
-        let put_resp = kv_client
-            .unary(
-                tonic::Request::new(etcd_proto::PutRequest {
-                    key: b"/prefix-b/k1".to_vec(),
-                    value: b"v1".to_vec(),
-                    ..Default::default()
-                }),
-                tonic::codegen::http::uri::PathAndQuery::from_static("/etcdserverpb.KV/Put"),
-                put_codec,
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        let rev_after = put_resp.header.unwrap().revision;
-        assert!(rev_after > rev_before);
-
-        // Request progress on the watch stream; must return >= rev_after, NOT stale rev_before
-        req_tx
-            .send(etcd_proto::WatchRequest {
-                request_union: Some(etcd_proto::WatchRequestUnion::ProgressRequest(
-                    etcd_proto::WatchProgressRequest {},
-                )),
-            })
-            .await
-            .unwrap();
-
-        let mut got_rev = 0i64;
-        for _ in 0..4 {
-            let msg = tokio::time::timeout(Duration::from_secs(3), resp_stream.message())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let r = msg.header.map_or(0, |h| h.revision);
-            if r >= rev_after {
-                got_rev = r;
-                break;
-            }
-        }
-        assert!(
-            got_rev >= rev_after,
-            "WatchProgressRequest returned stale rev {got_rev}, expected >= {rev_after}"
-        );
-        handle.stop().await;
     }
 
     #[test]
@@ -2905,13 +2788,13 @@ mod tests {
             .collect()
     }
 
-    /// The canonical settings the three production units carry, verbatim.
+    /// The canonical Pure-PQ Quasar ZAP settings the three production units carry.
     const LIVE_UNIT_ENV: &[(&str, &str)] = &[
         ("HANZO_HA_ENABLED", "1"),
         ("HANZO_HA_BACKEND", "quasar"),
-        ("HANZO_HA_ADAPTER", "kine"),
-        ("HANZO_HA_LISTEN_ADDRESS", "0.0.0.0:2379"),
-        ("HANZO_HA_METRICS_BIND_ADDRESS", "127.0.0.1:2381"),
+        ("HANZO_HA_ADAPTER", "zap-only"),
+        ("HANZO_HA_QUASAR_ZAP_LISTEN", "0.0.0.0:9182"),
+        ("HANZO_HA_METRICS_BIND_ADDRESS", "off"),
         (
             "HANZO_HA_ENDPOINT",
             "quasar:///tmp/quasar-kine-data?node-id=b&listen=0.0.0.0:2380&advertise=192.0.2.2:2380&peers=a@192.0.2.1:2380,b@192.0.2.2:2380,c@192.0.2.3:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=15s&rpc-timeout=15s&sync=false",
@@ -2930,20 +2813,22 @@ mod tests {
         assert!(!HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV)).disabled);
     }
 
-    #[cfg(feature = "k3s-etcd-compat")]
-    #[tokio::test]
-    async fn a_port_another_process_holds_is_refused_not_adopted() {
-        let dir = tempfile::tempdir().unwrap();
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut cfg = HaConfig::from_sources(&json!({ "ha": { "enabled": true } }), &HashMap::new());
-        cfg.listen_addr = held.local_addr().unwrap().to_string();
-        cfg.data_dir = dir.path().join("ha");
-        let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
-        assert_eq!(ha.ensure_running().await.unwrap_err().kind(), io::ErrorKind::AddrInUse);
-        let st = ha.status();
-        assert_eq!(st["running"], false);
-        assert_eq!(st["mode"], "error");
-        assert!(!dir.path().join("ha").exists());
+    #[test]
+    fn retired_kine_and_etcd_adapters_fail_closed() {
+        for retired in ["kine", "KINE", "etcd", "ETCD", "grpc"] {
+            let env = env_of(&[
+                ("HANZO_HA_ENABLED", "1"),
+                ("HANZO_HA_ADAPTER", retired),
+            ]);
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            let err = cfg
+                .config_error
+                .unwrap_or_else(|| panic!("HANZO_HA_ADAPTER={retired} must fail closed"));
+            assert!(
+                err.contains("Pure-PQ Quasar ZAP"),
+                "unexpected error for {retired}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -2952,10 +2837,11 @@ mod tests {
         assert_eq!(cfg.config_error, None);
         assert!(!cfg.disabled);
         assert_eq!(cfg.backend, BackendKind::Quasar);
+        assert_eq!(cfg.adapter, "zap-only");
         assert_eq!(cfg.node_id, "b");
         assert_eq!(cfg.quorum, 2);
-        assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
-        assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
+        assert_eq!(cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9182"));
+        assert!(cfg.metrics_addr.is_empty());
         assert_eq!(cfg.client_endpoint(), LIVE_UNIT_ENV[5].1);
     }
 
@@ -3112,11 +2998,7 @@ mod tests {
         let cfg = HaConfig {
             disabled: false,
             backend: BackendKind::Quasar,
-            adapter: if cfg!(feature = "k3s-etcd-compat") {
-                "kine".into()
-            } else {
-                "native".into()
-            },
+            adapter: "native".into(),
             bootstrap_zap_socket: None,
             bootstrap_zap_tls_dir: None,
             node_id: "route-node".into(),
@@ -4207,278 +4089,6 @@ mod tests {
         node_c.stop().await;
     }
 
-    #[cfg(feature = "k3s-etcd-compat")]
-    #[tokio::test]
-    async fn etcd_v3_grpc_end_to_end() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = QuasarConfig {
-            data_dir: tmp.path().to_path_buf(),
-            node_id: "grpc-test".into(),
-            listen_addr: String::new(),
-            advertise_addr: String::new(),
-            peers: Vec::new(),
-            quorum: 1,
-            heartbeat_interval: Duration::from_millis(100),
-            lease_timeout: Duration::from_secs(2),
-            rpc_timeout: Duration::from_secs(2),
-            sync_writes: false,
-            bft: None,
-            peer_tls: None,
-        };
-        let quasar = Arc::new(QuasarBackend::open(cfg).await.unwrap());
-        let backend: Arc<dyn StorageBackend> = quasar;
-        backend.start().await.unwrap();
-
-        let grpc_listen = free_addr();
-        let metrics_listen = free_addr();
-        let adapter = KineAdapter::new(Arc::clone(&backend));
-        let handle = adapter.serve(&grpc_listen, &metrics_listen).await.unwrap();
-
-        let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_listen}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let mut client = tonic::client::Grpc::new(channel);
-
-        // 1. Health Check
-        client.ready().await.unwrap();
-        let health: HealthCheckResponse = client
-            .unary(
-                tonic::Request::new(HealthCheckRequest {
-                    service: String::new(),
-                }),
-                "/grpc.health.v1.Health/Check".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(health.status, HEALTH_SERVING);
-
-        // 2. Put + Range
-        client.ready().await.unwrap();
-        let put_resp: PutResponse = client
-            .unary(
-                tonic::Request::new(PutRequest {
-                    key: b"/registry/pods/default/p1".to_vec(),
-                    value: b"pod-v1".to_vec(),
-                    lease: 0,
-                    prev_kv: false,
-                    ignore_value: false,
-                    ignore_lease: false,
-                }),
-                "/etcdserverpb.KV/Put".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        let r1 = put_resp.header.unwrap().revision;
-        assert!(r1 > 0);
-
-        client.ready().await.unwrap();
-        let range_resp: RangeResponse = client
-            .unary(
-                tonic::Request::new(RangeRequest {
-                    key: b"/registry/pods/default/p1".to_vec(),
-                    ..Default::default()
-                }),
-                "/etcdserverpb.KV/Range".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(range_resp.kvs.len(), 1);
-        assert_eq!(range_resp.kvs[0].value, b"pod-v1");
-
-        // 3. Txn Create + Update + Delete
-        client.ready().await.unwrap();
-        let txn_create: TxnResponse = client
-            .unary(
-                tonic::Request::new(TxnRequest {
-                    compare: vec![Compare {
-                        result: COMPARE_EQUAL,
-                        target: COMPARE_MOD,
-                        key: b"/registry/cm/c1".to_vec(),
-                        target_union: Some(CompareTargetUnion::ModRevision(0)),
-                        range_end: Vec::new(),
-                    }],
-                    success: vec![RequestOp {
-                        request: Some(RequestOpKind::RequestPut(PutRequest {
-                            key: b"/registry/cm/c1".to_vec(),
-                            value: b"cm-v1".to_vec(),
-                            ..Default::default()
-                        })),
-                    }],
-                    failure: Vec::new(),
-                }),
-                "/etcdserverpb.KV/Txn".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(txn_create.succeeded);
-        let cm_rev = txn_create.header.unwrap().revision;
-
-        client.ready().await.unwrap();
-        let txn_del: TxnResponse = client
-            .unary(
-                tonic::Request::new(TxnRequest {
-                    compare: vec![Compare {
-                        result: COMPARE_EQUAL,
-                        target: COMPARE_MOD,
-                        key: b"/registry/cm/c1".to_vec(),
-                        target_union: Some(CompareTargetUnion::ModRevision(cm_rev)),
-                        range_end: Vec::new(),
-                    }],
-                    success: vec![RequestOp {
-                        request: Some(RequestOpKind::RequestDeleteRange(DeleteRangeRequest {
-                            key: b"/registry/cm/c1".to_vec(),
-                            range_end: Vec::new(),
-                            prev_kv: true,
-                        })),
-                    }],
-                    failure: vec![RequestOp {
-                        request: Some(RequestOpKind::RequestRange(RangeRequest {
-                            key: b"/registry/cm/c1".to_vec(),
-                            ..Default::default()
-                        })),
-                    }],
-                }),
-                "/etcdserverpb.KV/Txn".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(txn_del.succeeded);
-
-        // 4. Watch + ProgressNotify Bookmark
-        let (wtx, wrx) = tokio::sync::mpsc::channel::<WatchRequest>(8);
-        wtx.send(WatchRequest {
-            request_union: Some(WatchRequestUnion::CreateRequest(WatchCreateRequest {
-                key: b"/registry/pods/".to_vec(),
-                range_end: b"/registry/pods0".to_vec(),
-                start_revision: r1,
-                progress_notify: true,
-                ..Default::default()
-            })),
-        })
-        .await
-        .unwrap();
-
-        client.ready().await.unwrap();
-        let mut watch_stream = client
-            .streaming::<_, WatchRequest, WatchResponse, _>(
-                tonic::Request::new(ReceiverStream::new(wrx)),
-                "/etcdserverpb.Watch/Watch".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-
-        let created_msg = tokio::time::timeout(Duration::from_secs(2), watch_stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(created_msg.created);
-
-        let init_events = tokio::time::timeout(Duration::from_secs(2), watch_stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(init_events
-            .events
-            .iter()
-            .any(|e| e.kv.as_ref().is_some_and(|k| k.key == b"/registry/pods/default/p1")));
-
-        // Request explicit bookmark progress notification.
-        wtx.send(WatchRequest {
-            request_union: Some(WatchRequestUnion::ProgressRequest(WatchProgressRequest {})),
-        })
-        .await
-        .unwrap();
-        let bookmark = tokio::time::timeout(Duration::from_secs(2), watch_stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(bookmark.events.is_empty());
-        assert!(bookmark.header.unwrap().revision >= r1);
-        drop(wtx);
-
-        // 5. Lease, Maintenance, Cluster, Compact
-        client.ready().await.unwrap();
-        let lease: LeaseGrantResponse = client
-            .unary(
-                tonic::Request::new(LeaseGrantRequest { ttl: 30, id: 0 }),
-                "/etcdserverpb.Lease/LeaseGrant".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(lease.ttl, 30);
-
-        client.ready().await.unwrap();
-        let status: StatusResponse = client
-            .unary(
-                tonic::Request::new(StatusRequest {}),
-                "/etcdserverpb.Maintenance/Status".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert!(status.version.contains("kine"));
-        assert!(status.db_size > 0);
-
-        client.ready().await.unwrap();
-        let members: MemberListResponse = client
-            .unary(
-                tonic::Request::new(MemberListRequest { linearizable: true }),
-                "/etcdserverpb.Cluster/MemberList".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(members.members.len(), 1);
-        assert_eq!(members.members[0].name, "kine");
-
-        client.ready().await.unwrap();
-        let _: CompactionResponse = client
-            .unary(
-                tonic::Request::new(CompactionRequest {
-                    revision: r1,
-                    physical: false,
-                }),
-                "/etcdserverpb.KV/Compact".parse().unwrap(),
-                tonic::codec::ProstCodec::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-
-        // 6. Metrics + Healthz HTTP check
-        let url = format!("http://{metrics_listen}/metrics");
-        let metrics_body = tokio::task::spawn_blocking(move || {
-            ureq::get(&url).call().unwrap().into_string().unwrap()
-        })
-        .await
-        .unwrap();
-        assert!(metrics_body.contains("hanzo_ha_current_revision"));
-
-        handle.stop().await;
-        backend.stop().await;
-    }
-
     #[test]
     fn retry_backoff_with_jitter_is_exponential_and_bounded() {
         let d0_min = Ha::retry_backoff_with_jitter(0, 0);
@@ -4503,11 +4113,7 @@ mod tests {
         let make_cfg = || HaConfig {
             disabled: false,
             backend: BackendKind::Quasar,
-            adapter: if cfg!(feature = "k3s-etcd-compat") {
-                "kine".into()
-            } else {
-                "zap-only".into()
-            },
+            adapter: "zap-only".into(),
             bootstrap_zap_socket: None,
             bootstrap_zap_tls_dir: None,
             node_id: "rebind-node".into(),
@@ -4551,17 +4157,10 @@ mod tests {
         ha2.stop_embedded().await;
     }
 
-    #[cfg(feature = "k3s-etcd-compat")]
     #[tokio::test]
-    async fn grpc_health_reflects_quorum_and_peer_probes_backoff() {
-        use crate::ha::etcd_proto::{
-            GrpcHealthService, HealthCheckRequest, HEALTH_NOT_SERVING, HEALTH_SERVING,
-        };
+    async fn peer_probes_backoff_exponentially_when_peer_unreachable() {
         use std::sync::atomic::AtomicUsize;
 
-        // Bind a listener that counts incoming TCP connection attempts and immediately
-        // closes them (simulating a peer failing RPC/handshake) so we can prove
-        // exponential backoff bounds probe amplification during an outage.
         let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = blackhole.local_addr().unwrap();
         let probe_count = Arc::new(AtomicUsize::new(0));
@@ -4626,36 +4225,13 @@ mod tests {
         let (ra, rb) = tokio::join!(backend_a.start(), backend_b.start());
         ra.unwrap();
         rb.unwrap();
+        assert!(backend_a.status().has_quorum);
 
-        // With 2 of 3 nodes alive (quorum=2), gRPC health must report HEALTH_SERVING.
-        let adapter_a = KineAdapter::new(Arc::clone(&backend_a));
-        let health_ok = adapter_a
-            .check(tonic::Request::new(HealthCheckRequest {
-                service: String::new(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(health_ok.status, HEALTH_SERVING);
-
-        // Stop node-b so node-a loses quorum (1 of 3 alive, quorum=2).
         backend_b.stop().await;
-        // Wait past lease_timeout (300ms) so node-a marks node-b down, and also observe
-        // probe count to dead node-c over ~1.0s (~20 heartbeat ticks at 50ms).
         probe_count.store(0, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert!(!backend_a.status().has_quorum);
 
-        let health_lost = adapter_a
-            .check(tonic::Request::new(HealthCheckRequest {
-                service: String::new(),
-            }))
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(health_lost.status, HEALTH_NOT_SERVING);
-
-        // With exponential backoff, probe count to dead node-c over 1s (20 ticks)
-        // must stay sharply bounded (<= 8 probes instead of ~20).
         let probes = probe_count.load(Ordering::Relaxed);
         assert!(
             probes <= 8,
@@ -4728,11 +4304,7 @@ mod tests {
         let make_cfg = |d: &std::path::Path, gp: u16, qp: u16, mp: u16| HaConfig {
             disabled: false,
             backend: BackendKind::Quasar,
-            adapter: if cfg!(feature = "k3s-etcd-compat") {
-                "kine".into()
-            } else {
-                "zap-only".into()
-            },
+            adapter: "zap-only".into(),
             bootstrap_zap_socket: None,
             bootstrap_zap_tls_dir: None,
             node_id: "sigterm-cancel-node".into(),
@@ -5003,10 +4575,6 @@ mod tests {
             assert!(
                 running.server.metrics_addr.is_none(),
                 "HANZO_HA_METRICS_BIND_ADDRESS=off must bind zero HTTP metrics port"
-            );
-            assert!(
-                running.server.grpc_addr.is_none(),
-                "zap-only must bind zero gRPC port"
             );
         }
         let st = ha.status();

@@ -4,16 +4,14 @@
 //! Native HA Prometheus `/metrics` & `/healthz` HTTP server (`:2381`) and
 //! transport-agnostic [`HaServerHandle`] lifecycle manager.
 //!
-//! Zero `tonic`, zero `prost`, zero gRPC dependencies — usable in Pure-PQ ZAP
-//! builds (`--no-default-features`) as well as builds with `k3s-etcd-compat`.
+//! Pure-PQ Quasar ZAP native — zero `tonic`, zero `prost`, zero gRPC/etcd dependencies.
 
 use crate::ha::backend::StorageBackend;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// Binds a TCP listener with `SO_REUSEADDR=1` so rapid restarts never hit
@@ -51,10 +49,7 @@ pub(crate) fn is_metrics_addr_disabled(addr: &str) -> bool {
 }
 
 pub struct HaServerHandle {
-    pub grpc_addr: Option<SocketAddr>,
     pub metrics_addr: Option<SocketAddr>,
-    shutdown_tx: StdMutex<Option<oneshot::Sender<()>>>,
-    grpc_task: Option<JoinHandle<()>>,
     metrics_task: Option<JoinHandle<()>>,
     #[cfg(unix)]
     pub(super) bootstrap: Option<super::bootstrap_zap::Server>,
@@ -79,42 +74,16 @@ impl HaServerHandle {
         };
 
         Ok(Self {
-            grpc_addr: None,
             metrics_addr: bound_metrics,
-            shutdown_tx: StdMutex::new(None),
-            grpc_task: None,
             metrics_task,
             #[cfg(unix)]
             bootstrap: None,
         })
     }
 
-    #[cfg(feature = "k3s-etcd-compat")]
-    pub(super) fn attach_grpc(
-        &mut self,
-        grpc_addr: SocketAddr,
-        shutdown_tx: oneshot::Sender<()>,
-        grpc_task: JoinHandle<()>,
-    ) {
-        self.grpc_addr = Some(grpc_addr);
-        *self.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
-        self.grpc_task = Some(grpc_task);
-    }
-
     pub async fn stop(mut self) {
-        if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
         if let Some(mt) = self.metrics_task.take() {
             mt.abort();
-        }
-        if let Some(mut task) = self.grpc_task.take() {
-            if tokio::time::timeout(Duration::from_secs(3), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-            }
         }
     }
 }
@@ -122,9 +91,6 @@ impl HaServerHandle {
 impl Drop for HaServerHandle {
     fn drop(&mut self) {
         if let Some(task) = self.metrics_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.grpc_task.take() {
             task.abort();
         }
     }

@@ -58,6 +58,7 @@ mod pins;
 mod plugin;
 mod proc;
 mod profiles;
+pub mod public_rlvr;
 mod queue;
 mod reconcile;
 mod research;
