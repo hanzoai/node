@@ -851,6 +851,15 @@ struct ElectorState {
     blind_since: Option<(u64, SystemTime)>,
 }
 
+// A failed holder probe must reach the engine before its ledger report.
+// Carry the original elector lock through both operations. Neither a local
+// grant nor a second reconcile may overtake the outstanding demotion.
+struct WithheldReport<'a> {
+    state: MutexGuard<'a, ElectorState>,
+    at: SystemTime,
+    revision: i64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RuntimePolicy {
     enabled: bool,
@@ -1061,6 +1070,19 @@ impl Elector {
                 let deadline = self.read_deadline();
                 StateLedger::append_with_head(backend, entry, || {
                     self.expiry_head(backend, lease, quorum_revision, deadline)
+                }).await
+            } else if outcome == Outcome::Withheld {
+                // The engine has been fenced or the hook has reported its
+                // failure. Only the advisory head read may outlive the wait.
+                // A withheld block never changes the committed owner map.
+                let deadline = self.read_deadline();
+                StateLedger::append_with_head(backend, entry, || {
+                    let store = Arc::clone(backend);
+                    async move {
+                        self.read_until(&self.expiry_slot, "withheld-head", deadline, async move {
+                            StateLedger::read_head(&store).await.map_err(BackendError::Internal)
+                        }).await.map_err(|err| err.to_string())
+                    }
                 }).await
             } else {
                 StateLedger::append(backend, entry).await
@@ -1278,7 +1300,8 @@ impl Elector {
             }
         }
         let core = Instant::now();
-        let mut d = self.reconcile_core(backend, now + start.elapsed(), policy).await;
+        let mut withheld = None;
+        let mut d = self.reconcile_core(backend, now + start.elapsed(), policy, &mut withheld).await;
         if matches!(d.outcome, Outcome::QuorumLost | Outcome::Lost | Outcome::Withheld)
             || core.elapsed() >= policy.renew_interval
         {
@@ -1293,6 +1316,13 @@ impl Elector {
             if began.elapsed() >= policy.renew_interval {
                 self.report_phase("fence", "slow hook", began);
             }
+        }
+        if let (Some(mut report), Some(lease)) = (withheld, d.lease.as_ref()) {
+            debug_assert_eq!(d.outcome, Outcome::Withheld);
+            self.record_ledger_transition(
+                backend, &mut report.state, report.at, d.outcome, lease,
+                report.revision, &d.detail,
+            ).await;
         }
         if d.authorized && d.lease.as_ref().is_some_and(|l| l.is_expired(now + start.elapsed())) {
             self.report_phase("reconcile", "lease expired before completion", start);
@@ -1551,11 +1581,12 @@ impl Elector {
         won
     }
 
-    async fn reconcile_core(
-        &self,
+    async fn reconcile_core<'a>(
+        &'a self,
         backend: &Arc<dyn StorageBackend>,
         now: SystemTime,
         policy: RuntimePolicy,
+        withheld: &mut Option<WithheldReport<'a>>,
     ) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
@@ -1670,16 +1701,7 @@ impl Elector {
             }
             if verdict != Verdict::Primary {
                 let detail = refusal.unwrap_or_else(|| format!("local writer is {verdict:?}; letting the lease expire"));
-                self.record_ledger_transition(
-                    backend,
-                    &mut st,
-                    now,
-                    Outcome::Withheld,
-                    &lease,
-                    rev,
-                    &detail,
-                )
-                .await;
+                *withheld = Some(WithheldReport { state: st, at: now, revision: rev });
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             if published != self.service.addr {
@@ -1687,16 +1709,7 @@ impl Elector {
                     "lease names {published}, this node serves {}; a new address needs a new epoch",
                     self.service.addr
                 );
-                self.record_ledger_transition(
-                    backend,
-                    &mut st,
-                    now,
-                    Outcome::Withheld,
-                    &lease,
-                    rev,
-                    &detail,
-                )
-                .await;
+                *withheld = Some(WithheldReport { state: st, at: now, revision: rev });
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             // An expired lease is only re-taken at a higher epoch, so one that
@@ -1704,16 +1717,7 @@ impl Elector {
             let now = clock();
             if now + COMMIT_MARGIN >= expires {
                 let detail = "the lease ends before a renewal can commit".to_string();
-                self.record_ledger_transition(
-                    backend,
-                    &mut st,
-                    now,
-                    Outcome::Withheld,
-                    &lease,
-                    rev,
-                    &detail,
-                )
-                .await;
+                *withheld = Some(WithheldReport { state: st, at: now, revision: rev });
                 return self.decide(Outcome::Withheld, Some(lease), detail);
             }
             let updated = parse_rfc3339_utc(&lease.updated_at).unwrap_or(UNIX_EPOCH);

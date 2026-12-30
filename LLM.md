@@ -419,7 +419,12 @@ primary fenced at the lease epoch, and for no more than five minutes from the fi
 (a working probe restarts the count). Past either, the renewal is withheld and the engine fenced,
 so a process that answers where the server should be, or a certificate left broken, pins nothing.
 The reason is in the hanzod log (`hanzod ha pg probe misconfigured`). Fix the certificate or the
-CA; the next probe recovers.
+CA. The next probe recovers.
+
+When a current writer fails verification, the elector runs its configured demotion hook before
+reporting the withheld renewal to the ledger. It retains the elector lock during that transition.
+A blocked ledger head read consumes at most one renewal interval and a single reporting slot.
+A timed-out read cannot start an append. Once a durable block write begins it must settle.
 
 `HANZO_HA_PG_ADDR` is the address standbys dial: an IP and a port (`10.0.0.57:5432`,
 `[2001:db8::1]:5432`), parsed whole; a name or anything else stops hanzod starting. The hook

@@ -749,7 +749,7 @@ async fn a_position_reply_crossing_the_blind_hold_deadline_cannot_renew() {
     el.state.lock().await.blind_since = Some((before.epoch, since));
     t.a.eng.lock().unwrap().position_delay = Some(Duration::from_millis(200));
     // Enter after advisory publication so only the confirmation is delayed.
-    let d = el.reconcile_core(&t.store, now, el.runtime_policy()).await;
+    let d = el.reconcile_core(&t.store, now, el.runtime_policy(), &mut None).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
     assert!(d.detail.contains("longer than the lease is held unverified"));
     assert_eq!(lease_of(&t.store).await, before);
@@ -866,6 +866,7 @@ impl StorageBackend for ForgetsTheReply {
         if key == crate::ha::state_ledger::LEDGER_HEAD_KEY {
             if let Some(gate) = self.hold_ledger.as_ref().filter(|g| g.read) {
                 gate.attempts.fetch_add(1, Ordering::SeqCst);
+                gate.entered.notify_one();
                 gate.release.notified().await;
             }
         }
@@ -1038,6 +1039,62 @@ async fn a_failed_pg_probe_records_and_fences_without_journal_size_io() {
     assert_eq!(entries[0].action, "withheld");
     assert_eq!(entries[0].quorum_term, before.term);
     assert_eq!(entries[0].quorum_revision, before.current_revision);
+}
+
+#[tokio::test]
+async fn withheld_writer_is_demoted_before_a_blocked_head_read_or_durable_append() {
+    for read in [true, false] {
+        let (t, t0) = trio((100, 100, 99)).await;
+        let gate = Arc::new(StorageGate { read, ..Default::default() });
+        let blocked: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
+            inner: Arc::clone(&t.store),
+            write_reply_delay: None,
+            lands: true,
+            fired: AtomicBool::new(true),
+            hold_reads: None,
+            hold_ledger: Some(Arc::clone(&gate)),
+            hold_position: None,
+        });
+        t.a.eng.lock().unwrap().primary = false;
+        let e = &t.a.elector;
+        let step = e.reconcile(&blocked, t0 + s(5));
+        tokio::pin!(step);
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            d = &mut step => panic!("withheld report did not reach the ledger: {d:?}"),
+            _ = tokio::time::sleep(s(8)) => panic!("missing ledger observation"),
+        }
+        assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5]);
+        assert!(e.state.try_lock().is_err());
+        assert_eq!(e.read_slots.available_permits(), 2);
+        tokio::time::pause();
+        tokio::time::advance(s(20)).await;
+        if read {
+            let d = tokio::time::timeout(s(1), &mut step).await.unwrap();
+            assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false));
+            assert!(e.state.try_lock().unwrap().last_recorded.is_none());
+            assert_eq!(e.expiry_slot.available_permits(), 0);
+            gate.release.notify_one();
+            drop(tokio::time::timeout(s(1), e.expiry_slot.acquire()).await.unwrap().unwrap());
+        } else {
+            assert!(futures_util::poll!(&mut step).is_pending());
+            gate.release.notify_one();
+            let d = step.await;
+            assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false));
+            assert_eq!(e.state.try_lock().unwrap().last_recorded, Some((Outcome::Withheld, 5)));
+        }
+        tokio::time::resume();
+        assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(t.a.eng.lock().unwrap().demotes, vec![5]);
+        let entries = StateLedger::list(&t.store, 1, 10).await.unwrap();
+        if read {
+            assert!(entries.is_empty(), "a late read initiated a mutation");
+        } else {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].action, "withheld");
+            assert_eq!(StateLedger::verify(&t.store).await.unwrap().verified_blocks, 1);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
