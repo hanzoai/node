@@ -628,6 +628,8 @@ struct PooledConn {
     last_used: Instant,
 }
 
+mod pull_mode;
+use pull_mode::PullMode;
 mod mux;
 use mux::MuxPeerSlot;
 
@@ -1135,7 +1137,7 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
         attempts: usize,
-        periodic_sync: bool,
+        owned_sync: bool,
     ) -> Result<Answer, CallFail> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CallFail {
@@ -1163,11 +1165,11 @@ impl ZapTransport {
             MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => timeout.min(self.rpc_timeout),
             _ => timeout,
         };
-        // A periodic sync can be revoked mid-frame. Give it sole ownership
+        // A periodic or read-index sync can be revoked mid-frame. Give it sole ownership
         // of the normal authenticated pooled socket even when rpc_timeout
         // is long enough to suppress the ACK. Only complete responses go
         // back in the pool. Cancellation drops the socket, never a mux lane.
-        if !(want_ack || periodic_sync && msg_type == MSG_SYNC_REQ) {
+        if !(want_ack || owned_sync && matches!(msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ)) {
             return self.exchange_mux(addr, frame, timeout, attempts).await;
         }
 
@@ -2830,7 +2832,7 @@ impl QuasarBackend {
                 &peer.addr,
                 peer.revision,
                 false,
-                Some(AdvisoryView {
+                PullMode::Advisory(AdvisoryView {
                     peer: &peer,
                     membership,
                     term,
@@ -2885,7 +2887,7 @@ impl QuasarBackend {
             return Ok(());
         }
         if let Some(ref bft) = self.bft {
-            return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
+            return self.catch_up_bft_from(bft, peer_addr, min_rev, PullMode::Required).await;
         }
         self.pull_locked(
             self.pull_mu.lock().await,
@@ -2911,61 +2913,28 @@ impl QuasarBackend {
             .then_some((writer, term))
     }
 
-    async fn catch_up_read(&self, peer_addr: &str, target: i64) -> Result<(), BackendError> {
-        self.catch_up_confirmed(peer_addr, target, "read").await
-    }
-
     // Only a quorum read or an answered writer handoff supplies a confirmed
-    // target. Race the mutex acquisition, never a started RPC, snapshot
-    // install or commit. Writer recovery still serializes all pulls.
+    // target. A pushed revision can satisfy it while another pull owns the
+    // gate, provided we still follow the same durable vote.
     async fn catch_up_confirmed(
         &self,
         peer_addr: &str,
         target: i64,
-        source: &'static str,
+        mode: PullMode<'_>,
     ) -> Result<(), BackendError> {
-        if self.bft.is_some() || peer_addr.is_empty() {
-            self.catch_up_from(peer_addr, target, false).await?;
-        } else if let Ok(guard) = self.pull_mu.try_lock() {
-            self.pull_locked(guard, peer_addr, target, false).await?;
-        } else if let Some(expected) = self.read_follower() {
-            let start = Instant::now();
-            // Subscribe before sampling the applied revision. Notifications
-            // can coalesce and are only hints, never evidence of freshness.
-            let mut revisions = self.store.subscribe_rev();
-            let guard = tokio::select! {
-                guard = self.pull_mu.lock() => Some(guard),
-                result = async {
-                    while self.store.current_revision() < target {
-                        revisions.changed().await.map_err(|_| BackendError::NoLeader)?;
-                    }
-                    Ok::<_, BackendError>(())
-                } => {
-                    result?;
-                    None
-                }
-            };
-            if start.elapsed() >= Duration::from_secs(1) {
-                crate::proc::rate_limited_eprintln(
-                    &format!("quasar.{source}.pull_wait"),
-                    &format!(
-                        "quasar {source} pull_wait_ms={} target={} applied={} acquired={}",
-                        start.elapsed().as_millis(),
-                        target,
-                        self.store.current_revision(),
-                        guard.is_some()
-                    ),
-                );
-            }
-            if self.read_follower().as_ref() != Some(&expected) {
-                return Err(BackendError::NoLeader);
-            }
-            if let Some(guard) = guard {
-                self.pull_locked(guard, peer_addr, target, false).await?;
-            }
-        } else {
-            self.catch_up_from(peer_addr, target, false).await?;
+        mode.check(self)?;
+        if peer_addr.is_empty() {
+            return Err(BackendError::NoLeader);
         }
+        if let Some(bft) = &self.bft {
+            self.catch_up_bft_from(bft, peer_addr, target, mode).await?;
+        } else {
+            let guard = mode.wait(self, self.confirmed_gate(target, mode)).await??;
+            if let Some(guard) = guard {
+                self.pull_checked(guard, peer_addr, target, false, mode).await?;
+            }
+        }
+        mode.check(self)?;
         // A valid sync response may contain only a prefix of the requested log.
         if self.store.current_revision() < target
             || self.halted()
@@ -2976,6 +2945,52 @@ impl QuasarBackend {
         Ok(())
     }
 
+    async fn confirmed_gate(
+        &self,
+        target: i64,
+        mode: PullMode<'_>,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, BackendError> {
+        if let Ok(guard) = self.pull_mu.try_lock() {
+            return Ok(Some(guard));
+        }
+        let Some(expected) = self.read_follower() else {
+            return Ok(Some(self.pull_mu.lock().await));
+        };
+        let start = Instant::now();
+        // Subscribe before sampling the applied revision. Notifications
+        // can coalesce and are only hints, never evidence of freshness.
+        let mut revisions = self.store.subscribe_rev();
+        let guard = tokio::select! {
+            guard = self.pull_mu.lock() => Some(guard),
+            result = async {
+                while self.store.current_revision() < target {
+                    revisions.changed().await.map_err(|_| BackendError::NoLeader)?;
+                }
+                Ok::<_, BackendError>(())
+            } => {
+                result?;
+                None
+            }
+        };
+        if start.elapsed() >= Duration::from_secs(1) {
+            let source = if mode.read_index() { "read" } else { "forward" };
+            crate::proc::rate_limited_eprintln(
+                &format!("quasar.{source}.pull_wait"),
+                &format!(
+                    "quasar {source} pull_wait_ms={} target={} applied={} acquired={}",
+                    start.elapsed().as_millis(),
+                    target,
+                    self.store.current_revision(),
+                    guard.is_some()
+                ),
+            );
+        }
+        if self.read_follower().as_ref() != Some(&expected) {
+            return Err(BackendError::NoLeader);
+        }
+        Ok(guard)
+    }
+
     async fn pull_locked(
         &self,
         pull: tokio::sync::MutexGuard<'_, ()>,
@@ -2983,7 +2998,7 @@ impl QuasarBackend {
         min_rev: i64,
         force_snapshot: bool,
     ) -> Result<(), BackendError> {
-        self.pull_checked(pull, peer_addr, min_rev, force_snapshot, None)
+        self.pull_checked(pull, peer_addr, min_rev, force_snapshot, PullMode::Required)
             .await
     }
 
@@ -3043,12 +3058,13 @@ impl QuasarBackend {
         peer_addr: &str,
         min_rev: i64,
         force_snapshot: bool,
-        advisory: Option<AdvisoryView<'_>>,
+        mode: PullMode<'_>,
     ) -> Result<(), BackendError> {
         // A new round can change the view while the peer or application
         // lock is pending. Discard out-of-date advisory work at each boundary.
         let check = || {
-            if let Some(view) = advisory {
+            mode.check(self)?;
+            if let PullMode::Advisory(view) = mode {
                 if view.peer.addr != peer_addr || view.peer.revision != min_rev {
                     return Err(BackendError::NoLeader);
                 }
@@ -3068,13 +3084,12 @@ impl QuasarBackend {
         // Ask from one revision back: the entry this node holds at its own tip
         // comes back with the rest, so a peer whose log forked from this one is
         // seen before anything is applied.
-        let periodic = advisory.filter(|view| view.periodic);
         let Some(resp) = self
             .sync_rpc(
                 peer_addr,
                 local_rev.saturating_sub(1),
                 force_snapshot,
-                periodic,
+                mode,
             )
             .await?
         else {
@@ -3101,7 +3116,7 @@ impl QuasarBackend {
 
         if resp.is_snapshot {
             if let Some(snap) = resp.snapshot {
-                self.install_pulled_snapshot(snap, decided, peer_addr, check)
+                self.install_pulled_snapshot(snap, decided, peer_addr, mode, check)
                     .await?;
                 return Ok(());
             }
@@ -3109,7 +3124,7 @@ impl QuasarBackend {
 
         if !resp.entries.is_empty() {
             let committed = {
-                let _apply = self.sync_mu.lock().await;
+                let _apply = mode.wait(self, self.sync_mu.lock()).await?;
                 check()?;
                 match self.store.check_log(&resp.entries) {
                     LogCheck::Ok => self.store.commit_records_async(resp.entries).await,
@@ -3138,7 +3153,7 @@ impl QuasarBackend {
                 }
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
-                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true, periodic).await {
+                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true, mode).await {
                     Ok(Some(r)) => r,
                     _ => return Err(commit_err),
                 };
@@ -3147,7 +3162,7 @@ impl QuasarBackend {
                         if snapshot_within(&snap) && snapshot_fits(&snap) && snap.term <= reach =>
                     {
                         match self
-                            .install_pulled_snapshot(snap, decided, peer_addr, check)
+                            .install_pulled_snapshot(snap, decided, peer_addr, mode, check)
                             .await
                         {
                             Ok(true) => Ok(()),
@@ -3161,7 +3176,7 @@ impl QuasarBackend {
 
         let cur_rev = self.store.current_revision();
         if resp.compact_revision > local_compact && resp.compact_revision <= cur_rev {
-            let _apply = self.sync_mu.lock().await;
+            let _apply = mode.wait(self, self.sync_mu.lock()).await?;
             check()?;
             let _ = self
                 .store
@@ -3198,9 +3213,10 @@ impl QuasarBackend {
         snap: SnapshotData,
         decided: (i64, u64),
         peer_addr: &str,
+        mode: PullMode<'_>,
         check: impl FnOnce() -> Result<(), BackendError>,
     ) -> Result<bool, BackendError> {
-        let _apply = self.sync_mu.lock().await;
+        let _apply = mode.wait(self, self.sync_mu.lock()).await?;
         check()?;
         let (_, held_rev, held_term, _) = self.store.meta();
         if snap.current_revision == held_rev {
@@ -3230,8 +3246,12 @@ impl QuasarBackend {
         peer_addr: &str,
         from_rev: i64,
         force_snapshot: bool,
-        periodic: Option<AdvisoryView<'_>>,
+        mode: PullMode<'_>,
     ) -> Result<Option<SyncResp>, BackendError> {
+        let periodic = match mode {
+            PullMode::Advisory(view) if view.periodic => Some(view),
+            _ => None,
+        };
         let rpc = self.transport.exchange_inner(
             peer_addr,
             MSG_SYNC_REQ,
@@ -3241,7 +3261,7 @@ impl QuasarBackend {
             }),
             self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT),
             2,
-            periodic.is_some(),
+            periodic.is_some() || mode.read_index(),
         );
         // Revalidate only during a periodic read. A removed peer or an
         // obsolete term must not occupy pull_mu for the snapshot timeout.
@@ -3267,7 +3287,7 @@ impl QuasarBackend {
                 }
             }
         } else {
-            rpc.await
+            mode.wait(self, rpc).await?
         };
         let resp_frame = result
             .map_err(|e| BackendError::Internal(format!("quasar sync rpc: {}", e.err)))?
@@ -3405,23 +3425,25 @@ impl QuasarBackend {
         bft: &Arc<QuasarBftEngine>,
         peer_addr: &str,
         min_rev: i64,
+        mode: PullMode<'_>,
     ) -> Result<(), BackendError> {
-        let _pull = self.pull_mu.lock().await;
+        let _pull = mode.wait(self, self.pull_mu.lock()).await?;
         let local_rev = self.store.current_revision();
         if min_rev > 0 && local_rev >= min_rev {
             return Ok(());
         }
         let from_height = bft.committed_tip().0;
-        let resp_frame = self
-            .transport
-            .call(
-                peer_addr,
-                MSG_BFT_SYNC_REQ,
-                encode_bft_sync_req(&BftSyncReq { from_height }),
-                self.cfg.rpc_timeout,
-            )
-            .await
-            .map_err(|e| BackendError::Internal(format!("quasar-bft sync rpc: {e}")))?;
+        let rpc = self.transport.exchange_inner(
+            peer_addr,
+            MSG_BFT_SYNC_REQ,
+            encode_bft_sync_req(&BftSyncReq { from_height }),
+            self.cfg.rpc_timeout,
+            2,
+            mode.read_index(),
+        );
+        let resp_frame = mode.wait(self, rpc).await?
+            .map_err(|e| BackendError::Internal(format!("quasar-bft sync rpc: {}", e.err)))?
+            .frame;
         if resp_frame.msg_type != MSG_BFT_SYNC_RESP {
             return Err(BackendError::Internal(
                 "quasar-bft: unexpected sync response frame type".into(),
@@ -3439,7 +3461,7 @@ impl QuasarBackend {
                 self.persist_bft_term_if_needed(t).await?;
             }
         }
-        let _apply = self.sync_mu.lock().await;
+        let _apply = mode.wait(self, self.sync_mu.lock()).await?;
         // While the sync RPC was in flight a pushed commit can have met
         // this read barrier. Discard the obsolete response under the same
         // lock as push delivery. Never resubmit its already committed tip.
@@ -4045,6 +4067,7 @@ impl QuasarBackend {
         if self.halted() {
             return Err(BackendError::NoLeader);
         }
+        let membership = self.membership_rev.load(Ordering::Acquire);
         let needed = self.quorum().saturating_sub(1);
         if needed == 0 {
             return Ok(());
@@ -4098,17 +4121,23 @@ impl QuasarBackend {
                         let _ = self.persist_bft_term_if_needed(max_term).await;
                     }
                 }
+                let mode = PullMode::ReadIndex {
+                    deadline,
+                    term: self.state.read().unwrap().term,
+                    membership,
+                };
                 if let Some((addr, rev)) = best {
                     if rev > self.store.current_revision() {
                         let pulling = tokio::time::Instant::now();
-                        let result = self.catch_up_read(&addr, rev).await;
+                        let result = self.catch_up_confirmed(&addr, rev, mode).await;
                         timing.caught_up(pulling);
                         timing.report(result.is_ok());
                         return result;
                     }
                 }
-                timing.report(true);
-                return Ok(());
+                let result = mode.check(self);
+                timing.report(result.is_ok());
+                return result;
             }
             // A missed deadline is backpressure, not evidence that a peer
             // failed. Do not queue a synchronous probe per saturated reader.
@@ -4238,7 +4267,7 @@ impl QuasarBackend {
             // unrelated snapshot owns pull_mu. Catch-up remains best effort:
             // only the original writer reply determines the CAS result.
             let _ = self
-                .catch_up_confirmed(writer_addr, resp.rev, "forward")
+                .catch_up_confirmed(writer_addr, resp.rev, PullMode::Required)
                 .await;
         }
         Ok(Some(resp))

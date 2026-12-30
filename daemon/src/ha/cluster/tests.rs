@@ -15,6 +15,8 @@ use std::path::Path;
 mod five_voters;
 mod lost_answer;
 mod repair_lane;
+mod read_budget;
+use read_budget::read_mode;
 
 #[tokio::test(start_paused = true)]
 async fn a_partial_reply_stops_the_writer_and_wakes_the_reader() {
@@ -3008,7 +3010,7 @@ async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
     let b = open_node(dir.path(), "n2").await;
     assert!(append(&b, "n0", 3, vec![]).await.ok);
     let held = b.pull_mu.lock().await;
-    let read = b.catch_up_read("other-responder", 1);
+    let read = b.catch_up_confirmed("other-responder", 1, read_mode(&b));
     tokio::pin!(read);
     assert!(futures_util::poll!(&mut read).is_pending());
     let rec = entry(&b, 3, "/pushed", "one");
@@ -3034,8 +3036,8 @@ async fn a_busy_pull_cannot_strand_two_confirmed_lease_reads_after_their_pushes(
     let held = b.pull_mu.lock().await;
     let old_pg = b.catch_up_from("other-responder", 1, false);
     let old_kv = b.catch_up_from("other-responder", 2, false);
-    let pg = b.catch_up_read("other-responder", 1);
-    let kv = b.catch_up_read("other-responder", 2);
+    let pg = b.catch_up_confirmed("other-responder", 1, read_mode(&b));
+    let kv = b.catch_up_confirmed("other-responder", 2, read_mode(&b));
     tokio::pin!(old_pg, old_kv, pg, kv);
     assert!(futures_util::poll!(&mut old_pg).is_pending());
     assert!(futures_util::poll!(&mut old_kv).is_pending());
@@ -3066,7 +3068,7 @@ async fn read_index_rejects_a_push_after_a_vote_or_term_change() {
         let b = open_node(dir.path(), "n2").await;
         assert!(append(&b, "n0", 3, vec![]).await.ok);
         let held = b.pull_mu.lock().await;
-        let read = b.catch_up_read("other-responder", 1);
+        let read = b.catch_up_confirmed("other-responder", 1, read_mode(&b));
         tokio::pin!(read);
         assert!(futures_util::poll!(&mut read).is_pending());
         let rec = entry(&b, term, "/pushed", "one");
@@ -3095,7 +3097,7 @@ async fn read_index_rejects_a_partial_push_followed_by_a_short_pull() {
     })
     .await;
     let held = b.pull_mu.lock().await;
-    let read = b.catch_up_read(&addr, 2);
+    let read = b.catch_up_confirmed(&addr, 2, read_mode(&b));
     tokio::pin!(read);
     assert!(futures_util::poll!(&mut read).is_pending());
     let rec = entry(&b, 3, "/pushed", "one");
@@ -3521,7 +3523,7 @@ async fn matching_pushed_tip_retires_an_acknowledged_periodic_read() {
                 term: 1,
                 periodic: true,
             };
-            b.pull_checked(guard, &peer.addr, peer.revision, false, Some(view))
+            b.pull_checked(guard, &peer.addr, peer.revision, false, PullMode::Advisory(view))
                 .await
         }
     });
