@@ -794,7 +794,16 @@ exit 0
                     assert_eq!(list.len(), 3);
                     assert_eq!(list.get(0).unwrap(), "/bin/sh");
                     assert_eq!(list.get(1).unwrap(), "-lc");
-                    assert_eq!(list.get(2).unwrap(), "/opt/hanzo-stage3/boot-k3s-node.sh");
+                    let cmd = list.get(2).unwrap();
+                    assert!(
+                        cmd.starts_with("export GOGC=20 GOMEMLIMIT=768MiB; /opt/hanzo-stage3/boot-k3s-node.sh "),
+                        "unexpected ZAP spawn cmd: {cmd}"
+                    );
+                    assert!(cmd.contains("--kube-controller-manager-arg=leader-elect-lease-duration=120s"));
+                    assert!(cmd.contains("--kube-controller-manager-arg=leader-elect-renew-deadline=90s"));
+                    assert!(cmd.contains("--kube-controller-manager-arg=leader-elect-retry-period=15s"));
+                    assert!(cmd.contains("--kube-scheduler-arg=leader-elect-lease-duration=120s"));
+                    assert!(cmd.contains("--kube-cloud-controller-manager-arg=leader-elect-lease-duration=120s"));
                     got_spawn_srv.store(true, Ordering::Release);
                     let resp = vm_zap::encode_spawn_resp(req_id, 77);
                     vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
@@ -840,4 +849,67 @@ exit 0
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     assert!(got_kill.load(Ordering::Acquire));
     assert!(got_shutdown.load(Ordering::Acquire));
+}
+
+#[test]
+fn k3s_heap_bounds_and_leader_election_hardening_in_effective_boot_cmd() {
+    let mut cfg = SystemVmConfig::default();
+    assert_eq!(cfg.k3s_gogc, DEFAULT_K3S_GOGC);
+    assert_eq!(cfg.k3s_gogc, 20);
+    assert_eq!(cfg.k3s_gomemlimit, "768MiB");
+
+    cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh --node-name evo".into());
+    let rendered = cfg.effective_boot_cmd().unwrap();
+    assert!(rendered.starts_with("export GOGC=20 GOMEMLIMIT=768MiB; /opt/hanzo-stage3/boot-k3s-node.sh --node-name evo "));
+    for expected in [
+        "--kube-controller-manager-arg=leader-elect-lease-duration=120s",
+        "--kube-controller-manager-arg=leader-elect-renew-deadline=90s",
+        "--kube-controller-manager-arg=leader-elect-retry-period=15s",
+        "--kube-scheduler-arg=leader-elect-lease-duration=120s",
+        "--kube-scheduler-arg=leader-elect-renew-deadline=90s",
+        "--kube-scheduler-arg=leader-elect-retry-period=15s",
+        "--kube-cloud-controller-manager-arg=leader-elect-lease-duration=120s",
+        "--kube-cloud-controller-manager-arg=leader-elect-renew-deadline=90s",
+        "--kube-cloud-controller-manager-arg=leader-elect-retry-period=15s",
+    ] {
+        assert!(rendered.contains(expected), "missing {expected} in {rendered}");
+    }
+
+    // Direct `k3s server` also receives hardened leader-election flags.
+    cfg.boot_cmd = Some("k3s server --write-kubeconfig-mode=644".into());
+    let direct = cfg.effective_boot_cmd().unwrap();
+    assert!(direct.contains("export GOGC=20 GOMEMLIMIT=768MiB; k3s server --write-kubeconfig-mode=644 "));
+    assert!(direct.contains("--kube-controller-manager-arg=leader-elect-lease-duration=120s"));
+
+    // Custom / smoke-test / compound scripts still get GOGC + GOMEMLIMIT without injecting flags.
+    cfg.boot_cmd = Some("/run/hanzo-guest/boot-dgx-k3s.sh".into());
+    assert_eq!(
+        cfg.effective_boot_cmd().as_deref(),
+        Some("export GOGC=20 GOMEMLIMIT=768MiB; /run/hanzo-guest/boot-dgx-k3s.sh")
+    );
+    cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh --smoke-test".into());
+    assert_eq!(
+        cfg.effective_boot_cmd().as_deref(),
+        Some("export GOGC=20 GOMEMLIMIT=768MiB; /opt/hanzo-stage3/boot-k3s-node.sh --smoke-test")
+    );
+
+    // Env overrides & strict GOMEMLIMIT validation prevent shell injection.
+    let tuned = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_GOGC", "25"),
+        ("HANZO_K3S_GOMEMLIMIT", "640MiB"),
+        ("HANZO_K3S_VM_BOOT_CMD", "k3s server"),
+    ]));
+    assert!(tuned.validate().is_ok());
+    assert_eq!(tuned.k3s_gogc, 25);
+    assert_eq!(tuned.k3s_gomemlimit, "640MiB");
+    assert!(tuned.effective_boot_cmd().unwrap().starts_with("export GOGC=25 GOMEMLIMIT=640MiB; "));
+
+    for bad in ["", "0MiB", "768MiB; rm -rf /", "abc", "-10MiB"] {
+        let mut invalid = SystemVmConfig::default();
+        invalid.k3s_gomemlimit = bad.into();
+        assert!(invalid.validate().is_err(), "expected '{bad}' to be rejected");
+    }
+    let mut off = SystemVmConfig::default();
+    off.k3s_gomemlimit = "off".into();
+    assert!(off.validate().is_ok());
 }

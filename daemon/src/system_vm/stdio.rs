@@ -88,6 +88,45 @@ pub(super) fn auto_discover_host(
     (tap, mounts, boot_cmd)
 }
 
+/// Return true when `boot_cmd` is a single simple k3s server invocation (either direct
+/// `k3s server ...` or `/opt/hanzo-stage3/boot-k3s-node.sh ...` outside `--smoke-test`)
+/// that forwards trailing CLI flags to `k3s server` and does not already override leader election.
+fn accepts_k3s_leader_elect_flags(boot_cmd: &str) -> bool {
+    if boot_cmd.contains("leader-elect-lease-duration=")
+        || boot_cmd.contains(';')
+        || boot_cmd.contains('|')
+        || boot_cmd.contains('&')
+        || boot_cmd.contains('\n')
+    {
+        return false;
+    }
+    let mut parts = boot_cmd.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    let rest: Vec<&str> = parts.collect();
+    if bin == "boot-k3s-node.sh" {
+        return !rest.contains(&"--smoke-test");
+    }
+    (bin == "k3s" || bin.starts_with("k3s-")) && rest.first().copied() == Some("server")
+}
+
+/// Wrap `boot_cmd` with Go heap bounds (`GOGC`, `GOMEMLIMIT`) and, for direct k3s server
+/// commands, hardened Quasar-tolerant leader-election flags (`120s` / `90s` / `15s`).
+pub fn wrap_boot_cmd(boot_cmd: &str, gogc: u32, gomemlimit: &str) -> String {
+    let trimmed = boot_cmd.trim();
+    if accepts_k3s_leader_elect_flags(trimmed) {
+        let flags = crate::vm_node::render::k3s_leader_elect_cli_args().join(" ");
+        format!("export GOGC={gogc} GOMEMLIMIT={gomemlimit}; {trimmed} {flags}")
+    } else {
+        format!("export GOGC={gogc} GOMEMLIMIT={gomemlimit}; {trimmed}")
+    }
+}
+
 /// Build a stdio JSON-RPC `spawn` frame to launch `boot_cmd` inside a ready guest VM.
 pub fn build_spawn_request(id: u64, boot_cmd: &str) -> String {
     json!({
