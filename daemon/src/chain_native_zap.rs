@@ -612,15 +612,19 @@ fn discover_pq_tls_bundle(
         dirs_to_check
             .iter()
             .find_map(|d| find_first_existing(d, &["ca.crt", "ca.pem"]))
-    })?;
+    })
+    .filter(|p| p.is_file());
 
-    if cert_path.is_file() && key_path.is_file() && ca_path.is_file() {
+    let federated_ca_dir = first_env(&["HANZO_PQ_FEDERATED_CA_DIR"]).filter(|p| p.is_dir());
+
+    if cert_path.is_file() && key_path.is_file() && (ca_path.is_some() || federated_ca_dir.is_some()) {
         Some(QuasarZapTlsConfig {
             enabled: true,
             require_client_cert: true,
             cert_path: Some(cert_path),
             key_path: Some(key_path),
-            ca_path: Some(ca_path),
+            ca_path,
+            federated_ca_dir,
             ..Default::default()
         })
     } else {

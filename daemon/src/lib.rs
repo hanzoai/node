@@ -49,6 +49,7 @@ mod me;
 mod memory_admission;
 mod mesh;
 mod mesh_cloud;
+pub mod mesh_rns;
 mod mine;
 pub mod network_worker;
 pub mod node_capabilities;
@@ -247,6 +248,19 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 network_worker.set_shared_zap(shared_zap);
                 let mesh_fabric =
                     mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+                let rns_router = match mesh_rns::build_node_rns_router(
+                    &ha_sub,
+                    mesh_fabric.advertise_ip(),
+                    Some(mesh_fabric.hostname()),
+                    false,
+                ) {
+                    Ok(router) => {
+                        ha_sub.attach_rns_router(router.clone());
+                        mesh_fabric.attach_rns_router(router.clone());
+                        Some(router)
+                    }
+                    Err(_) => None,
+                };
                 let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
                 let sync_core =
                     sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
@@ -387,6 +401,16 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     }
                 };
                 let _ = mesh_fabric.spawn_background().await;
+                let rns_lan_handle = match rns_router {
+                    Some(router) => mesh_rns::start_lan_discovery(
+                        router,
+                        mesh_rns::RnsLanConfig::from_env(),
+                    )
+                    .await
+                    .ok()
+                    .flatten(),
+                    None => None,
+                };
                 storage_core.spawn_watcher();
                 sync_core.spawn_background();
                 match TcpListener::bind(&addr).await {
@@ -407,6 +431,9 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 }
                 supervisor.shutdown();
                 sync_core.stop();
+                if let Some(rl) = rns_lan_handle {
+                    rl.stop().await;
+                }
                 mesh_fabric.shutdown();
                 tasks_worker.shutdown();
                 network_worker.shutdown();

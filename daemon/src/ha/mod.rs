@@ -44,8 +44,8 @@ use crate::ha::lease_coordinator::{
 use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle};
 use crate::ha::quasar_zap::{
     ChainRpcSlot, QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle,
-    QuasarZapTlsConfig, CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG,
-    HANZO_NETWORK_CHAIN_ID,
+    QuasarZapTlsConfig, RnsRouterSlot, CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM,
+    CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
 use crate::ha::upgrade::{
@@ -478,13 +478,19 @@ impl HaConfig {
                 "quasar_zap_tls_ca",
             )
             .map(PathBuf::from),
+            federated_ca_dir: str_opt(
+                &["HANZO_PQ_FEDERATED_CA_DIR"],
+                "quasar_zap_federated_ca_dir",
+            )
+            .map(PathBuf::from),
             ..Default::default()
         };
         if quasar_zap_listen.is_some() && quasar_zap_tls.is_enabled() {
             let missing_cert_or_key =
                 quasar_zap_tls.cert_path.is_none() || quasar_zap_tls.key_path.is_none();
-            let missing_ca =
-                quasar_zap_tls.require_client_cert && quasar_zap_tls.ca_path.is_none();
+            let missing_ca = quasar_zap_tls.require_client_cert
+                && quasar_zap_tls.ca_path.is_none()
+                && !quasar_zap_tls.has_federated_cas();
             if missing_cert_or_key || missing_ca {
                 ha_config_errors.push(
                     "quasar-zap Pure-PQ mTLS requires HANZO_HA_QUASAR_ZAP_TLS_CERT, HANZO_HA_QUASAR_ZAP_TLS_KEY, and HANZO_HA_QUASAR_ZAP_TLS_CA"
@@ -892,6 +898,7 @@ pub struct Ha {
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     chain_rpc_slot: ChainRpcSlot,
+    rns_router_slot: RnsRouterSlot,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
     latest_anchor_cache: Arc<StdMutex<Option<StateLedgerAnchor>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
@@ -962,6 +969,7 @@ impl Ha {
             upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
             chain_rpc_slot: ChainRpcSlot::default(),
+            rns_router_slot: RnsRouterSlot::default(),
             public_state_cache: Arc::new(StdMutex::new(None)),
             latest_anchor_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
@@ -979,6 +987,44 @@ impl Ha {
     /// over one unified Pure-PQ mTLS 1.3 multiplexer.
     pub fn attach_chain_rpc(&self, dispatch: crate::chain_native_zap::ChainRpcDispatch) {
         self.chain_rpc_slot.set(dispatch);
+    }
+
+    /// Attach the shared RNS cryptographic discovery router so `:9182` serves
+    /// `ZAP_OP_MESH_ANNOUNCE (0x55)` and `ZAP_OP_MESH_RESOLVE (0x56)` over Pure-PQ mTLS 1.3.
+    pub fn attach_rns_router(&self, router: Arc<crate::mesh_rns::RnsRouter>) {
+        self.rns_router_slot.set(router);
+    }
+
+    /// Derives this node's ONE shared `ML-DSA-65` RNS identity directly from the existing
+    /// Hanzo PQ CA TLS private key (falling back to the Quasar validator ML-DSA-65 key).
+    pub fn local_rns_identity(
+        &self,
+        node_name_override: Option<&str>,
+    ) -> Result<crate::mesh_rns::RnsIdentity, crate::mesh_rns::RnsError> {
+        let name = node_name_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.cfg.node_id);
+        crate::mesh_rns::RnsIdentity::from_tls_or_validator(
+            name,
+            &self.cfg.quasar_zap_tls,
+            None,
+            self.cfg.quasar_zap_cluster_seed.as_deref().map(str::as_bytes),
+        )
+    }
+
+    /// Configured Pure-PQ Quasar ZAP port (defaults to `9182`).
+    pub fn quasar_zap_port(&self) -> u16 {
+        self.cfg
+            .quasar_zap_listen
+            .as_deref()
+            .and_then(|raw| raw.parse::<SocketAddr>().ok().map(|sa| sa.port()))
+            .unwrap_or(crate::mesh_rns::DEFAULT_ZAP_PORT)
+    }
+
+    /// Clones the configured Pure-PQ TLS material (Hanzo PQ CA + optional federated org CAs)
+    /// for sharing with the loopback `.zt` browser bridge (`127.0.0.1:9188`).
+    pub fn quasar_zap_tls_config(&self) -> QuasarZapTlsConfig {
+        self.cfg.quasar_zap_tls.clone()
     }
 
     /// Logical node identifier for this daemon's HA/Quasar identity.
@@ -1116,6 +1162,7 @@ impl Ha {
                 .as_ref()
                 .map(|s| s.as_bytes().to_vec()),
             chain_rpc: self.chain_rpc_slot.clone(),
+            rns_router: self.rns_router_slot.clone(),
             ..Default::default()
         };
 
@@ -1477,12 +1524,17 @@ impl Ha {
                         "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
                         "kem": CANONICAL_PQ_KEM,
                         "sig": CANONICAL_PQ_SIG,
-                        "opcodes": if self.chain_rpc_slot.is_attached() {
-                            "0x39-0x3D,0x82-0x83"
-                        } else {
-                            "0x39-0x3D"
+                        "opcodes": match (
+                            self.rns_router_slot.is_attached(),
+                            self.chain_rpc_slot.is_attached(),
+                        ) {
+                            (true, true) => "0x39-0x3D,0x55-0x56,0x82-0x83",
+                            (true, false) => "0x39-0x3D,0x55-0x56",
+                            (false, true) => "0x39-0x3D,0x82-0x83",
+                            (false, false) => "0x39-0x3D",
                         },
                         "chain_rpc_mux": self.chain_rpc_slot.is_attached(),
+                        "rns_mesh_mux": self.rns_router_slot.is_attached(),
                         "consensus": "quasar",
                         "tls_mtls": qz.tls_enabled,
                         "chain_id": qz.chain_id,
