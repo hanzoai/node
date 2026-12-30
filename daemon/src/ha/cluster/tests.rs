@@ -1249,7 +1249,12 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
         matches!(first, Err(BackendError::OutcomeUnknown(_))),
         "{first:?}"
     );
-    let t1 = b.status().term;
+    let status = b.role_status();
+    assert!(status.has_quorum, "peer heartbeat must still be current");
+    assert_eq!(status.writer_id, "n0");
+    assert!(!status.ready());
+    assert!(!status.last_sync_error.is_empty());
+    let t1 = status.term;
     assert!(t1 > 0);
     assert_eq!(
         b.state.read().unwrap().writer_synced_term,
@@ -1266,6 +1271,27 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
     assert!(b.status().term > t1, "the retry reused term {t1}");
     assert_eq!(promised(dir.path()).0, b.status().term);
     StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_writer_recovers_readiness_only_after_a_confirmed_batch() {
+    let d0 = tempfile::tempdir().unwrap();
+    let d1 = tempfile::tempdir().unwrap();
+    let peer = open_node(d1.path(), "n1").await;
+    let addr = peer.state.read().unwrap().alive["n1"].addr.clone();
+    let writer = open_beside(d0.path(), "n0", &addr).await;
+    writer.ingest_heartbeat(hello("n1", &addr)).await;
+    writer.note_sync(Some("unconfirmed write".into()));
+    writer.ensure_writer_synced().await.unwrap();
+    assert!(!writer.role_status().ready(), "a term is not a commit");
+    writer.create("/next", b"value".to_vec(), 0).await.unwrap();
+    assert_eq!(value_of(&peer, "/next").as_deref(), Some(&b"value"[..]));
+    let status = writer.role_status();
+    assert!(status.ready());
+    assert!(status.last_sync_error.is_empty());
+    assert!(status.sync_failures > 0);
+    StorageBackend::stop(&writer).await;
+    StorageBackend::stop(&peer).await;
 }
 
 #[tokio::test]

@@ -3447,7 +3447,8 @@ impl QuasarBackend {
                 return Err(e);
             }
         }
-        // Clear a failed takeover only once this term is durable.
+        // A term claim is local. After a replication failure the writer also
+        // needs a confirmed batch before it can advertise readiness again.
         let new_term = self
             .claim_term(self.next_term(max_term))
             .await
@@ -3455,7 +3456,9 @@ impl QuasarBackend {
                 self.note_sync(Some(format!("cannot become writer: term claim failed: {e}")));
             })?;
         self.state.write().unwrap().writer_synced_term = new_term;
-        self.note_sync(None);
+        if self.bft.is_some() {
+            self.note_sync(None);
+        }
         Ok(new_term)
     }
 
@@ -3641,6 +3644,9 @@ impl QuasarBackend {
             // written again under a term that may already hold a different
             // entry for it.
             self.state.write().unwrap().writer_synced_term = 0;
+            self.note_sync(Some("writer could not confirm a replicated commit".into()));
+        } else {
+            self.note_sync(None);
         }
         written
     }

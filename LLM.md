@@ -1,6 +1,6 @@
 # node
 
-Quasar readiness requires quorum, a writer and a successful local writer sync. On /v1/ha/health, leases_ready reports current local observations for every enabled service. A follower observes the lease and cannot verify the remote database state. Lease operations read role status without measuring disk usage.
+Quasar readiness requires quorum, a writer and a successful local writer sync. After failed replication, a writer stays unready until a batch commits. On /v1/ha/health, leases_ready reports current local observations for every enabled service. A follower observes the lease and cannot verify the remote database state. Lease operations read role status without measuring disk usage.
 
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
 
