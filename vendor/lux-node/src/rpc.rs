@@ -311,7 +311,7 @@ impl ChainMeta {
             ("native", "quasar", "Q-Chain".to_string())
         } else if ver.contains("bchain") {
             ("native", "bridge", "B-Chain".to_string())
-        } else if ver.contains("mchain") {
+        } else if ver.contains("mchain") || ver.contains("tchain") {
             ("native", "mpc", "M-Chain".to_string())
         } else if ver.contains("fchain") {
             ("native", "fhe", "F-Chain".to_string())
@@ -319,6 +319,18 @@ impl ChainMeta {
             ("native", "zk", "Z-Chain".to_string())
         } else if ver.contains("achain") {
             ("native", "ai", "A-Chain".to_string())
+        } else if ver.contains("pchain") || ver.contains("platform") {
+            ("native", "platform", "P-Chain".to_string())
+        } else if ver.contains("xchain") || ver.contains("exchange") {
+            ("native", "exchange", "X-Chain".to_string())
+        } else if ver.contains("dchain") || ver.contains("dex") {
+            ("native", "dex", "D-Chain".to_string())
+        } else if ver.contains("gchain") || ver.contains("graph") {
+            ("native", "graph", "G-Chain".to_string())
+        } else if ver.contains("kchain") || ver.contains("kms") {
+            ("native", "kms", "K-Chain".to_string())
+        } else if ver.contains("ochain") || ver.contains("oracle") {
+            ("native", "oracle", "O-Chain".to_string())
         } else {
             ("evm", "evm", up.clone())
         };
@@ -341,6 +353,40 @@ impl ChainMeta {
             network_id: None,
             chain_id,
         }
+    }
+}
+
+/// Structured HTTP/ZAP response returned by [`Rpc::dispatch_http`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpcResponse {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl RpcResponse {
+    pub const JSON_CT: &'static str = "application/json";
+    pub const HTML_CT: &'static str = "text/html; charset=utf-8";
+
+    pub fn json(status: u16, body: Vec<u8>) -> Self {
+        Self { status, content_type: Self::JSON_CT, body }
+    }
+
+    pub fn json_value(status: u16, val: &Value) -> Self {
+        let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+        Self::json(status, body)
+    }
+
+    pub fn html(status: u16, body: Vec<u8>) -> Self {
+        Self { status, content_type: Self::HTML_CT, body }
+    }
+
+    pub fn empty(status: u16) -> Self {
+        Self { status, content_type: Self::JSON_CT, body: Vec::new() }
+    }
+
+    pub fn is_html(&self) -> bool {
+        self.content_type == Self::HTML_CT
     }
 }
 
@@ -483,6 +529,38 @@ impl Rpc {
 
     pub fn chain(&self, alias: &str) -> Option<&Arc<dyn Vm>> {
         self.chains.get(&alias.to_ascii_lowercase())
+    }
+
+    pub(crate) fn network_id(&self) -> u64 {
+        self.network
+    }
+
+    pub(crate) fn canonical_chains(&self) -> Vec<(String, ChainMeta, Arc<dyn Vm>)> {
+        let mut out = Vec::new();
+        for (key, vm) in &self.chains {
+            if self.alias_of.contains_key(key) {
+                continue;
+            }
+            let meta = self
+                .chain_meta
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| ChainMeta::infer(key, vm.as_ref()));
+            out.push((key.clone(), meta, vm.clone()));
+        }
+        out
+    }
+
+    pub(crate) fn resolve_chain_entry(&self, id_or_alias: &str) -> Option<(ChainMeta, Arc<dyn Vm>)> {
+        let key = id_or_alias.to_ascii_lowercase();
+        let canonical = self.alias_of.get(&key).cloned().unwrap_or(key);
+        let vm = self.chains.get(&canonical)?.clone();
+        let meta = self
+            .chain_meta
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_else(|| ChainMeta::infer(&canonical, vm.as_ref()));
+        Some((meta, vm))
     }
 
     /// Bind and serve until the returned handle is stopped.
@@ -872,49 +950,113 @@ impl Rpc {
     /// Returns `(status, payload_bytes)`. Status `204` with empty bytes indicates
     /// a JSON-RPC notification / all-notification batch with no response body.
     pub fn dispatch(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
-        let to_bytes = |v: &Value| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+        let r = self.dispatch_http(method, path, None, body);
+        (r.status, r.body)
+    }
+
+    /// Host-aware in-process HTTP/ZAP dispatcher serving JSON-RPC (`/v1/info`,
+    /// `/v1/chain/*`), discovery (`/v1/chains`, `/v1/health`, `/v1/committee`,
+    /// `/v1/cloud/state`), and the embedded pure-Rust SSR HTML + JSON blockchain
+    /// explorer (`/`, `/explore`, `/chain/{id}`, `/chain/{id}/block/{ref}`,
+    /// `/v1/explore/chains`, `/v1/explore/chain/{id}/blocks`).
+    pub fn dispatch_http(
+        &self,
+        method: &str,
+        path: &str,
+        host: Option<&str>,
+        body: &[u8],
+    ) -> RpcResponse {
+        let query = path.split_once('?').map(|(_, q)| q);
         let target = route(path);
         match target {
-            Route::Directory => (200, to_bytes(&self.directory())),
-            Route::Chains => (200, to_bytes(&self.chains_json())),
+            Route::Directory => {
+                if method.eq_ignore_ascii_case("GET") && crate::explorer::is_explorer_host(host) {
+                    crate::explorer::handle_overview(self, host)
+                } else {
+                    RpcResponse::json_value(200, &self.directory())
+                }
+            }
+            Route::ExploreOverview => {
+                if !method.eq_ignore_ascii_case("GET") {
+                    return RpcResponse::json_value(405, &json!({"error": "use GET"}));
+                }
+                crate::explorer::handle_overview(self, host)
+            }
+            Route::ExploreChain(ref id) => {
+                if !method.eq_ignore_ascii_case("GET") {
+                    return RpcResponse::json_value(405, &json!({"error": "use GET"}));
+                }
+                crate::explorer::handle_chain_page(self, host, id, query)
+            }
+            Route::ExploreBlock(ref id, ref selector) => {
+                if !method.eq_ignore_ascii_case("GET") {
+                    return RpcResponse::json_value(405, &json!({"error": "use GET"}));
+                }
+                crate::explorer::handle_block_page(self, host, id, selector)
+            }
+            Route::ExploreApiChains => {
+                if !method.eq_ignore_ascii_case("GET") {
+                    return RpcResponse::json_value(405, &json!({"error": "use GET"}));
+                }
+                crate::explorer::handle_api_chains(self, host)
+            }
+            Route::ExploreApiChainBlocks(ref id) => {
+                if !method.eq_ignore_ascii_case("GET") {
+                    return RpcResponse::json_value(405, &json!({"error": "use GET"}));
+                }
+                crate::explorer::handle_api_chain_blocks(self, host, id, query)
+            }
+            Route::ExploreApiChainBlock(ref id, ref selector) => {
+                if !method.eq_ignore_ascii_case("GET") {
+                    return RpcResponse::json_value(405, &json!({"error": "use GET"}));
+                }
+                crate::explorer::handle_api_chain_block(self, host, id, selector)
+            }
+            Route::Chains => RpcResponse::json_value(200, &self.chains_json()),
             Route::Health => {
                 let (status, body) = self.health();
-                (status, to_bytes(&body))
+                RpcResponse::json_value(status, &body)
             }
-            Route::Committee => (200, to_bytes(&self.committee_json())),
-            Route::CloudState => (200, to_bytes(&self.cloud_state_json())),
+            Route::Committee => RpcResponse::json_value(200, &self.committee_json()),
+            Route::CloudState => RpcResponse::json_value(200, &self.cloud_state_json()),
             Route::ChainHealth(ref alias) => {
                 if let Some(vm) = self.chain(alias) {
                     let healthy = vm.health().is_ok();
                     let status = if healthy { 200 } else { 503 };
-                    (
+                    RpcResponse::json_value(
                         status,
-                        to_bytes(&json!({
+                        &json!({
                             "chain": alias,
                             "healthy": healthy,
-                        })),
+                        }),
                     )
                 } else {
-                    (404, to_bytes(&json!({"error": format!("no such chain: {alias}")})))
+                    RpcResponse::json_value(
+                        404,
+                        &json!({"error": format!("no such chain: {alias}")}),
+                    )
                 }
             }
             Route::Node | Route::Chain(_) if !method.eq_ignore_ascii_case("POST") => {
-                (405, to_bytes(&json!({"error": "use POST"})))
+                RpcResponse::json_value(405, &json!({"error": "use POST"}))
             }
             Route::Chain(ref alias) if self.chain(alias).is_none() && self.archive.is_none() => {
                 let id = serde_json::from_slice::<Value>(body).ok().and_then(|v| v.get("id").cloned());
-                (404, to_bytes(&fail(id, code::NO_METHOD, &format!("no such chain: {alias}"))))
+                RpcResponse::json_value(
+                    404,
+                    &fail(id, code::NO_METHOD, &format!("no such chain: {alias}")),
+                )
             }
             Route::Node | Route::Chain(_) => {
                 if body.len() > BODY_MAX {
-                    return (413, to_bytes(&json!({"error": reason(413)})));
+                    return RpcResponse::json_value(413, &json!({"error": reason(413)}));
                 }
                 let alias = match &target {
                     Route::Chain(a) => Some(a.clone()),
                     _ => None,
                 };
                 let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
-                    return (200, to_bytes(&fail(None, code::PARSE, "not JSON")));
+                    return RpcResponse::json_value(200, &fail(None, code::PARSE, "not JSON"));
                 };
                 let answer = match &parsed {
                     Value::Array(batch) if batch.len() > BATCH_MAX => {
@@ -926,19 +1068,19 @@ impl Rpc {
                             .filter_map(|one| self.answer(alias.as_deref(), one))
                             .collect();
                         if answers.is_empty() {
-                            return (204, Vec::new());
+                            return RpcResponse::empty(204);
                         }
                         Value::Array(answers)
                     }
                     Value::Object(_) => match self.answer(alias.as_deref(), &parsed) {
                         Some(a) => a,
-                        None => return (204, Vec::new()),
+                        None => return RpcResponse::empty(204),
                     },
                     _ => fail(None, code::REQUEST, "a request is an object or an array"),
                 };
-                (200, to_bytes(&answer))
+                RpcResponse::json_value(200, &answer)
             }
-            Route::Unknown => (404, to_bytes(&json!({"error": "no such endpoint"}))),
+            Route::Unknown => RpcResponse::json_value(404, &json!({"error": "no such endpoint"})),
         }
     }
 }
@@ -1033,6 +1175,7 @@ impl Drop for Serving {
 struct Request {
     method: String,
     path: String,
+    host: Option<String>,
     body: Vec<u8>,
 }
 
@@ -1050,17 +1193,28 @@ fn serve(node: &Rpc, stream: TcpStream) -> std::io::Result<()> {
         Err(status) => return respond(&stream, status, &json!({"error": reason(status)})),
     };
 
-    let (status, body) = node.dispatch(&request.method, &request.path, &request.body);
-    if status == 204 && body.is_empty() {
+    let resp = node.dispatch_http(
+        &request.method,
+        &request.path,
+        request.host.as_deref(),
+        &request.body,
+    );
+    if resp.status == 204 && resp.body.is_empty() {
         return respond_empty(&stream);
     }
-    respond_bytes(&stream, status, &body)
+    respond_http(&stream, &resp)
 }
 
 /// Where a path points.
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     Directory,
+    ExploreOverview,
+    ExploreChain(String),
+    ExploreBlock(String, String),
+    ExploreApiChains,
+    ExploreApiChainBlocks(String),
+    ExploreApiChainBlock(String, String),
     Chains,
     Health,
     Committee,
@@ -1069,6 +1223,18 @@ enum Route {
     Node,
     Chain(String),
     Unknown,
+}
+
+fn is_safe_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= ALIAS_MAX
+        && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_safe_block_ref(selector: &str) -> bool {
+    !selector.is_empty()
+        && selector.len() <= 66
+        && selector.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Resolve a path.
@@ -1083,13 +1249,26 @@ fn route(path: &str) -> Route {
     // an encoded slash — is refused here, because a name this node does not
     // serve is forwarded to the archive in a path of its own.
     if let ["v1", "bc" | "chain", alias, ..] | ["ext", "bc", alias, ..] = parts.as_slice() {
-        let named = alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !named || alias.len() > ALIAS_MAX {
+        if !is_safe_alias(alias) {
             return Route::Unknown;
         }
     }
     match parts.as_slice() {
         [] => Route::Directory,
+        ["explore"] | ["explorer"] => Route::ExploreOverview,
+        ["chain", id] if is_safe_alias(id) => Route::ExploreChain(id.to_ascii_uppercase()),
+        ["chain", id, "block", selector] if is_safe_alias(id) && is_safe_block_ref(selector) => {
+            Route::ExploreBlock(id.to_ascii_uppercase(), selector.to_string())
+        }
+        ["v1", "explore", "chains"] => Route::ExploreApiChains,
+        ["v1", "explore", "chain", id, "blocks"] if is_safe_alias(id) => {
+            Route::ExploreApiChainBlocks(id.to_ascii_uppercase())
+        }
+        ["v1", "explore", "chain", id, "block", selector]
+            if is_safe_alias(id) && is_safe_block_ref(selector) =>
+        {
+            Route::ExploreApiChainBlock(id.to_ascii_uppercase(), selector.to_string())
+        }
         ["v1", "chains"] => Route::Chains,
         ["v1", "health"] | ["health"] | ["healthz"] => Route::Health,
         ["v1", "committee"] => Route::Committee,
@@ -1126,9 +1305,11 @@ fn read_request(stream: &TcpStream) -> Result<Request, u16> {
         return Err(400);
     }
 
-    // The headers. Only the length matters here, but they are all read so the
-    // body starts where it should.
+    // The headers. Capture `Content-Length` and `Host` / `X-Forwarded-Host`
+    // (for white-label explorer brand isolation).
     let mut length = 0usize;
+    let mut host: Option<String> = None;
+    let mut forwarded_host: Option<String> = None;
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|_| 400u16)?;
@@ -1139,9 +1320,15 @@ fn read_request(stream: &TcpStream) -> Result<Request, u16> {
         if head.len() > HEAD_MAX {
             return Err(431);
         }
-        if let Some(v) = line.split_once(':') {
-            if v.0.trim().eq_ignore_ascii_case("content-length") {
-                length = v.1.trim().parse().map_err(|_| 400u16)?;
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                length = v.parse().map_err(|_| 400u16)?;
+            } else if k.eq_ignore_ascii_case("x-forwarded-host") && !v.is_empty() {
+                forwarded_host = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("host") && !v.is_empty() {
+                host = Some(v.to_string());
             }
         }
     }
@@ -1153,14 +1340,16 @@ fn read_request(stream: &TcpStream) -> Result<Request, u16> {
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).map_err(|_| 400u16)?;
 
-    Ok(Request { method, path, body })
+    Ok(Request { method, path, host: forwarded_host.or(host), body })
 }
 
 fn reason(status: u16) -> &'static str {
     match status {
+        200 => "OK",
+        204 => "No Content",
         400 => "malformed request",
         404 => "not found",
-        405 => "use POST",
+        405 => "method not allowed",
         413 => "request too large",
         431 => "headers too large",
         503 => "unhealthy",
@@ -1170,17 +1359,31 @@ fn reason(status: u16) -> &'static str {
 
 fn respond(stream: &TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
     let body = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    respond_bytes(stream, status, &body)
+    respond_http(stream, &RpcResponse::json(status, body))
 }
 
-fn respond_bytes(mut stream: &TcpStream, status: u16, body: &[u8]) -> std::io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        reason(status),
-        body.len()
-    )?;
-    stream.write_all(body)?;
+fn respond_http(mut stream: &TcpStream, resp: &RpcResponse) -> std::io::Result<()> {
+    if resp.is_html() {
+        write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {}\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.status,
+            reason(resp.status),
+            resp.content_type,
+            crate::explorer::HTML_CSP,
+            resp.body.len()
+        )?;
+    } else {
+        write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.status,
+            reason(resp.status),
+            resp.content_type,
+            resp.body.len()
+        )?;
+    }
+    stream.write_all(&resp.body)?;
     stream.flush()
 }
 
