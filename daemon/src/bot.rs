@@ -9,12 +9,12 @@
 
 use crate::engine::{self, Engine};
 use crate::ledger::Ledger;
+use crate::local_db::{open_keyspace, open_local_db, zapdb_io};
 use crate::me;
 use crate::paths;
 use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Child;
 use tokio::sync::Mutex;
+use zapdb::{Database, Keyspace};
 
 const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 static BOT_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -129,9 +130,15 @@ pub struct RunBotReq {
     pub task_queue: Option<String>,
 }
 
+struct BotStore {
+    _db: Database,
+    bots: Keyspace,
+    bot_runs: Keyspace,
+}
+
 pub struct Bot {
     db_path: PathBuf,
-    conn: StdMutex<Option<Connection>>,
+    store: StdMutex<Option<BotStore>>,
     ledger: Arc<Ledger>,
     engine: Arc<Engine>,
     gateway_child: Mutex<Option<Child>>,
@@ -141,7 +148,7 @@ pub struct Bot {
 
 impl Bot {
     pub fn new(ledger: Arc<Ledger>, engine: Arc<Engine>) -> Self {
-        Self::with_db_path(paths::data().join("bot").join("state.sqlite"), ledger, engine, None)
+        Self::with_db_path(paths::data().join("bot").join("zapdb"), ledger, engine, None)
     }
 
     pub fn with_db_path(
@@ -152,7 +159,7 @@ impl Bot {
     ) -> Self {
         Self {
             db_path,
-            conn: StdMutex::new(None),
+            store: StdMutex::new(None),
             ledger,
             engine,
             gateway_child: Mutex::new(None),
@@ -173,101 +180,73 @@ impl Bot {
             .to_string()
     }
 
-    fn with_db<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let mut guard = self.conn.lock().unwrap();
+    fn with_db<T>(&self, f: impl FnOnce(&BotStore) -> io::Result<T>) -> io::Result<T> {
+        let mut guard = self.store.lock().unwrap();
         if guard.is_none() {
-            if let Some(parent) = self.db_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let c = Connection::open(&self.db_path).map_err(io::Error::other)?;
-            c.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
-                 CREATE TABLE IF NOT EXISTS bots (
-                     id TEXT PRIMARY KEY,
-                     updated_at INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS bot_runs (
-                     id TEXT PRIMARY KEY,
-                     created_at INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );",
-            )
-            .map_err(io::Error::other)?;
-            *guard = Some(c);
+            let db = open_local_db(&self.db_path)?;
+            let bots = open_keyspace(&db, "bots")?;
+            let bot_runs = open_keyspace(&db, "bot_runs")?;
+            *guard = Some(BotStore {
+                _db: db,
+                bots,
+                bot_runs,
+            });
         }
         f(guard.as_ref().unwrap())
     }
 
     pub fn list_bots(&self) -> io::Result<Vec<BotRecord>> {
-        self.with_db(|c| {
-            let mut stmt = c
-                .prepare("SELECT payload FROM bots ORDER BY updated_at DESC")
-                .map_err(io::Error::other)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(io::Error::other)?;
+        self.with_db(|s| {
             let mut out = Vec::new();
-            for row in rows {
-                if let Ok(b) = serde_json::from_str::<BotRecord>(&row.map_err(io::Error::other)?) {
+            for item in s.bots.iter() {
+                let raw = item.value().map_err(zapdb_io)?;
+                if let Ok(b) = serde_json::from_slice::<BotRecord>(raw.as_ref()) {
                     out.push(b);
                 }
             }
+            out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
             Ok(out)
         })
     }
 
     pub fn get_bot(&self, id: &str) -> io::Result<Option<BotRecord>> {
-        self.with_db(|c| {
-            let raw: Option<String> = c
-                .query_row("SELECT payload FROM bots WHERE id = ?1", params![id], |r| r.get(0))
-                .optional()
-                .map_err(io::Error::other)?;
-            Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+        self.with_db(|s| {
+            let raw = s.bots.get(id.as_bytes()).map_err(zapdb_io)?;
+            Ok(raw.and_then(|v| serde_json::from_slice(v.as_ref()).ok()))
         })
     }
 
     fn save_bot(&self, bot: &BotRecord) -> io::Result<()> {
-        let raw = serde_json::to_string(bot).map_err(io::Error::other)?;
-        self.with_db(|c| {
-            c.execute(
-                "INSERT INTO bots (id, updated_at, payload) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload",
-                params![bot.id, bot.updated_at, raw],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
+        let raw = serde_json::to_vec(bot).map_err(io::Error::other)?;
+        self.with_db(|s| s.bots.insert(bot.id.as_bytes(), raw).map_err(zapdb_io))
+    }
+
+    fn delete_bot(&self, id: &str) -> io::Result<bool> {
+        self.with_db(|s| {
+            if !s.bots.contains_key(id.as_bytes()).map_err(zapdb_io)? {
+                return Ok(false);
+            }
+            s.bots.remove(id.as_bytes()).map_err(zapdb_io)?;
+            Ok(true)
         })
     }
 
     fn save_run(&self, run: &BotRunRecord) -> io::Result<()> {
-        let raw = serde_json::to_string(run).map_err(io::Error::other)?;
-        self.with_db(|c| {
-            c.execute(
-                "INSERT INTO bot_runs (id, created_at, payload) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-                params![run.id, run.created_at, raw],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
-        })
+        let raw = serde_json::to_vec(run).map_err(io::Error::other)?;
+        self.with_db(|s| s.bot_runs.insert(run.id.as_bytes(), raw).map_err(zapdb_io))
     }
 
     pub fn list_runs(&self) -> io::Result<Vec<BotRunRecord>> {
-        self.with_db(|c| {
-            let mut stmt = c
-                .prepare("SELECT payload FROM bot_runs ORDER BY created_at DESC LIMIT 200")
-                .map_err(io::Error::other)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(io::Error::other)?;
+        self.with_db(|s| {
             let mut out = Vec::new();
-            for row in rows {
-                if let Ok(r) = serde_json::from_str::<BotRunRecord>(&row.map_err(io::Error::other)?) {
+            for item in s.bot_runs.iter() {
+                let raw = item.value().map_err(zapdb_io)?;
+                if let Ok(r) = serde_json::from_slice::<BotRunRecord>(raw.as_ref()) {
                     out.push(r);
                 }
             }
+            out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+            out.truncate(200);
             Ok(out)
         })
     }
@@ -702,14 +681,7 @@ impl Bot {
                         }
                     }
                     "DELETE" => {
-                        let deleted = self
-                            .with_db(|c| {
-                                let n = c
-                                    .execute("DELETE FROM bots WHERE id = ?1", params![id])
-                                    .map_err(io::Error::other)?;
-                                Ok(n > 0)
-                            })
-                            .unwrap_or(false);
+                        let deleted = self.delete_bot(id).unwrap_or(false);
                         if !deleted {
                             return Response::error(404, &format!("bot {id} not found"));
                         }
@@ -1000,6 +972,63 @@ mod tests {
             reqs[1].0
         );
         assert_eq!(reqs[1].1["taskQueue"], "gpu");
+    }
+
+    #[tokio::test]
+    async fn bot_zapdb_persistence_ordering_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bot.zapdb");
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let pins = Arc::new(Pins::load(&dir.path().join("pins.json")));
+        let eng = Arc::new(Engine::new(pins));
+
+        {
+            let bot = Bot::with_db_path(db_path.clone(), ledger.clone(), eng.clone(), None);
+            for (id, updated_at) in [("b-old", 100), ("b-new", 300), ("b-mid", 200)] {
+                bot.save_bot(&BotRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    template: "hanzo".into(),
+                    instructions: "test".into(),
+                    model: "enso".into(),
+                    workspace: String::new(),
+                    channels: vec![],
+                    schedule_cron: None,
+                    schedule_interval: None,
+                    enabled: true,
+                    created_at: 50,
+                    updated_at,
+                })
+                .unwrap();
+            }
+            for i in 0..205i64 {
+                bot.save_run(&BotRunRecord {
+                    id: format!("run-{i:03}"),
+                    bot_id: "b-new".into(),
+                    prompt: "hi".into(),
+                    model: "enso".into(),
+                    status: "complete".into(),
+                    output: Some("ok".into()),
+                    task_activity_id: None,
+                    error: None,
+                    created_at: 1000 + i,
+                })
+                .unwrap();
+            }
+        }
+
+        // Reopen on same ZapDB directory.
+        let bot = Bot::with_db_path(db_path, ledger, eng, None);
+        let ids: Vec<String> = bot.list_bots().unwrap().into_iter().map(|b| b.id).collect();
+        assert_eq!(ids, vec!["b-new", "b-mid", "b-old"]);
+        let runs = bot.list_runs().unwrap();
+        assert_eq!(runs.len(), 200);
+        assert_eq!(runs[0].created_at, 1204);
+        assert_eq!(runs[199].created_at, 1005);
+        assert!(bot.delete_bot("b-mid").unwrap());
+        assert!(!bot.delete_bot("b-mid").unwrap());
+        assert!(bot.get_bot("b-mid").unwrap().is_none());
+        assert_eq!(bot.list_bots().unwrap().len(), 2);
     }
 
     impl BotRecord {

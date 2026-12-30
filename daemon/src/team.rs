@@ -5,19 +5,19 @@
 //!
 //! Priority 1: Proxies to a lazily started `hanzo-team` binary (`BASE_API_PREFIX=/v1/team`)
 //! or registered local `upstream` when `/v1/team/transactor` or external routes are used.
-//! Priority 2: Built-in WAL SQLite spaces, channels, human+bot threads, and Kanban board
+//! Priority 2: Built-in ZapDB spaces, channels, human+bot threads, and Kanban board
 //! tasks with automatic `hanzoai/tasks` dispatch (`gpu`) and Cloud forwarding.
 
 use crate::bot::Bot;
 use crate::cloud::Upstream;
 use crate::engine;
 use crate::ledger::Ledger;
+use crate::local_db::{open_keyspace, open_local_db, zapdb_io};
 use crate::me;
 use crate::paths;
 use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Child;
 use tokio::sync::Mutex;
+use zapdb::{Database, Keyspace};
 
 const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
 static TEAM_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -154,9 +155,17 @@ pub struct UpsertTaskReq {
     pub task_queue: Option<String>,
 }
 
+struct TeamStore {
+    _db: Database,
+    spaces: Keyspace,
+    channels: Keyspace,
+    threads: Keyspace,
+    tasks: Keyspace,
+}
+
 pub struct Team {
     db_path: PathBuf,
-    conn: StdMutex<Option<Connection>>,
+    store: StdMutex<Option<TeamStore>>,
     ledger: Arc<Ledger>,
     upstream: Upstream,
     child: Mutex<Option<Child>>,
@@ -167,7 +176,7 @@ pub struct Team {
 impl Team {
     pub fn new(ledger: Arc<Ledger>, upstream: Upstream) -> Self {
         Self::with_db_path(
-            paths::data().join("team").join("state.sqlite"),
+            paths::data().join("team").join("zapdb"),
             ledger,
             upstream,
             None,
@@ -182,7 +191,7 @@ impl Team {
     ) -> Self {
         Self {
             db_path,
-            conn: StdMutex::new(None),
+            store: StdMutex::new(None),
             ledger,
             upstream,
             child: Mutex::new(None),
@@ -203,56 +212,31 @@ impl Team {
             .to_string()
     }
 
-    fn with_db<T>(&self, f: impl FnOnce(&Connection) -> io::Result<T>) -> io::Result<T> {
-        let mut guard = self.conn.lock().unwrap();
+    fn with_db<T>(&self, f: impl FnOnce(&TeamStore) -> io::Result<T>) -> io::Result<T> {
+        let mut guard = self.store.lock().unwrap();
         if guard.is_none() {
-            if let Some(parent) = self.db_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let c = Connection::open(&self.db_path).map_err(io::Error::other)?;
-            c.execute_batch(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
-                 CREATE TABLE IF NOT EXISTS team_spaces (
-                     id TEXT PRIMARY KEY,
-                     created_at INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS team_channels (
-                     id TEXT PRIMARY KEY,
-                     space_id TEXT NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS team_threads (
-                     id TEXT PRIMARY KEY,
-                     channel_id TEXT NOT NULL,
-                     thread_id TEXT NOT NULL,
-                     created_at INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );
-                 CREATE TABLE IF NOT EXISTS team_tasks (
-                     id TEXT PRIMARY KEY,
-                     updated_at INTEGER NOT NULL,
-                     payload TEXT NOT NULL
-                 );",
-            )
-            .map_err(io::Error::other)?;
-            *guard = Some(c);
+            let db = open_local_db(&self.db_path)?;
+            let spaces = open_keyspace(&db, "team_spaces")?;
+            let channels = open_keyspace(&db, "team_channels")?;
+            let threads = open_keyspace(&db, "team_threads")?;
+            let tasks = open_keyspace(&db, "team_tasks")?;
+            *guard = Some(TeamStore {
+                _db: db,
+                spaces,
+                channels,
+                threads,
+                tasks,
+            });
         }
         f(guard.as_ref().unwrap())
     }
 
     pub fn health(&self) -> Value {
         let (spaces, tasks) = self
-            .with_db(|c| {
-                let s: i64 = c
-                    .query_row("SELECT COUNT(*) FROM team_spaces", [], |r| r.get(0))
-                    .unwrap_or(0);
-                let t: i64 = c
-                    .query_row("SELECT COUNT(*) FROM team_tasks", [], |r| r.get(0))
-                    .unwrap_or(0);
-                Ok((s, t))
+            .with_db(|s| {
+                let sp = s.spaces.len().map_err(zapdb_io)? as i64;
+                let tk = s.tasks.len().map_err(zapdb_io)? as i64;
+                Ok((sp, tk))
             })
             .unwrap_or((0, 0));
         let up = self.upstream.lock().unwrap().map(|a| a.to_string());
@@ -303,39 +287,28 @@ impl Team {
     }
 
     pub fn append_message(&self, msg: &ThreadMessage) -> io::Result<()> {
-        let raw = serde_json::to_string(msg).map_err(io::Error::other)?;
-        self.with_db(|c| {
-            c.execute(
-                "INSERT INTO team_threads (id, channel_id, thread_id, created_at, payload)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![msg.id, msg.channel_id, msg.thread_id, msg.created_at, raw],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
+        let raw = serde_json::to_vec(msg).map_err(io::Error::other)?;
+        self.with_db(|s| {
+            if s.threads.contains_key(msg.id.as_bytes()).map_err(zapdb_io)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("thread message {} already exists", msg.id),
+                ));
+            }
+            s.threads.insert(msg.id.as_bytes(), raw).map_err(zapdb_io)
         })
     }
 
     pub fn get_task(&self, id: &str) -> io::Result<Option<BoardTask>> {
-        self.with_db(|c| {
-            let raw: Option<String> = c
-                .query_row("SELECT payload FROM team_tasks WHERE id = ?1", params![id], |r| r.get(0))
-                .optional()
-                .map_err(io::Error::other)?;
-            Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+        self.with_db(|s| {
+            let raw = s.tasks.get(id.as_bytes()).map_err(zapdb_io)?;
+            Ok(raw.and_then(|v| serde_json::from_slice(v.as_ref()).ok()))
         })
     }
 
     fn save_task(&self, task: &BoardTask) -> io::Result<()> {
-        let raw = serde_json::to_string(task).map_err(io::Error::other)?;
-        self.with_db(|c| {
-            c.execute(
-                "INSERT INTO team_tasks (id, updated_at, payload) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload",
-                params![task.id, task.updated_at, raw],
-            )
-            .map_err(io::Error::other)?;
-            Ok(())
-        })
+        let raw = serde_json::to_vec(task).map_err(io::Error::other)?;
+        self.with_db(|s| s.tasks.insert(task.id.as_bytes(), raw).map_err(zapdb_io))
     }
 
     pub async fn upsert_task(
@@ -495,19 +468,15 @@ impl Team {
 
         if path == "/v1/team/spaces" {
             return match method {
-                "GET" => match self.with_db(|c| {
-                    let mut stmt = c
-                        .prepare("SELECT payload FROM team_spaces ORDER BY created_at ASC")
-                        .map_err(io::Error::other)?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(io::Error::other)?;
+                "GET" => match self.with_db(|s| {
                     let mut out = Vec::new();
-                    for r in rows {
-                        if let Ok(s) = serde_json::from_str::<TeamSpace>(&r.map_err(io::Error::other)?) {
-                            out.push(s);
+                    for item in s.spaces.iter() {
+                        let raw = item.value().map_err(zapdb_io)?;
+                        if let Ok(sp) = serde_json::from_slice::<TeamSpace>(raw.as_ref()) {
+                            out.push(sp);
                         }
                     }
+                    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
                     Ok(out)
                 }) {
                     Ok(spaces) => Response::json(200, &json!({ "spaces": spaces })),
@@ -524,14 +493,11 @@ impl Team {
                         description: parsed.description,
                         created_at: now_secs(),
                     };
-                    let raw = serde_json::to_string(&space).unwrap_or_default();
-                    if let Err(e) = self.with_db(|c| {
-                        c.execute(
-                            "INSERT OR REPLACE INTO team_spaces (id, created_at, payload) VALUES (?1, ?2, ?3)",
-                            params![space.id, space.created_at, raw],
-                        )
-                        .map_err(io::Error::other)?;
-                        Ok(())
+                    let raw = serde_json::to_vec(&space).unwrap_or_default();
+                    if let Err(e) = self.with_db(|s| {
+                        s.spaces
+                            .insert(space.id.as_bytes(), raw)
+                            .map_err(zapdb_io)
                     }) {
                         return Response::error(500, &e.to_string());
                     }
@@ -544,19 +510,15 @@ impl Team {
 
         if path == "/v1/team/channels" {
             return match method {
-                "GET" => match self.with_db(|c| {
-                    let mut stmt = c
-                        .prepare("SELECT payload FROM team_channels ORDER BY created_at ASC")
-                        .map_err(io::Error::other)?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(io::Error::other)?;
+                "GET" => match self.with_db(|s| {
                     let mut out = Vec::new();
-                    for r in rows {
-                        if let Ok(ch) = serde_json::from_str::<TeamChannel>(&r.map_err(io::Error::other)?) {
+                    for item in s.channels.iter() {
+                        let raw = item.value().map_err(zapdb_io)?;
+                        if let Ok(ch) = serde_json::from_slice::<TeamChannel>(raw.as_ref()) {
                             out.push(ch);
                         }
                     }
+                    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
                     Ok(out)
                 }) {
                     Ok(channels) => Response::json(200, &json!({ "channels": channels })),
@@ -574,14 +536,11 @@ impl Team {
                         topic: parsed.topic,
                         created_at: now_secs(),
                     };
-                    let raw = serde_json::to_string(&ch).unwrap_or_default();
-                    if let Err(e) = self.with_db(|c| {
-                        c.execute(
-                            "INSERT OR REPLACE INTO team_channels (id, space_id, created_at, payload) VALUES (?1, ?2, ?3, ?4)",
-                            params![ch.id, ch.space_id, ch.created_at, raw],
-                        )
-                        .map_err(io::Error::other)?;
-                        Ok(())
+                    let raw = serde_json::to_vec(&ch).unwrap_or_default();
+                    if let Err(e) = self.with_db(|s| {
+                        s.channels
+                            .insert(ch.id.as_bytes(), raw)
+                            .map_err(zapdb_io)
                     }) {
                         return Response::error(500, &e.to_string());
                     }
@@ -593,19 +552,16 @@ impl Team {
 
         if path == "/v1/team/threads" {
             return match method {
-                "GET" => match self.with_db(|c| {
-                    let mut stmt = c
-                        .prepare("SELECT payload FROM team_threads ORDER BY created_at ASC LIMIT 500")
-                        .map_err(io::Error::other)?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(io::Error::other)?;
+                "GET" => match self.with_db(|s| {
                     let mut out = Vec::new();
-                    for r in rows {
-                        if let Ok(m) = serde_json::from_str::<ThreadMessage>(&r.map_err(io::Error::other)?) {
+                    for item in s.threads.iter() {
+                        let raw = item.value().map_err(zapdb_io)?;
+                        if let Ok(m) = serde_json::from_slice::<ThreadMessage>(raw.as_ref()) {
                             out.push(m);
                         }
                     }
+                    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+                    out.truncate(500);
                     Ok(out)
                 }) {
                     Ok(messages) => Response::json(200, &json!({ "messages": messages })),
@@ -637,19 +593,16 @@ impl Team {
 
         if path == "/v1/team/tasks" {
             return match method {
-                "GET" => match self.with_db(|c| {
-                    let mut stmt = c
-                        .prepare("SELECT payload FROM team_tasks ORDER BY updated_at DESC LIMIT 500")
-                        .map_err(io::Error::other)?;
-                    let rows = stmt
-                        .query_map([], |r| r.get::<_, String>(0))
-                        .map_err(io::Error::other)?;
+                "GET" => match self.with_db(|s| {
                     let mut out = Vec::new();
-                    for r in rows {
-                        if let Ok(t) = serde_json::from_str::<BoardTask>(&r.map_err(io::Error::other)?) {
+                    for item in s.tasks.iter() {
+                        let raw = item.value().map_err(zapdb_io)?;
+                        if let Ok(t) = serde_json::from_slice::<BoardTask>(raw.as_ref()) {
                             out.push(t);
                         }
                     }
+                    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+                    out.truncate(500);
                     Ok(out)
                 }) {
                     Ok(tasks) => Response::json(200, &json!({ "tasks": tasks })),
@@ -871,5 +824,125 @@ mod tests {
         assert_eq!(res["task_id"], "t-1");
         let updated = team.get_task("t-1").unwrap().unwrap();
         assert_eq!(updated.status, "done");
+    }
+
+    #[tokio::test]
+    async fn team_zapdb_spaces_channels_threads_and_persistence_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("team.zapdb");
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+        let upstream: Upstream = Arc::new(StdMutex::new(None));
+
+        {
+            let team = Team::with_db_path(db_path.clone(), ledger.clone(), upstream.clone(), None);
+            let r_sp = team
+                .handle(
+                    "z/admin",
+                    Request {
+                        method: "POST".into(),
+                        target: "/v1/team/spaces".into(),
+                        headers: vec![],
+                        body: serde_json::to_vec(&json!({"id": "sp-1", "name": "Core"})).unwrap(),
+                    },
+                )
+                .await;
+            assert_eq!(r_sp.status, 201);
+
+            let r_ch = team
+                .handle(
+                    "z/admin",
+                    Request {
+                        method: "POST".into(),
+                        target: "/v1/team/channels".into(),
+                        headers: vec![],
+                        body: serde_json::to_vec(&json!({"id": "ch-1", "space_id": "sp-1", "name": "eng"})).unwrap(),
+                    },
+                )
+                .await;
+            assert_eq!(r_ch.status, 201);
+
+            let msg = ThreadMessage {
+                id: "m-1".into(),
+                channel_id: "ch-1".into(),
+                thread_id: "thr-1".into(),
+                author: "z".into(),
+                author_kind: "human".into(),
+                content: "hello zapdb".into(),
+                created_at: 100,
+            };
+            team.append_message(&msg).unwrap();
+            // Duplicate message id is rejected.
+            assert_eq!(
+                team.append_message(&msg).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            team.save_task(&BoardTask {
+                id: "t-old".into(),
+                space_id: "sp-1".into(),
+                channel_id: "ch-1".into(),
+                thread_id: "thr-1".into(),
+                title: "old".into(),
+                description: String::new(),
+                status: "todo".into(),
+                assignee: None,
+                bot_id: None,
+                task_activity_id: None,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+            team.save_task(&BoardTask {
+                id: "t-new".into(),
+                space_id: "sp-1".into(),
+                channel_id: "ch-1".into(),
+                thread_id: "thr-1".into(),
+                title: "new".into(),
+                description: String::new(),
+                status: "done".into(),
+                assignee: None,
+                bot_id: None,
+                task_activity_id: None,
+                created_at: 20,
+                updated_at: 99,
+            })
+            .unwrap();
+        }
+
+        // Reopen on same ZapDB directory and verify counts, ordering, and records.
+        let team = Team::with_db_path(db_path, ledger, upstream, None);
+        let h = team.health();
+        assert_eq!(h["spaces"], 1);
+        assert_eq!(h["tasks"], 2);
+
+        let r_tasks = team
+            .handle(
+                "z/admin",
+                Request {
+                    method: "GET".into(),
+                    target: "/v1/team/tasks".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await;
+        assert_eq!(r_tasks.status, 200);
+        let tasks_v: Value = serde_json::from_slice(&r_tasks.body).unwrap();
+        assert_eq!(tasks_v["tasks"][0]["id"], "t-new");
+        assert_eq!(tasks_v["tasks"][1]["id"], "t-old");
+
+        let r_msgs = team
+            .handle(
+                "z/admin",
+                Request {
+                    method: "GET".into(),
+                    target: "/v1/team/threads".into(),
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .await;
+        assert_eq!(r_msgs.status, 200);
+        let msgs_v: Value = serde_json::from_slice(&r_msgs.body).unwrap();
+        assert_eq!(msgs_v["messages"][0]["content"], "hello zapdb");
     }
 }

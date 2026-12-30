@@ -38,8 +38,6 @@ hanzo-gen = { git = "https://github.com/hanzoai/gen", rev = "5ab99a30a2e6cc3e039
 dev-protocol = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
 dev-core = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
 dev-orchestrator = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
-# Persistent event-sourced SQLite store for native Dev sessions, snapshots, and action ledger.
-rusqlite = { version = "0.32", features = ["bundled"] }
 # The /v1/chain route: embedded unified 9-chain validator (`hanzo-chain` / `lux-node`) plus `steward` custody.
 steward = { path = "../chain/steward" }
 hanzo-chain = { path = "../chain" }

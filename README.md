@@ -197,7 +197,7 @@ hanzo-chain: --rpc and --mesh cannot be one address
 ### Build Prerequisites
 
 - Rust 1.85+ (`cargo`, `rustc`)
-- C/C++ compiler toolchain + `cmake` (`aws-lc-rs` and bundled `rusqlite`)
+- C/C++ compiler toolchain + `cmake` (`aws-lc-rs`)
 - On Windows (`x86_64-pc-windows-msvc`): `nasm` (when building `aws-lc-rs` assembly targets)
 
 ```bash
