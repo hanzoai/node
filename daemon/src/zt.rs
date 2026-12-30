@@ -11,6 +11,9 @@
 //! Activation:
 //! - Opt-in via `HANZOD_ZT=1|true|on|yes` or `hanzod.json` `zt.enabled == true`
 //!   (explicitly disabled if `HANZOD_ZT=0|false|off|no` or `zt.enabled == false`).
+//! - Hosting: `zt.host` or `HANZOD_ZT_HOST` yes serves every service the identity
+//!   may bind, no serves none. With neither, a computer a person linked serves
+//!   its own service only, and any other node serves none.
 //! - Resolves `zt` binary (`HANZO_ZT_BIN`, `PATH`, `~/.local/bin/zt`, `~/.hanzo/bin/zt`)
 //!   and token command (`HANZOD_ZT_TOKEN_COMMAND`, `HANZO_TOKEN_COMMAND`, or
 //!   executable `~/.hanzo/link/token`).
@@ -63,8 +66,39 @@ pub struct ZtConfig {
     pub token_command: String,
     pub proxies: Vec<String>,
     pub dial_only: bool,
-    pub host: bool,
+    /// What `zt.host` or `HANZOD_ZT_HOST` says; `None` when neither does.
+    pub host: Option<bool>,
     pub consensus_peers: Vec<String>,
+}
+
+/// The person whose token `zt` signs in with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    /// This computer's own service, once it is linked.
+    pub service: Option<String>,
+}
+
+/// `None` unless `token` is a person's: an application's is not.
+fn person(token: &str, device: Option<&str>) -> Option<Person> {
+    if crate::me::is_fleet_application_jwt(token) {
+        return None;
+    }
+    let org = crate::me::token_org(token)?;
+    Some(Person {
+        service: device.map(|id| crate::org::service(id, &org)),
+    })
+}
+
+/// Who holds `token_command`'s token now; `Err` when it yields none.
+async fn holder(token_command: String) -> Result<Option<Person>, ()> {
+    tokio::task::spawn_blocking(move || {
+        let token = crate::me::command_token(&token_command).ok_or(())?;
+        let device = crate::machine::key_path()
+            .and_then(|key| crate::machine::advertised(&crate::engine::config_path(), &key));
+        Ok(person(&token, device.as_ref().map(|l| l.id.as_str())))
+    })
+    .await
+    .unwrap_or(Err(()))
 }
 
 #[derive(Debug, Clone)]
@@ -135,16 +169,27 @@ pub fn host_args(controller: &str, token_command: &str) -> Vec<String> {
 }
 
 /// Build the argv passed to `zt`:
-/// - when `proxies` is empty and `host` is explicitly true (without `dial_only`):
-///   `zt tunnel host ...` for dedicated bare-metal service hosting.
-/// - when `proxies` is empty by default (`!host` or `dial_only`):
-///   `zt tunnel proxy --bind 127.0.0.1 --dial-only ...` so bare-metal nodes never
-///   bind `#all` cluster-internal `.svc.cluster.local` services.
-/// - when `proxies` is non-empty: `zt tunnel proxy --bind 127.0.0.1 [--dial-only] ... <service:port...>`
-///   exposing dialed peer services strictly on loopback (`127.0.0.1`).
-pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
-    if cfg.proxies.is_empty() && cfg.host && !cfg.dial_only {
-        return host_args(&cfg.controller, &cfg.token_command);
+/// - no proxies and `host` yes: `zt tunnel host`, serving everything bound.
+/// - no proxies, `host` unset, `person` linked: `zt tunnel host <service>`,
+///   serving this computer's own service only.
+/// - no proxies otherwise: `zt tunnel proxy --bind 127.0.0.1 --dial-only`.
+/// - proxies: `zt tunnel proxy --bind 127.0.0.1 [--dial-only] <service:port...>`.
+///   It hosts too, so it is dial-only when `host` is no, and when `host` is unset
+///   and the token is a person's.
+///
+/// `dial_only` always hosts nothing.
+pub fn tunnel_args(cfg: &ZtConfig, person: Option<&Person>) -> Vec<String> {
+    let refused = cfg.host == Some(false) || (cfg.host.is_none() && person.is_some());
+    if cfg.proxies.is_empty() && !cfg.dial_only {
+        if cfg.host == Some(true) {
+            return host_args(&cfg.controller, &cfg.token_command);
+        }
+        let own = person.and_then(|p| p.service.clone());
+        if let (None, Some(service)) = (cfg.host, own) {
+            let mut args = host_args(&cfg.controller, &cfg.token_command);
+            args.push(service);
+            return args;
+        }
     }
     let mut args = vec![
         "tunnel".into(),
@@ -152,7 +197,7 @@ pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
         "--bind".into(),
         "127.0.0.1".into(),
     ];
-    if cfg.proxies.is_empty() || cfg.dial_only {
+    if cfg.proxies.is_empty() || cfg.dial_only || refused {
         args.push("--dial-only".into());
     }
     args.extend([
@@ -163,6 +208,17 @@ pub fn tunnel_args(cfg: &ZtConfig) -> Vec<String> {
     ]);
     args.extend(cfg.proxies.iter().cloned());
     args
+}
+
+/// The name a set of `zt` arguments goes by in logs and status.
+fn mode(args: &[String]) -> &'static str {
+    if args.iter().any(|a| a == "--dial-only") {
+        "dial-only"
+    } else if args.get(1).is_some_and(|a| a == "host") {
+        "host"
+    } else {
+        "proxy+host"
+    }
 }
 
 fn env_enabled(var: Option<&str>) -> Option<bool> {
@@ -484,7 +540,7 @@ fn resolve_config_with(
         .trim_end_matches('/')
         .to_string();
     let dial_only = env_enabled(env_dial_only).or(section.dial_only).unwrap_or(false);
-    let host = env_enabled(env_host).or(section.host).unwrap_or(false);
+    let host = env_enabled(env_host).or(section.host);
     let consensus_peers =
         parse_consensus_peers(env_consensus_peers, section.consensus_peers.as_deref());
     let self_node = env_node
@@ -570,30 +626,32 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
     let stopped_bg = Arc::clone(&stopped);
     let wake_bg = Arc::clone(&wake);
 
-    let mode = if cfg.proxies.is_empty() && cfg.host && !cfg.dial_only {
-        "host"
-    } else if cfg.proxies.is_empty() || cfg.dial_only {
-        "dial-only"
-    } else {
-        "proxy+host"
-    };
     set_status(|s| {
         s.status = "starting".into();
-        s.mode = mode.into();
         s.controller = cfg.controller.clone();
         s.bin = cfg.bin.display().to_string();
         s.pid = None;
         s.proxies = cfg.proxies.clone();
-        s.dial_only = cfg.proxies.is_empty() || cfg.dial_only;
         s.consensus_peers = cfg.consensus_peers.clone();
         s.last_error = None;
     });
 
     let task = tokio::spawn(async move {
         let mut backoff = FIRST_BACKOFF;
-        let args = tunnel_args(&cfg);
+        // A link made, or lost, after start changes what this computer serves.
+        let mut links = crate::sync::link_changes();
+        let mut person = None;
 
         while !stopped_bg.load(Ordering::Relaxed) {
+            if let Ok(now) = holder(cfg.token_command.clone()).await {
+                person = now;
+            }
+            let args = tunnel_args(&cfg, person.as_ref());
+            let mode = mode(&args);
+            set_status(|s| {
+                s.mode = mode.into();
+                s.dial_only = mode == "dial-only";
+            });
             let mut cmd = proc::bg_tokio_cmd(&cfg.bin);
             cmd.args(&args).stdin(Stdio::null()).kill_on_drop(true);
             let log_path = paths::data().join("zt.log");
@@ -618,7 +676,22 @@ pub fn maybe_spawn(root_cfg: &Value) -> Option<ZtHandle> {
                         pid, cfg.controller
                     );
                     let started_at = std::time::Instant::now();
+                    let changed = async {
+                        while links.changed().await.is_ok() {
+                            if let Ok(now) = holder(cfg.token_command.clone()).await {
+                                if tunnel_args(&cfg, now.as_ref()) != args {
+                                    return;
+                                }
+                            }
+                        }
+                        std::future::pending::<()>().await
+                    };
                     tokio::select! {
+                        _ = changed => {
+                            crate::proc::terminate(&mut child, Duration::from_secs(2)).await;
+                            backoff = FIRST_BACKOFF;
+                            continue;
+                        }
                         status = child.wait() => {
                             let msg = match status {
                                 Ok(st) => format!("exited with {st}"),
@@ -747,7 +820,7 @@ mod tests {
         assert!(!resolved.dial_only);
         assert_eq!(resolved.proxies, vec!["chain-dgx-0.hanzo:29650", "chain-evo-0.hanzo:29640"]);
         assert_eq!(
-            tunnel_args(&resolved),
+            tunnel_args(&resolved, None),
             vec![
                 "tunnel",
                 "proxy",
@@ -812,7 +885,7 @@ mod tests {
         // Self seat (isis) must never dial itself.
         assert!(!resolved.proxies.iter().any(|p| p.contains("-isis")));
 
-        let args = tunnel_args(&resolved);
+        let args = tunnel_args(&resolved, None);
         assert!(args.contains(&"--dial-only".to_string()));
         assert!(args.contains(&"https://api.hanzo.ai/v1/zt".to_string()));
 
@@ -902,9 +975,9 @@ mod tests {
         )
         .expect("zt auto-discovers without HANZOD_ZT env");
         assert_eq!(cfg.token_command, fake_tok.to_str().unwrap());
-        assert!(!cfg.host);
+        assert_eq!(cfg.host, None);
         assert_eq!(
-            tunnel_args(&cfg),
+            tunnel_args(&cfg, None),
             vec![
                 "tunnel",
                 "proxy",
@@ -934,9 +1007,9 @@ mod tests {
             Some(dir.path()),
         )
         .expect("explicit host opt-in resolves");
-        assert!(hosted.host);
+        assert_eq!(hosted.host, Some(true));
         assert_eq!(
-            tunnel_args(&hosted),
+            tunnel_args(&hosted, None),
             host_args(DEFAULT_CONTROLLER, fake_tok.to_str().unwrap())
         );
     }
@@ -976,7 +1049,70 @@ mod tests {
             .unwrap()
         };
         for cfg in [resolve(false, None), resolve(true, Some("0"))] {
-            assert!(tunnel_args(&cfg).contains(&"--dial-only".to_string()));
+            for who in [None, Some(&mine())] {
+                assert!(tunnel_args(&cfg, who).contains(&"--dial-only".to_string()));
+            }
         }
+    }
+
+    fn mine() -> Person {
+        Person {
+            service: Some("dev-0a1b-computer.acme".into()),
+        }
+    }
+
+    fn jwt(claims: &str) -> String {
+        use base64::Engine;
+        format!("h.{}.s", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims))
+    }
+
+    fn choosing(host: Option<bool>, proxies: &[&str]) -> ZtConfig {
+        ZtConfig {
+            controller: DEFAULT_CONTROLLER.into(),
+            bin: "zt".into(),
+            token_command: "token".into(),
+            proxies: proxies.iter().map(|p| p.to_string()).collect(),
+            dial_only: false,
+            host,
+            consensus_peers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_linked_person_serves_their_own_computer_only() {
+        let token = jwt(r#"{"owner":"lux","sub":"u-1","orgs":[{"org":"acme"}]}"#);
+        let who = person(&token, Some("dev_0a1b"));
+        assert_eq!(who, Some(mine()));
+        let mut own = host_args(DEFAULT_CONTROLLER, "token");
+        own.push("dev-0a1b-computer.acme".into());
+        assert_eq!(tunnel_args(&choosing(None, &[]), who.as_ref()), own);
+
+        let app = jwt(r#"{"type":"application","owner":"acme","sub":"app:acme/node"}"#);
+        assert_eq!(person(&app, Some("dev_0a1b")), None);
+        for who in [None, person(&token, None)] {
+            let args = tunnel_args(&choosing(None, &[]), who.as_ref());
+            assert_eq!(mode(&args), "dial-only");
+        }
+        let args = tunnel_args(&choosing(None, &["db:5432"]), Some(&mine()));
+        assert_eq!(mode(&args), "dial-only");
+    }
+
+    #[test]
+    fn an_explicit_yes_serves_everything_bound() {
+        for who in [None, Some(&mine())] {
+            assert_eq!(
+                tunnel_args(&choosing(Some(true), &[]), who),
+                host_args(DEFAULT_CONTROLLER, "token")
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_no_serves_nothing_beside_proxies() {
+        for who in [None, Some(&mine())] {
+            let args = tunnel_args(&choosing(Some(false), &["db:5432"]), who);
+            assert_eq!(mode(&args), "dial-only");
+        }
+        assert_eq!(mode(&tunnel_args(&choosing(None, &["db:5432"]), None)), "proxy+host");
     }
 }

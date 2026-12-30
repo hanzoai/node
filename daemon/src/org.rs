@@ -111,7 +111,7 @@ async fn find(api: &str, model: &str) -> Option<(Child, u16)> {
         let Some(id) = id["id"].as_str().filter(|id| device(id)) else {
             continue;
         };
-        let service = format!("{}-computer.{org}", id.replace('_', "-"));
+        let service = service(id, &org);
         let (api, model) = (api.to_string(), model.to_string());
         asked.spawn(async move { reach(&api, &service, &model).await });
     }
@@ -122,6 +122,11 @@ async fn find(api: &str, model: &str) -> Option<(Child, u16)> {
         }
     }
     None
+}
+
+/// The network service of the computer `id` in `org`, as the cloud names it.
+pub(crate) fn service(id: &str, org: &str) -> String {
+    format!("{}-computer.{org}", id.replace('_', "-"))
 }
 
 /// A tunnel to `service`, kept only if its computer has `model` loaded.
