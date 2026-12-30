@@ -1010,6 +1010,15 @@ pub(crate) fn verify_local_key_is_mldsa(
 
 /// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65`).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
+    build_pure_pq_server_acceptor_with_alpn(cfg, &[])
+}
+
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65`)
+/// advertising `alpn_protocols` (empty slice = no ALPN).
+pub fn build_pure_pq_server_acceptor_with_alpn(
+    cfg: &QuasarZapTlsConfig,
+    alpn_protocols: &[&[u8]],
+) -> Result<TlsAcceptor, String> {
     let provider = build_pure_pq_crypto_provider();
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
     let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "server private key")?;
@@ -1022,7 +1031,7 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("quasar-zap TLS: TLS 1.3 config failed: {e}"))?;
 
-    let server_cfg = if cfg.require_client_cert {
+    let mut server_cfg = if cfg.require_client_cert {
         let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "client CA bundle")?;
         let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
         let mut roots = RootCertStore::empty();
@@ -1045,12 +1054,24 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
             .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
     };
 
+    if !alpn_protocols.is_empty() {
+        server_cfg.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    }
+
     Ok(TlsAcceptor::from(Arc::new(server_cfg)))
 }
 
 /// Builds a fail-closed Pure-PQ TLS 1.3 `TlsConnector`: the Quasar ZAP clients and the Postgres client (`pg_tls`).
 pub fn build_pure_pq_client_connector(
     cfg: &QuasarZapTlsConfig,
+) -> Result<tokio_rustls::TlsConnector, String> {
+    build_pure_pq_client_connector_with_alpn(cfg, &[])
+}
+
+/// Builds a fail-closed Pure-PQ TLS 1.3 `TlsConnector` advertising `alpn_protocols`.
+pub fn build_pure_pq_client_connector_with_alpn(
+    cfg: &QuasarZapTlsConfig,
+    alpn_protocols: &[&[u8]],
 ) -> Result<tokio_rustls::TlsConnector, String> {
     let provider = build_pure_pq_crypto_provider();
     let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "CA bundle")?;
@@ -1067,7 +1088,7 @@ pub fn build_pure_pq_client_connector(
         .map_err(|e| format!("quasar-zap client TLS: TLS 1.3 config failed: {e}"))?
         .with_root_certificates(roots);
 
-    let client_cfg = if cfg.cert_pem.is_some() || cfg.cert_path.is_some() {
+    let mut client_cfg = if cfg.cert_pem.is_some() || cfg.cert_path.is_some() {
         let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "client certificate")?;
         let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "client private key")?;
         let certs = parse_certs_from_pem(&cert_bytes, "client")?;
@@ -1079,6 +1100,10 @@ pub fn build_pure_pq_client_connector(
     } else {
         builder.with_no_client_auth()
     };
+
+    if !alpn_protocols.is_empty() {
+        client_cfg.alpn_protocols = alpn_protocols.iter().map(|p| p.to_vec()).collect();
+    }
 
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
 }

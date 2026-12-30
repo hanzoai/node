@@ -550,7 +550,7 @@ fn find_first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
-fn discover_pq_tls_bundle(
+pub(crate) fn discover_pq_tls_bundle(
     env: &HashMap<String, String>,
     home: Option<&Path>,
 ) -> Option<QuasarZapTlsConfig> {
