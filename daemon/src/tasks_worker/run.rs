@@ -75,6 +75,8 @@ impl TasksWorker {
         } else if lease.expired() {
             stop = Some(Stop::Lost(lease.lost("it ran out before the job started")));
             Err(String::new())
+        } else if let Some(reason) = job.invalid_config {
+            Err(reason.to_owned())
         } else {
             tokio::select! {
                 biased;

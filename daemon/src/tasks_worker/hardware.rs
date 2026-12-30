@@ -446,11 +446,7 @@ pub fn detect_hardware() -> HardwareInventory {
                 .filter_map(|entry| {
                     let name = entry.file_name();
                     let s = name.to_string_lossy();
-                    let rest = s.strip_prefix("card")?;
-                    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
-                    }
-                    let num = rest.parse::<u32>().ok()?;
+                    let num = drm_card_index(&s)?;
                     Some((num, entry.path()))
                 })
                 .collect();
@@ -458,9 +454,7 @@ pub fn detect_hardware() -> HardwareInventory {
             let mut rocm_info: Option<(Option<String>, Option<String>)> = None;
             for (_, card_path) in cards {
                 let dev_dir = card_path.join("device");
-                let vendor = std::fs::read_to_string(dev_dir.join("vendor"))
-                    .unwrap_or_default();
-                if vendor.trim() == "0x1002" {
+                if amd_device(&dev_dir) {
                     let vram_bytes = std::fs::read_to_string(dev_dir.join("mem_info_vram_total"))
                         .ok()
                         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -674,28 +668,67 @@ fn metal_utilization_is_a_measurement_not_a_default() {
     }
 }
 
-pub fn read_rocm_gpu_busy_pct() -> Option<f64> {
+fn drm_card_index(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("card")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn amd_device(device: &std::path::Path) -> bool {
+    std::fs::read_to_string(device.join("vendor")).is_ok_and(|vendor| vendor.trim() == "0x1002")
+}
+
+pub(super) fn read_rocm_gpu_busy_pct(expected: Option<usize>) -> Option<f64> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     let mut max_busy: Option<f64> = None;
-    for entry in entries.flatten() {
+    let mut seen = 0;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if expected.is_none() => continue,
+            Err(_) => return None,
+        };
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if !s.starts_with("card") || s.contains('-') {
             continue;
         }
-        let busy_path = entry.path().join("device/gpu_busy_percent");
-        if let Ok(raw) = std::fs::read_to_string(busy_path) {
-            if let Ok(pct) = raw.trim().parse::<f64>() {
-                if (0.0..=100.0).contains(&pct) {
-                    max_busy = Some(max_busy.map_or(pct, |m| m.max(pct)));
-                }
+        let device = entry.path().join("device");
+        // Admission covers the same AMD cards as detect_hardware. Other
+        // vendors' busy counters cannot stand in for a missing AMD reading.
+        if expected.is_some() && (drm_card_index(&s).is_none() || !amd_device(&device)) {
+            continue;
+        }
+        let pct = std::fs::read_to_string(device.join("gpu_busy_percent"))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|u| (0.0..=100.0).contains(u));
+        match pct {
+            Some(pct) => {
+                seen += 1;
+                max_busy = Some(max_busy.map_or(pct, |m| m.max(pct)));
             }
+            None if expected.is_some() => return None,
+            None => {}
         }
     }
+    if expected.is_some_and(|n| n != seen) {
+        return None;
+    }
     max_busy
+}
+
+#[test]
+fn only_numbered_drm_cards_contribute_to_the_inventory() {
+    assert_eq!(drm_card_index("card12"), Some(12));
+    for name in ["card", "card-1", "card0-DP-1", "renderD128", "card+1"] {
+        assert_eq!(drm_card_index(name), None);
+    }
 }
 
 /// NVFP4 tensor-core kernels need Blackwell: compute capability 10.0 or newer

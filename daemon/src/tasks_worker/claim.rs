@@ -60,10 +60,75 @@ fn is_subprocess_gpu_activity(act_type: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CommandLimit {
+    max_pct: f64,
+    idle_only: bool,
+}
+
+// Only command activities use this option. eval.run has its own closed input schema.
+fn command_limit(kind: &str, input: &Value) -> Result<Option<CommandLimit>, &'static str> {
+    let Some(limit) = input
+        .get("max_gpu_util_pct")
+        .filter(|_| is_subprocess_gpu_activity(kind))
+    else {
+        return Ok(None);
+    };
+    let max_pct = limit
+        .as_f64()
+        .filter(|pct| (0.0..=100.0).contains(pct))
+        .ok_or("InvalidConfig: max_gpu_util_pct must be a number from 0 to 100")?;
+    if !needs_gpu(input) || input["gpu_count"].as_u64() == Some(0) {
+        return Err("InvalidConfig: a CPU command cannot require GPU utilization");
+    }
+    let idle_only = match input.get("when_idle_only") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("InvalidConfig: when_idle_only must be boolean"),
+    };
+    Ok(Some(CommandLimit { max_pct, idle_only }))
+}
+
+impl CommandLimit {
+    // A submitted ceiling can tighten the worker policy, never weaken it.
+    // A writer may have waited for readers since the first host check.
+    fn refusal(
+        self,
+        at_claim: f64,
+        current: f64,
+        observed: Option<f64>,
+        idle_only: bool,
+        sessions: usize,
+        runs: usize,
+    ) -> Option<&'static str> {
+        if self.idle_only {
+            if !idle_only {
+                return Some("idle_only_required");
+            }
+            if sessions > 0 {
+                return Some("active_dev_session");
+            }
+            if runs > 0 {
+                return Some("active_research_run");
+            }
+        }
+        let valid = |pct: &f64| (0.0..=100.0).contains(pct);
+        if !valid(&at_claim) || !valid(&current) {
+            return Some("gpu_utilization_invalid");
+        }
+        let Some(load) = observed.filter(valid) else {
+            return Some("gpu_utilization_unavailable");
+        };
+        (load > self.max_pct.min(at_claim).min(current)).then_some("gpu_utilization_high")
+    }
+}
+
 /// A claimed job and every resource it holds while running: its slot, GPU reader/writer
 /// lease, GPU lock, and ledger memory reservation.
 pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
+    // Fail malformed requests via the same lease and verdict path as execute_claimed.
+    pub(super) invalid_config: Option<&'static str>,
     /// Keeps the lease, from the claim on.
     pub(super) keeper: Keeper,
     /// What the running job writes and takes, read at each beat.
@@ -540,7 +605,13 @@ impl TasksWorker {
         let roster = std::env::var_os("HANZO_RESEARCH_P4_ROSTER").filter(|_| {
             is_queue_job && act.task_queue.ends_with(".p4") && act.r#type.name == "hanzod.run"
         });
-        let allow_busy = !eval
+        let (job_limit, invalid_config) = match command_limit(&act.r#type.name, &act.input) {
+            Ok(limit) => (limit, None),
+            Err(reason) => (None, Some(reason)),
+        };
+        let allow_busy = invalid_config.is_none()
+            && job_limit.is_none()
+            && !eval
             && !placed
             && roster.is_none()
             && act
@@ -733,25 +804,47 @@ impl TasksWorker {
         }
 
         let mut slice_limit = None;
-        if let Some(roster) = roster {
-            let idle = cfg.probe_gpu_util
-                && self
-                    .probe_gpu_util()
-                    .await
-                    .is_some_and(|pct| (0.0..=5.0).contains(&pct));
-            let decision = if !cfg.when_idle_only
-                || !idle
-                || self.gpu_withheld()
-                || cfg.min_free_memory_gb == 0
-                || cfg.p1_reserve_gb == 0
-                || !act.input["memory_gb"].as_u64().is_some_and(|n| n > 0)
-            {
-                Err(("research_capacity", 60))
+        if invalid_config.is_none() && (job_limit.is_some() || roster.is_some()) {
+            // After acquiring the lease and any reservation, check even shared
+            // readers and allow_when_busy requests. This is a start condition.
+            let observed = if cfg.probe_gpu_util {
+                self.probe_gpu_util().await
             } else {
-                slices::admit(&act.input, roster.to_str().unwrap_or(""))
+                None
+            };
+            let refusal = job_limit.and_then(|limit| {
+                let current = self.cfg.lock().unwrap().clone();
+                if !current.enabled || !current.probe_gpu_util || self.gpu_withheld() {
+                    return Some("gpu_utilization_unavailable");
+                }
+                limit.refusal(
+                    cfg.max_gpu_util_pct,
+                    current.max_gpu_util_pct,
+                    observed,
+                    current.when_idle_only,
+                    self.dev.active_sessions_count(),
+                    self.research.active_runs(),
+                )
+            });
+            let decision = if let Some(reason) = refusal {
+                Err((reason, 30))
+            } else if let Some(roster) = roster {
+                if !cfg.when_idle_only
+                    || !observed.is_some_and(|pct| (0.0..=5.0).contains(&pct))
+                    || self.gpu_withheld()
+                    || cfg.min_free_memory_gb == 0
+                    || cfg.p1_reserve_gb == 0
+                    || !act.input["memory_gb"].as_u64().is_some_and(|n| n > 0)
+                {
+                    Err(("research_capacity", 60))
+                } else {
+                    slices::admit(&act.input, roster.to_str().unwrap_or("")).map(Some)
+                }
+            } else {
+                Ok(None)
             };
             match decision {
-                Ok(seconds) => slice_limit = Some(Duration::from_secs(seconds)),
+                Ok(seconds) => slice_limit = seconds.map(Duration::from_secs),
                 Err((why, delay)) => {
                     drop(reservation);
                     drop(gpu_lock);
@@ -773,6 +866,7 @@ impl TasksWorker {
         }
         Ok(Some(Admitted {
             act,
+            invalid_config,
             keeper,
             meter,
             namespace: ns.to_string(),
@@ -793,5 +887,79 @@ impl TasksWorker {
             _exclusive_writer: exclusive_writer_guard,
             _slot: slot,
         }))
+    }
+}
+
+#[cfg(test)]
+mod utilization_tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_command_limits_require_a_reading() {
+        assert!(command_limit("hanzod.run", &json!({})).unwrap().is_none());
+        let input = json!({"max_gpu_util_pct": 5, "allow_when_busy": true});
+        assert!(command_limit("eval.run", &input).unwrap().is_none());
+        for kind in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
+            let limit = command_limit(kind, &input).unwrap().unwrap();
+            for load in [
+                None,
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                Some(-1.),
+                Some(101.),
+            ] {
+                assert_eq!(
+                    limit.refusal(75., 75., load, false, 0, 0),
+                    Some("gpu_utilization_unavailable")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idle_p3_requires_current_policy_and_no_other_work() {
+        let input = json!({
+            "class": "p3", "when_idle_only": true, "max_gpu_util_pct": 5, "allow_when_busy": true
+        });
+        let limit = command_limit("hanzod.run", &input).unwrap().unwrap();
+        let check = |idle, sessions, runs| limit.refusal(75., 75., Some(5.), idle, sessions, runs);
+        assert_eq!(check(false, 0, 0), Some("idle_only_required"));
+        assert_eq!(check(true, 1, 0), Some("active_dev_session"));
+        assert_eq!(check(true, 0, 1), Some("active_research_run"));
+        assert_eq!(check(true, 0, 0), None);
+    }
+
+    #[test]
+    fn strictest_limit_wins_at_the_boundary() {
+        for (request, claim, current) in [(5, 75., 75.), (75, 5., 75.), (75, 75., 5.)] {
+            let input = json!({"max_gpu_util_pct": request});
+            let limit = command_limit("hanzod.run", &input).unwrap().unwrap();
+            let check = |pct| limit.refusal(claim, current, Some(pct), true, 0, 0);
+            assert_eq!(check(5.), None);
+            assert_eq!(check(5.01), Some("gpu_utilization_high"));
+        }
+        let input = json!({"max_gpu_util_pct": 0});
+        let limit = command_limit("hanzod.run", &input).unwrap().unwrap();
+        assert_eq!(limit.refusal(75., 75., Some(0.), false, 0, 0), None);
+        assert!(limit.refusal(75., 75., Some(0.01), false, 0, 0).is_some());
+        for bad in [f64::NAN, f64::NEG_INFINITY, -1., 101.] {
+            assert!(limit.refusal(bad, 75., Some(0.), true, 0, 0).is_some());
+            assert!(limit.refusal(75., bad, Some(0.), true, 0, 0).is_some());
+        }
+    }
+
+    #[test]
+    fn malformed_command_limits_are_invalid_config_not_deferrals() {
+        let check = |input| {
+            let err = command_limit("hanzod.run", &input).unwrap_err();
+            assert!(err.starts_with("InvalidConfig:"));
+        };
+        for raw in [json!(null), json!("5"), json!(true), json!(-1), json!(101)] {
+            check(json!({"max_gpu_util_pct":raw}));
+        }
+        check(json!({"max_gpu_util_pct": 5, "when_idle_only": "yes"}));
+        check(json!({"max_gpu_util_pct": 5, "required_backend": "CPU"}));
+        check(json!({"max_gpu_util_pct": 5, "cpu_only": true}));
+        check(json!({"max_gpu_util_pct": 5, "gpu_count": 0}));
     }
 }
