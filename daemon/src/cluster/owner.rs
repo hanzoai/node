@@ -69,6 +69,16 @@ impl Owner {
         }
     }
 
+    pub(super) fn check_ha_reload(self, direct: bool) -> Result<(), String> {
+        if direct {
+            return Err("HA upgrade held: daemon reload can interrupt a local K3s guest".into());
+        }
+        match self {
+            Self::Local | Self::External => Ok(()),
+            _ => Err("HA upgrade held: K3s ownership is unresolved".into()),
+        }
+    }
+
     pub(super) fn hold(self) -> Option<&'static str> {
         match self {
             Self::Local => None,
@@ -83,6 +93,19 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ha_reload_holds_direct_and_ambiguous_guest_ownership() {
+        assert!(Owner::Local.check_ha_reload(true).is_err());
+        assert!(Owner::External.check_ha_reload(true).is_err());
+        for direct in [false, true] {
+            assert!(Owner::Invalid.check_ha_reload(direct).is_err());
+            #[cfg(target_os = "linux")]
+            assert!(Owner::Reserved.check_ha_reload(direct).is_err());
+        }
+        assert!(Owner::Local.check_ha_reload(false).is_ok());
+        assert!(Owner::External.check_ha_reload(false).is_ok());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

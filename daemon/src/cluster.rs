@@ -27,6 +27,14 @@ mod owner;
 use owner::Owner;
 mod read;
 
+/// A daemon reload can terminate a direct child even if the cluster retains
+/// quorum. Include implicit Linux auto-enable in the decision. This is a
+/// refusal interlock only. Independent guest health is verified by the caller.
+pub(crate) fn check_ha_reload() -> Result<(), String> {
+    let owner = Owner::from_env();
+    owner.check_ha_reload(crate::system_vm::SystemVmConfig::from_env().enabled)
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct ClusterUpReq {
     pub mode: Option<String>, // "auto" | "vm-k3s" | "vm-node" | "native-k3s" | "cloud-host" | "tasksd"

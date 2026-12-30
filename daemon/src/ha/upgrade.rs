@@ -32,7 +32,7 @@ use crate::ha::backend::{BackendError, BackendStatus, StorageBackend};
 use crate::ha::state_ledger::now_timestamp_ms;
 use crate::pins;
 use crate::sync::{
-    atomic_swap_binary, download_and_verify_to_staging, resolve_bearer_token,
+    atomic_swap_binary, download_and_verify_to_staging,
     sanity_check_executable, schedule_self_reload, ReleaseArtifact,
 };
 use serde::{Deserialize, Serialize};
@@ -572,10 +572,7 @@ impl UpgradeInstallOps for DefaultUpgradeInstallOps {
         plan: &ClusterUpgradePlan,
         artifact: &UpgradeArtifact,
     ) -> Result<StagedUpgrade, String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
-        // Ordered releases never use the signed-in desktop user's identity.
-        stage_upgrade(plan, artifact, &exe, None)
+        stage_daemon(plan, artifact)
     }
 
     fn download_verify_and_swap(
@@ -586,9 +583,7 @@ impl UpgradeInstallOps for DefaultUpgradeInstallOps {
         if plan.ordered.is_some() {
             return Err("ordered plan requires post-stage admission".into());
         }
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
-        download_verify_sanity_check_and_swap_path(plan, artifact, &exe, resolve_bearer_token().as_deref())
+        stage_daemon(plan, artifact)?.install()
     }
 
     fn schedule_self_reload(&self) -> bool {
@@ -615,6 +610,7 @@ pub struct StagedUpgrade {
     path: std::path::PathBuf,
     dest: std::path::PathBuf,
     sha: String,
+    running_sha: Option<String>,
 }
 
 impl Drop for StagedUpgrade {
@@ -628,9 +624,32 @@ impl StagedUpgrade {
         if pins::sha256_file(&self.path).ok().as_deref() != Some(self.sha.as_str()) {
             return Err("staged binary changed before installation".into());
         }
+        if let Some(expected) = &self.running_sha {
+            if std::env::current_exe().ok().as_ref() != Some(&self.dest)
+                || pins::sha256_file(&self.dest).ok().as_ref() != Some(expected)
+            {
+                return Err("running daemon changed during staging".into());
+            }
+            crate::cluster::check_ha_reload()?;
+        }
         atomic_swap_binary(&self.path, &self.dest, true)?;
         Ok(self.sha.clone())
     }
+}
+
+fn stage_daemon(
+    plan: &ClusterUpgradePlan,
+    artifact: &UpgradeArtifact,
+) -> Result<StagedUpgrade, String> {
+    crate::cluster::check_ha_reload()?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
+    let running = pins::sha256_file(&exe)
+        .map_err(|e| format!("checking current hanzod executable: {e}"))?;
+    // An HA plan never authorizes the use of a desktop user's bearer token.
+    let mut staged = stage_upgrade(plan, artifact, &exe, None)?;
+    staged.running_sha = Some(running);
+    Ok(staged)
 }
 
 fn stage_upgrade(
@@ -652,7 +671,12 @@ fn stage_upgrade(
         let _ = std::fs::remove_file(&staged);
         return Err(format!("sanity check failed for staged hanzod binary: {e}"));
     }
-    Ok(StagedUpgrade { path: staged, dest: dest.to_path_buf(), sha: verified_sha })
+    Ok(StagedUpgrade {
+        path: staged,
+        dest: dest.to_path_buf(),
+        sha: verified_sha,
+        running_sha: None,
+    })
 }
 
 /// Configuration for [`ClusterUpgradeCoordinator`].
@@ -1549,8 +1573,18 @@ mod tests {
             path: stage_path.clone(),
             dest: exe.clone(),
             sha: old,
+            running_sha: None,
         };
         assert!(stage.install().is_err());
+        assert!(!stage_path.exists());
+        std::fs::write(&stage_path, b"candidate").unwrap();
+        let stage = StagedUpgrade {
+            path: stage_path.clone(),
+            dest: exe.clone(),
+            sha: pins::sha256_file(&stage_path).unwrap(),
+            running_sha: Some(pins::sha256_file(&exe).unwrap()),
+        };
+        assert_eq!(stage.install().unwrap_err(), "running daemon changed during staging");
         assert!(!stage_path.exists());
         assert_eq!(std::fs::read(exe).unwrap(), b"original");
         inner.stop().await;

@@ -9,7 +9,11 @@ again after a conflict or timeout before deciding whether to retry.
 
 The process that owns a guest may stop it when the daemon reloads. Verify
 guest continuity independently using the [ownership checklist](../../cluster/external-owner.md).
-Keep direct owners on hold. A healthy consensus group alone cannot establish
+The production installer holds direct SystemVm configurations, including
+Linux auto-enable, and ambiguous ownership before staging and before swapping.
+Keep manually launched guests on hold as well. This configuration check does
+not inspect runtime adoption or guarantee an external supervisor is healthy.
+A healthy consensus group alone cannot establish
 that SQL is replicated or that a VM will survive a process exit.
 
 Require native IAM release approval for the exact artifacts and verify each
