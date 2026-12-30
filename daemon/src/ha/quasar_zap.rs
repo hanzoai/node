@@ -2007,6 +2007,8 @@ pub struct QuasarZapServerConfig {
     pub chain_rpc: ChainRpcSlot,
     /// Optional shared RNS cryptographic discovery router multiplexed onto `:9182` (`0x55`/`0x56`).
     pub rns_router: RnsRouterSlot,
+    /// Periodic background TTL sweep interval for multi-tenant `zapdb` KV (`0x60`–`0x6F`).
+    pub kv_ttl_sweep_interval: Duration,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -2024,6 +2026,7 @@ impl Default for QuasarZapServerConfig {
             max_outbound_frames: ZAP_DEFAULT_MAX_OUTBOUND_FRAMES,
             chain_rpc: ChainRpcSlot::default(),
             rns_router: RnsRouterSlot::default(),
+            kv_ttl_sweep_interval: crate::ha::zapdb_kv::DEFAULT_KV_TTL_SWEEP_INTERVAL,
         }
     }
 }
@@ -2036,6 +2039,7 @@ pub struct QuasarZapServerHandle {
     tree: Arc<QuasarTree>,
     chain: Arc<QuasarChainTracker>,
     rns_router: RnsRouterSlot,
+    kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -2043,6 +2047,7 @@ pub struct QuasarZapServerHandle {
     accept_task: JoinHandle<()>,
     reaper_task: JoinHandle<()>,
     watch_bridge_task: JoinHandle<()>,
+    kv_sweeper_task: JoinHandle<()>,
 }
 
 impl QuasarZapServerHandle {
@@ -2052,6 +2057,10 @@ impl QuasarZapServerHandle {
 
     pub fn rns_router(&self) -> Option<Arc<crate::mesh_rns::RnsRouter>> {
         self.rns_router.get()
+    }
+
+    pub fn kv_engine(&self) -> &Arc<crate::ha::zapdb_kv::ZapdbKvEngine> {
+        &self.kv_engine
     }
 
     pub fn last_height(&self) -> u64 {
@@ -2085,9 +2094,11 @@ impl QuasarZapServerHandle {
         self.accept_task.abort();
         self.reaper_task.abort();
         self.watch_bridge_task.abort();
+        self.kv_sweeper_task.abort();
         let _ = self.accept_task.await;
         let _ = self.reaper_task.await;
         let _ = self.watch_bridge_task.await;
+        let _ = self.kv_sweeper_task.await;
     }
 }
 
@@ -2278,7 +2289,40 @@ impl QuasarZapServer {
             }
         });
 
-        // 3. TCP + Pure-PQ mTLS 1.3 accept loop.
+        // 3. Periodic background TTL sweeper for multi-tenant `zapdb` KV (`0x60`–`0x6F`).
+        let kv_engine = Arc::new(crate::ha::zapdb_kv::ZapdbKvEngine::new(Arc::clone(
+            adapter.backend(),
+        )));
+        let sweeper_kv = Arc::clone(&kv_engine);
+        let sweeper_adapter = Arc::clone(&adapter);
+        let sweeper_shutdown = Arc::clone(&shutdown);
+        let sweeper_notify = Arc::clone(&shutdown_notify);
+        let sweep_interval = cfg.kv_ttl_sweep_interval.max(Duration::from_millis(50));
+        let kv_sweeper_task = tokio::spawn(async move {
+            loop {
+                if sweeper_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                tokio::select! {
+                    _ = sweeper_notify.notified() => return,
+                    _ = tokio::time::sleep(sweep_interval) => {}
+                }
+                if sweeper_shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let st = sweeper_adapter.backend_status();
+                if !st.has_quorum
+                    || (st.members.len() > 1
+                        && !st.writer_id.is_empty()
+                        && st.writer_id != st.node_id)
+                {
+                    continue;
+                }
+                let _ = sweeper_kv.sweep_expired_once().await;
+            }
+        });
+
+        // 4. TCP + Pure-PQ mTLS 1.3 accept loop.
         let accept_adapter = Arc::clone(&adapter);
         let accept_chain = Arc::clone(&chain);
         let accept_subs = Arc::clone(&watch_subs);
@@ -2290,6 +2334,7 @@ impl QuasarZapServer {
         let tls_cfg = cfg.tls.clone();
         let chain_rpc = cfg.chain_rpc.clone();
         let accept_rns = rns_router.clone();
+        let accept_kv = Arc::clone(&kv_engine);
         let max_conns = cfg.max_connections.max(1);
         let conn_limits = ConnIoLimits {
             write_timeout: cfg.write_timeout.max(Duration::from_millis(50)),
@@ -2310,6 +2355,7 @@ impl QuasarZapServer {
                 apply_gate,
                 chain_rpc,
                 accept_rns,
+                accept_kv,
                 accept_conns,
                 next_conn_id,
                 max_conns,
@@ -2328,6 +2374,7 @@ impl QuasarZapServer {
             tree: adapter,
             chain,
             rns_router,
+            kv_engine,
             watch_subs,
             active_connections,
             shutdown,
@@ -2335,6 +2382,7 @@ impl QuasarZapServer {
             accept_task,
             reaper_task,
             watch_bridge_task,
+            kv_sweeper_task,
         })
     }
 }
@@ -2511,6 +2559,7 @@ async fn accept_loop(
     apply_gate: Arc<AsyncMutex<()>>,
     chain_rpc: ChainRpcSlot,
     rns_router: RnsRouterSlot,
+    kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     active_connections: Arc<AtomicUsize>,
     next_conn_id: Arc<AtomicU64>,
     max_conns: usize,
@@ -2558,6 +2607,7 @@ async fn accept_loop(
         let gate = Arc::clone(&apply_gate);
         let chain_rpc_conn = chain_rpc.clone();
         let rns_router_conn = rns_router.clone();
+        let kv_engine_conn = Arc::clone(&kv_engine);
         let conns = Arc::clone(&active_connections);
         let shut = Arc::clone(&shutdown);
         let shut_notify = Arc::clone(&shutdown_notify);
@@ -2582,12 +2632,15 @@ async fn accept_loop(
                 if verify_negotiated_server_tls(tls_stream.get_ref().1, &tcfg).is_err() {
                     return;
                 }
+                let peer_identity =
+                    crate::ha::zapdb_kv::PeerTenantIdentity::from_server_conn(tls_stream.get_ref().1);
                 let (raw_reader, writer) = tokio::io::split(tls_stream);
                 serve_connection(
                     conn_id,
                     raw_reader,
                     writer,
                     &node_id,
+                    peer_identity,
                     adapter,
                     chain,
                     subs,
@@ -2595,6 +2648,7 @@ async fn accept_loop(
                     gate,
                     chain_rpc_conn,
                     rns_router_conn,
+                    kv_engine_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2602,12 +2656,14 @@ async fn accept_loop(
                 .await;
             } else {
                 // Plain TCP uses lock-free `into_split()` instead of `BiLock`-mutexed `split()`.
+                let peer_identity = crate::ha::zapdb_kv::PeerTenantIdentity::unauthenticated();
                 let (raw_reader, writer) = stream.into_split();
                 serve_connection(
                     conn_id,
                     raw_reader,
                     writer,
                     &node_id,
+                    peer_identity,
                     adapter,
                     chain,
                     subs,
@@ -2615,6 +2671,7 @@ async fn accept_loop(
                     gate,
                     chain_rpc_conn,
                     rns_router_conn,
+                    kv_engine_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2903,6 +2960,7 @@ async fn serve_connection<R, W>(
     raw_reader: R,
     mut writer: W,
     server_node_id: &str,
+    peer_identity: crate::ha::zapdb_kv::PeerTenantIdentity,
     adapter: Arc<QuasarTree>,
     chain: Arc<QuasarChainTracker>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
@@ -2910,6 +2968,7 @@ async fn serve_connection<R, W>(
     apply_gate: Arc<AsyncMutex<()>>,
     chain_rpc: ChainRpcSlot,
     rns_router: RnsRouterSlot,
+    kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     conn_limits: ConnIoLimits,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -2958,19 +3017,35 @@ async fn serve_connection<R, W>(
         ) {
             return;
         }
-        if zap_header_op(&read_buf) != Some(crate::chain_native_zap::MSG_TYPE_OP_REQUEST) {
-            return;
+        match zap_header_op(&read_buf) {
+            Some(crate::chain_native_zap::MSG_TYPE_OP_REQUEST) => {
+                serve_direct_chain_zap(
+                    reader,
+                    writer,
+                    read_buf,
+                    chain_rpc,
+                    conn_limits.write_timeout,
+                    shutdown,
+                    shutdown_notify,
+                )
+                .await;
+            }
+            Some(op) if crate::ha::zapdb_kv::is_zapdb_kv_op(op) => {
+                crate::ha::zapdb_kv::serve_direct_zapdb_kv(
+                    reader,
+                    writer,
+                    read_buf,
+                    conn_id,
+                    peer_identity,
+                    kv_engine,
+                    conn_limits.write_timeout,
+                    shutdown,
+                    shutdown_notify,
+                )
+                .await;
+            }
+            _ => {}
         }
-        serve_direct_chain_zap(
-            reader,
-            writer,
-            read_buf,
-            chain_rpc,
-            conn_limits.write_timeout,
-            shutdown,
-            shutdown_notify,
-        )
-        .await;
         return;
     }
 
@@ -3017,6 +3092,11 @@ async fn serve_connection<R, W>(
         Arc::clone(&writer_abort),
         Arc::clone(&writer_abort_notify),
     );
+    let zapdb_kv_conn = Arc::new(crate::ha::zapdb_kv::KvPubSubConn::new(
+        conn_id,
+        Arc::clone(&kv_engine),
+        crate::ha::zapdb_kv::PubSubSink::CorrelatedLe32(out_tx.clone()),
+    ));
     let mut writer_task = {
         let subs_w = Arc::clone(&watch_subs);
         let closed_w = Arc::clone(&conn_closed);
@@ -3737,6 +3817,17 @@ async fn serve_connection<R, W>(
                     break ReadExit::Abort;
                 }
             }
+            op if crate::ha::zapdb_kv::is_zapdb_kv_op(op) => {
+                crate::ha::zapdb_kv::dispatch_correlated_zapdb_kv(
+                    op,
+                    corr_id,
+                    payload.to_vec(),
+                    peer_identity.clone(),
+                    Arc::clone(&kv_engine),
+                    Arc::clone(&zapdb_kv_conn),
+                    out_tx.clone(),
+                );
+            }
             _ => {
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
                     ok: false,
@@ -3759,6 +3850,8 @@ async fn serve_connection<R, W>(
     //    BEFORE dropping `out_tx` and awaiting `writer_task`, so no watch task can pin
     //    `out_tx` open and turn the connection into a zombie ESTAB socket with frozen Recv-Q.
     kv_state.cancel_all();
+    zapdb_kv_conn.unsubscribe_all();
+    drop(zapdb_kv_conn);
     watch_subs.lock().unwrap().remove(&conn_id);
     drop(reader);
     drop(work_tx);
