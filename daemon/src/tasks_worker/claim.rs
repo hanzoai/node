@@ -63,6 +63,7 @@ fn is_subprocess_gpu_activity(act_type: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct CommandLimit {
     max_pct: f64,
+    memory_gb: u64,
     idle_only: bool,
 }
 
@@ -78,18 +79,63 @@ fn command_limit(kind: &str, input: &Value) -> Result<Option<CommandLimit>, &'st
         .as_f64()
         .filter(|pct| (0.0..=100.0).contains(pct))
         .ok_or("InvalidConfig: max_gpu_util_pct must be a number from 0 to 100")?;
-    if !needs_gpu(input) || input["gpu_count"].as_u64() == Some(0) {
+    if !needs_gpu(input) {
         return Err("InvalidConfig: a CPU command cannot require GPU utilization");
     }
+    if input
+        .get("gpu_count")
+        .is_some_and(|n| n.as_u64() != Some(1))
+    {
+        return Err("InvalidConfig: gpu_count must be the integer 1 for a capped command");
+    }
+    let memory_gb = input["memory_gb"]
+        .as_u64()
+        .filter(|&n| n > 0 && n <= (usize::MAX >> 30) as u64)
+        .ok_or("InvalidConfig: a capped command requires positive whole GiB in memory_gb")?;
     let idle_only = match input.get("when_idle_only") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err("InvalidConfig: when_idle_only must be boolean"),
     };
-    Ok(Some(CommandLimit { max_pct, idle_only }))
+    Ok(Some(CommandLimit {
+        max_pct,
+        memory_gb,
+        idle_only,
+    }))
+}
+
+fn claimed_limit(
+    kind: &str,
+    input: &Value,
+    is_queue_job: bool,
+) -> Result<Option<CommandLimit>, &'static str> {
+    let limit = command_limit(kind, input)?;
+    if limit.is_some() && is_queue_job && kind != "hanzod.run" {
+        return Err("InvalidConfig: queue workers only support hanzod.run for capped commands");
+    }
+    Ok(limit)
 }
 
 impl CommandLimit {
+    fn device_refusal(
+        self,
+        available: usize,
+        target: Option<usize>,
+        max_gb: Option<u64>,
+        shared_reader: bool,
+    ) -> Option<&'static str> {
+        if available == 0 || target.is_some_and(|i| i >= available) {
+            return Some("capacity:gpu_offline");
+        }
+        if !shared_reader && available > 1 && target.is_none() {
+            return Some("gpu_index_required");
+        }
+        if max_gb.is_some_and(|cap| self.memory_gb > cap) {
+            return Some("job_exceeds_device_cap");
+        }
+        None
+    }
+
     // A submitted ceiling can tighten the worker policy, never weaken it.
     // A writer may have waited for readers since the first host check.
     fn refusal(
@@ -398,7 +444,12 @@ impl TasksWorker {
         let eval = act.r#type.name == super::eval::TYPE;
         let gpu = needs_gpu(&act.input);
         let subprocess_gpu = gpu && is_subprocess_gpu_activity(&act.r#type.name);
-        let reserved = is_queue_job || eval || act.input.get("placement_device").is_some();
+        let limit = claimed_limit(&act.r#type.name, &act.input, is_queue_job);
+        let job_limit = limit.ok().flatten();
+        let reserved = job_limit.is_some()
+            || is_queue_job
+            || eval
+            || act.input.get("placement_device").is_some();
 
         let target_gpu_index = if gpu {
             match resolve_target_gpu_index(
@@ -433,12 +484,12 @@ impl TasksWorker {
         let uses_resident_gpu =
             self.hw.gpus.len() <= 1 || target_gpu_index.map_or(true, |idx| idx == 0);
         let resident_subprocess_gpu = subprocess_gpu && uses_resident_gpu;
-        // Memory is checked and reserved for every queued job and every GPU command.
+        // Include non-resident and device-pinned capped commands in memory admission.
         let sized = reserved || resident_subprocess_gpu;
 
         // Classify GPU job: shared reader against the already-loaded resident model vs
         // exclusive writer.
-        let gpu_mode = if resident_subprocess_gpu {
+        let gpu_mode = if limit.is_ok() && resident_subprocess_gpu {
             let need_id = act.input.get("checkpoint_sha256").is_some()
                 || act
                     .input
@@ -470,9 +521,19 @@ impl TasksWorker {
             return Ok(None);
         }
 
-        if let Some((reason, delay)) =
+        let mismatch = limit.ok().and_then(|cap| {
             self.post_claim_mismatch(&act.input, sized, shared_reader)
-        {
+                .or_else(|| {
+                    let code = cap?.device_refusal(
+                        self.effective().gpus,
+                        target_gpu_index,
+                        cfg.max_job_memory_gb,
+                        shared_reader,
+                    )?;
+                    Some((code.to_owned(), 30))
+                })
+        });
+        if let Some((reason, delay)) = mismatch {
             self.release_or_let_expire(
                 &cfg.cloud_api,
                 ns,
@@ -602,15 +663,46 @@ impl TasksWorker {
             return Ok(None);
         }
 
+        // Only an authorized, correctly placed claim may receive the terminal
+        // invalid-input verdict. Keep its lease alive, without taking resources.
+        let pending = Admitted {
+            act,
+            invalid_config: limit.err(),
+            keeper,
+            meter,
+            namespace: ns.to_string(),
+            target_gpu_index,
+            cfg,
+            token: token.to_string(),
+            wf_id,
+            run_id,
+            is_queue_job,
+            by_owner,
+            by_org_member,
+            by_grant,
+            slice_limit: None,
+            shared_engine_url: None,
+            _gpu_lock: None,
+            reservation: None,
+            _shared_reader: None,
+            _exclusive_writer: None,
+            _slot: None,
+        };
+        if pending.invalid_config.is_some() {
+            return Ok(Some(pending));
+        }
+        let Admitted {
+            act,
+            cfg,
+            wf_id,
+            run_id,
+            meter,
+            ..
+        } = &pending;
         let roster = std::env::var_os("HANZO_RESEARCH_P4_ROSTER").filter(|_| {
             is_queue_job && act.task_queue.ends_with(".p4") && act.r#type.name == "hanzod.run"
         });
-        let (job_limit, invalid_config) = match command_limit(&act.r#type.name, &act.input) {
-            Ok(limit) => (limit, None),
-            Err(reason) => (None, Some(reason)),
-        };
-        let allow_busy = invalid_config.is_none()
-            && job_limit.is_none()
+        let allow_busy = job_limit.is_none()
             && !eval
             && !placed
             && roster.is_none()
@@ -629,8 +721,8 @@ impl TasksWorker {
                     ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    wf_id,
+                    run_id,
                     &act.lease_token,
                     &reason,
                     10,
@@ -659,8 +751,8 @@ impl TasksWorker {
                     ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    wf_id,
+                    run_id,
                     &act.lease_token,
                     reason,
                     30,
@@ -690,8 +782,8 @@ impl TasksWorker {
                         ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        wf_id,
+                        run_id,
                         &act.lease_token,
                         reason,
                         10,
@@ -714,8 +806,8 @@ impl TasksWorker {
                             ns,
                             token,
                             &cfg.worker_id,
-                            &wf_id,
-                            &run_id,
+                            wf_id,
+                            run_id,
                             &act.lease_token,
                             reason,
                             10,
@@ -731,8 +823,8 @@ impl TasksWorker {
                     ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    wf_id,
+                    run_id,
                     &act.lease_token,
                     if gpu {
                         "gpu_lease_held"
@@ -754,8 +846,8 @@ impl TasksWorker {
                     ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    wf_id,
+                    run_id,
                     &act.lease_token,
                     "local_gpu_lock_held",
                     10,
@@ -773,7 +865,7 @@ impl TasksWorker {
             let keep = cfg.min_free_memory_gb + if p1 { 0 } else { cfg.p1_reserve_gb };
             match crate::memory_admission::reserve_job_at(
                 self.ledger_path.clone(),
-                &wf_id,
+                wf_id,
                 (need_gb as usize).saturating_mul(1 << 30),
                 (keep as usize).saturating_mul(1 << 30),
                 crate::capacity::memory_ceiling(),
@@ -785,8 +877,8 @@ impl TasksWorker {
                         ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        wf_id,
+                        run_id,
                         &act.lease_token,
                         &format!("memory_admission:{e}"),
                         30,
@@ -804,7 +896,7 @@ impl TasksWorker {
         }
 
         let mut slice_limit = None;
-        if invalid_config.is_none() && (job_limit.is_some() || roster.is_some()) {
+        if job_limit.is_some() || roster.is_some() {
             // After acquiring the lease and any reservation, check even shared
             // readers and allow_when_busy requests. This is a start condition.
             let observed = if cfg.probe_gpu_util {
@@ -816,6 +908,25 @@ impl TasksWorker {
                 let current = self.cfg.lock().unwrap().clone();
                 if !current.enabled || !current.probe_gpu_util || self.gpu_withheld() {
                     return Some("gpu_utilization_unavailable");
+                }
+                if let Some(reason) = limit.device_refusal(
+                    self.effective().gpus,
+                    target_gpu_index,
+                    current.max_job_memory_gb,
+                    shared_reader,
+                ) {
+                    return Some(reason);
+                }
+                if shared_reader {
+                    let pid = self.engine.child_pid().unwrap_or_else(std::process::id);
+                    let models = self.engine.loaded_model_ids();
+                    if !crate::memory_admission::active_leases_at(&self.ledger_path).is_ok_and(
+                        |leases| gpu_lease::resident_covers(&models, pid, &leases, limit.memory_gb),
+                    ) {
+                        return Some("resident_memory_lease_unverified");
+                    }
+                } else if reservation.is_none() || (cfg!(unix) && gpu_lock.is_none()) {
+                    return Some("gpu_reservation_unavailable");
                 }
                 limit.refusal(
                     cfg.max_gpu_util_pct,
@@ -853,8 +964,8 @@ impl TasksWorker {
                         ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        wf_id,
+                        run_id,
                         &act.lease_token,
                         why,
                         delay,
@@ -865,20 +976,6 @@ impl TasksWorker {
             }
         }
         Ok(Some(Admitted {
-            act,
-            invalid_config,
-            keeper,
-            meter,
-            namespace: ns.to_string(),
-            target_gpu_index,
-            cfg,
-            token: token.to_string(),
-            wf_id,
-            run_id,
-            is_queue_job,
-            by_owner,
-            by_org_member,
-            by_grant,
             slice_limit,
             shared_engine_url,
             _gpu_lock: gpu_lock,
@@ -886,80 +983,11 @@ impl TasksWorker {
             _shared_reader: shared_reader_guard,
             _exclusive_writer: exclusive_writer_guard,
             _slot: slot,
+            ..pending
         }))
     }
 }
 
 #[cfg(test)]
-mod utilization_tests {
-    use super::*;
-
-    #[test]
-    fn only_explicit_command_limits_require_a_reading() {
-        assert!(command_limit("hanzod.run", &json!({})).unwrap().is_none());
-        let input = json!({"max_gpu_util_pct": 5, "allow_when_busy": true});
-        assert!(command_limit("eval.run", &input).unwrap().is_none());
-        for kind in ["hanzod.run", "research.bench", "research.tick", "fn.run"] {
-            let limit = command_limit(kind, &input).unwrap().unwrap();
-            for load in [
-                None,
-                Some(f64::NAN),
-                Some(f64::INFINITY),
-                Some(-1.),
-                Some(101.),
-            ] {
-                assert_eq!(
-                    limit.refusal(75., 75., load, false, 0, 0),
-                    Some("gpu_utilization_unavailable")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn idle_p3_requires_current_policy_and_no_other_work() {
-        let input = json!({
-            "class": "p3", "when_idle_only": true, "max_gpu_util_pct": 5, "allow_when_busy": true
-        });
-        let limit = command_limit("hanzod.run", &input).unwrap().unwrap();
-        let check = |idle, sessions, runs| limit.refusal(75., 75., Some(5.), idle, sessions, runs);
-        assert_eq!(check(false, 0, 0), Some("idle_only_required"));
-        assert_eq!(check(true, 1, 0), Some("active_dev_session"));
-        assert_eq!(check(true, 0, 1), Some("active_research_run"));
-        assert_eq!(check(true, 0, 0), None);
-    }
-
-    #[test]
-    fn strictest_limit_wins_at_the_boundary() {
-        for (request, claim, current) in [(5, 75., 75.), (75, 5., 75.), (75, 75., 5.)] {
-            let input = json!({"max_gpu_util_pct": request});
-            let limit = command_limit("hanzod.run", &input).unwrap().unwrap();
-            let check = |pct| limit.refusal(claim, current, Some(pct), true, 0, 0);
-            assert_eq!(check(5.), None);
-            assert_eq!(check(5.01), Some("gpu_utilization_high"));
-        }
-        let input = json!({"max_gpu_util_pct": 0});
-        let limit = command_limit("hanzod.run", &input).unwrap().unwrap();
-        assert_eq!(limit.refusal(75., 75., Some(0.), false, 0, 0), None);
-        assert!(limit.refusal(75., 75., Some(0.01), false, 0, 0).is_some());
-        for bad in [f64::NAN, f64::NEG_INFINITY, -1., 101.] {
-            assert!(limit.refusal(bad, 75., Some(0.), true, 0, 0).is_some());
-            assert!(limit.refusal(75., bad, Some(0.), true, 0, 0).is_some());
-        }
-    }
-
-    #[test]
-    fn malformed_command_limits_are_invalid_config_not_deferrals() {
-        let check = |input| {
-            let err = command_limit("hanzod.run", &input).unwrap_err();
-            assert!(err.starts_with("InvalidConfig:"));
-        };
-        for raw in [json!(null), json!("5"), json!(true), json!(-1), json!(101)] {
-            check(json!({"max_gpu_util_pct":raw}));
-        }
-        check(json!({"max_gpu_util_pct": 5, "when_idle_only": "yes"}));
-        check(json!({"max_gpu_util_pct": 5, "required_backend": "CPU"}));
-        check(json!({"max_gpu_util_pct": 5, "cpu_only": true}));
-        check(json!({"max_gpu_util_pct": 5, "gpu_count": 0}));
-    }
-}
+#[path = "utilization_tests.rs"]
+mod utilization_tests;

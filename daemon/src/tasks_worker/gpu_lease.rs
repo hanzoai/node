@@ -76,6 +76,33 @@ pub struct GpuLeaseCoordinator {
     changed: Notify,
 }
 
+// A reader pins a single resident model. Its peak must be covered by one
+// live reservation for that exact process and model, without charging it twice.
+pub(super) fn resident_covers(
+    models: &[String],
+    pid: u32,
+    leases: &[crate::memory_admission::MemoryLeaseRecord],
+    need_gb: u64,
+) -> bool {
+    let [model] = models else {
+        return false;
+    };
+    if pid == 0 || model.trim().is_empty() || model.starts_with("job:") {
+        return false;
+    }
+    let mut matched = leases
+        .iter()
+        .filter(|r| r.pid == pid && r.model_id == *model);
+    let Some(lease) = matched.next() else {
+        return false;
+    };
+    matched.next().is_none()
+        && !lease.lease_id.trim().is_empty()
+        && lease.weights_bytes > 0
+        && lease.weights_bytes <= lease.total_bytes
+        && need_gb <= (lease.total_bytes >> 30) as u64
+}
+
 /// Refcounted shared reader slot held for the lifetime of a compatible inference job.
 pub struct SharedReaderGuard {
     coord: Arc<GpuLeaseCoordinator>,
