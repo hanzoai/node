@@ -3598,3 +3598,150 @@ fn idle_heartbeat_floor_raises_production_ticks_without_starving_short_test_leas
     .unwrap();
     assert_eq!(cfg.heartbeat_interval, Duration::from_millis(250));
 }
+
+#[tokio::test]
+async fn catch_up_confirmed_times_out_within_budget_when_pull_mu_held_and_succeeds_on_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.rpc_timeout = Duration::from_millis(150);
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    assert!(b.read_follower().is_some());
+
+    // 1. Follower branch: pull_mu is held and applied revision never reaches target.
+    // Must fail closed with retryable NoLeader within catch_up_wait_budget().
+    let held = b.pull_mu.lock().await;
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.catch_up_confirmed("other-responder", 5, "read"),
+    )
+    .await
+    .expect("catch_up_confirmed hung instead of timing out within budget");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, Err(BackendError::NoLeader)), "{err:?}");
+    assert!(
+        elapsed >= Duration::from_millis(130) && elapsed < Duration::from_millis(600),
+        "expected timeout near 150ms budget, got {elapsed:?}"
+    );
+    assert!(b.pull_mu.try_lock().is_err());
+
+    // 2. Follower branch: applied >= target arrives via push within budget.
+    // Must succeed immediately without waiting for pull_mu or the deadline.
+    let b_push = Arc::clone(&b);
+    let waiter = tokio::spawn(async move { b_push.catch_up_confirmed("other-responder", 1, "read").await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let rec = entry(&b, 3, "/pushed-fast", "ok");
+    let push_started = Instant::now();
+    assert!(append(&b, "n0", 3, vec![rec]).await.ok);
+    tokio::time::timeout(Duration::from_millis(200), waiter)
+        .await
+        .expect("catch_up_confirmed did not wake immediately on push")
+        .unwrap()
+        .unwrap();
+    assert!(push_started.elapsed() < Duration::from_millis(100));
+    assert!(b.pull_mu.try_lock().is_err());
+
+    // 3. Non-follower branch (e.g. writer rotated / self has no matching read_follower):
+    // waiting on pull_mu must STILL time out within catch_up_wait_budget().
+    b.state.write().unwrap().current_writer = "n2".to_string();
+    assert!(b.read_follower().is_none());
+    let started = Instant::now();
+    let err = tokio::time::timeout(
+        Duration::from_secs(1),
+        b.catch_up_confirmed("other-responder", 5, "read"),
+    )
+    .await
+    .expect("non-follower catch_up_confirmed hung behind pull_mu");
+    let elapsed = started.elapsed();
+    assert!(matches!(err, Err(BackendError::NoLeader)), "{err:?}");
+    assert!(
+        elapsed >= Duration::from_millis(130) && elapsed < Duration::from_millis(600),
+        "expected non-follower timeout near 150ms budget, got {elapsed:?}"
+    );
+
+    drop(held);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn sync_rpc_against_silent_peer_releases_pull_mu_within_rpc_timeout() {
+    let silent = silent_peer().await;
+
+    // Test both cold (local_rev == 0, want_ack == true) and steady-state
+    // (local_rev > 0, incremental sync) pulls against a silent peer.
+    for seed_rev in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path(), "n2");
+        c.rpc_timeout = Duration::from_millis(200);
+        let b = QuasarBackend::open(c).await.unwrap();
+        end_loops(&b);
+        if seed_rev {
+            let rec = entry(&b, 3, "/seed", "v1");
+            b.store.commit_records_async(vec![rec]).await.unwrap();
+        }
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            b.catch_up_from(&silent, 5, false),
+        )
+        .await
+        .expect("sync_rpc hung past timeout bound");
+        let elapsed = started.elapsed();
+        assert!(matches!(res, Err(BackendError::NoLeader)), "{res:?}");
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "sync_rpc (seed_rev={seed_rev}) held pull_mu for {elapsed:?} (> 1x rpc_timeout=200ms)"
+        );
+        assert!(
+            b.pull_mu.try_lock().is_ok(),
+            "pull_mu remained locked after sync_rpc timed out"
+        );
+        StorageBackend::stop(&b).await;
+    }
+}
+
+#[tokio::test]
+async fn catch_up_confirmed_bounds_own_sync_rpc_even_if_peer_acks_and_stalls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let peer = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            if let Ok(Some((mut frame, _))) = read_frame_async(&mut socket).await {
+                if frame.flags == SYNC_WANT_ACK {
+                    frame.flags = SYNC_ACCEPTED;
+                    frame.payload.clear();
+                    let _ = write_frame_async(&mut socket, &frame).await;
+                }
+            }
+            held.push(socket);
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.rpc_timeout = Duration::from_millis(200);
+    let b = QuasarBackend::open(c).await.unwrap();
+    end_loops(&b);
+
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        b.catch_up_confirmed(&addr, 5, "read"),
+    )
+    .await
+    .expect("catch_up_confirmed waited for SNAPSHOT_TRANSFER_TIMEOUT instead of rpc_timeout");
+    let elapsed = started.elapsed();
+    assert!(matches!(res, Err(BackendError::NoLeader)), "{res:?}");
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "catch_up_confirmed sync_rpc took {elapsed:?} (rpc_timeout=200ms)"
+    );
+    assert!(b.pull_mu.try_lock().is_ok());
+
+    peer.abort();
+    StorageBackend::stop(&b).await;
+}
