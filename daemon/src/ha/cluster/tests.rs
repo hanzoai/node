@@ -2217,7 +2217,8 @@ async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
         });
         answers.push(rx);
     }
-    b.commit_group(slots).await;
+    b.group.lock().unwrap().extend(slots);
+    b.commit_group().await;
     for (i, rx) in answers.into_iter().enumerate() {
         let got = rx.await.unwrap();
         assert!(
@@ -2265,7 +2266,8 @@ async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own(
         });
         answers.push(rx);
     }
-    b.commit_group(slots).await;
+    b.group.lock().unwrap().extend(slots);
+    b.commit_group().await;
     let mut got = Vec::new();
     for rx in answers {
         got.push(rx.await.unwrap());
@@ -3345,6 +3347,69 @@ async fn admission_expiry_withdraws_only_a_still_queued_cas() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn admission_expiry_during_writer_sync_withdraws_without_aborting_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let syncing = b.probe_mu.lock().await;
+    let op = || GroupOp::Create {
+        key: "/lease".into(),
+        value: b"next".to_vec(),
+        lease: 0,
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut lease = Box::pin(b.grouped_before(op(), Some(deadline)));
+    assert!(futures_util::poll!(&mut lease).is_pending());
+    let mut gone = Box::pin(b.grouped(op()));
+    assert!(futures_util::poll!(&mut gone).is_pending());
+    tokio::task::yield_now().await;
+    assert!(b.write_mu.try_lock().is_err());
+    assert_eq!(b.group.lock().unwrap().len(), 2);
+
+    drop(gone);
+    assert_eq!(b.group.lock().unwrap().len(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let result = tokio::time::timeout(Duration::from_secs(1), lease)
+        .await
+        .expect("lease remained held behind synchronization");
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert!(b.group.lock().unwrap().is_empty());
+    assert!(b.write_mu.try_lock().is_err());
+    assert!(b.inflight.borrow().is_none());
+
+    // The last caller left, but shutdown must still drain synchronization.
+    let mut stop = Box::pin(b.stop());
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    drop(syncing);
+    stop.await;
+    assert!(b.write_mu.try_lock().is_ok());
+    assert_eq!(b.store.current_revision(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_writer_sync_refuses_a_still_queued_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let syncing = b.probe_mu.lock().await;
+    let mut write = Box::pin(b.grouped(GroupOp::Create {
+        key: "/pending".into(),
+        value: vec![1],
+        lease: 0,
+    }));
+    assert!(futures_util::poll!(&mut write).is_pending());
+    tokio::task::yield_now().await;
+    assert_eq!(b.group.lock().unwrap().len(), 1);
+    let mut stop = Box::pin(b.stop());
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    drop(syncing);
+    let (result, ()) = tokio::join!(write, stop);
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert!(b.group.lock().unwrap().is_empty());
+    assert_eq!(b.store.current_revision(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_batch_rechecks_admission_before_preparing_its_records() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n0").await;
@@ -3381,7 +3446,8 @@ async fn a_batch_rechecks_admission_before_preparing_its_records() {
         },
     ];
     tokio::time::advance(Duration::from_secs(1)).await;
-    b.commit_group(batch).await;
+    b.group.lock().unwrap().extend(batch);
+    b.commit_group().await;
     assert!(matches!(stale.await.unwrap(), Err(BackendError::NoLeader)));
     assert!(matches!(
         result.await.unwrap(),

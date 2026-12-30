@@ -4560,20 +4560,12 @@ impl QuasarBackend {
             if self.closed.load(Ordering::Acquire) {
                 return Err(BackendError::NoLeader);
             }
-            let batch = {
-                let mut q = self.group.lock().unwrap();
-                let n = q.len().min(self.group_max.load(Ordering::Relaxed).max(1));
-                q.drain(..n).collect::<Vec<_>>()
-            };
-            if batch.is_empty() {
-                return Err(BackendError::NoLeader);
-            }
-            // Once taken, the batch owns the lock until every proposal
-            // settles. Dropping a caller only discards that caller's reply.
+            // One owner drains synchronization and then any writes it takes.
+            // Callers can still withdraw from the queue while it synchronizes.
             let writer = Arc::clone(self);
             tokio::spawn(async move {
                 let _guard = guard;
-                writer.commit_group(batch).await;
+                writer.commit_group().await;
             });
         };
         // A replied or abandoned slot is already out of the queue.
@@ -4590,16 +4582,27 @@ impl QuasarBackend {
         self.group_max.store(n, Ordering::Relaxed);
     }
 
-    async fn commit_group(self: &Arc<Self>, mut batch: Vec<GroupSlot>) {
-        if batch.is_empty() {
+    async fn commit_group(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) || self.group.lock().unwrap().is_empty() {
             return;
         }
+        let synced = self.ensure_writer_synced().await;
+        // Taking a slot and withdrawing it are mutually exclusive. Once
+        // taken, a caller's deadline cannot interrupt replication or commit.
+        let mut batch = {
+            let mut q = self.group.lock().unwrap();
+            let n = q.len().min(self.group_max.load(Ordering::Relaxed).max(1));
+            q.drain(..n).collect::<Vec<_>>()
+        };
         let fail_all = |batch: Vec<GroupSlot>, e: BackendError| {
             for slot in batch {
                 let _ = slot.tx.send(Err(e.clone()));
             }
         };
-        let term = match self.ensure_writer_synced().await {
+        let term = match synced {
+            Ok(_) if self.closed.load(Ordering::Acquire) => {
+                return fail_all(batch, BackendError::NoLeader)
+            }
             Ok(t) => t,
             Err(e) => return fail_all(batch, e),
         };
