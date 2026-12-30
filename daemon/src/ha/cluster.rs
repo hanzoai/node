@@ -586,60 +586,8 @@ struct PooledConn {
     last_used: Instant,
 }
 
-struct MuxPeerConn {
-    writer: AsyncMutex<(tokio::io::WriteHalf<PeerStream>, Vec<u8>)>,
-    pending: StdMutex<HashMap<u32, oneshot::Sender<ZapFrame>>>,
-    dead: AtomicBool,
-    reader_task: StdMutex<Option<JoinHandle<()>>>,
-}
-
-impl MuxPeerConn {
-    fn from_stream(stream: PeerStream) -> Arc<Self> {
-        let (rh, wh) = tokio::io::split(stream);
-        let conn = Arc::new(Self {
-            writer: AsyncMutex::new((wh, Vec::with_capacity(4096))),
-            pending: StdMutex::new(HashMap::with_capacity(64)),
-            dead: AtomicBool::new(false),
-            reader_task: StdMutex::new(None),
-        });
-        let reader_conn = Arc::clone(&conn);
-        let handle = tokio::spawn(async move {
-            let mut br = BufReader::with_capacity(32 * 1024, rh);
-            while let Ok(Some((resp, _))) = read_frame_async(&mut br).await {
-                let tx = reader_conn.pending.lock().unwrap().remove(&resp.req_id);
-                if let Some(tx) = tx {
-                    let _ = tx.send(resp);
-                }
-            }
-            reader_conn.dead.store(true, Ordering::Release);
-            reader_conn.pending.lock().unwrap().clear();
-        });
-        *conn.reader_task.lock().unwrap() = Some(handle);
-        conn
-    }
-
-    #[inline]
-    fn is_live(&self) -> bool {
-        !self.dead.load(Ordering::Acquire)
-    }
-
-    fn mark_dead(&self) {
-        if !self.dead.swap(true, Ordering::AcqRel) {
-            if let Some(h) = self.reader_task.lock().unwrap().take() {
-                h.abort();
-            }
-            self.pending.lock().unwrap().clear();
-        }
-    }
-}
-
-impl Drop for MuxPeerConn {
-    fn drop(&mut self) {
-        if let Some(h) = self.reader_task.lock().unwrap().take() {
-            h.abort();
-        }
-    }
-}
+mod mux;
+use mux::MuxPeerSlot;
 
 /// How far a failed call got. `NotSent`: no byte of a complete request left this
 /// node, so the peer cannot have acted on it. `Unknown`: the whole request was
@@ -678,12 +626,11 @@ fn pooled_conn_is_live(pc: &PooledConn) -> bool {
     )
 }
 
-type MuxPeerSlot = Arc<AsyncMutex<Option<Arc<MuxPeerConn>>>>;
 
 struct ZapTransport {
     rpc_timeout: Duration,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
-    mux_peers: StdMutex<HashMap<String, MuxPeerSlot>>,
+    mux_peers: StdMutex<HashMap<(String, bool), MuxPeerSlot>>,
     req_seq: AtomicU32,
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,
@@ -938,9 +885,10 @@ impl ZapTransport {
                 Ok(Ok(Some((f, _)))) => f,
                 _ => return,
             };
-            let Ok(permit) = sem.clone().acquire_owned().await else {
+            let Ok(permit) = sem.clone().acquire_many_owned(mux::cost(&req)).await else {
                 return;
             };
+            if conn_dead.load(Ordering::Acquire) { return; }
             let backend = Arc::clone(&backend);
             let writer = Arc::clone(&writer);
             let conn_dead = Arc::clone(&conn_dead);
@@ -956,21 +904,21 @@ impl ZapTransport {
                         req_id: req.req_id,
                         payload: Vec::new(),
                     };
-                    let ack_ok = {
+                    {
                         let mut guard = writer.lock().await;
+                        if conn_dead.load(Ordering::Acquire) { return; }
                         let (wh, buf) = &mut *guard;
-                        matches!(
+                        if !matches!(
                             tokio::time::timeout(
                                 rpc_timeout,
                                 write_frame_async_with_buf(wh, &ack, buf),
                             )
                             .await,
                             Ok(Ok(_))
-                        )
-                    };
-                    if !ack_ok {
-                        conn_dead.store(true, Ordering::Release);
-                        return;
+                        ) {
+                            conn_dead.store(true, Ordering::Release);
+                            return;
+                        }
                     }
                 }
                 let req_id = req.req_id;
@@ -983,14 +931,19 @@ impl ZapTransport {
                 };
                 let write_res = {
                     let mut guard = writer.lock().await;
+                    if conn_dead.load(Ordering::Acquire) { return; }
                     let (wh, buf) = &mut *guard;
-                    tokio::time::timeout(write_timeout, write_frame_async_with_buf(wh, &resp, buf))
-                        .await
+                    let result = tokio::time::timeout(write_timeout, write_frame_async_with_buf(wh, &resp, buf))
+                        .await;
+                    // Never append a second response behind a partial frame.
+                    if !matches!(result, Ok(Ok(_))) {
+                        conn_dead.store(true, Ordering::Release);
+                    }
+                    result
                 };
                 match write_res {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => {
-                        conn_dead.store(true, Ordering::Release);
                         eprintln!(
                             "quasar[{}]: write_frame_async failed (msg_type=0x{:02x} payload={}B): {e}",
                             backend.cfg.node_id,
@@ -999,7 +952,6 @@ impl ZapTransport {
                         );
                     }
                     Err(_) => {
-                        conn_dead.store(true, Ordering::Release);
                         eprintln!(
                             "quasar[{}]: write_frame_async timed out after {:?} (msg_type=0x{:02x} payload={}B)",
                             backend.cfg.node_id,
@@ -1011,45 +963,6 @@ impl ZapTransport {
                 }
             });
         }
-    }
-
-    fn mux_slot(&self, addr: &str) -> MuxPeerSlot {
-        let mut map = self.mux_peers.lock().unwrap();
-        Arc::clone(
-            map.entry(addr.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
-        )
-    }
-
-    async fn get_or_dial_mux(
-        &self,
-        addr: &str,
-        timeout: Duration,
-        force_fresh: bool,
-    ) -> io::Result<Arc<MuxPeerConn>> {
-        let slot = self.mux_slot(addr);
-        let mut guard = tokio::time::timeout(timeout, slot.lock())
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("quasar dial lock {addr} timed out"),
-                )
-            })?;
-        if !force_fresh {
-            if let Some(existing) = guard.as_ref() {
-                if existing.is_live() {
-                    return Ok(Arc::clone(existing));
-                }
-            }
-        }
-        if let Some(old) = guard.take() {
-            old.mark_dead();
-        }
-        let peer_stream = self.dial_peer_stream(addr, timeout).await?;
-        let conn = MuxPeerConn::from_stream(peer_stream);
-        *guard = Some(Arc::clone(&conn));
-        Ok(conn)
     }
 
     fn take_pooled(&self, addr: &str) -> Option<PooledConn> {
@@ -1209,123 +1122,7 @@ impl ZapTransport {
             _ => timeout,
         };
         if !want_ack {
-            for attempt in 0..attempts {
-                let earlier = fate;
-                let started = tokio::time::Instant::now();
-                let deadline = started + timeout;
-                let start_deadline = started + start_budget;
-
-                let mux = match self.get_or_dial_mux(addr, start_budget, attempt > 0).await {
-                    Ok(c) => c,
-                    Err(err) => return Err(CallFail { fate, err }),
-                };
-
-                let (tx, rx) = oneshot::channel();
-                mux.pending.lock().unwrap().insert(req_id, tx);
-
-                let write_res = tokio::time::timeout_at(start_deadline, async {
-                    let mut wguard = mux.writer.lock().await;
-                    if !mux.is_live() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            "quasar: peer closed multiplexed connection",
-                        ));
-                    }
-                    let (wh, buf) = &mut *wguard;
-                    write_frame_async_with_buf(wh, &frame, buf).await
-                })
-                .await;
-
-                match write_res {
-                    Ok(Ok(_)) => fate = Fate::Unknown,
-                    Ok(Err(e)) => {
-                        mux.pending.lock().unwrap().remove(&req_id);
-                        mux.mark_dead();
-                        // If the cached connection died before our write completed and
-                        // we haven't redialed yet, redial once even for `attempts == 1`
-                        // (`Fate` is still `NotSent`).
-                        if fate == Fate::NotSent && attempt + 1 == attempts {
-                            if let Ok(fresh) = self.get_or_dial_mux(addr, start_budget, true).await
-                            {
-                                let (tx2, rx2) = oneshot::channel();
-                                fresh.pending.lock().unwrap().insert(req_id, tx2);
-                                let wr2 = tokio::time::timeout_at(start_deadline, async {
-                                    let mut wg = fresh.writer.lock().await;
-                                    let (wh, buf) = &mut *wg;
-                                    write_frame_async_with_buf(wh, &frame, buf).await
-                                })
-                                .await;
-                                if let Ok(Ok(_)) = wr2 {
-                                    fate = Fate::Unknown;
-                                    match tokio::time::timeout_at(deadline, rx2).await {
-                                        Ok(Ok(resp)) => {
-                                            return Ok(Answer {
-                                                frame: resp,
-                                                earlier,
-                                            })
-                                        }
-                                        Ok(Err(_)) => {
-                                            fresh.mark_dead();
-                                            last_err = Some(io::Error::new(
-                                                io::ErrorKind::UnexpectedEof,
-                                                "quasar: peer closed connection",
-                                            ));
-                                        }
-                                        Err(_) => {
-                                            fresh.pending.lock().unwrap().remove(&req_id);
-                                            last_err = Some(io::Error::new(
-                                                io::ErrorKind::TimedOut,
-                                                format!("quasar rpc to {addr} timed out"),
-                                            ));
-                                        }
-                                    }
-                                    break;
-                                }
-                                fresh.pending.lock().unwrap().remove(&req_id);
-                                fresh.mark_dead();
-                            }
-                        }
-                        last_err = Some(e);
-                        continue;
-                    }
-                    Err(_) => {
-                        mux.pending.lock().unwrap().remove(&req_id);
-                        mux.mark_dead();
-                        last_err = Some(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("quasar rpc to {addr} timed out writing"),
-                        ));
-                        continue;
-                    }
-                }
-
-                match tokio::time::timeout_at(deadline, rx).await {
-                    Ok(Ok(resp)) => {
-                        return Ok(Answer {
-                            frame: resp,
-                            earlier,
-                        })
-                    }
-                    Ok(Err(_)) => {
-                        mux.mark_dead();
-                        last_err = Some(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "quasar: peer closed connection",
-                        ));
-                    }
-                    Err(_) => {
-                        mux.pending.lock().unwrap().remove(&req_id);
-                        last_err = Some(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("quasar rpc to {addr} timed out"),
-                        ));
-                    }
-                }
-            }
-            return Err(CallFail {
-                fate,
-                err: last_err.unwrap_or_else(|| io::Error::other("quasar rpc failed")),
-            });
+            return self.exchange_mux(addr, frame, timeout, attempts).await;
         }
 
         for attempt in 0..attempts {
@@ -1454,9 +1251,7 @@ impl ZapTransport {
             .map(|(_, s)| s)
             .collect();
         for slot in slots {
-            if let Some(conn) = slot.lock().await.take() {
-                conn.mark_dead();
-            }
+            slot.close().await;
         }
     }
 }

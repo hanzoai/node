@@ -3073,12 +3073,16 @@ async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
         reads.spawn(async move { reader.ensure_linearizable_read().await });
     }
     let mut pending = Vec::new();
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(1), slow.accept())
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         for _ in 0..READ_INDEX_PER_PEER {
-            let (mut sock, _) = slow.accept().await.unwrap();
             let (req, _) = read_frame_async(&mut sock).await.unwrap().unwrap();
             assert_eq!(req.msg_type, MSG_READ_INDEX_REQ);
-            pending.push((sock, req.req_id));
+            assert!(!pending.contains(&req.req_id));
+            pending.push(req.req_id);
         }
         assert!(reads.try_join_next().is_none());
         assert_eq!(slow_slots.available_permits(), 0);
@@ -3099,7 +3103,7 @@ async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
     assert_eq!(slow_slots.available_permits(), 0);
     // These reads have already returned. Drain the admitted loser RPCs, and
     // verify no queued losers can open a socket or retain a permit.
-    for (mut sock, req_id) in pending {
+    for req_id in pending {
         let mut answer = fast.handle_read_index();
         answer.req_id = req_id;
         write_frame_async(&mut sock, &answer).await.unwrap();
@@ -3116,6 +3120,9 @@ async fn read_index_burst_is_bounded_per_peer_and_slow_answers_drain() {
             .await
             .is_err()
     );
+    assert!(tokio::time::timeout(Duration::from_millis(20), read_frame_async(&mut sock))
+        .await
+        .is_err());
     drop(all);
     b.stop().await;
     fast.stop().await;
