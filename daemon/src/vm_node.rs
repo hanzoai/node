@@ -19,7 +19,7 @@ mod disk;
 mod launcher;
 mod mirror;
 mod probe;
-mod render;
+pub(crate) mod render;
 mod run;
 mod token;
 mod unit;

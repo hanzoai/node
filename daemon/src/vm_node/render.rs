@@ -12,6 +12,50 @@ use std::path::Path;
 /// Run by the guest as its one command.
 pub const BOOT: &str = include_str!("boot.sh");
 
+/// Hardened leader-election parameters for k3s control-plane components backed by
+/// Quasar ZAP (`lease > renew > retry`), preventing transient writer handoffs from
+/// terminating the in-process apiserver + kubelet.
+pub const K3S_LEADER_ELECT_ARGS: [&str; 3] = [
+    "leader-elect-lease-duration=120s",
+    "leader-elect-renew-deadline=90s",
+    "leader-elect-retry-period=15s",
+];
+
+const LEADER_ELECT_CONTROLLERS: [&str; 3] = [
+    "kube-controller-manager-arg",
+    "kube-scheduler-arg",
+    "kube-cloud-controller-manager-arg",
+];
+
+/// CLI flags for `k3s server` enforcing hardened leader-election across all three
+/// embedded Kubernetes control-plane controllers.
+pub fn k3s_leader_elect_cli_args() -> Vec<String> {
+    let mut out = Vec::with_capacity(LEADER_ELECT_CONTROLLERS.len() * K3S_LEADER_ELECT_ARGS.len());
+    for controller in LEADER_ELECT_CONTROLLERS {
+        for arg in K3S_LEADER_ELECT_ARGS {
+            out.push(format!("--{controller}={arg}"));
+        }
+    }
+    out
+}
+
+fn is_leader_elect_timing_arg(arg: &str) -> bool {
+    let stripped = arg.trim_start_matches('-');
+    stripped.starts_with("leader-elect-lease-duration=")
+        || stripped.starts_with("leader-elect-renew-deadline=")
+        || stripped.starts_with("leader-elect-retry-period=")
+}
+
+fn merge_leader_elect_args(seeded: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = seeded
+        .iter()
+        .filter(|arg| !is_leader_elect_timing_arg(arg))
+        .cloned()
+        .collect();
+    merged.extend(K3S_LEADER_ELECT_ARGS.iter().map(|s| (*s).to_string()));
+    merged
+}
+
 /// The keys taken from the host's own k3s config, once: kubelet and controller tuning, what
 /// k3s leaves off, and the names its certificate answers to. Not its addresses, its
 /// interface, or its load balancer: those belong to the host.
@@ -157,16 +201,12 @@ pub fn k3s_config(
     if !taints.is_empty() {
         put("node-taint", seq(taints));
     }
-    for key in [
-        "kubelet-arg",
-        "kube-controller-manager-arg",
-        "kube-scheduler-arg",
-        "kube-cloud-controller-manager-arg",
-    ] {
-        let items = from_seed(seed, key);
-        if !items.is_empty() {
-            put(key, seq(items.to_vec()));
-        }
+    let kubelet = from_seed(seed, "kubelet-arg");
+    if !kubelet.is_empty() {
+        put("kubelet-arg", seq(kubelet.to_vec()));
+    }
+    for key in LEADER_ELECT_CONTROLLERS {
+        put(key, seq(merge_leader_elect_args(from_seed(seed, key))));
     }
     serde_yaml::to_string(&Value::Mapping(m)).map_err(|e| e.to_string())
 }
@@ -441,17 +481,17 @@ pub(crate) mod tests {
              - eviction-soft-grace-period=memory.available=1m,nodefs.available=2m,imagefs.available=2m\n\
              - eviction-max-pod-grace-period=60\n\
              kube-controller-manager-arg:\n\
-             - leader-elect-lease-duration=60s\n\
-             - leader-elect-renew-deadline=45s\n\
-             - leader-elect-retry-period=5s\n\
+             - leader-elect-lease-duration=120s\n\
+             - leader-elect-renew-deadline=90s\n\
+             - leader-elect-retry-period=15s\n\
              kube-scheduler-arg:\n\
-             - leader-elect-lease-duration=60s\n\
-             - leader-elect-renew-deadline=45s\n\
-             - leader-elect-retry-period=5s\n\
+             - leader-elect-lease-duration=120s\n\
+             - leader-elect-renew-deadline=90s\n\
+             - leader-elect-retry-period=15s\n\
              kube-cloud-controller-manager-arg:\n\
-             - leader-elect-lease-duration=60s\n\
-             - leader-elect-renew-deadline=45s\n\
-             - leader-elect-retry-period=5s\n"
+             - leader-elect-lease-duration=120s\n\
+             - leader-elect-renew-deadline=90s\n\
+             - leader-elect-retry-period=15s\n"
         );
         // It is YAML k3s reads back to what was meant: the mode stays text.
         let back: Value = serde_yaml::from_str(&got).unwrap();
@@ -471,6 +511,41 @@ pub(crate) mod tests {
             assert!(!got.contains(absent), "{absent}");
         }
         assert!(got.contains("tls-san:\n- 192.0.2.60\n- 127.0.0.1\n- 192.0.2.19\n"));
+        for controller in LEADER_ELECT_CONTROLLERS {
+            assert!(
+                got.contains(&format!(
+                    "{controller}:\n\
+                     - leader-elect-lease-duration=120s\n\
+                     - leader-elect-renew-deadline=90s\n\
+                     - leader-elect-retry-period=15s\n"
+                )),
+                "{got}"
+            );
+        }
+    }
+
+    #[test]
+    fn leader_elect_args_preserve_extra_flags_and_upgrade_legacy_values() {
+        let seeded = vec![
+            "node-cidr-mask-size=24".to_string(),
+            "leader-elect-lease-duration=60s".to_string(),
+            "leader-elect-renew-deadline=45s".to_string(),
+            "leader-elect-retry-period=5s".to_string(),
+        ];
+        assert_eq!(
+            merge_leader_elect_args(&seeded),
+            vec![
+                "node-cidr-mask-size=24",
+                "leader-elect-lease-duration=120s",
+                "leader-elect-renew-deadline=90s",
+                "leader-elect-retry-period=15s",
+            ]
+        );
+        let cli = k3s_leader_elect_cli_args();
+        assert_eq!(cli.len(), 9);
+        assert!(cli.contains(&"--kube-controller-manager-arg=leader-elect-lease-duration=120s".to_string()));
+        assert!(cli.contains(&"--kube-scheduler-arg=leader-elect-renew-deadline=90s".to_string()));
+        assert!(cli.contains(&"--kube-cloud-controller-manager-arg=leader-elect-retry-period=15s".to_string()));
     }
 
     #[test]
@@ -659,6 +734,14 @@ pub(crate) mod tests {
                 "{tool}"
             );
         }
+        // k3s runs with bounded Go heap and aggressive GC before exec.
+        let gogc = BOOT
+            .find("export GOGC=\"${HANZO_K3S_GOGC:-20}\"")
+            .expect("GOGC=20 exported before k3s");
+        let memlimit = BOOT
+            .find("export GOMEMLIMIT=\"${HANZO_K3S_GOMEMLIMIT:-768MiB}\"")
+            .expect("GOMEMLIMIT=768MiB exported before k3s");
+        assert!(gogc < k3s && memlimit < k3s);
         // k3s is stopped by the signal, then the mounts are released.
         assert!(BOOT.contains("trap stop TERM INT"));
         assert!(BOOT.contains("kill -TERM \"$k3s\""));
