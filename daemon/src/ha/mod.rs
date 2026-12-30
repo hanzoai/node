@@ -28,6 +28,7 @@ pub mod quasar_zap_kv;
 pub mod state_ledger;
 pub mod store;
 pub mod upgrade;
+pub mod zapdb_kv;
 pub mod zapdb_store;
 pub mod wal;
 pub mod zap;
