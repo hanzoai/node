@@ -335,7 +335,6 @@ pub struct EmbeddedMultiChain {
     state: Arc<RwLock<EmbeddedState>>,
     rpc_slot: Arc<RwLock<Option<Arc<hanzo_chain::Rpc>>>>,
     native_zap: Mutex<Option<crate::chain_native_zap::ChainNativeZapHandle>>,
-    zap_stream: Mutex<Option<crate::chain_zap::ChainZapStreamHandle>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -525,41 +524,6 @@ impl EmbeddedMultiChain {
             }
         };
 
-        let zap_stream = match crate::chain_zap::ChainZapStreamConfig::from_env() {
-            Ok(Some(stream_cfg)) => {
-                let dispatch = crate::chain_native_zap::dispatch_from_rpc_slot(rpc_slot.clone());
-                match crate::chain_zap::ChainZapStreamServer::spawn_background(
-                    stream_cfg,
-                    dispatch,
-                    running.clone(),
-                ) {
-                    Ok(zh) => {
-                        eprintln!(
-                            "{}: chain Pure-PQ zap-stream/1 listening on {} (ML-KEM-1024 + ML-DSA-65 mTLS, in-process RPC)",
-                            brand.daemon_name(),
-                            zh.listen_addr()
-                        );
-                        Some(zh)
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "{}: failed to start chain Pure-PQ zap-stream/1 listener: {e}",
-                            brand.daemon_name()
-                        );
-                        None
-                    }
-                }
-            }
-            Ok(None) => None,
-            Err(e) => {
-                eprintln!(
-                    "{}: chain Pure-PQ zap-stream/1 config error (fail-closed): {e}",
-                    brand.daemon_name()
-                );
-                None
-            }
-        };
-
         let emb = Arc::new(Self {
             brand,
             config: cfg,
@@ -567,7 +531,6 @@ impl EmbeddedMultiChain {
             state,
             rpc_slot,
             native_zap: Mutex::new(native_zap),
-            zap_stream: Mutex::new(zap_stream),
             thread: Mutex::new(Some(handle)),
         });
         if let Ok(mut g) = active_cell().write() {
@@ -590,11 +553,6 @@ impl EmbeddedMultiChain {
                 zh.stop();
             }
         }
-        if let Ok(mut guard) = self.zap_stream.lock() {
-            if let Some(zh) = guard.take() {
-                zh.stop();
-            }
-        }
         if let Ok(mut guard) = self.thread.lock() {
             if let Some(h) = guard.take() {
                 let _ = h.join();
@@ -605,14 +563,6 @@ impl EmbeddedMultiChain {
     /// Address of the active Pure-PQ native binary ZAP listener, if running.
     pub fn native_zap_addr(&self) -> Option<SocketAddr> {
         self.native_zap
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|h| h.listen_addr()))
-    }
-
-    /// Address of the active Pure-PQ `zap-stream/1` ZAP listener, if running.
-    pub fn zap_stream_addr(&self) -> Option<SocketAddr> {
-        self.zap_stream
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|h| h.listen_addr()))
@@ -702,7 +652,6 @@ impl EmbeddedMultiChain {
                     "node_id": hex::encode(m.node_id),
                     "rpc": m.rpc.to_string(),
                     "native_zap": self.native_zap_addr().map(|a| a.to_string()),
-                    "zap_stream": self.zap_stream_addr().map(|a| a.to_string()),
                     "mesh": self.config.mesh.to_string(),
                     "chain_count": m.slots.len(),
                     "peers_connected": m.total_peers_connected(),

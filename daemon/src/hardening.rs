@@ -39,7 +39,6 @@ pub const POD_CIDR: &str = "10.42.0.0/16";
 pub const VM_CIDR: &str = "10.44.0.0/16";
 pub const CLUSTER_CIDR: &str = "10.0.0.0/8";
 pub const ZAP_PORT: u16 = 9182;
-pub const CHAIN_ZAP_STREAM_PORT: u16 = 19631;
 pub const CHAIN_ZAP_PORT: u16 = 19653;
 pub const QUASAR_PEER_PORT: u16 = 2380;
 pub const POD_BLOCKED_HOST_PORTS: &[u16] = &[22, 2379, 2380, 9731, 9732];
@@ -158,7 +157,6 @@ pub fn render_pod_quorum_guard_rules() -> String {
              chain pod_egress_guard {{\n\
                  ct state established,related accept\n\
                  tcp dport {ZAP_PORT} accept\n\
-                 tcp dport {CHAIN_ZAP_STREAM_PORT} accept\n\
                  tcp dport {CHAIN_ZAP_PORT} accept\n\
                  tcp dport @pod_blocked_host_ports counter drop\n\
                  ip daddr {IMDS_CIDR} counter drop\n\
@@ -220,7 +218,6 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  iifname \"{TAP_IFACE}\" udp dport {{ 53, 67 }} accept comment \"DNS and DHCP for k3s VM\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport 53 accept comment \"DNS TCP for k3s VM\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport 19630 accept comment \"chain RPC from k3s VM/pods\"\n\
-                 iifname \"{TAP_IFACE}\" tcp dport {CHAIN_ZAP_STREAM_PORT} accept comment \"Pure-PQ chain ZAP stream from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport {CHAIN_ZAP_PORT} accept comment \"Pure-PQ chain ZAP from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" ip saddr {POD_CIDR} counter drop comment \"block k3s pod CIDR from non-ZAP host ports\"\n\
                  iifname \"{TAP_IFACE}\" counter drop comment \"drop all other traffic from k3s TAP\"\n\
@@ -230,7 +227,7 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  tcp dport 22 ct state new counter drop comment \"drop excessive SSH attempts\"\n\
                  tcp dport {{ 443, 3022, 3023, 10080 }} accept comment \"Hanzo ZT TCP\"\n\
                  udp dport {{ 443, 3022, 51820 }} accept comment \"Hanzo ZT UDP\"\n\
-                 ip saddr {CLUSTER_CIDR} tcp dport {{ {QUASAR_PEER_PORT}, 9182, 19630, {CHAIN_ZAP_STREAM_PORT}, 19640-19648, {CHAIN_ZAP_PORT} }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
+                 ip saddr {CLUSTER_CIDR} tcp dport {{ {QUASAR_PEER_PORT}, 9182, 19630, 19640-19648, 19653 }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
                  ip saddr {CLUSTER_CIDR} tcp dport {{ 6443, 10250 }} accept comment \"inter-node k3s API & kubelet\"\n\
                  ip saddr {CLUSTER_CIDR} udp dport 8472 accept comment \"inter-node Flannel VXLAN\"\n\
                  {nfs_rules}\
@@ -598,12 +595,10 @@ mod tests {
     fn pod_quorum_guard_allows_9182_before_drops_and_has_no_rfc1918_drop() {
         let rules = render_pod_quorum_guard_rules();
         let allow_idx = rules.find("tcp dport 9182 accept").expect("must allow :9182");
-        let allow_stream_idx = rules.find("tcp dport 19631 accept").expect("must allow :19631");
         let drop_idx = rules
             .find("tcp dport @pod_blocked_host_ports counter drop")
             .expect("must drop blocked ports");
         assert!(allow_idx < drop_idx, ":9182 accept must precede blocked-port drop");
-        assert!(allow_stream_idx < drop_idx, ":19631 accept must precede blocked-port drop");
         assert!(rules.contains("169.254.0.0/16"));
         assert!(!rules.contains("10.0.0.0/8"));
         assert!(!rules.contains("192.168.0.0/16"));
@@ -626,9 +621,6 @@ mod tests {
         let tap_rpc_allow = rules
             .find("iifname \"hanzo-k3s0\" tcp dport 19630 accept")
             .expect("TAP :19630 allow");
-        let tap_chain_zap_stream_allow = rules
-            .find("iifname \"hanzo-k3s0\" tcp dport 19631 accept")
-            .expect("TAP :19631 allow");
         let tap_chain_zap_allow = rules
             .find("iifname \"hanzo-k3s0\" tcp dport 19653 accept")
             .expect("TAP :19653 allow");
@@ -637,9 +629,8 @@ mod tests {
             .expect("TAP pod drop");
         assert!(tap_allow < tap_pod_drop, "TAP :9182 must precede pod CIDR drop");
         assert!(tap_rpc_allow < tap_pod_drop, "TAP :19630 must precede pod CIDR drop");
-        assert!(tap_chain_zap_stream_allow < tap_pod_drop, "TAP :19631 must precede pod CIDR drop");
         assert!(!rules.contains("2379"), "legacy etcd/kine :2379 must never be accepted");
-        assert!(rules.contains("2380, 9182, 19630, 19631, 19640-19648, 19653"), "Quasar :2380, :9182 & Pure-PQ chain ZAP mesh must remain allowed");
+        assert!(rules.contains("2380, 9182, 19630, 19640-19648, 19653"), "Quasar :2380 & :9182 peer mesh must remain allowed");
         assert!(tap_chain_zap_allow < tap_pod_drop, "TAP :19653 must precede pod CIDR drop");
         assert!(rules.contains("111, 2049, 36803, 54321"));
         assert!(rules.contains("111, 2049, 42281"));

@@ -14,7 +14,6 @@ mod capacity;
 mod catalog;
 mod chain;
 pub mod chain_native_zap;
-pub mod chain_zap;
 mod cloud;
 mod cluster;
 mod coding;

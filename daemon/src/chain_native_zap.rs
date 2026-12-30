@@ -550,7 +550,7 @@ fn find_first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
     names.iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
-pub(crate) fn discover_pq_tls_bundle(
+fn discover_pq_tls_bundle(
     env: &HashMap<String, String>,
     home: Option<&Path>,
 ) -> Option<QuasarZapTlsConfig> {
@@ -567,6 +567,9 @@ pub(crate) fn discover_pq_tls_bundle(
     if let Some(d) = get("HANZO_PQ_TLS_DIR") {
         dirs_to_check.push(PathBuf::from(d));
     }
+    if let Some(d) = get("ZAP_TLS_DIR") {
+        dirs_to_check.push(PathBuf::from(d));
+    }
     if let Some(h) = home {
         dirs_to_check.push(h.join("local-prod").join("pq-zap-tls"));
     }
@@ -577,6 +580,7 @@ pub(crate) fn discover_pq_tls_bundle(
         "HANZO_HA_QUASAR_ZAP_TLS_CERT",
         "HANZO_QUASAR_ZAP_TLS_CERT",
         "HANZO_ZAP_TLS_CERT",
+        "ZAP_TLS_CERT",
     ])
     .or_else(|| {
         dirs_to_check
@@ -589,6 +593,7 @@ pub(crate) fn discover_pq_tls_bundle(
         "HANZO_HA_QUASAR_ZAP_TLS_KEY",
         "HANZO_QUASAR_ZAP_TLS_KEY",
         "HANZO_ZAP_TLS_KEY",
+        "ZAP_TLS_KEY",
     ])
     .or_else(|| {
         dirs_to_check
@@ -601,6 +606,7 @@ pub(crate) fn discover_pq_tls_bundle(
         "HANZO_HA_QUASAR_ZAP_TLS_CA",
         "HANZO_QUASAR_ZAP_TLS_CA",
         "HANZO_ZAP_TLS_CA",
+        "ZAP_TLS_CA",
     ])
     .or_else(|| {
         dirs_to_check

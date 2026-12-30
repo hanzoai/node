@@ -24,8 +24,6 @@ mod catalog;
 mod chain;
 #[allow(dead_code)]
 mod chain_native_zap;
-#[allow(dead_code)]
-mod chain_zap;
 mod cloud;
 mod cluster;
 mod coding;
