@@ -20,7 +20,9 @@ use crate::ledger::Ledger;
 use crate::memory_admission::{self, AdmissionPolicy, JobReservation, PhysicalMemory};
 use crate::proc;
 use crate::table::{Fut, Reply, Standing, Subsystem};
-use crate::zap::{self, Request, Response};
+#[cfg(unix)]
+use crate::vm_zap::VmZapClient;
+use crate::zap::{Request, Response};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -165,39 +167,6 @@ impl SandboxHost {
     }
 }
 
-/// Send a native binary ZAP request over a Unix socket (`zap+unix://`).
-#[cfg(unix)]
-async fn zap_unix_request(
-    sock: &Path,
-    method: &str,
-    target: &str,
-    body: Vec<u8>,
-    timeout: Duration,
-) -> Result<Response, String> {
-    let fut = async {
-        let mut stream = tokio::net::UnixStream::connect(sock)
-            .await
-            .map_err(|e| format!("connect zap socket: {e}"))?;
-        let req = Request {
-            method: method.into(),
-            target: target.into(),
-            headers: vec![("Content-Type".into(), "application/json".into())],
-            body,
-        };
-        zap::write_frame(&mut stream, &zap::encode_request(&req))
-            .await
-            .map_err(|e| format!("write zap frame: {e}"))?;
-        let raw = zap::read_frame(&mut stream)
-            .await
-            .map_err(|e| format!("read zap frame: {e}"))?
-            .ok_or_else(|| "zap socket closed unexpectedly".to_string())?;
-        zap::decode_response(&raw).map_err(|e| format!("decode zap response: {e}"))
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| format!("zap request '{target}' timed out"))?
-}
-
 struct ManagedSandbox {
     id: String,
     tenant_id: String,
@@ -211,6 +180,8 @@ struct ManagedSandbox {
     last_used_ms: u64,
     home_dir: PathBuf,
     zap_sock: PathBuf,
+    #[cfg(unix)]
+    zap_client: VmZapClient,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -223,24 +194,24 @@ impl ManagedSandbox {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Execute `argv` inside the sandbox, preferring native binary ZAP (`zap+unix://`)
-    /// when the VM exposes `vm.zap.sock`, with stdio compatibility fallback.
+    /// Execute `argv` inside the sandbox over persistent Zero-Copy Native ZAP (`ZAP\0` v2,
+    /// `zap+unix://`, zero HTTP, zero JSON on VMM wire, zero intermediate buffer copies)
+    /// when `vm.zap.sock` exists, with stdio compatibility fallback.
     async fn exec_argv(&mut self, argv: &[String], timeout: Duration) -> Result<(Value, &'static str), String> {
         #[cfg(unix)]
-        if self.zap_sock.exists() {
-            let body = serde_json::to_vec(&json!({ "argv": argv }))
-                .map_err(|e| format!("encode exec body: {e}"))?;
-            let resp = zap_unix_request(&self.zap_sock, "POST", "/exec", body, timeout).await?;
+        if self.zap_client.is_available() {
+            let out = self
+                .zap_client
+                .exec_with(argv.iter().map(String::as_str), timeout, |exit_code, stdout, stderr| {
+                    json!({
+                        "stdout": String::from_utf8_lossy(stdout),
+                        "stderr": String::from_utf8_lossy(stderr),
+                        "exit_code": exit_code,
+                    })
+                })
+                .await?;
             self.last_used_ms = now_ms();
-            let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-            if resp.status >= 400 {
-                let msg = parsed
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("sandbox zap exec failed");
-                return Err(msg.to_string());
-            }
-            return Ok((parsed, "zap"));
+            return Ok((out, "zap"));
         }
 
         let seq = self.next_seq;
@@ -302,7 +273,11 @@ impl ManagedSandbox {
     }
 
     fn summary(&self) -> Value {
-        let transport = if self.zap_sock.exists() { "zap" } else { "stdio" };
+        #[cfg(unix)]
+        let has_zap = self.zap_client.is_available();
+        #[cfg(not(unix))]
+        let has_zap = self.zap_sock.exists();
+        let transport = if has_zap { "zap" } else { "stdio" };
         json!({
             "id": self.id,
             "tenant_id": self.tenant_id,
@@ -324,15 +299,8 @@ impl ManagedSandbox {
 
     async fn shutdown(mut self, remove_dir: bool) {
         #[cfg(unix)]
-        if self.zap_sock.exists() {
-            let _ = zap_unix_request(
-                &self.zap_sock,
-                "POST",
-                "/shutdown",
-                Vec::new(),
-                Duration::from_secs(2),
-            )
-            .await;
+        if self.zap_client.is_available() {
+            let _ = self.zap_client.shutdown(Duration::from_secs(2)).await;
         }
         drop(self.stdin);
         proc::terminate(&mut self.child, Duration::from_secs(5)).await;
@@ -499,7 +467,7 @@ impl SandboxManager {
         };
 
         let mut reader = BufReader::new(stdout);
-        let ready_fut = async {
+        let stdio_ready = async {
             let mut line = String::new();
             loop {
                 line.clear();
@@ -517,18 +485,41 @@ impl SandboxManager {
                 }
             }
         };
-        if let Err(e) = tokio::time::timeout(Duration::from_secs(30), ready_fut)
+
+        #[cfg(unix)]
+        let ready_fut = async {
+            tokio::select! {
+                c = VmZapClient::wait_until_healthy(zap_sock.clone()) => Ok(c),
+                res = stdio_ready => {
+                    res?;
+                    let mut c = VmZapClient::new(zap_sock.clone());
+                    if zap_sock.exists() {
+                        let _ = c.ping(Duration::from_millis(250)).await;
+                    }
+                    Ok(c)
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let ready_fut = stdio_ready;
+
+        let zap_ready = match tokio::time::timeout(Duration::from_secs(30), ready_fut)
             .await
             .map_err(|_| "hanzo-vm timed out waiting for sandbox ready".to_string())
             .and_then(|r| r)
         {
-            drop(stdin);
-            proc::terminate(&mut child, Duration::from_secs(3)).await;
-            if !plan.persistent {
-                let _ = std::fs::remove_dir_all(&sb_home);
+            Ok(c) => c,
+            Err(e) => {
+                drop(stdin);
+                proc::terminate(&mut child, Duration::from_secs(3)).await;
+                if !plan.persistent {
+                    let _ = std::fs::remove_dir_all(&sb_home);
+                }
+                return Err(refuse(500, &e));
             }
-            return Err(refuse(500, &e));
-        }
+        };
+        #[cfg(not(unix))]
+        let _ = zap_ready;
 
         let now = now_ms();
         let sb = ManagedSandbox {
@@ -544,6 +535,8 @@ impl SandboxManager {
             last_used_ms: now,
             home_dir: sb_home,
             zap_sock,
+            #[cfg(unix)]
+            zap_client: zap_ready,
             child,
             stdin,
             stdout: reader,

@@ -4,10 +4,10 @@
 use super::*;
 use crate::zap_ws::{BinWriter, ZAP_WIRE_V1};
 use base64::Engine as _;
+use hanzo_zap::{router_request_parts, router_response};
 use ring::digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use zaphttp::{router_request_parts, router_response};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -450,143 +450,7 @@ async fn shared_zap_client_falls_back_to_bearer_when_zpt1_ticket_rejected_401() 
 }
 
 #[tokio::test]
-async fn shared_zap_client_call_http_uses_cached_ticket_and_retries_401_with_bearer() {
-    use crate::zap_ws::METHOD_ZAP_PING;
-
-    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = ln.local_addr().unwrap();
-    let active_tag = Arc::new(AtomicU32::new(7));
-    let active_tag_srv = Arc::clone(&active_tag);
-
-    let server = tokio::spawn(async move {
-        // Serve 4 HTTP POST /v1/zap requests:
-        // 1. Auto-mint METHOD_ZAP_TICKET (cap=bearer) -> returns ZPT1 tag=7
-        // 2. METHOD_ZAP_PING (cap=ZPT1 tag=7) -> 200
-        // 3. METHOD_ZAP_PING after key rotation (cap=ZPT1 tag=7 != 99) -> 401
-        // 4. Transparent retry METHOD_ZAP_PING (cap=bearer) -> 200
-        let mut seen_caps: Vec<(u32, bool)> = Vec::new();
-        for _ in 0..4 {
-            let (mut sock, _) = ln.accept().await.unwrap();
-            let mut hdr = Vec::new();
-            let mut b = [0u8; 1];
-            while !hdr.ends_with(b"\r\n\r\n") {
-                sock.read_exact(&mut b).await.unwrap();
-                hdr.push(b[0]);
-            }
-            let hdr_str = String::from_utf8_lossy(&hdr);
-            assert!(hdr_str.starts_with("POST /v1/zap "));
-            let content_len: usize = hdr_str
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())?
-                })
-                .unwrap();
-            let mut body = vec![0u8; content_len];
-            sock.read_exact(&mut body).await.unwrap();
-            let (method, promise, cap, _) = router_request_parts(&body).unwrap();
-            seen_caps.push((method, is_session_ticket(cap)));
-
-            let resp_env = if method == METHOD_ZAP_TICKET {
-                assert_eq!(cap, b"http-bearer");
-                router_response(
-                    200,
-                    promise,
-                    &make_zpt1_ticket(active_tag_srv.load(Ordering::SeqCst) as u8),
-                )
-            } else if is_session_ticket(cap) {
-                if cap[4] as u32 != active_tag_srv.load(Ordering::SeqCst) {
-                    router_response(401, promise, b"stale ticket")
-                } else {
-                    router_response(200, promise, &[ZAP_WIRE_V1, 0, 0, 0, 0, 0, 0, 0, 1])
-                }
-            } else {
-                assert_eq!(cap, b"http-bearer");
-                router_response(200, promise, &[ZAP_WIRE_V1, 0, 0, 0, 0, 0, 0, 0, 2])
-            };
-
-            let http_resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ZAP_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                resp_env.len()
-            );
-            sock.write_all(http_resp.as_bytes()).await.unwrap();
-            sock.write_all(&resp_env).await.unwrap();
-        }
-        assert_eq!(
-            seen_caps,
-            vec![
-                (METHOD_ZAP_TICKET, false),
-                (METHOD_ZAP_PING, true),
-                (METHOD_ZAP_PING, true),
-                (METHOD_ZAP_PING, false),
-            ]
-        );
-    });
-
-    // Use a stopped ZapClient (or directly constructed) so the WS loop doesn't race the HTTP mock.
-    let (out_tx, _out_rx) = mpsc::channel::<OutboundFrame>(4);
-    let client = ZapClient {
-        api_base: Mutex::new(format!("http://{addr}")),
-        token_fn: Arc::new(|| Some("http-bearer".to_string())),
-        refresh_token_fn: None,
-        next_promise: AtomicU32::new(1),
-        next_sub: AtomicU32::new(1),
-        connected: AtomicBool::new(false),
-        connect_epoch: AtomicU64::new(0),
-        connect_notify: Arc::new(Notify::new()),
-        reconnect_epoch: AtomicU64::new(0),
-        reconnect_notify: Arc::new(Notify::new()),
-        stopped: AtomicBool::new(true),
-        error: Mutex::new(None),
-        out_tx,
-        opcode_subs: Arc::new(Mutex::new(HashMap::new())),
-        topic_subs: Arc::new(Mutex::new(HashMap::new())),
-        ticket: Mutex::new(None),
-        ticket_unsupported: AtomicBool::new(false),
-        ticket_ttl: ZAP_TICKET_DEFAULT_TTL,
-        ticket_refresh_margin: ZAP_TICKET_REFRESH_MARGIN,
-        keepalive_idle: DEFAULT_WS_KEEPALIVE_IDLE,
-        pong_timeout: DEFAULT_WS_PONG_TIMEOUT,
-    };
-
-    let (st1, _) = client.call_http(METHOD_ZAP_PING, &[]).await.unwrap();
-    assert_eq!(st1, 200);
-    assert_eq!(client.cached_ticket().unwrap()[4], 7);
-
-    // Rotate server ticket key -> stale cached ticket returns 401 -> transparent retry with bearer -> 200!
-    active_tag.store(99, Ordering::SeqCst);
-    let (st2, _) = client.call_http(METHOD_ZAP_PING, &[]).await.unwrap();
-    assert_eq!(st2, 200);
-    assert!(client.cached_ticket().is_none());
-
-    server.await.unwrap();
-}
-
-#[test]
-fn http_base_for_accepts_pure_pq_zap_schemes_and_rejects_plaintext_downgrade() {
-    for url in [
-        "zap://api.hanzo.ai/",
-        "zap+pq://api.hanzo.ai/",
-        "zap+purepq://api.hanzo.ai/",
-        "https://api.hanzo.ai/",
-    ] {
-        assert_eq!(http_base_for(url).unwrap(), "https://api.hanzo.ai", "{url}");
-    }
-    for bad in [
-        "zap://",
-        "zap+pq://",
-        "zap+purepq://",
-        "zap+plain://api.hanzo.ai",
-        "zap+insecure://api.hanzo.ai",
-    ] {
-        assert!(http_base_for(bad).is_err(), "{bad}");
-    }
-}
-
-#[tokio::test]
-async fn call_unary_prefers_live_duplex_zap_stream_over_http() {
+async fn call_unary_connects_and_streams_pure_binary_zap_over_websocket() {
     use crate::zap_ws::METHOD_ZAP_PING;
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = ln.local_addr().unwrap();

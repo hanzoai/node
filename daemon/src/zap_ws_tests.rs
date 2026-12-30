@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 use super::*;
+use hanzo_zap::{router_request, router_request_parts, router_response, router_response_parts};
 use tokio::net::TcpListener;
-use zaphttp::{router_request, router_request_parts, router_response, router_response_parts};
 
 #[test]
 fn url_helpers_derive_quic_and_ws_endpoints() {

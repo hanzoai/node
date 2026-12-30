@@ -176,7 +176,7 @@ fn readiness_response(ready: bool) -> Response {
 
 impl Daemon {
     /// Direct pure binary ZAP dispatch for SI @ Home opcodes (`0x50..=0x5A`, even opcodes).
-    /// Bypasses `zaphttp`, `http.rs`, and `serde_json` completely.
+    /// Bypasses `hanzo_zap` RPC, `http.rs`, and `serde_json` completely.
     pub fn handle_si_at_home_zap(&self, raw_frame: &[u8]) -> Option<Vec<u8>> {
         let resp = crate::si_at_home_zap::dispatch(self.si_at_home.as_deref(), raw_frame)?;
         if let Some(op) = crate::si_at_home_zap::peek_op(raw_frame) {

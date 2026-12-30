@@ -1056,7 +1056,7 @@ async fn network_worker_routes_register_heartbeat_and_submit_over_shared_zap_cli
     use ring::digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use zaphttp::{router_request_parts, router_response};
+    use hanzo_zap::{router_request_parts, router_response};
 
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 

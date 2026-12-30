@@ -22,7 +22,7 @@ pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 pub type Conn = Box<dyn Duplex>;
 
-/// What answers a request: one response, or raw ZAP-HTTP frames relayed as the
+/// What answers a request: one response, or pure binary ZAP v2 frames relayed as the
 /// subsystem produces them (a streamed response).
 pub enum Reply {
     Whole(Response),

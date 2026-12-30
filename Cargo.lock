@@ -4912,6 +4912,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-zap"
+version = "0.2.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "zap",
+]
+
+[[package]]
 name = "hanzod"
 version = "0.6.23"
 dependencies = [
@@ -4931,6 +4940,7 @@ dependencies = [
  "hanzo-gen 0.2.3 (git+https://github.com/hanzoai/gen?rev=5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a)",
  "hanzo-identity",
  "hanzo-o11y",
+ "hanzo-zap",
  "hex",
  "ksni",
  "libc",
@@ -4961,8 +4971,8 @@ dependencies = [
  "tonic",
  "ureq",
  "wtransport",
+ "zap",
  "zapdb",
- "zaphttp",
  "zbus",
  "zip 9.8.2",
 ]
@@ -11918,6 +11928,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zap"
+version = "1.1.0"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+dependencies = [
+ "async-trait",
+ "tokio",
+ "zapc",
+]
+
+[[package]]
+name = "zapc"
+version = "1.0.0"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+dependencies = [
+ "anyhow",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "zapdb"
 version = "3.1.15"
 dependencies = [
@@ -11933,14 +11962,6 @@ dependencies = [
  "tempfile",
  "test-log",
  "xxhash-rust",
-]
-
-[[package]]
-name = "zaphttp"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "tokio",
 ]
 
 [[package]]

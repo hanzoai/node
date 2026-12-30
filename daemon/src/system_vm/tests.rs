@@ -664,7 +664,7 @@ done
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
     let mut cfg = SystemVmConfig::from_lookup(lookup_map(&[
         ("HANZO_K3S_VM_ENABLED", "1"),
-        ("HANZO_K3S_VM_NAME", "dgx-k3s"),
+        ("HANZO_K3S_VM_NAME", "test-lock-busy-vm"),
     ]));
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -672,7 +672,7 @@ done
     cfg.max_backoff = Duration::from_millis(80);
 
     // Pre-acquire the exclusive VM lock to prove supervisor refuses duplicate launch and backs off.
-    let vm_dir = dir.path().join("system/dgx-k3s");
+    let vm_dir = dir.path().join("system/test-lock-busy-vm");
     std::fs::create_dir_all(&vm_dir).unwrap();
     let held_lock = VmLock::acquire(&vm_dir.join("vm.lock")).unwrap();
 
@@ -712,4 +712,132 @@ fn shutdown_budget_scales_with_vm_grace_and_clamps() {
     assert_eq!(shutdown_budget_for(Some(5)), Duration::from_secs(45));
     assert_eq!(shutdown_budget_for(Some(300)), Duration::from_secs(150));
     assert!(shutdown_budget() >= Duration::from_secs(45));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_detects_ready_spawns_boot_cmd_and_stops_via_zero_copy_zap_v2_socket() {
+    use crate::vm_zap::{
+        self, ZapMessage, MAX_CONTROL_SIZE, OP_KILL_REQ, OP_PING_REQ, OP_SHUTDOWN_REQ,
+        OP_SPAWN_REQ, OP_WAIT_REQ, VM_CAP_HEALTHY, VM_STATE_RUNNING,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    // Script emits ZERO stdout JSON; readiness, boot_cmd spawn, wait, kill, and
+    // shutdown all flow over canonical Zero-Copy Native ZAP (`ZAP\0` v2) on ONE UnixStream!
+    let script = write_script(
+        dir.path(),
+        "zap-v2-only-hanzo-vm",
+        r#"#!/bin/sh
+while IFS= read -r _line; do :; done
+exit 0
+"#,
+    );
+    let home = dir.path().join("system");
+    let vm_dir = home.join("k3s-zap-v2");
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let zap_sock = vm_dir.join("vm.zap.sock");
+
+    let mem_ledger = dir.path().join("memory-admission.json");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let mut cfg = SystemVmConfig::default();
+    cfg.enabled = true;
+    cfg.name = "k3s-zap-v2".into();
+    cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh".into());
+    cfg.ready_timeout = Duration::from_secs(5);
+    cfg.shutdown_grace = Duration::from_secs(4);
+    cfg.initial_backoff = Duration::from_millis(20);
+    cfg.max_backoff = Duration::from_millis(80);
+
+    let led_path = mem_ledger.clone();
+    let host = SystemVmHost {
+        vmm: Arc::new(move || Some(script.clone())),
+        reserve: Arc::new(move |id, _| {
+            memory_admission::reserve_job_at(led_path.clone(), id, 1024 * 1024, 0, None)
+        }),
+        home,
+        check_ownership: true,
+    };
+    let svm = SystemVm::with_host(ledger, cfg, host);
+    svm.start("test").await.unwrap();
+
+    let spawned = proc::until(Duration::from_secs(2), || async { svm.status().pid.is_some() }).await;
+    assert!(spawned);
+    let listener = tokio::net::UnixListener::bind(&zap_sock).unwrap();
+    let got_spawn = Arc::new(AtomicBool::new(false));
+    let got_kill = Arc::new(AtomicBool::new(false));
+    let got_shutdown = Arc::new(AtomicBool::new(false));
+    let got_spawn_srv = got_spawn.clone();
+    let got_kill_srv = got_kill.clone();
+    let got_shutdown_srv = got_shutdown.clone();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(rh);
+        crate::zap::ws_server_accept(&mut reader, &mut wh).await.unwrap();
+        let mut slab = Vec::new();
+        let mut killed = false;
+        while vm_zap::ws_read_zap_async_into(&mut reader, &mut wh, false, MAX_CONTROL_SIZE, &mut slab)
+            .await
+            .unwrap()
+        {
+            let msg = ZapMessage::parse(&slab).unwrap();
+            let req_id = msg.req_id();
+            match msg.op() {
+                OP_PING_REQ => {
+                    let resp = vm_zap::encode_ping_resp(req_id, VM_STATE_RUNNING, VM_CAP_HEALTHY);
+                    vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
+                }
+                OP_SPAWN_REQ => {
+                    let list = msg.root().text_list_at(8).unwrap();
+                    assert_eq!(list.len(), 3);
+                    assert_eq!(list.get(0).unwrap(), "/bin/sh");
+                    assert_eq!(list.get(1).unwrap(), "-lc");
+                    assert_eq!(list.get(2).unwrap(), "/opt/hanzo-stage3/boot-k3s-node.sh");
+                    got_spawn_srv.store(true, Ordering::Release);
+                    let resp = vm_zap::encode_spawn_resp(req_id, 77);
+                    vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
+                }
+                OP_WAIT_REQ => {
+                    assert_eq!(msg.root().u32_at(8), 77);
+                    if killed {
+                        let resp = vm_zap::encode_wait_resp(req_id, 77, true, 143);
+                        vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let resp = vm_zap::encode_wait_resp(req_id, 77, false, 0);
+                        vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
+                    }
+                }
+                OP_KILL_REQ => {
+                    assert_eq!(msg.root().u32_at(8), 77);
+                    killed = true;
+                    got_kill_srv.store(true, Ordering::Release);
+                    let resp = vm_zap::encode_kill_resp(req_id, 77, true);
+                    vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
+                }
+                OP_SHUTDOWN_REQ => {
+                    got_shutdown_srv.store(true, Ordering::Release);
+                    let resp = vm_zap::encode_shutdown_resp(req_id);
+                    vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
+                    break;
+                }
+                other => panic!("unexpected native ZAP opcode 0x{other:02x}"),
+            }
+        }
+    });
+
+    // Must reach Ready and spawn boot_cmd purely over zero-copy ZAP v2 (with zero stdout lines)!
+    let ready = proc::until(Duration::from_secs(3), || async {
+        svm.is_ready() && got_spawn.load(Ordering::Acquire)
+    })
+    .await;
+    assert!(ready, "expected ready + ZAP spawn without stdout JSON: {:?}", svm.status());
+
+    let stopped = svm.stop("test").await;
+    assert_eq!(stopped.state, "stopped");
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    assert!(got_kill.load(Ordering::Acquire));
+    assert!(got_shutdown.load(Ordering::Acquire));
 }

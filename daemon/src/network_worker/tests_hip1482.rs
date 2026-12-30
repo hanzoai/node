@@ -1655,7 +1655,7 @@ async fn settlement_client_prefers_pure_pq_zap_transport_for_cloud_and_chain_rpc
     use ring::digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener as AsyncTcpListener;
-    use zaphttp::{router_request_parts, router_response};
+    use hanzo_zap::{router_request_parts, router_response};
 
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 

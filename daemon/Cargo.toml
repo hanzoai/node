@@ -50,8 +50,9 @@ alloy-primitives = "1.6"
 poai = { path = "../chain/poai" }
 # In-process Hanzo inference engine (opt-in via `--features embedded-engine*`).
 hanzo-cli = { git = "https://github.com/hanzoai/engine", rev = "ad41347e4b985716f717edfeb20e4fa5b14473b9", optional = true }
-# ZAP-HTTP frames and the router envelope.
-zaphttp = { path = "../zap" }
+# Pure binary zero-copy ZAP v2 frames, router envelopes, and Binary WebSocket transport.
+hanzo-zap = { path = "../zap" }
+zap = { git = "https://factory.hanzo.ai/hanzoai/zap.git", rev = "46a536e80ac02e2519341b4138689e354c17eede", default-features = false, features = ["async"] }
 # Native Pure-PQ ZAP observability client and unprivileged node collector.
 hanzo-o11y = { path = "../o11y" }
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "process", "signal", "time", "sync", "macros"] }

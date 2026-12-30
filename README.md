@@ -192,7 +192,7 @@ hanzo-chain: --rpc and --mesh cannot be one address
 
 ## Daemon (`hanzod`)
 
-`hanzod` (`daemon/`) is the local machine daemon exposing HTTP (`127.0.0.1:3690`) and ZAP-HTTP Unix socket routes (`/healthz`, `/v1/hanzod`, `/v1/lifecycle`, `/v1/engine`, `/v1/chain`).
+`hanzod` (`daemon/`) is the local machine daemon exposing HTTP + Binary WebSocket ZAP (`127.0.0.1:3690` `/v1/ws`) and pure binary ZAP v2 Binary WebSocket Unix socket routes (`/healthz`, `/v1/hanzod`, `/v1/lifecycle`, `/v1/engine`, `/v1/chain`).
 
 ### Build Prerequisites
 
@@ -223,7 +223,7 @@ a malformed control. That verifies syntax only. Kernel validation requires a
 runner that already supports unprivileged user namespaces.
 
 ```
-cargo test --locked -p hanzod -p steward -p zaphttp
+cargo test --locked -p hanzod -p steward -p hanzo-zap
 cargo test --release
 ```
 

@@ -32,7 +32,10 @@ async fn acknowledged_snapshot_can_take_longer_than_the_first_response_budget() 
         write_frame_async(&mut socket, &frame).await.unwrap();
     });
     let transport = ZapTransport::new(Duration::from_millis(200));
-    let result = transport.call(&addr, MSG_SYNC_REQ, vec![], Duration::from_secs(3)).await.unwrap();
+    let result = transport
+        .call(&addr, MSG_SYNC_REQ, vec![], Duration::from_secs(3))
+        .await
+        .unwrap();
     assert_eq!(result.payload, vec![42]);
     peer.await.unwrap();
     transport.close().await;
@@ -42,7 +45,9 @@ async fn acknowledged_snapshot_can_take_longer_than_the_first_response_budget() 
 async fn committed_changes_reschedule_expiry_without_deleting_a_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("quasar://{}?node-id=ttl&sync=false", dir.path().display());
-    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+        .await
+        .unwrap();
     b.start().await.unwrap();
     let rev = b.create("/keep", vec![1], 1).await.unwrap();
     assert!(b.update("/keep", vec![2], rev, 0).await.unwrap().2);
@@ -56,8 +61,13 @@ async fn committed_changes_reschedule_expiry_without_deleting_a_replacement() {
             }
         }
         panic!("event stream ended before expiry");
-    }).await.unwrap();
-    assert_eq!(b.get("/keep", 0, false).await.unwrap().1.unwrap().value, vec![2]);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        b.get("/keep", 0, false).await.unwrap().1.unwrap().value,
+        vec![2]
+    );
     assert!(b.get("/later", 0, true).await.unwrap().1.is_some());
     b.stop().await;
 }
@@ -68,13 +78,19 @@ async fn committed_changes_reschedule_expiry_without_deleting_a_replacement() {
 async fn a_watcher_overtaken_by_compaction_ends_without_a_gap() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("quasar://{}?node-id=slow&sync=false", dir.path().display());
-    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
+    let b = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+        .await
+        .unwrap();
     b.start().await.unwrap();
     let mut events = b.watch_with_range(0, "/w/", "/w0").await.events;
     let first = b.create("/w/a", vec![0], 0).await.unwrap();
     let mut rev = first;
     for i in 0..400u32 {
-        rev = b.update("/w/a", i.to_be_bytes().to_vec(), rev, 0).await.unwrap().0;
+        rev = b
+            .update("/w/a", i.to_be_bytes().to_vec(), rev, 0)
+            .await
+            .unwrap()
+            .0;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     b.compact(rev).await.unwrap();
@@ -214,7 +230,10 @@ async fn a_term_joined_by_an_append_survives_restart() {
     let b = restart(b, dir.path(), "n2").await;
     assert_eq!(b.status().term, 50, "the member forgot the term it joined");
     let late = append(&b, "n0", 49, vec![]).await;
-    assert!(late.stale_term, "a writer below the joined term was followed: {late:?}");
+    assert!(
+        late.stale_term,
+        "a writer below the joined term was followed: {late:?}"
+    );
     assert_eq!(late.term, 50);
     StorageBackend::stop(&b).await;
 }
@@ -236,7 +255,11 @@ async fn the_vote_is_on_disk_before_the_ack_and_moves_at_the_same_term() {
 
     let stale = append(&b, "n1", 8, vec![]).await;
     assert!(stale.stale_term && !stale.ok, "{stale:?}");
-    assert_eq!(promised(dir.path()), (9, "n0".to_string()), "a refusal changed the promise");
+    assert_eq!(
+        promised(dir.path()),
+        (9, "n0".to_string()),
+        "a refusal changed the promise"
+    );
 
     let b = restart(b, dir.path(), "n2").await;
     assert_eq!(promised(dir.path()), (9, "n0".to_string()));
@@ -258,7 +281,10 @@ async fn a_claim_is_on_disk_before_any_append_carries_it() {
 
     let b = restart(b, dir.path(), "n2").await;
     assert_eq!(b.status().term, t);
-    assert!(b.next_term(t) > t, "the next claim must clear the one made before the restart");
+    assert!(
+        b.next_term(t) > t,
+        "the next claim must clear the one made before the restart"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -323,7 +349,11 @@ async fn an_append_is_not_acknowledged_when_the_promise_cannot_be_written() {
     let r = append(&b, "n1", 12, vec![rec.clone()]).await;
     assert!(!r.ok && !r.stale_term, "{r:?}");
     assert_eq!(b.status().term, 0, "the term moved without being written");
-    assert_eq!(b.store.current_revision(), 0, "records were applied without a promise");
+    assert_eq!(
+        b.store.current_revision(),
+        0,
+        "records were applied without a promise"
+    );
 
     // The member that could not write its promise does not carry on as if it
     // had: only a restart brings it back.
@@ -373,7 +403,10 @@ async fn a_clustered_member_syncs_every_write_whatever_the_config_says() {
     let mut c = cfg(dir.path(), "n2");
     c.sync_writes = false;
     let b = QuasarBackend::open(c).await.unwrap();
-    assert!(b.store.durable(), "a write was acknowledged before it reached stable storage");
+    assert!(
+        b.store.durable(),
+        "a write was acknowledged before it reached stable storage"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -486,9 +519,16 @@ async fn a_pull_never_installs_a_snapshot_below_the_members_own_height() {
     .await;
 
     b.catch_up_from(&addr, 5, true).await.unwrap();
-    assert_eq!(b.store.current_revision(), 3, "committed entries were erased");
+    assert_eq!(
+        b.store.current_revision(),
+        3,
+        "committed entries were erased"
+    );
     let (_, kv) = b.store.get("/c", 0, false).unwrap();
-    assert!(kv.is_some(), "a key committed here was lost to a lower snapshot");
+    assert!(
+        kv.is_some(),
+        "a key committed here was lost to a lower snapshot"
+    );
 
     assert!(
         !b.store.install_snapshot(&behind).unwrap(),
@@ -515,7 +555,12 @@ async fn a_request_that_never_left_is_marked_not_sent() {
         l.local_addr().unwrap().to_string()
     };
     match t
-        .call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), Duration::from_millis(500))
+        .call_once(
+            &addr,
+            MSG_HEARTBEAT_REQ,
+            heartbeat_payload(),
+            Duration::from_millis(500),
+        )
         .await
     {
         Err(f) => assert_eq!(f.fate, Fate::NotSent),
@@ -536,7 +581,12 @@ async fn a_request_that_was_written_is_marked_unknown_when_the_reply_is_lost() {
     });
     let t = ZapTransport::new(Duration::from_millis(500));
     match t
-        .call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), Duration::from_millis(500))
+        .call_once(
+            &addr,
+            MSG_HEARTBEAT_REQ,
+            heartbeat_payload(),
+            Duration::from_millis(500),
+        )
         .await
     {
         Err(f) => assert_eq!(f.fate, Fate::Unknown),
@@ -565,14 +615,79 @@ async fn a_connection_the_peer_closed_is_not_reused() {
     });
     let t = ZapTransport::new(Duration::from_millis(500));
     let timeout = Duration::from_millis(500);
-    assert!(t.call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout).await.is_ok());
+    assert!(t
+        .call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout)
+        .await
+        .is_ok());
     tokio::time::sleep(Duration::from_millis(150)).await;
     // Writing into the closed connection would succeed and the read would fail
     // after the request had left: not a fate a non-idempotent caller can use.
     assert!(
-        t.call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout).await.is_ok(),
+        t.call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout)
+            .await
+            .is_ok(),
         "a request was written into a connection the peer had already closed"
     );
+}
+
+#[tokio::test]
+async fn multiplexes_64_concurrent_peer_rpcs_over_one_tcp_connection() {
+    use std::sync::atomic::AtomicUsize;
+
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (rh, wh) = s.into_split();
+            let writer = Arc::new(AsyncMutex::new(wh));
+            tokio::spawn(async move {
+                let mut br = BufReader::new(rh);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let writer = Arc::clone(&writer);
+                    tokio::spawn(async move {
+                        let out = ZapFrame {
+                            msg_type: MSG_HEARTBEAT_RESP,
+                            flags: 0,
+                            req_id: req.req_id,
+                            payload: req.payload,
+                        };
+                        let mut wg = writer.lock().await;
+                        let _ = write_frame_async(&mut *wg, &out).await;
+                    });
+                }
+            });
+        }
+    });
+
+    let t = ZapTransport::new(Duration::from_secs(2));
+    let mut handles = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let t = Arc::clone(&t);
+        let addr = addr.clone();
+        handles.push(tokio::spawn(async move {
+            let mut p = heartbeat_payload();
+            p.extend_from_slice(&i.to_le_bytes());
+            let resp = t
+                .call(&addr, MSG_HEARTBEAT_REQ, p.clone(), Duration::from_secs(2))
+                .await
+                .expect("multiplexed peer call");
+            assert_eq!(resp.msg_type, MSG_HEARTBEAT_RESP);
+            assert_eq!(resp.payload, p);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "all 64 concurrent peer RPCs must share 1 persistent multiplexed TCP connection"
+    );
+    t.close().await;
 }
 
 // ── What a frame may claim ───────────────────────────────────────────────────
@@ -617,12 +732,21 @@ fn hello(id: &str, addr: &str) -> HeartbeatMsg {
 /// A member `id` whose configured peer n1 is at `n1_addr`.
 async fn open_beside(dir: &Path, id: &str, n1_addr: &str) -> Arc<QuasarBackend> {
     let mut c = cfg(dir, id);
-    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", n1_addr), peer("n2", "127.0.0.1:1")];
+    c.peers = vec![
+        peer("n0", "127.0.0.1:1"),
+        peer("n1", n1_addr),
+        peer("n2", "127.0.0.1:1"),
+    ];
     QuasarBackend::open(c).await.unwrap()
 }
 
 /// n0 and n1 report one tail (revision, last entry term): a majority holds it.
-async fn majority_holds(b: &Arc<QuasarBackend>, n1_addr: &str, revision: i64, last_entry_term: u64) {
+async fn majority_holds(
+    b: &Arc<QuasarBackend>,
+    n1_addr: &str,
+    revision: i64,
+    last_entry_term: u64,
+) {
     for (id, addr) in [("n0", "127.0.0.1:1"), ("n1", n1_addr)] {
         b.ingest_heartbeat(HeartbeatMsg {
             node_id: id.into(),
@@ -664,7 +788,11 @@ async fn a_record_term_past_the_ceiling_never_reaches_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n0").await;
     let evil = entry(&b, MAX_TERM + 1, "/poison", "p");
-    assert!(b.store.commit_records_async(vec![evil.clone()]).await.is_err());
+    assert!(b
+        .store
+        .commit_records_async(vec![evil.clone()])
+        .await
+        .is_err());
     let snap = SnapshotData {
         term: 1,
         current_revision: 1,
@@ -706,7 +834,11 @@ async fn a_term_past_the_ceiling_in_an_old_log_is_not_carried_into_the_member() 
     drop(wal);
 
     let b = open_node(dir.path(), "n0").await;
-    assert_eq!(b.status().term, 4, "the member started at a term nobody held");
+    assert_eq!(
+        b.status().term,
+        4,
+        "the member started at a term nobody held"
+    );
     let t = b.next_term(b.status().term);
     assert_eq!(b.claim_term(t).await.unwrap(), t);
     StorageBackend::stop(&b).await;
@@ -758,7 +890,10 @@ async fn a_forged_heartbeat_cannot_take_the_writer_or_forge_a_quorum() {
             .await;
     }
     let (quorum, writer, _, _, alive) = b.cluster_role();
-    assert_eq!(quorum, quorum_before, "fake members counted toward a quorum");
+    assert_eq!(
+        quorum, quorum_before,
+        "fake members counted toward a quorum"
+    );
     assert_eq!(writer, "n1");
     assert_eq!(alive, vec!["n1".to_string()]);
 }
@@ -771,7 +906,11 @@ async fn a_configured_member_is_found_at_its_configured_address() {
         .await;
     let st = b.state.read().unwrap();
     let addr = st.alive.get("n0").map(|p| p.addr.clone());
-    assert_eq!(addr.as_deref(), Some("127.0.0.1:1"), "a frame moved a member");
+    assert_eq!(
+        addr.as_deref(),
+        Some("127.0.0.1:1"),
+        "a frame moved a member"
+    );
 }
 
 #[tokio::test]
@@ -799,11 +938,19 @@ async fn an_answer_from_another_member_than_the_one_dialed_is_not_counted() {
     });
     let dir = tempfile::tempdir().unwrap();
     let mut c = cfg(dir.path(), "n0");
-    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &liar), peer("n2", "127.0.0.1:1")];
+    c.peers = vec![
+        peer("n0", "127.0.0.1:1"),
+        peer("n1", &liar),
+        peer("n2", "127.0.0.1:1"),
+    ];
     let b = QuasarBackend::open(c).await.unwrap();
     b.probe_peers().await;
     let (_, _, _, _, alive) = b.cluster_role();
-    assert_eq!(alive, vec!["n0".to_string()], "n1 answered as n2 and was believed");
+    assert_eq!(
+        alive,
+        vec!["n0".to_string()],
+        "n1 answered as n2 and was believed"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -821,7 +968,10 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
 
     // Both replicas take the records and never answer: the write is unknown.
     let first = b.create_inner("/k", b"x".to_vec(), 0, false).await;
-    assert!(matches!(first, Err(BackendError::OutcomeUnknown(_))), "{first:?}");
+    assert!(
+        matches!(first, Err(BackendError::OutcomeUnknown(_))),
+        "{first:?}"
+    );
     let t1 = b.status().term;
     assert!(t1 > 0);
     assert_eq!(
@@ -832,7 +982,10 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
 
     // The retry is a new write: it claims a term above the first and names it.
     let second = b.create_inner("/k", b"y".to_vec(), 0, false).await;
-    assert!(matches!(second, Err(BackendError::OutcomeUnknown(_))), "{second:?}");
+    assert!(
+        matches!(second, Err(BackendError::OutcomeUnknown(_))),
+        "{second:?}"
+    );
     assert!(b.status().term > t1, "the retry reused term {t1}");
     assert_eq!(promised(dir.path()).0, b.status().term);
     StorageBackend::stop(&b).await;
@@ -880,7 +1033,10 @@ async fn log_peer(of: Arc<QuasarBackend>) -> String {
                         continue;
                     }
                     let out = of.handle_frame(req.clone()).await;
-                    let out = ZapFrame { req_id: req.req_id, ..out };
+                    let out = ZapFrame {
+                        req_id: req.req_id,
+                        ..out
+                    };
                     if write_frame_async(br.get_mut(), &out).await.is_err() {
                         return;
                     }
@@ -926,7 +1082,10 @@ async fn a_pull_that_agrees_with_the_log_extends_it() {
     let c = open_node(dc.path(), "n1").await;
     for (k, v) in [("/a", "1"), ("/b", "2"), ("/c", "3")] {
         let rec = entry(&c, 4, k, v);
-        c.store.commit_records_async(vec![rec.clone()]).await.unwrap();
+        c.store
+            .commit_records_async(vec![rec.clone()])
+            .await
+            .unwrap();
         if k != "/c" {
             b.store.commit_records_async(vec![rec]).await.unwrap();
         }
@@ -1107,7 +1266,11 @@ async fn a_tail_that_no_majority_holds_never_replaces_this_members() {
     })
     .await;
     assert!(b.catch_up_from(&addr, 1, true).await.is_err());
-    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]), "a minority's tail replaced an entry");
+    assert_eq!(
+        value_of(&b, "/k").as_deref(),
+        Some(&b"X"[..]),
+        "a minority's tail replaced an entry"
+    );
     // And the same peer's heartbeat does not make it the one to follow.
     let st = b.state.read().unwrap();
     let ps = st.alive.get("n1").unwrap();
@@ -1170,11 +1333,18 @@ async fn a_member_whose_storage_failed_stops_heartbeating_and_steps_down() {
     let dir = tempfile::tempdir().unwrap();
     let (watcher, dials) = counting_peer().await;
     let mut c = cfg(dir.path(), "n0");
-    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &watcher), peer("n2", "127.0.0.1:1")];
+    c.peers = vec![
+        peer("n0", "127.0.0.1:1"),
+        peer("n1", &watcher),
+        peer("n2", "127.0.0.1:1"),
+    ];
     c.rpc_timeout = Duration::from_millis(200);
     let b = QuasarBackend::open(c).await.unwrap();
     b.probe_peers().await;
-    assert!(dials.load(Ordering::SeqCst) > 0, "a healthy member probes its peers");
+    assert!(
+        dials.load(Ordering::SeqCst) > 0,
+        "a healthy member probes its peers"
+    );
 
     // Its term cannot be written.
     std::fs::create_dir(dir.path().join(hardstate::TMP_FILE)).unwrap();
@@ -1187,16 +1357,26 @@ async fn a_member_whose_storage_failed_stops_heartbeating_and_steps_down() {
     let before = dials.load(Ordering::SeqCst);
     b.probe_peers().await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(dials.load(Ordering::SeqCst), before, "a halted member kept heartbeating");
+    assert_eq!(
+        dials.load(Ordering::SeqCst),
+        before,
+        "a halted member kept heartbeating"
+    );
 
     let (quorum, writer, _, _, _) = b.cluster_role();
-    assert!(!quorum && writer.is_empty(), "a halted member kept its role: {writer:?}");
+    assert!(
+        !quorum && writer.is_empty(),
+        "a halted member kept its role: {writer:?}"
+    );
     assert!(!b.status().has_quorum);
     assert!(matches!(
         b.create("/k", b"v".to_vec(), 0).await,
         Err(BackendError::NoLeader)
     ));
-    assert!(matches!(b.get("/k", 0, false).await, Err(BackendError::NoLeader)));
+    assert!(matches!(
+        b.get("/k", 0, false).await,
+        Err(BackendError::NoLeader)
+    ));
 
     // It answers no peer as a member: not a heartbeat, not an acknowledgement.
     let hb = ZapFrame {
@@ -1221,7 +1401,10 @@ async fn a_member_whose_storage_failed_stops_heartbeating_and_steps_down() {
     };
     let reply = b.handle_frame(fw).await;
     assert_eq!(reply.msg_type, MSG_FORWARD_WRITE_RESP);
-    assert_eq!(decode_forward_write_resp(&reply.payload).unwrap().err_code, ERR_CODE_NO_LEADER);
+    assert_eq!(
+        decode_forward_write_resp(&reply.payload).unwrap().err_code,
+        ERR_CODE_NO_LEADER
+    );
     assert_eq!(b.store.current_revision(), 0);
     StorageBackend::stop(&b).await;
 }
@@ -1232,9 +1415,13 @@ async fn a_member_whose_log_cannot_be_written_halts() {
     let b = open_node(dir.path(), "n2").await;
     assert!(!b.halted());
     // A write the disk refuses.
-    b.store.log_failed(&std::io::Error::from_raw_os_error(libc::EIO));
+    b.store
+        .log_failed(&std::io::Error::from_raw_os_error(libc::EIO));
     assert!(b.store.failed());
-    assert!(b.halted(), "a member that cannot write its log kept serving");
+    assert!(
+        b.halted(),
+        "a member that cannot write its log kept serving"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -1242,7 +1429,8 @@ async fn a_member_whose_log_cannot_be_written_halts() {
 async fn a_write_refused_for_want_of_descriptors_or_a_closed_store_does_not_halt() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;
-    b.store.log_failed(&std::io::Error::from_raw_os_error(libc::EMFILE));
+    b.store
+        .log_failed(&std::io::Error::from_raw_os_error(libc::EMFILE));
     assert!(!b.halted(), "running out of descriptors halted the member");
     // The store was closed under the member: its writes fail, and that says
     // nothing about the disk.
@@ -1265,7 +1453,11 @@ async fn a_batch_whose_revisions_another_writer_took_is_not_committed() {
     // The rival's append lands first, under the sync lock, as an append does.
     b.store.commit_records(&[theirs]).unwrap();
     let r = b.commit_own(0, vec![mine]).await;
-    assert_eq!(r, Err(BackendError::NoLeader), "a batch at a taken revision was committed");
+    assert_eq!(
+        r,
+        Err(BackendError::NoLeader),
+        "a batch at a taken revision was committed"
+    );
     assert_eq!(value_of(&b, "/mine"), None);
     assert_eq!(value_of(&b, "/theirs").as_deref(), Some(&b"b"[..]));
     StorageBackend::stop(&b).await;
@@ -1359,7 +1551,9 @@ async fn racing_ack_peer(
                     if req.msg_type != MSG_APPEND_REQ {
                         continue;
                     }
-                    let Ok(areq) = decode_append_req(&req.payload) else { continue };
+                    let Ok(areq) = decode_append_req(&req.payload) else {
+                        continue;
+                    };
                     if !landed.swap(true, Ordering::SeqCst) {
                         let b = target.lock().unwrap().clone().unwrap();
                         b.store.commit_records(&[rival.clone()]).unwrap();
@@ -1401,12 +1595,23 @@ async fn a_write_is_never_acknowledged_at_a_revision_another_writer_took() {
     // The write finds revision 1 taken here, but n1 has taken it there: it is
     // neither acknowledged nor sent again.
     let first = b.create("/mine", b"a".to_vec(), 0).await;
-    assert!(matches!(first, Err(BackendError::OutcomeUnknown(_))), "{first:?}");
+    assert!(
+        matches!(first, Err(BackendError::OutcomeUnknown(_))),
+        "{first:?}"
+    );
     assert_eq!(value_of(&b, "/mine"), None);
     // The next one is a new write at revision 2.
     let rev = b.create("/mine", b"a".to_vec(), 0).await.unwrap();
-    let held = b.store.get("/mine", 0, false).unwrap().1.expect("the acknowledged write is not stored");
-    assert_eq!(held.mod_revision, rev, "the acknowledged revision holds another entry");
+    let held = b
+        .store
+        .get("/mine", 0, false)
+        .unwrap()
+        .1
+        .expect("the acknowledged write is not stored");
+    assert_eq!(
+        held.mod_revision, rev,
+        "the acknowledged revision holds another entry"
+    );
     assert_eq!(rev, 2);
     assert_eq!(value_of(&b, "/theirs").as_deref(), Some(&b"b"[..]));
     StorageBackend::stop(&b).await;
@@ -1436,7 +1641,10 @@ async fn a_write_whose_caller_goes_away_before_its_batch_is_never_applied() {
     assert_eq!(b.group.lock().unwrap().len(), 1, "the write never queued");
     write.abort();
     let _ = write.await;
-    assert!(b.group.lock().unwrap().is_empty(), "a write nobody waits for stayed queued");
+    assert!(
+        b.group.lock().unwrap().is_empty(),
+        "a write nobody waits for stayed queued"
+    );
     drop(held);
     assert_eq!(b.store.current_revision(), 0);
     StorageBackend::stop(&b).await;
@@ -1469,7 +1677,11 @@ async fn a_member_that_stays_behind_is_passed_over_for_the_writer_role() {
     }
     b.ingest_heartbeat(beat("n0", 1)).await;
     b.ingest_heartbeat(beat("n2", 3)).await;
-    assert_eq!(b.cluster_role().1, "n0", "the lowest id leads while it is fresh");
+    assert_eq!(
+        b.cluster_role().1,
+        "n0",
+        "the lowest id leads while it is fresh"
+    );
 
     // n0 stays alive and stays at revision 1 while the others hold 3.
     for _ in 0..8 {
@@ -1477,10 +1689,18 @@ async fn a_member_that_stays_behind_is_passed_over_for_the_writer_role() {
         b.ingest_heartbeat(beat("n0", 1)).await;
         b.ingest_heartbeat(beat("n2", 3)).await;
     }
-    assert_eq!(b.cluster_role().1, "n1", "a member that cannot serve what it has not applied held the role");
+    assert_eq!(
+        b.cluster_role().1,
+        "n1",
+        "a member that cannot serve what it has not applied held the role"
+    );
 
     b.ingest_heartbeat(beat("n0", 3)).await;
-    assert_eq!(b.cluster_role().1, "n0", "it did not get the role back once it caught up");
+    assert_eq!(
+        b.cluster_role().1,
+        "n0",
+        "it did not get the role back once it caught up"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -1518,13 +1738,25 @@ async fn a_writer_whose_writes_keep_failing_is_passed_over() {
     // A run of failures shorter than a lease timeout is a change of writer.
     b.depose("n0");
     b.depose("n0");
-    assert_eq!(b.cluster_role().1, "n0", "a short run of failed writes passed the writer over");
+    assert_eq!(
+        b.cluster_role().1,
+        "n0",
+        "a short run of failed writes passed the writer over"
+    );
     tokio::time::sleep(Duration::from_millis(350)).await;
     b.ingest_heartbeat(beat("n0", 0)).await;
     b.depose("n0");
-    assert_eq!(b.cluster_role().1, "n1", "failures for a lease timeout did not");
+    assert_eq!(
+        b.cluster_role().1,
+        "n1",
+        "failures for a lease timeout did not"
+    );
     b.served("n0");
-    assert_eq!(b.cluster_role().1, "n0", "a write that committed did not restore the member");
+    assert_eq!(
+        b.cluster_role().1,
+        "n0",
+        "a write that committed did not restore the member"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -1546,9 +1778,16 @@ async fn a_write_the_writer_does_not_take_counts_against_it() {
             lease: 0,
         };
         // n0's configured address refuses connections.
-        assert!(matches!(b.forward_write("127.0.0.1:1", req).await, Ok(None)));
+        assert!(matches!(
+            b.forward_write("127.0.0.1:1", req).await,
+            Ok(None)
+        ));
     }
-    assert_eq!(b.cluster_role().1, "n1", "a writer that takes no write kept the role");
+    assert_eq!(
+        b.cluster_role().1,
+        "n1",
+        "a writer that takes no write kept the role"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -1562,7 +1801,10 @@ async fn a_tail_is_supported_only_when_a_majority_holds_it() {
     {
         let st = b.state.read().unwrap();
         let ps = st.alive.get("n1").unwrap();
-        assert!(!b.tail_supported(&st, ps, Instant::now()), "one member is not a majority");
+        assert!(
+            !b.tail_supported(&st, ps, Instant::now()),
+            "one member is not a majority"
+        );
     }
     let mut also = beat("n0", 4);
     also.last_entry_term = 9;
@@ -1589,26 +1831,54 @@ async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
 
     let (k, fresh) = ("/k".to_string(), "/fresh".to_string());
     let ops = vec![
-        GroupOp::Update { key: k.clone(), value: b"new".to_vec(), revision: 1, lease: 0 },
-        GroupOp::Create { key: fresh.clone(), value: b"a".to_vec(), lease: 0 },
+        GroupOp::Update {
+            key: k.clone(),
+            value: b"new".to_vec(),
+            revision: 1,
+            lease: 0,
+        },
+        GroupOp::Create {
+            key: fresh.clone(),
+            value: b"a".to_vec(),
+            lease: 0,
+        },
         // Answered from the batch's own state: the key exists only in it.
-        GroupOp::Create { key: fresh.clone(), value: b"b".to_vec(), lease: 0 },
+        GroupOp::Create {
+            key: fresh.clone(),
+            value: b"b".to_vec(),
+            lease: 0,
+        },
         // Answered from the batch's own state: the key's revision moved in it.
-        GroupOp::Update { key: k.clone(), value: b"late".to_vec(), revision: 1, lease: 0 },
+        GroupOp::Update {
+            key: k.clone(),
+            value: b"late".to_vec(),
+            revision: 1,
+            lease: 0,
+        },
         // Changes nothing, so it needs no quorum of its own.
-        GroupOp::Delete { key: "/absent".into(), revision: 0 },
+        GroupOp::Delete {
+            key: "/absent".into(),
+            revision: 0,
+        },
     ];
     let mut slots = Vec::new();
     let mut answers = Vec::new();
     for (id, op) in ops.into_iter().enumerate() {
         let (tx, rx) = oneshot::channel();
-        slots.push(GroupSlot { id: id as u64, op, tx });
+        slots.push(GroupSlot {
+            id: id as u64,
+            op,
+            tx,
+        });
         answers.push(rx);
     }
     b.commit_group(slots).await;
     for (i, rx) in answers.into_iter().enumerate() {
         let got = rx.await.unwrap();
-        assert!(got.is_err(), "write {i} was answered {got:?} by a batch that never committed");
+        assert!(
+            got.is_err(),
+            "write {i} was answered {got:?} by a batch that never committed"
+        );
     }
     assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"old"[..]));
     assert_eq!(value_of(&b, "/fresh"), None);
@@ -1628,14 +1898,25 @@ async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own(
     b.store.commit_records(&[tail(1, 1, "/k", "old")]).unwrap();
 
     let ops = vec![
-        GroupOp::Create { key: "/k".into(), value: b"x".to_vec(), lease: 0 },
-        GroupOp::Delete { key: "/absent".into(), revision: 0 },
+        GroupOp::Create {
+            key: "/k".into(),
+            value: b"x".to_vec(),
+            lease: 0,
+        },
+        GroupOp::Delete {
+            key: "/absent".into(),
+            revision: 0,
+        },
     ];
     let mut slots = Vec::new();
     let mut answers = Vec::new();
     for (id, op) in ops.into_iter().enumerate() {
         let (tx, rx) = oneshot::channel();
-        slots.push(GroupSlot { id: id as u64, op, tx });
+        slots.push(GroupSlot {
+            id: id as u64,
+            op,
+            tx,
+        });
         answers.push(rx);
     }
     b.commit_group(slots).await;
@@ -1643,8 +1924,16 @@ async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own(
     for rx in answers {
         got.push(rx.await.unwrap());
     }
-    assert!(matches!(got[0], Err(BackendError::KeyExists)), "{:?}", got[0]);
-    assert!(matches!(got[1], Ok(GroupOut::Changed(1, None, false))), "{:?}", got[1]);
+    assert!(
+        matches!(got[0], Err(BackendError::KeyExists)),
+        "{:?}",
+        got[0]
+    );
+    assert!(
+        matches!(got[1], Ok(GroupOut::Changed(1, None, false))),
+        "{:?}",
+        got[1]
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -1664,7 +1953,11 @@ async fn an_append_with_a_key_the_log_cannot_hold_is_refused_before_the_term_mov
         assert!(!r.ok && !r.need_sync && !r.stale_term, "{r:?}");
         assert!(r.err_msg.contains("key"), "{r:?}");
     }
-    assert_eq!(b.state.read().unwrap().term, 0, "a refused frame moved the term");
+    assert_eq!(
+        b.state.read().unwrap().term,
+        0,
+        "a refused frame moved the term"
+    );
     assert_eq!(promised(dir.path()).0, 0, "a refused frame promised a term");
     assert!(!b.halted());
     // The longest key the database holds is taken, and the member goes on.
@@ -1683,7 +1976,9 @@ async fn a_pushed_snapshot_with_a_key_the_log_cannot_hold_is_refused_and_changes
     let mut floor = snapshot_of(5, vec![tail(5, 2, "/b", "2")]);
     floor.compact_revision = 2;
     floor.floor_entries = vec![tail(5, 1, "", "x")];
-    let frame = b.handle_install_snapshot(&encode_snapshot_payload(&floor)).await;
+    let frame = b
+        .handle_install_snapshot(&encode_snapshot_payload(&floor))
+        .await;
     let r = decode_append_resp(&frame.payload).unwrap();
     assert!(!r.ok && r.err_msg.contains("key"), "{r:?}");
     assert_eq!(b.state.read().unwrap().term, 0);
@@ -1742,7 +2037,10 @@ async fn a_promise_whose_caller_went_away_does_not_trip_the_next_one() {
         term += 1;
         assert!(matches!(b.follow(term, Some("n1")).await, Ok(Grant::Granted(t)) if t == term));
         let kept = hardstate::load(dir.path()).unwrap().expect("state file");
-        assert_eq!(kept.term, term, "an older promise was written over a newer one");
+        assert_eq!(
+            kept.term, term,
+            "an older promise was written over a newer one"
+        );
     }
     assert!(!b.halted());
     StorageBackend::stop(&b).await;
@@ -1761,7 +2059,10 @@ async fn a_member_that_ran_out_of_room_stands_down_and_rejoins_without_a_restart
     b.store.log_failed(&enospc());
     assert!(b.halted());
     let (quorum, writer, _, _, _) = b.cluster_role();
-    assert!(!quorum && writer.is_empty(), "a member out of room kept its role");
+    assert!(
+        !quorum && writer.is_empty(),
+        "a member out of room kept its role"
+    );
     let hb = ZapFrame {
         msg_type: MSG_HEARTBEAT_REQ,
         flags: 0,
@@ -1773,7 +2074,11 @@ async fn a_member_that_ran_out_of_room_stands_down_and_rejoins_without_a_restart
 
     stood_down_until_released(&b).await;
     assert!(!b.store.failed());
-    assert_eq!(value_of(&b, "/a").as_deref(), Some(&b"1"[..]), "recovery lost an entry");
+    assert_eq!(
+        value_of(&b, "/a").as_deref(),
+        Some(&b"1"[..]),
+        "recovery lost an entry"
+    );
     let r = append(&b, "n1", 5, vec![tail(5, 2, "/b", "2")]).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(b.store.current_revision(), 2);
@@ -1833,10 +2138,16 @@ async fn a_recovery_whose_caller_went_away_keeps_the_promise_lock_to_its_end() {
         let _disk_is_slow = b.store.hold_commits();
         let left = tokio::time::timeout(Duration::from_millis(200), b.recover()).await;
         assert!(left.is_err(), "the recovery was to wait for the disk");
-        assert!(b.promise_mu.try_lock().is_err(), "a promise could run beside the recovery");
+        assert!(
+            b.promise_mu.try_lock().is_err(),
+            "a promise could run beside the recovery"
+        );
     }
     drop(b.promise_mu.lock().await);
-    assert!(!b.store.failed(), "the recovery did not end before it gave up the lock");
+    assert!(
+        !b.store.failed(),
+        "the recovery did not end before it gave up the lock"
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -1848,7 +2159,10 @@ async fn a_stopped_member_does_not_open_its_store_again() {
     b.store.log_failed(&enospc());
     StorageBackend::stop(&b).await;
     b.recover().await;
-    assert!(b.store.failed(), "a recovery ran after the member had stopped");
+    assert!(
+        b.store.failed(),
+        "a recovery ran after the member had stopped"
+    );
 }
 
 #[tokio::test]
@@ -1858,10 +2172,16 @@ async fn a_promise_the_disk_had_no_room_for_stands_the_member_down_and_clears() 
     let held = b.promise_mu.lock().await;
     b.storage_failed(&enospc(), "persist term 7");
     assert!(b.halted());
-    assert!(!b.halted.load(Ordering::Acquire), "running out of room is not a halt");
+    assert!(
+        !b.halted.load(Ordering::Acquire),
+        "running out of room is not a halt"
+    );
     drop(held);
     stood_down_until_released(&b).await;
-    assert!(b.state.read().unwrap().writer_synced_term == 0, "a rejoined member kept a stale claim");
+    assert!(
+        b.state.read().unwrap().writer_synced_term == 0,
+        "a rejoined member kept a stale claim"
+    );
     let r = append(&b, "n1", 7, vec![]).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(promised(dir.path()).0, 7);
@@ -1906,7 +2226,10 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
             for _ in 0..150 {
                 for n in &nodes {
                     let put = n.create(&key, b"v".to_vec(), 0);
-                    if matches!(tokio::time::timeout(Duration::from_secs(3), put).await, Ok(Ok(_))) {
+                    if matches!(
+                        tokio::time::timeout(Duration::from_secs(3), put).await,
+                        Ok(Ok(_))
+                    ) {
                         return true;
                     }
                 }
@@ -1915,7 +2238,10 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
             false
         }
     };
-    assert!(write(&nodes, "/before".into()).await, "the cluster never took a first write");
+    assert!(
+        write(&nodes, "/before".into()).await,
+        "the cluster never took a first write"
+    );
 
     let held: Vec<_> = futures_join(nodes.iter().map(|n| n.promise_mu.lock())).await;
     for n in &nodes {
@@ -1924,12 +2250,22 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
     tokio::time::sleep(Duration::from_millis(800)).await;
     for n in &nodes {
         assert!(n.halted() && !n.status().has_quorum);
-        let r = tokio::time::timeout(Duration::from_secs(2), n.create("/while-full", b"v".to_vec(), 0)).await;
-        assert!(!matches!(r, Ok(Ok(_))), "a member out of room acknowledged a write: {r:?}");
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            n.create("/while-full", b"v".to_vec(), 0),
+        )
+        .await;
+        assert!(
+            !matches!(r, Ok(Ok(_))),
+            "a member out of room acknowledged a write: {r:?}"
+        );
     }
     drop(held);
 
-    assert!(write(&nodes, "/after".into()).await, "the cluster never took a write after room returned");
+    assert!(
+        write(&nodes, "/after".into()).await,
+        "the cluster never took a write after room returned"
+    );
     for n in &nodes {
         stood_down_until_released(n).await;
         let mut seen = false;
@@ -1941,7 +2277,11 @@ async fn a_majority_out_of_room_rejoins_and_takes_writes_again_without_a_restart
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(seen, "a rejoined member never caught up");
-        assert_eq!(value_of(n, "/before").as_deref(), Some(&b"v"[..]), "a write acknowledged before the stall is gone");
+        assert_eq!(
+            value_of(n, "/before").as_deref(),
+            Some(&b"v"[..]),
+            "a write acknowledged before the stall is gone"
+        );
         assert_eq!(value_of(n, "/while-full"), None);
     }
     for n in &nodes {
@@ -1962,7 +2302,8 @@ where
 }
 
 #[tokio::test]
-async fn a_bft_term_the_disk_had_no_room_for_stands_the_member_down_and_a_broken_journal_halts_it() {
+async fn a_bft_term_the_disk_had_no_room_for_stands_the_member_down_and_a_broken_journal_halts_it()
+{
     use crate::ha::quasar_bft::BftError;
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;
@@ -1970,7 +2311,9 @@ async fn a_bft_term_the_disk_had_no_room_for_stands_the_member_down_and_a_broken
     assert!(!b.halted());
 
     // Out of room: the member stands down, and does not halt for good.
-    assert!(b.judge_bft_persist(5, Err(BftError::NotDurable(enospc()))).is_err());
+    assert!(b
+        .judge_bft_persist(5, Err(BftError::NotDurable(enospc())))
+        .is_err());
     assert!(b.halted() && !b.halted.load(std::sync::atomic::Ordering::Acquire));
     b.recover().await;
     assert!(!b.halted(), "a member that found room again stayed down");
@@ -1998,11 +2341,15 @@ async fn a_log_holding_a_key_the_database_cannot_store_is_not_opened_and_names_t
         let wal = ZapdbWal::open(dir.path(), true).unwrap();
         let long = "k".repeat(crate::ha::store::MAX_KEY_LEN + 1);
         for (rev, key) in [(1, "/fine"), (2, ""), (3, long.as_str())] {
-            wal.append_records(&[tail(1, rev, key, "v")], 1, rev, 1).unwrap();
+            wal.append_records(&[tail(1, rev, key, "v")], 1, rev, 1)
+                .unwrap();
         }
         wal.close().unwrap();
     }
-    let err = QuasarBackend::open(cfg(dir.path(), "n2")).await.err().expect("a log with a bad key was opened");
+    let err = QuasarBackend::open(cfg(dir.path(), "n2"))
+        .await
+        .err()
+        .expect("a log with a bad key was opened");
     let said = err.to_string();
     assert!(said.contains("revision 2"), "{said}");
     assert!(said.contains("0 bytes"), "{said}");
@@ -2010,7 +2357,8 @@ async fn a_log_holding_a_key_the_database_cannot_store_is_not_opened_and_names_t
     let clean = tempfile::tempdir().unwrap();
     {
         let wal = ZapdbWal::open(clean.path(), true).unwrap();
-        wal.append_records(&[tail(1, 1, "/fine", "v")], 1, 1, 1).unwrap();
+        wal.append_records(&[tail(1, 1, "/fine", "v")], 1, 1, 1)
+            .unwrap();
         wal.close().unwrap();
     }
     let b = open_node(clean.path(), "n2").await;
@@ -2121,7 +2469,9 @@ async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
     let overrides = parse_peer_addr_overrides(
         "evo@127.0.0.1:22380,dgx@127.0.0.1:22381,van@127.0.0.1:22382,ra@127.0.0.1:22384",
     );
-    let b = QuasarBackend::open_with_overrides(c, overrides).await.unwrap();
+    let b = QuasarBackend::open_with_overrides(c, overrides)
+        .await
+        .unwrap();
 
     assert_eq!(b.peer_addr("evo").as_deref(), Some("127.0.0.1:22380"));
     assert_eq!(b.peer_addr("dgx").as_deref(), Some("127.0.0.1:22381"));
@@ -2146,10 +2496,22 @@ async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
         .into_iter()
         .map(|p| (p.id, p.addr))
         .collect();
-    assert_eq!(remotes.get("evo").map(String::as_str), Some("127.0.0.1:22380"));
-    assert_eq!(remotes.get("dgx").map(String::as_str), Some("127.0.0.1:22381"));
-    assert_eq!(remotes.get("van").map(String::as_str), Some("127.0.0.1:22382"));
-    assert_eq!(remotes.get("ra").map(String::as_str), Some("127.0.0.1:22384"));
+    assert_eq!(
+        remotes.get("evo").map(String::as_str),
+        Some("127.0.0.1:22380")
+    );
+    assert_eq!(
+        remotes.get("dgx").map(String::as_str),
+        Some("127.0.0.1:22381")
+    );
+    assert_eq!(
+        remotes.get("van").map(String::as_str),
+        Some("127.0.0.1:22382")
+    );
+    assert_eq!(
+        remotes.get("ra").map(String::as_str),
+        Some("127.0.0.1:22384")
+    );
     StorageBackend::stop(&b).await;
 }
 
@@ -2193,14 +2555,17 @@ fn peer_source_allowlist_admits_only_loopback_and_configured_peers() {
     ));
 
     for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
-        assert!(is_allowed_peer_source(
-            &ip.parse().unwrap(),
-            &allowed
-        ));
+        assert!(is_allowed_peer_source(&ip.parse().unwrap(), &allowed));
     }
 
     // Non-member LAN host (ra 10.0.0.42), K8s pod subnet and public IPs refused.
-    for ip in ["10.0.0.42", "10.0.0.99", "10.42.1.50", "192.168.1.10", "8.8.8.8"] {
+    for ip in [
+        "10.0.0.42",
+        "10.0.0.99",
+        "10.42.1.50",
+        "192.168.1.10",
+        "8.8.8.8",
+    ] {
         assert!(
             !is_allowed_peer_source(&ip.parse().unwrap(), &allowed),
             "non-member {ip} must be refused"
@@ -2222,10 +2587,7 @@ async fn resolve_peer_sources_resolves_members_without_opening_peer_sockets() {
             "member {ip} must be in resolved allowlist"
         );
     }
-    assert!(!is_allowed_peer_source(
-        &"10.0.0.42".parse().unwrap(),
-        &ips
-    ));
+    assert!(!is_allowed_peer_source(&"10.0.0.42".parse().unwrap(), &ips));
 }
 
 #[tokio::test]
@@ -2333,7 +2695,9 @@ async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext
         c.lease_timeout = Duration::from_millis(600);
         c.rpc_timeout = Duration::from_secs(3);
         c.peer_tls = Some(peer_tls.clone());
-        let b = QuasarBackend::open(c).await.expect("open Pure-PQ mTLS node");
+        let b = QuasarBackend::open(c)
+            .await
+            .expect("open Pure-PQ mTLS node");
         assert!(b.peer_tls_enabled());
         nodes.push(b);
     }
@@ -2381,7 +2745,8 @@ async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext
         },
     )
     .await;
-    let plain_resp = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut plain)).await;
+    let plain_resp =
+        tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut plain)).await;
     assert!(
         !matches!(plain_resp, Ok(Ok(Some(_)))),
         "plaintext TCP frame must NEVER receive a ZAP response when peer Pure-PQ mTLS is enabled"
@@ -2436,8 +2801,8 @@ async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext
             },
         )
         .await;
-        let resp = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut tls_unauth))
-            .await;
+        let resp =
+            tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut tls_unauth)).await;
         assert!(
             !matches!(resp, Ok(Ok(Some(_)))),
             "unauthenticated Pure-PQ client without client cert must be rejected"
@@ -2476,7 +2841,11 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
     rt.block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let b = open_node(dir.path(), "n0").await;
-        let log = [tail(1, 1, "/a", "1"), tail(1, 2, "/b", "2"), tail(1, 3, "/c", "3")];
+        let log = [
+            tail(1, 1, "/a", "1"),
+            tail(1, 2, "/b", "2"),
+            tail(1, 3, "/c", "3"),
+        ];
         b.store.commit_records(&log).unwrap();
         let (rec, _, _) = b.store.prepare_compact(1, 2).unwrap();
         b.store.commit_records(&[rec]).unwrap();
@@ -2500,7 +2869,8 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
             poll_fn(|cx| {
                 assert!(repair.as_mut().poll(cx).is_pending(), "repair ran inline");
                 Poll::Ready(())
-            }).await;
+            })
+            .await;
             resume.send(()).unwrap();
             worker.await.unwrap();
             let repair = repair.await.unwrap();
@@ -2550,7 +2920,9 @@ async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
             .await
             .expect("already answered CAS waited on the writer");
         match applied {
-            Some(ok) => assert!(matches!(result, Ok(GroupOut::Changed(8, None, value)) if value == ok)),
+            Some(ok) => {
+                assert!(matches!(result, Ok(GroupOut::Changed(8, None, value)) if value == ok))
+            }
             None => assert!(matches!(result, Err(BackendError::OutcomeUnknown(_)))),
         }
         assert!(b.group.lock().unwrap().is_empty());
@@ -2570,7 +2942,10 @@ async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
     assert!(futures_util::poll!(&mut read).is_pending());
     let rec = entry(&b, 3, "/pushed", "one");
     assert!(append(&b, "n0", 3, vec![rec]).await.ok);
-    tokio::time::timeout(Duration::from_secs(1), &mut read).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), &mut read)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(b.store.current_revision(), 1);
     assert!(b.pull_mu.try_lock().is_err());
     drop(held);
@@ -2589,7 +2964,9 @@ async fn read_index_rejects_a_push_after_a_vote_or_term_change() {
         assert!(futures_util::poll!(&mut read).is_pending());
         let rec = entry(&b, term, "/pushed", "one");
         assert!(append(&b, writer, term, vec![rec]).await.ok);
-        let result = tokio::time::timeout(Duration::from_secs(1), &mut read).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut read)
+            .await
+            .unwrap();
         assert!(matches!(result, Err(BackendError::NoLeader)));
         drop(held);
         StorageBackend::stop(&b).await;
@@ -2608,7 +2985,8 @@ async fn read_index_rejects_a_partial_push_followed_by_a_short_pull() {
         is_snapshot: false,
         snapshot: None,
         entries: vec![],
-    }).await;
+    })
+    .await;
     let held = b.pull_mu.lock().await;
     let read = b.catch_up_read(&addr, 2);
     tokio::pin!(read);
@@ -2857,7 +3235,10 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
             let (mut socket, _) = listener.accept().await.unwrap();
             let (mut frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
             assert_eq!(frame.msg_type, MSG_FORWARD_WRITE_REQ);
-            assert_eq!(decode_forward_write_req(&frame.payload).unwrap().revision, 1);
+            assert_eq!(
+                decode_forward_write_req(&frame.payload).unwrap().revision,
+                1
+            );
             frame.msg_type = MSG_FORWARD_WRITE_RESP;
             frame.payload = encode_forward_write_resp(&ForwardWriteResp {
                 rev: 2,
@@ -2884,7 +3265,9 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
                 assert!(futures_util::poll!(&mut pending).is_pending());
                 tokio::task::yield_now().await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         peer.await.unwrap();
         let first = entry(&b, 3, "/a", "one");
         assert!(append(&b, "n0", 3, vec![first]).await.ok);
@@ -2892,9 +3275,15 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         let second = entry(&b, 3, "/b", "two");
         assert!(append(&b, "n0", 3, vec![second]).await.ok);
         let reply = tokio::time::timeout(Duration::from_secs(1), pending)
-            .await.expect("settled CAS waited behind an unrelated pull").unwrap().unwrap();
+            .await
+            .expect("settled CAS waited behind an unrelated pull")
+            .unwrap()
+            .unwrap();
         assert_eq!((reply.rev, reply.ok), (2, ok));
-        assert_eq!(b.transport.req_seq.load(Ordering::Relaxed), seq.wrapping_add(1));
+        assert_eq!(
+            b.transport.req_seq.load(Ordering::Relaxed),
+            seq.wrapping_add(1)
+        );
         assert!(b.pull_mu.try_lock().is_err());
         drop(held);
         b.stop().await;

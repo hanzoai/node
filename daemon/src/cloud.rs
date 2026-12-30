@@ -1,49 +1,62 @@
 //! `/v1/*`: the local cloud host, the Go program the cluster runs, started as a
-//! child on the first frame that no other prefix claims and stopped when idle.
+//! child on the first request that no other prefix claims and stopped when idle.
 //!
-//! The host listens on a unix socket of its own (`host/host.zap.sock`) and a
-//! private loopback port that hanzod picks; hanzod relays ZAP-HTTP frames to the
-//! socket and holds the only public listener. The host's at-rest key is made
-//! once per install in `<data>/hanzo/host/master.key` (0600) and passed in its
-//! environment; hanzod never reads what the host seals.
+//! The host listens on a private loopback port that `hanzod` picks; `hanzod`
+//! forwards requests to that private port and holds the only local listener.
+//! The host's at-rest key is made once per install in `<data>/hanzo/host/master.key`
+//! (0600) and passed in its environment; `hanzod` never reads what the host seals.
 
 use crate::paths;
 use crate::pins::Pins;
 use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
-use crate::zap::{self, Request};
+use crate::zap::Request;
 use base64::Engine;
 use std::io;
 #[cfg(unix)]
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(unix)]
-use tokio::net::UnixStream;
 use tokio::process::Child;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::Mutex;
 
 const MASTER_ENV: &str = "CLOUD_KMS_MASTER_KEY_REF";
 
 /// Where a cloud that hanzod did not start is served, when something
 /// registered one (`hanzo up`'s k3s VM). Loopback only.
-pub type Upstream = Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>;
+pub type Upstream = Arc<std::sync::Mutex<Option<SocketAddr>>>;
 
 pub struct Cloud {
     pub pins: Arc<Pins>,
     upstream: Upstream,
+    child_addr: std::sync::Mutex<Option<SocketAddr>>,
     child: Mutex<Option<Child>>,
 }
 
 impl Cloud {
-    async fn running_child(&self) -> bool {
-        matches!(self.child.lock().await.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+    async fn running_child(&self) -> Option<SocketAddr> {
+        let alive = matches!(
+            self.child.lock().await.as_mut().map(|c| c.try_wait()),
+            Some(Ok(None))
+        );
+        if alive {
+            *self.child_addr.lock().unwrap()
+        } else {
+            *self.child_addr.lock().unwrap() = None;
+            None
+        }
     }
 
     pub fn new(pins: Arc<Pins>, upstream: Upstream) -> Cloud {
-        Cloud { pins, upstream, child: Mutex::new(None) }
+        Cloud {
+            pins,
+            upstream,
+            child_addr: std::sync::Mutex::new(None),
+            child: Mutex::new(None),
+        }
     }
 }
 
@@ -91,7 +104,10 @@ fn install_key(state: &std::path::Path) -> io::Result<String> {
     let k = std::fs::read_to_string(&path)?.trim().to_string();
     match base64::engine::general_purpose::STANDARD.decode(&k) {
         Ok(b) if b.len() == 32 => Ok(k),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not an at-rest key", path.display()))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not an at-rest key", path.display()),
+        )),
     }
 }
 
@@ -115,24 +131,27 @@ impl Subsystem for Cloud {
             if let Some(mut old) = slot.take() {
                 proc::terminate(&mut old, Duration::from_secs(5)).await;
             }
-            let bin = proc::find("hanzo-cloud").ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "hanzo-cloud is not installed; run `hanzo upgrade cloud`"))?;
+            *self.child_addr.lock().unwrap() = None;
+            let bin = proc::find("hanzo-cloud").ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "hanzo-cloud is not installed; run `hanzo upgrade cloud`",
+                )
+            })?;
             proc::owned_by_us_alone(&bin)?;
             self.pins.verify("hanzo-cloud", &bin).map_err(proc::refuse)?;
             let state = state_dir()?;
             let key = install_key(&state)?;
-            let sock = paths::cloud_socket();
-            let _ = std::fs::remove_file(&sock);
             let (http, health) = (proc::free_port()?, proc::free_port()?);
+            let listen_addr: SocketAddr = ([127, 0, 0, 1], http).into();
             let log = std::fs::File::create(state.join("host.log"))?;
             let child = proc::bg_tokio_cmd(&bin)
                 .arg("-listen")
-                .arg(format!("127.0.0.1:{http}"))
-                .arg("-zap")
-                .arg(&sock)
+                .arg(listen_addr.to_string())
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("HOME", dirs::home_dir().unwrap_or_default())
-                .env("CLOUD_LISTEN", format!("127.0.0.1:{http}"))
+                .env("CLOUD_LISTEN", listen_addr.to_string())
                 .env("CLOUD_HEALTH_LISTEN", format!("127.0.0.1:{health}"))
                 .env("CLOUD_ENABLE_STAGED", "functions")
                 .env("CLOUD_DATA_DIR", state.join("data"))
@@ -144,19 +163,27 @@ impl Subsystem for Cloud {
                 .spawn()?;
             *slot = Some(child);
             let up = proc::until(Duration::from_secs(30), || async {
-                let probe = Request { method: "GET".into(), target: "/healthz".into(), headers: vec![], body: vec![] };
-                match exchange(&probe).await {
-                    Ok(mut rx) => matches!(rx.recv().await.and_then(|f| zap::decode_response(&f).ok()), Some(r) if (200..300).contains(&r.status)),
-                    Err(_) => false,
-                }
+                let probe = Request {
+                    method: "GET".into(),
+                    target: "/healthz".into(),
+                    headers: vec![],
+                    body: vec![],
+                };
+                matches!(
+                    crate::engine::fetch(listen_addr, &probe).await,
+                    Ok(r) if (200..300).contains(&r.status)
+                )
             })
             .await;
             if !up {
                 if let Some(mut c) = slot.take() {
                     proc::terminate(&mut c, Duration::from_secs(2)).await;
                 }
-                return Err(io::Error::other("the local cloud host did not come up; see host/host.log"));
+                return Err(io::Error::other(
+                    "the local cloud host did not come up; see host/host.log",
+                ));
             }
+            *self.child_addr.lock().unwrap() = Some(listen_addr);
             Ok(())
         })
     }
@@ -174,51 +201,25 @@ impl Subsystem for Cloud {
                     }
                 };
             }
-            #[cfg(not(unix))]
-            {
-                let fallback: std::net::SocketAddr = "127.0.0.1:3693".parse().unwrap();
-                return Ok(Reply::Whole(crate::engine::fetch(fallback, &req).await?));
-            }
-            #[cfg(unix)]
-            {
-                if !self.running_child().await {
+            let addr = match self.running_child().await {
+                Some(a) => a,
+                None => {
                     self.start().await?;
+                    self.child_addr
+                        .lock()
+                        .unwrap()
+                        .ok_or_else(|| io::Error::other("cloud host address unavailable"))?
                 }
-                Ok(Reply::Frames(exchange(&req).await?))
-            }
+            };
+            Ok(Reply::Whole(crate::engine::fetch(addr, &req).await?))
         })
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
+            *self.child_addr.lock().unwrap() = None;
             if let Some(mut c) = self.child.lock().await.take() {
                 proc::terminate(&mut c, Duration::from_secs(10)).await;
             }
         })
     }
-}
-
-/// Send one request to the host and relay its frames: one response frame, or a
-/// head, data frames and an end.
-#[cfg(unix)]
-async fn exchange(req: &Request) -> io::Result<mpsc::Receiver<Vec<u8>>> {
-    let mut conn = UnixStream::connect(paths::cloud_socket()).await?;
-    zap::write_frame(&mut conn, &zap::encode_request(req)).await?;
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        while let Ok(Some(f)) = zap::read_frame(&mut conn).await {
-            let last = matches!(zap::frame_type(&f), Some(zap::FRAME_RESPONSE) | Some(zap::FRAME_END));
-            if tx.send(f).await.is_err() || last {
-                break;
-            }
-        }
-    });
-    Ok(rx)
-}
-
-#[cfg(not(unix))]
-async fn exchange(_req: &Request) -> io::Result<mpsc::Receiver<Vec<u8>>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "unix socket cloud relay requires unix",
-    ))
 }

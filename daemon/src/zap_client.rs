@@ -15,8 +15,7 @@
 use crate::zap_ws::{
     decode_event_push_view, decode_ticket_resp_view, encode_subscribe_bin, encode_ticket_req_bin,
     is_session_ticket, ZapRecv, ZapTransport, METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH,
-    METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_TICKET, ZAP_CONTENT_TYPE, ZAP_TICKET_DEFAULT_TTL,
-    ZAP_TICKET_REFRESH_MARGIN,
+    METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_TICKET, ZAP_TICKET_DEFAULT_TTL, ZAP_TICKET_REFRESH_MARGIN,
 };
 use std::collections::HashMap;
 use std::io;
@@ -25,9 +24,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Notify};
 
-/// Single daemon-wide pooled HTTP agent shared by unary `POST /v1/zap` envelopes
-/// and remaining external REST/JSON-RPC adapters (eliminating per-request unpooled
-/// `ureq::post` / `ureq::get` TCP+TLS churn and memory bloat).
+/// Single daemon-wide pooled HTTP agent shared by external REST/JSON-RPC adapters
+/// (eliminating per-request unpooled `ureq::post` / `ureq::get` TCP+TLS churn and memory bloat).
 pub fn shared_http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
@@ -52,47 +50,6 @@ pub fn shared_http_agent_no_redirects() -> &'static ureq::Agent {
             .timeout(Duration::from_secs(15))
             .build()
     })
-}
-
-/// Normalizes an API base URL (`zap://...`, aliases `zap+pq://...`/`zap+purepq://...`,
-/// `https://...`, or loopback `http://...`) into an HTTP(S) base for unary `POST /v1/zap`
-/// delivery. All ZAP schemes unconditionally map to TLS `https://`; plaintext downgrade
-/// schemes (`zap+plain://`, `zap+insecure://`) are rejected fail-closed.
-pub(crate) fn http_base_for(api_base: &str) -> io::Result<String> {
-    let trimmed = api_base.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains(".svc.cluster.local") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "fail-closed: .svc.cluster.local is forbidden ({trimmed}); use native Zero-Trust .zt over zap://"
-            ),
-        ));
-    }
-    if lower.starts_with("zap+plain://") || lower.starts_with("zap+insecure://") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("fail-closed: plaintext ZAP scheme is forbidden ({trimmed}); use zap://"),
-        ));
-    }
-    if let Some(tail) = crate::zap_ws::strip_zap_scheme(trimmed) {
-        let rest = tail.trim_end_matches('/');
-        if rest.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "zap:// endpoint is missing host",
-            ));
-        }
-        return Ok(format!("https://{rest}"));
-    }
-    let clean = trimmed.trim_end_matches('/');
-    if clean.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty API base URL",
-        ));
-    }
-    Ok(clean.to_string())
 }
 
 pub const CANONICAL_ZAP_PATH: &str = "/v1/zap";
@@ -412,79 +369,42 @@ impl ZapClient {
         self.store_ticket(&bearer, &body)
     }
 
-    /// Sends one unary binary ZAP RPC over `POST /v1/zap` (`application/x-zap`),
-    /// presenting the cached `"ZPT1"` stateless ticket when valid (or auto-minting one
-    /// on demand) and transparently falling back to the IAM bearer token on `401`.
-    pub async fn call_http(&self, method: u32, payload: &[u8]) -> io::Result<(u32, Vec<u8>)> {
-        let bearer = (self.token_fn)().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::PermissionDenied, "zap: no IAM bearer token")
-        })?;
-        let api = http_base_for(&self.api_base.lock().unwrap().clone())?;
-        let url = format!("{api}{CANONICAL_ZAP_PATH}");
-
-        if method == METHOD_ZAP_TICKET {
-            let p = self.next_promise();
-            let env = zaphttp::router_request(method, p, bearer.as_bytes(), payload);
-            let (st, body) = post_zap_envelope(&url, env).await?;
-            if st == 200 && is_session_ticket(&body) {
-                let _ = self.store_ticket(&bearer, &body);
-                self.ticket_unsupported.store(false, Ordering::Relaxed);
-            }
-            return Ok((st, body));
-        }
-
-        if !self.ticket_unsupported.load(Ordering::Relaxed) && self.ticket_needs_refresh(&bearer) {
-            let tp = self.next_promise();
-            let t_env = zaphttp::router_request(
-                METHOD_ZAP_TICKET,
-                tp,
-                bearer.as_bytes(),
-                &encode_ticket_req_bin(),
-            );
-            if let Ok((st, body)) = post_zap_envelope(&url, t_env).await {
-                if st == 200 && is_session_ticket(&body) {
-                    let _ = self.store_ticket(&bearer, &body);
-                } else if matches!(st, 404 | 405 | 501) {
-                    self.ticket_unsupported.store(true, Ordering::Relaxed);
-                }
-            }
-        }
-
-        let ticket = self.active_ticket_for(&bearer);
-        let used_ticket = ticket.is_some();
-        let cap = ticket.as_deref().unwrap_or(bearer.as_bytes());
-        let p = self.next_promise();
-        let env = zaphttp::router_request(method, p, cap, payload);
-        let (st, body) = post_zap_envelope(&url, env).await?;
-        if used_ticket && st == 401 {
-            *self.ticket.lock().unwrap() = None;
-            let retry_p = self.next_promise();
-            let retry_env = zaphttp::router_request(method, retry_p, bearer.as_bytes(), payload);
-            return post_zap_envelope(&url, retry_env).await;
-        }
-        Ok((st, body))
-    }
-
     /// Returns the configured canonical API base for this shared `ZapClient`.
     pub fn api_base(&self) -> String {
         self.api_base.lock().unwrap().clone()
     }
 
-    /// Sends one unary binary ZAP RPC preferring the live multiplexed duplex `/v1/zap`
-    /// stream (`call_ack`, zero HTTP overhead) and falling back seamlessly to pooled
-    /// binary `POST /v1/zap` (`call_http` with `"ZPT1"` ticket) only when disconnected.
+    /// Sends one unary binary ZAP RPC strictly over the multiplexed duplex `/v1/zap`
+    /// stream (`QUIC WebTransport` primary -> `Binary WebSocket` fallback; zero HTTP).
     pub async fn call_unary(
         &self,
         method: u32,
         payload: &[u8],
         timeout: Duration,
     ) -> io::Result<(u32, Vec<u8>)> {
-        if self.is_connected() {
-            if let Ok(res) = self.call_ack(method, payload, timeout).await {
-                return Ok(res);
+        let start = Instant::now();
+        if !self.is_connected() {
+            match tokio::time::timeout(timeout, self.wait_connected()).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "zap client stopped",
+                    ));
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "zap stream connect timed out",
+                    ));
+                }
             }
         }
-        self.call_http(method, payload).await
+        let rem = timeout
+            .checked_sub(start.elapsed())
+            .unwrap_or_else(|| Duration::from_millis(50))
+            .max(Duration::from_millis(50));
+        self.call_ack(method, payload, rem).await
     }
 
     pub fn is_connected(&self) -> bool {
@@ -570,7 +490,7 @@ impl ZapClient {
         timeout: Duration,
     ) -> io::Result<(u32, Vec<u8>)> {
         let promise = self.next_promise();
-        let frame = zaphttp::router_request(method, promise, &[], payload);
+        let frame = hanzo_zap::router_request(method, promise, &[], payload);
         let (tx, rx) = oneshot::channel();
         self.out_tx
             .send(OutboundFrame {
@@ -717,7 +637,7 @@ impl ZapClient {
                         && self.ticket_needs_refresh(&tok)
                     {
                         let ticket_p = self.next_promise();
-                        let ticket_env = zaphttp::router_request(
+                        let ticket_env = hanzo_zap::router_request(
                             METHOD_ZAP_TICKET,
                             ticket_p,
                             &[],
@@ -728,7 +648,7 @@ impl ZapClient {
                                 tokio::time::timeout(Duration::from_secs(2), zap.recv_binary())
                                     .await
                             {
-                                if let Ok((st, p, body)) = zaphttp::router_response_parts(&raw) {
+                                if let Ok((st, p, body)) = hanzo_zap::router_response_parts(&raw) {
                                     if p == ticket_p {
                                         if st == 200 {
                                             let _ = self.store_ticket(&tok, body);
@@ -759,7 +679,7 @@ impl ZapClient {
                         let p = self.next_promise();
                         let sub_body = encode_subscribe_bin(sub_id, cur, &topic);
                         let _ = zap
-                            .send_binary(&zaphttp::router_request(
+                            .send_binary(&hanzo_zap::router_request(
                                 METHOD_ZAP_SUBSCRIBE,
                                 p,
                                 &[],
@@ -824,7 +744,7 @@ impl ZapClient {
                                 }
                             } => {
                                 let p = self.next_promise();
-                                let env = zaphttp::router_request(
+                                let env = hanzo_zap::router_request(
                                     METHOD_ZAP_TICKET,
                                     p,
                                     &[],
@@ -859,7 +779,7 @@ impl ZapClient {
                                     Ok(ZapRecv::Binary(raw)) => {
                                         last_rx = Instant::now();
                                         ping_sent_at = None;
-                                        let Ok((status, promise, body)) = zaphttp::router_response_parts(&raw) else {
+                                        let Ok((status, promise, body)) = hanzo_zap::router_response_parts(&raw) else {
                                             continue;
                                         };
                                         if ticket_refresh_promise == Some(promise) {
@@ -938,46 +858,16 @@ impl ZapClient {
 }
 
 async fn send_auth_frame(zap: &mut ZapTransport, promise: u32, cap: &[u8]) -> Option<u32> {
-    let auth_env = zaphttp::router_request(METHOD_ZAP_AUTH, promise, cap, &[]);
+    let auth_env = hanzo_zap::router_request(METHOD_ZAP_AUTH, promise, cap, &[]);
     if zap.send_binary(&auth_env).await.is_err() {
         return None;
     }
     match tokio::time::timeout(Duration::from_secs(10), zap.recv_binary()).await {
-        Ok(Ok(Some(raw))) => zaphttp::router_response_parts(&raw)
+        Ok(Ok(Some(raw))) => hanzo_zap::router_response_parts(&raw)
             .ok()
             .and_then(|(st, p, _)| (p == promise).then_some(st)),
         _ => None,
     }
-}
-
-async fn post_zap_envelope(url: &str, env: Vec<u8>) -> io::Result<(u32, Vec<u8>)> {
-    let url = url.to_string();
-    tokio::task::spawn_blocking(move || {
-        let resp = match shared_http_agent()
-            .post(&url)
-            .timeout(Duration::from_secs(15))
-            .set("Content-Type", ZAP_CONTENT_TYPE)
-            .send_bytes(&env)
-        {
-            Ok(r) => r,
-            Err(ureq::Error::Status(code, r)) => {
-                let mut raw = Vec::new();
-                let _ = std::io::Read::read_to_end(&mut r.into_reader(), &mut raw);
-                if let Ok((st, _, body)) = zaphttp::router_response_parts(&raw) {
-                    return Ok((st, body.to_vec()));
-                }
-                return Err(io::Error::other(format!("zap http {code}")));
-            }
-            Err(e) => return Err(io::Error::other(format!("zap http transport: {e}"))),
-        };
-        let mut raw = Vec::new();
-        std::io::Read::read_to_end(&mut resp.into_reader(), &mut raw)?;
-        let (st, _, body) = zaphttp::router_response_parts(&raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok((st, body.to_vec()))
-    })
-    .await
-    .map_err(|e| io::Error::other(format!("zap http join: {e}")))?
 }
 
 fn backoff_with_jitter(base_ms: u64) -> Duration {

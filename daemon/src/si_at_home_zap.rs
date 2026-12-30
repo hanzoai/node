@@ -6,7 +6,7 @@
 //! Zero JSON, zero HTTP, zero `serde_json` on the wire.
 //!
 //! Wire frame envelope matches `ha::quasar_zap::encode_zap_raw` / `decode_zap_raw` and
-//! `zaphttp::frame_type` on `hanzod.zap.sock` (stream-framed with `[u32 BE frame_len]`):
+//! `hanzo_zap::frame_type` on `hanzod.zap.sock` (stream-framed with `[u32 BE frame_len]`):
 //! - `[0..4]`  : `b"ZAP\0"`
 //! - `[4..6]`  : `u16 LE = 2` (ZAP wire version 2)
 //! - `[6..8]`  : `u16 LE = (op << 8)`
@@ -43,7 +43,7 @@ pub const ZAP_HEADER_SIZE: usize = 16;
 pub const ZAP_ROOT_SLOT_SIZE: usize = 8;
 /// Minimum valid binary ZAP frame size (`16 + 8 = 24` bytes).
 pub const ZAP_MIN_FRAME_SIZE: usize = ZAP_HEADER_SIZE + ZAP_ROOT_SLOT_SIZE;
-/// Maximum allowed stream frame size (64 MiB, matching `zaphttp::MAX_FRAME`).
+/// Maximum allowed stream frame size (64 MiB, matching `hanzo_zap::MAX_FRAME`).
 pub const ZAP_MAX_FRAME_SIZE: u32 = 64 << 20;
 
 // ---- SI @ Home Pure Binary ZAP Opcodes (0x50..=0x5D) ------------------------
@@ -1488,7 +1488,7 @@ fn error_response_for_op(op: u16, status: u8, msg: &str) -> Vec<u8> {
 ///
 /// Returns `None` if `raw_frame` does not carry an SI @ Home request opcode so the caller
 /// can hand it off to another protocol handler. Otherwise returns the complete binary ZAP
-/// response frame (`op + 1`) without touching `zaphttp`, `http.rs`, or `serde_json`.
+/// response frame (`op + 1`) without touching `hanzo_zap`, `http.rs`, or `serde_json`.
 pub fn dispatch(svc: Option<&SiAtHomeService>, raw_frame: &[u8]) -> Option<Vec<u8>> {
     let peeked = peek_op(raw_frame)?;
     if !is_request_op(peeked) {
@@ -1871,7 +1871,7 @@ mod tests {
     }
 
     #[test]
-    fn envelope_matches_quasar_zap_and_zaphttp_frame_type_byte_for_byte() {
+    fn envelope_matches_quasar_zap_and_hanzo_zap_frame_type_byte_for_byte() {
         for (op, payload) in [
             (ZAP_OP_SI_STATUS, &[][..]),
             (ZAP_OP_SI_STATUS_RESP, &[0x01, 0x02, 0x03, 0x04][..]),
@@ -1881,7 +1881,7 @@ mod tests {
             let ours = encode_frame(op, payload);
             let quasar = crate::ha::quasar_zap::encode_zap_raw(op, payload);
             assert_eq!(ours, quasar, "op {op:#x} envelope must match quasar_zap");
-            assert_eq!(zaphttp::frame_type(&ours), Some(op));
+            assert_eq!(hanzo_zap::frame_type(&ours), Some(op));
             assert_eq!(peek_op(&ours), Some(op));
             assert_eq!(decode_frame(&ours), Some((op, payload)));
             assert_eq!(
@@ -2190,13 +2190,13 @@ mod tests {
         assert_eq!(SiStatusResponse::decode(pl).unwrap().status, STATUS_UNAVAILABLE);
 
         // Non-SI op returns None so socket falls through to other handlers.
-        let http_req = zaphttp::encode_request(&zaphttp::Request {
+        let rpc_req = hanzo_zap::encode_request(&hanzo_zap::Request {
             method: "GET".into(),
             target: "/healthz".into(),
             headers: vec![],
             body: vec![],
         });
-        assert!(dispatch(None, &http_req).is_none());
+        assert!(dispatch(None, &rpc_req).is_none());
 
         // Malformed payloads return STATUS_MALFORMED (8).
         let tmp = tempfile::tempdir().unwrap();

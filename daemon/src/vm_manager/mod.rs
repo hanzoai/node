@@ -37,6 +37,8 @@ use crate::ledger::Ledger;
 use crate::memory_admission::JobReservation;
 use crate::proc;
 use crate::table::{Fut, Reply, Standing, Subsystem};
+#[cfg(unix)]
+use crate::vm_zap::VmZapClient;
 use crate::zap::{Request, Response};
 use host::{
     fits, group_gone, held, ms_since, now_ms, parse, port_is_free, private_dir, record_vmm, refuse,
@@ -69,6 +71,9 @@ struct ManagedVm {
     state: String,
     created_at_ms: u64,
     last_used_ms: u64,
+    zap_sock: PathBuf,
+    #[cfg(unix)]
+    zap_client: VmZapClient,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -80,6 +85,69 @@ struct ManagedVm {
 impl ManagedVm {
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn exec_argv(&mut self, argv: &[String], timeout: Duration) -> Result<Value, String> {
+        #[cfg(unix)]
+        if self.zap_client.is_available() {
+            let out = self
+                .zap_client
+                .exec_with(argv.iter().map(String::as_str), timeout, |exit_code, stdout, stderr| {
+                    json!({
+                        "stdout": String::from_utf8_lossy(stdout),
+                        "stderr": String::from_utf8_lossy(stderr),
+                        "exit_code": exit_code,
+                    })
+                })
+                .await?;
+            self.last_used_ms = now_ms();
+            return Ok(out);
+        }
+        self.rpc("exec", json!({ "argv": argv }), timeout).await
+    }
+
+    async fn pause_vm(&mut self, timeout: Duration) -> Result<(), String> {
+        #[cfg(unix)]
+        if self.zap_client.is_available() {
+            self.zap_client.pause(timeout).await?;
+            self.last_used_ms = now_ms();
+            return Ok(());
+        }
+        self.rpc("pause", json!({}), timeout).await.map(|_| ())
+    }
+
+    async fn resume_vm(&mut self, timeout: Duration) -> Result<(), String> {
+        #[cfg(unix)]
+        if self.zap_client.is_available() {
+            self.zap_client.resume(timeout).await?;
+            self.last_used_ms = now_ms();
+            return Ok(());
+        }
+        self.rpc("resume", json!({}), timeout).await.map(|_| ())
+    }
+
+    async fn snapshot_vm(&mut self, dir: &str, timeout: Duration) -> Result<(), String> {
+        #[cfg(unix)]
+        if self.zap_client.is_available() {
+            self.zap_client.snapshot(dir, timeout).await?;
+            self.last_used_ms = now_ms();
+            return Ok(());
+        }
+        self.rpc("snapshot", json!({ "dir": dir }), timeout)
+            .await
+            .map(|_| ())
+    }
+
+    async fn checkpoint_vm(&mut self, name: &str, timeout: Duration) -> Result<(), String> {
+        #[cfg(unix)]
+        if self.zap_client.is_available() {
+            self.zap_client.checkpoint(name, timeout).await?;
+            self.last_used_ms = now_ms();
+            return Ok(());
+        }
+        self.rpc("checkpoint", json!({ "name": name }), timeout)
+            .await
+            .map(|_| ())
     }
 
     async fn rpc(
@@ -175,6 +243,10 @@ impl ManagedVm {
     /// host ports and memory are released after it is gone.
     async fn shutdown(mut self) {
         let pid = self.child.id();
+        #[cfg(unix)]
+        if self.zap_client.is_available() {
+            let _ = self.zap_client.shutdown(Duration::from_secs(2)).await;
+        }
         drop(self.stdin);
         if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
             .await
@@ -190,6 +262,7 @@ impl ManagedVm {
         if let Some(pid) = pid {
             group_gone(pid, Duration::from_secs(3)).await;
         }
+        let _ = std::fs::remove_file(&self.zap_sock);
     }
 }
 
@@ -356,7 +429,7 @@ impl VmManager {
             let mut meta;
             if vm.state == "paused" {
                 let t0 = Instant::now();
-                vm.rpc("resume", json!({}), Duration::from_secs(5))
+                vm.resume_vm(Duration::from_secs(5))
                     .await
                     .map_err(|e| refuse(500, &format!("resume failed: {e}")))?;
                 vm.state = "running".into();
@@ -415,9 +488,13 @@ impl VmManager {
         let memory = (self.host.reserve)(vm_id, plan.reserved_bytes())
             .map_err(|e| refuse(503, &format!("host memory: {e}")))?;
 
+        let zap_sock = tenant.join("vm.zap.sock");
+        let _ = std::fs::remove_file(&zap_sock);
+
         let t0 = Instant::now();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
         cmd.env("HANZO_VM_HOME", &tenant);
+        cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
         // Pass GPU mode/bridge via child environment so older `hanzo-vm` binaries
         // never crash on an unrecognized `--gpu` flag.
         cmd.env("HANZO_VM_GPU", &plan.gpu_mode);
@@ -468,8 +545,8 @@ impl VmManager {
         }
         let mut reader = BufReader::new(stdout);
 
-        // Wait for guest `ready` notification over stdio JSON-RPC.
-        let ready_fut = async {
+        // Wait for guest readiness over Zero-Copy Native ZAP (`vm.zap.sock`) or legacy stdio.
+        let stdio_ready = async {
             let mut line = String::new();
             loop {
                 line.clear();
@@ -487,14 +564,37 @@ impl VmManager {
                 }
             }
         };
-        if let Err(e) = tokio::time::timeout(Duration::from_secs(30), ready_fut)
+        #[cfg(unix)]
+        let ready_fut = async {
+            tokio::select! {
+                c = VmZapClient::wait_until_healthy(zap_sock.clone()) => Ok(c),
+                res = stdio_ready => {
+                    res?;
+                    let mut c = VmZapClient::new(zap_sock.clone());
+                    if zap_sock.exists() {
+                        let _ = c.ping(Duration::from_millis(250)).await;
+                    }
+                    Ok(c)
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let ready_fut = stdio_ready;
+
+        let zap_ready = match tokio::time::timeout(Duration::from_secs(30), ready_fut)
             .await
             .map_err(|_| "hanzo-vm timed out waiting for guest ready".to_string())
             .and_then(|r| r)
         {
-            let _ = child.kill().await;
-            return Err(refuse(500, &e));
-        }
+            Ok(c) => c,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = std::fs::remove_file(&zap_sock);
+                return Err(refuse(500, &e));
+            }
+        };
+        #[cfg(not(unix))]
+        let _ = zap_ready;
 
         let now = now_ms();
         let vm = ManagedVm {
@@ -510,6 +610,9 @@ impl VmManager {
             state: "running".into(),
             created_at_ms: now,
             last_used_ms: now,
+            zap_sock,
+            #[cfg(unix)]
+            zap_client: zap_ready,
             child,
             stdin,
             stdout: reader,
@@ -566,11 +669,7 @@ impl VmManager {
         };
         let t0 = Instant::now();
         let res = vm
-            .rpc(
-                "exec",
-                json!({ "argv": body.argv }),
-                Duration::from_secs(300),
-            )
+            .exec_argv(&body.argv, Duration::from_secs(300))
             .await
             .map_err(|e| refuse(500, &e))?;
         let exec_ms = ms_since(t0);
@@ -607,15 +706,18 @@ impl VmManager {
         let Some(vm) = live(&mut g) else {
             return Err(refuse(404, "vm is not running"));
         };
-        let (method, state, action) = if pause {
-            ("pause", "paused", "vm.pause")
+        let (state, action) = if pause {
+            ("paused", "vm.pause")
         } else {
-            ("resume", "running", "vm.resume")
+            ("running", "vm.resume")
         };
         let t0 = Instant::now();
-        vm.rpc(method, json!({}), Duration::from_secs(5))
-            .await
-            .map_err(|e| refuse(500, &e))?;
+        let op_res = if pause {
+            vm.pause_vm(Duration::from_secs(5)).await
+        } else {
+            vm.resume_vm(Duration::from_secs(5)).await
+        };
+        op_res.map_err(|e| refuse(500, &e))?;
         vm.state = state.into();
         let ms = ms_since(t0);
         self.usage(caller, action, &id, scope, json!({}));
@@ -658,27 +760,17 @@ impl VmManager {
             .map_err(|e| refuse(500, &format!("snapshots dir: {e}")))?;
         let t0 = Instant::now();
         // Live memory+device snapshot where the backend has one; disk checkpoint otherwise.
-        let kind = match vm
-            .rpc(
-                "snapshot",
-                json!({ "dir": snap_dir.display().to_string() }),
-                Duration::from_secs(30),
-            )
-            .await
-        {
-            Ok(_) => {
-                let _ = vm.rpc("resume", json!({}), Duration::from_secs(5)).await;
+        let snap_dir_str = snap_dir.display().to_string();
+        let kind = match vm.snapshot_vm(&snap_dir_str, Duration::from_secs(30)).await {
+            Ok(()) => {
+                let _ = vm.resume_vm(Duration::from_secs(5)).await;
                 vm.state = "running".into();
                 "memory+device"
             }
             Err(_) => {
-                vm.rpc(
-                    "checkpoint",
-                    json!({ "name": name }),
-                    Duration::from_secs(60),
-                )
-                .await
-                .map_err(|e| refuse(500, &e))?;
+                vm.checkpoint_vm(&name, Duration::from_secs(60))
+                    .await
+                    .map_err(|e| refuse(500, &e))?;
                 "disk-checkpoint"
             }
         };

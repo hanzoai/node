@@ -163,8 +163,6 @@ pub const METHOD_ZAP_EVENT_PUSH: u32 = 0x0013;
 pub const METHOD_ZAP_GRAPHQL: u32 = 0x0020;
 pub const METHOD_ZAP_MCP: u32 = 0x0021;
 
-/// Canonical media type for binary HTTP/2 `POST /v1/zap` envelopes.
-pub const ZAP_CONTENT_TYPE: &str = "application/x-zap";
 /// 4-byte ASCII magic prefix for stateless cross-pod AES-256-GCM ZAP session tickets.
 pub const ZAP_TICKET_MAGIC: &[u8; 4] = b"ZPT1";
 /// Minimum valid binary ticket size: 4B magic + 12B GCM nonce + 16B GCM tag.

@@ -701,7 +701,7 @@ async fn spawn_mock_zap_ws(ready_calls: usize) -> (String, tokio::task::JoinHand
     use base64::Engine as _;
     use ring::digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use zaphttp::{router_request_parts, router_response};
+    use hanzo_zap::{router_request_parts, router_response};
 
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 

@@ -356,7 +356,9 @@ async fn lifecycle_create_exec_list_delete_and_oom_admission() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn exec_prefers_native_binary_zap_socket_when_present() {
+async fn exec_prefers_zero_copy_native_zap_v2_socket_when_present() {
+    use crate::vm_zap::{self, ZapMessage, MAX_CONTROL_SIZE, OP_EXEC_REQ, OP_SHUTDOWN_REQ};
+
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("vm");
     std::fs::create_dir_all(&home).unwrap();
@@ -390,37 +392,72 @@ async fn exec_prefers_native_binary_zap_socket_when_present() {
     .await;
     assert_eq!(st, 201);
 
-    // Bind a native binary ZAP listener at the sandbox's vm.zap.sock path.
+    // Bind a pure Zero-Copy Native ZAP (`ZAP\0` v2) Binary WebSocket listener at vm.zap.sock
+    // and assert ManagedSandbox reuses ONE persistent Binary WebSocket across multiple execs + shutdown.
     let zap_sock = home.join("sandboxes/sb-zap/vm.zap.sock");
     let listener = tokio::net::UnixListener::bind(&zap_sock).unwrap();
     let server = tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            let raw = zap::read_frame(&mut stream).await.unwrap().unwrap();
-            let req = zap::decode_request(&raw).unwrap();
-            assert_eq!(req.method, "POST");
-            assert_eq!(req.target, "/exec");
-            let resp = Response::json(
-                200,
-                &json!({ "exit_code": 0, "stdout": "via-native-zap\n", "stderr": "" }),
+        let (stream, _) = listener.accept().await.unwrap();
+        let (rh, mut wh) = stream.into_split();
+        let mut reader = tokio::io::BufReader::new(rh);
+        crate::zap::ws_server_accept(&mut reader, &mut wh).await.unwrap();
+        let mut req_slab = Vec::new();
+        let mut resp_slab = Vec::new();
+        for expected_first in ["uname", "true"] {
+            assert!(
+                vm_zap::ws_read_zap_async_into(&mut reader, &mut wh, false, MAX_CONTROL_SIZE, &mut req_slab)
+                    .await
+                    .unwrap()
             );
-            zap::write_frame(&mut stream, &zap::encode_response(&resp))
+            let req = ZapMessage::parse(&req_slab).unwrap();
+            assert_eq!(req.op(), OP_EXEC_REQ);
+            let list = req.root().text_list_at(8).unwrap();
+            assert!(list.len() >= 1);
+            assert_eq!(list.get(0).unwrap(), expected_first);
+
+            let out = format!("via-zero-copy-zap-v2:{expected_first}\n");
+            vm_zap::encode_exec_resp_into(
+                req.req_id(),
+                true,
+                0,
+                out.as_bytes(),
+                b"",
+                &mut resp_slab,
+            );
+            vm_zap::ws_write_server_zap_async(&mut wh, &resp_slab)
                 .await
                 .unwrap();
         }
+        // Shutdown must reuse the exact same persistent Binary WebSocket (OP_SHUTDOWN_REQ = 0x0E).
+        assert!(
+            vm_zap::ws_read_zap_async_into(&mut reader, &mut wh, false, MAX_CONTROL_SIZE, &mut req_slab)
+                .await
+                .unwrap()
+        );
+        let shut = ZapMessage::parse(&req_slab).unwrap();
+        assert_eq!(shut.op(), OP_SHUTDOWN_REQ);
+        let resp = vm_zap::encode_shutdown_resp(shut.req_id());
+        vm_zap::ws_write_server_zap_async(&mut wh, &resp).await.unwrap();
     });
 
-    let (st_exec, body) = call_sb(
-        &mgr,
-        Standing::Token(&cloud),
-        "POST",
-        "/v1/sandbox/sb-zap/exec",
-        json!({ "argv": ["uname", "-a"] }),
-    )
-    .await;
-    assert_eq!(st_exec, 200, "zap exec failed: {body}");
-    assert_eq!(body["transport"], "zap");
-    assert_eq!(body["result"]["stdout"], "via-native-zap\n");
+    for (argv, expected) in [
+        (json!(["uname", "-a"]), "via-zero-copy-zap-v2:uname\n"),
+        (json!(["true"]), "via-zero-copy-zap-v2:true\n"),
+    ] {
+        let (st_exec, body) = call_sb(
+            &mgr,
+            Standing::Token(&cloud),
+            "POST",
+            "/v1/sandbox/sb-zap/exec",
+            json!({ "argv": argv }),
+        )
+        .await;
+        assert_eq!(st_exec, 200, "zero-copy zap exec failed: {body}");
+        assert_eq!(body["transport"], "zap");
+        assert_eq!(body["result"]["stdout"], expected);
+        assert_eq!(body["result"]["exit_code"], 0);
+    }
 
-    server.await.unwrap();
     mgr.stop().await;
+    server.await.unwrap();
 }

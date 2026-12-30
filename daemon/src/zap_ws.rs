@@ -29,9 +29,9 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 
-#[path = "zap_wire.rs"]
-mod wire;
-pub use wire::*;
+#[path = "zap_codec.rs"]
+mod codec;
+pub use codec::*;
 
 // ---- Transport Layer: QUIC WebTransport (ML-KEM-1024) Primary -> Binary ZAP WS Fallback ----
 

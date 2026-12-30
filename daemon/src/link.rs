@@ -31,7 +31,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 use wtransport::tls::{build_native_cert_store, WEBTRANSPORT_ALPN};
 use wtransport::{ClientConfig, Endpoint};
-use zaphttp::{router_request, router_response_parts};
+use hanzo_zap::{router_request, router_response_parts};
 
 /// Registers the desktop as the server end of its source (cloud `apps/dev/relay.go`).
 pub const METHOD_HOST: u32 = 0xFFFF_0001;
@@ -281,7 +281,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use rustls::{NamedGroup, RootCertStore};
     use wtransport::{Identity, ServerConfig};
-    use zaphttp::{router_request_parts, router_response};
+    use hanzo_zap::{router_request_parts, router_response};
 
     /// A relay whose TLS offers exactly `groups`, and the roots that trust its certificate.
     fn relay(groups: Vec<&'static dyn SupportedKxGroup>) -> (Endpoint<wtransport::endpoint::endpoint_side::Server>, String, RootCertStore) {

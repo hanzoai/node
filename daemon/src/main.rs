@@ -103,6 +103,8 @@ mod tee;
 mod tray;
 mod vm_manager;
 mod vm_node;
+#[allow(dead_code)]
+mod vm_zap;
 mod worker;
 mod zt;
 
@@ -111,7 +113,7 @@ use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
-use zaphttp as zap;
+use hanzo_zap as zap;
 
 /// Where sign-in lives. Discovery at `<origin>/.well-known/openid-configuration`
 /// names the issuer and keys; `signin_origin` in `hanzod.json` overrides this.

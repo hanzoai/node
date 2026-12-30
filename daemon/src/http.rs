@@ -309,6 +309,42 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     body.truncate(want);
 
     let path = head.target.split('?').next().unwrap_or("");
+    if head.method.eq_ignore_ascii_case("GET")
+        && matches!(path, "/v1/ws" | "/v1/zap")
+        && header(&head.headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+    {
+        zap::ws_server_accept_headers(&head.headers, &mut c).await?;
+        let (rh, mut wh) = c.into_split();
+        let chained = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(body), rh);
+        let mut reader = tokio::io::BufReader::with_capacity(16 * 1024, chained);
+        let mut frame = Vec::with_capacity(512);
+        while zap::ws_read_bin_into(&mut reader, &mut wh, false, &mut frame).await? {
+            if crate::si_at_home_zap::peek_op(&frame)
+                .is_some_and(crate::si_at_home_zap::is_request_op)
+            {
+                if let Some(resp_frame) = d.handle_si_at_home_zap(&frame) {
+                    zap::ws_write_server_bin(&mut wh, &resp_frame).await?;
+                    continue;
+                }
+            }
+            let (req_id, req) = match zap::decode_request_with_id(&frame) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let (reply, _busy) = d.handle(Via::Http, req).await;
+            match reply {
+                Reply::Whole(r) => {
+                    zap::ws_write_server_bin(&mut wh, &zap::encode_response_for(req_id, &r)).await?;
+                }
+                Reply::Frames(mut rx) => {
+                    while let Some(f) = rx.recv().await {
+                        zap::ws_write_server_bin(&mut wh, &f).await?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     if head.method.eq_ignore_ascii_case("GET") && path == "/v1/events" {
         let last_event_id = header(&head.headers, "last-event-id")
             .and_then(|v| v.trim().parse::<u64>().ok());
@@ -357,18 +393,18 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     respond(&mut c, &r, origin.as_deref()).await
 }
 
-/// Gather a streamed ZAP-HTTP reply (head, data, end) into one response.
+/// Gather a streamed pure binary ZAP v2 reply (`FRAME_HEAD`, `FRAME_DATA`, `FRAME_END`) into one response.
 async fn collect(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> Response {
     let mut out = Response { status: 502, headers: vec![], body: vec![] };
     while let Some(f) = rx.recv().await {
         match zap::frame_type(&f) {
-            Some(zap::FRAME_RESPONSE) => return zap::decode_response(&f).unwrap_or(out),
+            Some(zap::FRAME_RPC_RESP) => return zap::decode_response(&f).unwrap_or(out),
             Some(zap::FRAME_HEAD) => {
                 if let Ok(h) = zap::decode_head(&f) {
                     out = h;
                 }
             }
-            Some(0x04) => {
+            Some(zap::FRAME_DATA) => {
                 if let Ok(b) = zap::data_chunk(&f) {
                     out.body.extend_from_slice(b);
                 }
@@ -1017,22 +1053,31 @@ echo "ok"
         }
 
         async fn sock_call(sock_path: &std::path::Path, req: Request) -> Response {
-            let mut s = UnixStream::connect(sock_path).await.unwrap();
-            zap::write_frame(&mut s, &zap::encode_request(&req)).await.unwrap();
-            let frame = zap::read_frame(&mut s).await.unwrap().expect("response frame");
-            zap::decode_response(&frame).unwrap()
+            let s = UnixStream::connect(sock_path).await.unwrap();
+            zap::ws_call_stream(s, "localhost", &req).await.unwrap()
         }
 
-        // 1. Open loopback probes work without bearer on HTTP and on Unix socket.
+        async fn tcp_ws_call(addr: std::net::SocketAddr, req: Request) -> Response {
+            let s = TcpStream::connect(addr).await.unwrap();
+            zap::ws_call_stream(s, "127.0.0.1", &req).await.unwrap()
+        }
+
+        // 1. Open loopback probes work without bearer on HTTP, TCP Binary WebSocket (/v1/ws), and Unix Binary WebSocket.
         for path in ["/v1/node", "/v1/node/share-policy", "/v1/research/harnesses", "/v1/hanzod", "/v1/hanzod/worker"] {
             let (st, _) = http_send(addr, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")).await;
             assert_eq!(st, 200, "HTTP GET {path}");
+            let r_ws = tcp_ws_call(
+                addr,
+                Request { method: "GET".into(), target: path.into(), headers: vec![], body: vec![] },
+            )
+            .await;
+            assert_eq!(r_ws.status, 200, "TCP Binary WebSocket GET {path}");
             let r = sock_call(
                 &sock_path,
                 Request { method: "GET".into(), target: path.into(), headers: vec![], body: vec![] },
             )
             .await;
-            assert_eq!(r.status, 200, "Unix socket GET {path}");
+            assert_eq!(r.status, 200, "Unix Binary WebSocket GET {path}");
         }
 
         // 2. Non-canonical /v1/{hanzod,node}/research/* -> 404 on real Unix socket, 401 on unauth HTTP.
@@ -1257,44 +1302,15 @@ echo "ok"
         proxy_srv.await.unwrap();
 
         fn make_head_frame(status: u16) -> Vec<u8> {
-            let mut f = zap::encode_response(&Response {
-                status,
-                headers: vec![("Content-Type".into(), "text/plain".into())],
-                body: vec![],
-            });
-            f[6..8].copy_from_slice(&(zap::FRAME_HEAD << 8).to_le_bytes());
-            f
+            zap::encode_head(status, &[("Content-Type".into(), "text/plain".into())])
         }
 
         fn make_data_frame(chunk: &[u8]) -> Vec<u8> {
-            let mut f = Vec::with_capacity(zap::HEADER + 48 + chunk.len());
-            f.extend_from_slice(zap::MAGIC);
-            f.extend_from_slice(&1u16.to_le_bytes());
-            f.extend_from_slice(&(0x04u16 << 8).to_le_bytes());
-            f.extend_from_slice(&(zap::HEADER as u32).to_le_bytes());
-            f.extend_from_slice(&0u32.to_le_bytes());
-            f.resize(zap::HEADER + 48, 0);
-            let start = f.len();
-            f.extend_from_slice(chunk);
-            let rel = (start - zap::HEADER) as u32;
-            let len = chunk.len() as u32;
-            f[zap::HEADER..zap::HEADER + 4].copy_from_slice(&rel.to_le_bytes());
-            f[zap::HEADER + 4..zap::HEADER + 8].copy_from_slice(&len.to_le_bytes());
-            let total = f.len() as u32;
-            f[12..16].copy_from_slice(&total.to_le_bytes());
-            f
+            zap::encode_data(chunk)
         }
 
         fn make_end_frame() -> Vec<u8> {
-            let mut f = Vec::with_capacity(zap::HEADER + 48);
-            f.extend_from_slice(zap::MAGIC);
-            f.extend_from_slice(&1u16.to_le_bytes());
-            f.extend_from_slice(&(zap::FRAME_END << 8).to_le_bytes());
-            f.extend_from_slice(&(zap::HEADER as u32).to_le_bytes());
-            let total = (zap::HEADER + 48) as u32;
-            f.extend_from_slice(&total.to_le_bytes());
-            f.resize(zap::HEADER + 48, 0);
-            f
+            zap::encode_end()
         }
 
         struct StreamSub;

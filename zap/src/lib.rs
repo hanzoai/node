@@ -1,24 +1,41 @@
-//! ZAP-HTTP framing (github.com/zap-proto/http v0.3, the wire the CLI and the
-//! cloud host speak) and the router envelope Dev sessions use.
+//! Pure Binary Zero-Copy ZAP (`ZAP\0` v2) RPC frames, router envelopes, and
+//! RFC 6455 Binary WebSocket (`OP_BIN = 0x2`) transport.
 //!
-//! On the socket each ZAP-HTTP message is `[u32 BE length][frame]`; router
-//! envelopes are `[u32 LE length][frame]`. Both frames start with the same
-//! 16-byte header (`ZAP\0`, version, flags, root offset, size); the high byte of
-//! `flags` is the frame type: 0x01..0x05 are ZAP-HTTP, 200 is a router envelope.
+//! Powered by `hanzoai/zap` (`::zap::rpc` & `::zap::ws::tokio_ws`) — zero duplicate
+//! SHA-1, Base64, RFC 6455 WebSocket, or router-envelope code, and zero `ZAP-HTTP`.
 
-use std::io::{self, IoSlice};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::io;
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+
+pub use ::zap::ws::tokio_ws::{
+    accept as ws_server_accept, accept_headers as ws_server_accept_headers,
+    connect_handshake as ws_client_handshake, read_bin_into as ws_read_bin_into,
+    write_client_bin as ws_write_client_bin, write_server_bin as ws_write_server_bin,
+    write_server_frame as ws_write_server_frame,
+};
+pub use ::zap::ws::{
+    accept_key as ws_accept_key, apply_mask_in_place as apply_ws_mask_in_place, base64_encode,
+    OP_BIN as WS_OP_BIN, OP_CLOSE as WS_OP_CLOSE, OP_CONT as WS_OP_CONT, OP_PING as WS_OP_PING,
+    OP_PONG as WS_OP_PONG, OP_TEXT as WS_OP_TEXT,
+};
 
 pub const MAGIC: &[u8; 4] = b"ZAP\0";
 pub const HEADER: usize = 16;
-const SLOTS: usize = 48;
+pub const VERSION_2: u16 = 2;
 pub const MAX_FRAME: u32 = 64 << 20;
 
-pub const FRAME_REQUEST: u16 = 0x01;
-pub const FRAME_RESPONSE: u16 = 0x02;
-pub const FRAME_HEAD: u16 = 0x03;
-pub const FRAME_END: u16 = 0x05;
-pub const FRAME_ROUTER: u16 = 200;
+pub const FRAME_RPC_REQ: u16 = 0x10;
+pub const FRAME_RPC_RESP: u16 = 0x11;
+pub const FRAME_HEAD: u16 = 0x12;
+pub const FRAME_DATA: u16 = 0x13;
+pub const FRAME_END: u16 = 0x14;
+pub const FRAME_ROUTER: u16 = ::zap::rpc::MSG_TYPE_ROUTER_BASE;
+
+const REQ_ROOT_SIZE: usize = 40;
+const REQ_ROOT_WITH_META: usize = 48;
+const REQ_FLAG_HAS_META: u8 = 1 << 0;
+const RESP_ROOT_SIZE: usize = 24;
+const CHUNK_ROOT_SIZE: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -30,7 +47,10 @@ pub struct Request {
 
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
     /// The path without its query.
     pub fn path(&self) -> &str {
@@ -61,6 +81,7 @@ impl Response {
     }
 }
 
+#[inline]
 pub fn frame_type(f: &[u8]) -> Option<u16> {
     if f.len() < HEADER || &f[0..4] != MAGIC {
         return None;
@@ -68,82 +89,59 @@ pub fn frame_type(f: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([f[6], f[7]]) >> 8)
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut p = [0u8; 4];
-    match r.read_exact(&mut p).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let n = u32::from_be_bytes(p);
-    if n == 0 || n > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {n} bytes")));
-    }
-    let mut buf = vec![0u8; n as usize];
-    r.read_exact(&mut buf).await?;
-    Ok(Some(buf))
-}
-
-pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &[u8]) -> io::Result<()> {
-    let prefix = (f.len() as u32).to_be_bytes();
-    if f.is_empty() {
-        w.write_all(&prefix).await?;
-    } else if w.is_write_vectored() {
-        let mut head: &[u8] = &prefix;
-        let mut tail: &[u8] = f;
-        while !head.is_empty() || !tail.is_empty() {
-            let bufs = [IoSlice::new(head), IoSlice::new(tail)];
-            let slices: &[IoSlice<'_>] = if head.is_empty() {
-                &bufs[1..2]
-            } else if tail.is_empty() {
-                &bufs[0..1]
-            } else {
-                &bufs[..]
-            };
-            let n = w.write_vectored(slices).await?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "zaphttp: short write"));
-            }
-            if n < head.len() {
-                head = &head[n..];
-            } else {
-                let rem = n - head.len();
-                head = &[];
-                tail = &tail[rem..];
-            }
-        }
-    } else if 4 + f.len() <= 4096 {
-        let mut stack = [0u8; 4096];
-        stack[..4].copy_from_slice(&prefix);
-        stack[4..4 + f.len()].copy_from_slice(f);
-        w.write_all(&stack[..4 + f.len()]).await?;
-    } else {
-        let mut buf = Vec::with_capacity(4 + f.len());
-        buf.extend_from_slice(&prefix);
-        buf.extend_from_slice(f);
-        w.write_all(&buf).await?;
-    }
-    w.flush().await
-}
-
+#[inline]
 fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_string())
 }
 
-fn valid(f: &[u8]) -> io::Result<usize> {
+#[inline]
+const fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+#[inline]
+fn verb_code(method: &str) -> Option<u8> {
+    match method {
+        m if m.eq_ignore_ascii_case("GET") => Some(0),
+        m if m.eq_ignore_ascii_case("POST") => Some(1),
+        m if m.eq_ignore_ascii_case("PUT") => Some(2),
+        m if m.eq_ignore_ascii_case("DELETE") => Some(3),
+        m if m.eq_ignore_ascii_case("PATCH") => Some(4),
+        m if m.eq_ignore_ascii_case("HEAD") => Some(5),
+        m if m.eq_ignore_ascii_case("OPTIONS") => Some(6),
+        _ => None,
+    }
+}
+
+#[inline]
+fn verb_name(code: u8) -> io::Result<&'static str> {
+    match code {
+        0 => Ok("GET"),
+        1 => Ok("POST"),
+        2 => Ok("PUT"),
+        3 => Ok("DELETE"),
+        4 => Ok("PATCH"),
+        5 => Ok("HEAD"),
+        6 => Ok("OPTIONS"),
+        _ => Err(bad("unknown ZAP verb code")),
+    }
+}
+
+fn valid_v2(f: &[u8], min_root: usize) -> io::Result<(usize, usize)> {
     if f.len() < HEADER || &f[0..4] != MAGIC {
         return Err(bad("not a ZAP frame"));
     }
     let version = u16::from_le_bytes([f[4], f[5]]);
-    if version != 1 && version != 2 {
-        return Err(bad("unknown ZAP version"));
+    if version != VERSION_2 {
+        return Err(bad("unsupported ZAP frame version (expected v2)"));
     }
     let root = u32::from_le_bytes([f[8], f[9], f[10], f[11]]) as usize;
     let size = u32::from_le_bytes([f[12], f[13], f[14], f[15]]) as usize;
-    if size < HEADER || size > f.len() || root < HEADER || root + SLOTS > size {
+    if size < HEADER || size > f.len() || root < HEADER || (root & 7) != 0 || root + min_root > size
+    {
         return Err(bad("frame geometry"));
     }
-    Ok(size)
+    Ok((root, size))
 }
 
 fn read_var(f: &[u8], size: usize, slot: usize) -> io::Result<&[u8]> {
@@ -151,10 +149,13 @@ fn read_var(f: &[u8], size: usize, slot: usize) -> io::Result<&[u8]> {
         return Err(bad("slot past frame"));
     }
     let rel = u32::from_le_bytes(f[slot..slot + 4].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes(f[slot + 4..slot + 8].try_into().unwrap()) as usize;
     if rel == 0 {
+        if len != 0 {
+            return Err(bad("null slot with non-zero length"));
+        }
         return Ok(&[]);
     }
-    let len = u32::from_le_bytes(f[slot + 4..slot + 8].try_into().unwrap()) as usize;
     let start = slot.checked_add(rel).ok_or_else(|| bad("overflow"))?;
     let end = start.checked_add(len).ok_or_else(|| bad("overflow"))?;
     if start < HEADER || end > size {
@@ -169,115 +170,365 @@ fn put_var(f: &mut Vec<u8>, slot: usize, data: &[u8]) {
     }
     let start = f.len();
     f.extend_from_slice(data);
-    patch(f, slot, start);
+    patch_len(f, slot, start, data.len());
 }
 
-fn patch(f: &mut [u8], slot: usize, start: usize) {
+fn patch_len(f: &mut [u8], slot: usize, start: usize, len: usize) {
+    if len == 0 {
+        f[slot..slot + 8].fill(0);
+        return;
+    }
     let rel = (start - slot) as u32;
-    let len = (f.len() - start) as u32;
+    let l = len as u32;
     f[slot..slot + 4].copy_from_slice(&rel.to_le_bytes());
-    f[slot + 4..slot + 8].copy_from_slice(&len.to_le_bytes());
+    f[slot + 4..slot + 8].copy_from_slice(&l.to_le_bytes());
 }
 
-fn headers_in(raw: &[u8]) -> io::Result<Vec<(String, String)>> {
+fn meta_in(raw: &[u8]) -> io::Result<Vec<(String, String)>> {
     if raw.is_empty() {
         return Ok(vec![]);
     }
-    let u32at = |at: usize| -> io::Result<usize> {
-        raw.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or_else(|| bad("headers"))
+    let u16at = |at: usize| -> io::Result<usize> {
+        raw.get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)
+            .ok_or_else(|| bad("truncated meta"))
     };
-    let count = u32at(0)?;
-    let mut at = 4;
-    let mut out = Vec::new();
-    for _ in 0..count.min(1024) {
-        let kl = u32at(at)?;
-        let k = raw.get(at + 4..at + 4 + kl).ok_or_else(|| bad("headers"))?;
-        at += 4 + kl;
-        let vl = u32at(at)?;
-        let v = raw.get(at + 4..at + 4 + vl).ok_or_else(|| bad("headers"))?;
-        at += 4 + vl;
-        out.push((String::from_utf8_lossy(k).into_owned(), String::from_utf8_lossy(v).into_owned()));
+    let count = u16at(0)?;
+    let mut at = 2;
+    let mut out = Vec::with_capacity(count.min(256));
+    for _ in 0..count.min(256) {
+        let kl = u16at(at)?;
+        let k = raw
+            .get(at + 2..at + 2 + kl)
+            .ok_or_else(|| bad("truncated meta key"))?;
+        at += 2 + kl;
+        let vl = u16at(at)?;
+        let v = raw
+            .get(at + 2..at + 2 + vl)
+            .ok_or_else(|| bad("truncated meta val"))?;
+        at += 2 + vl;
+        let ks = std::str::from_utf8(k).map_err(|_| bad("invalid UTF-8 meta key"))?;
+        let vs = std::str::from_utf8(v).map_err(|_| bad("invalid UTF-8 meta val"))?;
+        out.push((ks.to_owned(), vs.to_owned()));
     }
     Ok(out)
 }
 
-fn headers_out(f: &mut Vec<u8>, slot: usize, headers: &[(String, String)]) {
-    if headers.is_empty() {
+fn meta_out<'a, I>(f: &mut Vec<u8>, slot: usize, items: I)
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let collected: Vec<(&str, &str)> = items.into_iter().take(256).collect();
+    if collected.is_empty() {
         return;
     }
     let start = f.len();
-    f.extend_from_slice(&(headers.len() as u32).to_le_bytes());
-    for (k, v) in headers {
-        f.extend_from_slice(&(k.len() as u32).to_le_bytes());
-        f.extend_from_slice(k.as_bytes());
-        f.extend_from_slice(&(v.len() as u32).to_le_bytes());
-        f.extend_from_slice(v.as_bytes());
+    f.extend_from_slice(&(collected.len() as u16).to_le_bytes());
+    for (k, v) in collected {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        let kl = kb.len().min(u16::MAX as usize);
+        let vl = vb.len().min(u16::MAX as usize);
+        f.extend_from_slice(&(kl as u16).to_le_bytes());
+        f.extend_from_slice(&kb[..kl]);
+        f.extend_from_slice(&(vl as u16).to_le_bytes());
+        f.extend_from_slice(&vb[..vl]);
     }
-    patch(f, slot, start);
+    let len = f.len() - start;
+    patch_len(f, slot, start, len);
 }
 
-fn begin(kind: u16) -> Vec<u8> {
-    let mut f = Vec::with_capacity(256);
+fn begin_v2(kind: u16, root_bytes: usize, extra_cap: usize) -> Vec<u8> {
+    let fixed = HEADER + align8(root_bytes);
+    let mut f = Vec::with_capacity(fixed + extra_cap);
     f.extend_from_slice(MAGIC);
-    f.extend_from_slice(&1u16.to_le_bytes());
+    f.extend_from_slice(&VERSION_2.to_le_bytes());
     f.extend_from_slice(&(kind << 8).to_le_bytes());
     f.extend_from_slice(&(HEADER as u32).to_le_bytes());
     f.extend_from_slice(&0u32.to_le_bytes());
-    f.resize(HEADER + SLOTS, 0);
+    f.resize(fixed, 0);
     f
 }
 
-fn finish(mut f: Vec<u8>) -> Vec<u8> {
+fn finish_aligned(mut f: Vec<u8>) -> Vec<u8> {
+    let padded = align8(f.len());
+    f.resize(padded, 0);
     let size = f.len() as u32;
     f[12..16].copy_from_slice(&size.to_le_bytes());
     f
 }
 
+/// Encode a pure binary `ZAP\0` v2 `FRAME_RPC_REQ (0x10)` frame matching `hanzo` CLI byte-for-byte.
+pub fn encode_rpc_request(
+    req_id: u32,
+    method: &str,
+    target: &str,
+    bearer: &str,
+    org: &str,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut f = begin_v2(
+        FRAME_RPC_REQ,
+        REQ_ROOT_SIZE,
+        target.len() + bearer.len() + org.len() + payload.len() + 8,
+    );
+    f[HEADER] = verb_code(method).unwrap_or(0);
+    f[HEADER + 4..HEADER + 8].copy_from_slice(&req_id.to_le_bytes());
+    put_var(&mut f, HEADER + 8, target.as_bytes());
+    put_var(&mut f, HEADER + 16, bearer.as_bytes());
+    put_var(&mut f, HEADER + 24, org.as_bytes());
+    put_var(&mut f, HEADER + 32, payload);
+    finish_aligned(f)
+}
+
 pub fn encode_request(r: &Request) -> Vec<u8> {
-    let mut f = begin(FRAME_REQUEST);
-    put_var(&mut f, HEADER, r.method.as_bytes());
+    encode_request_with_id(1, r)
+}
+
+pub fn encode_request_with_id(req_id: u32, r: &Request) -> Vec<u8> {
+    let mut bearer = "";
+    let mut org = "";
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    for (k, v) in &r.headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            if let Some(tok) = v.strip_prefix("Bearer ") {
+                if bearer.is_empty() {
+                    bearer = tok;
+                    continue;
+                }
+            }
+        } else if k.eq_ignore_ascii_case("x-org-id") && org.is_empty() {
+            org = v.as_str();
+            continue;
+        }
+        extra.push((k.as_str(), v.as_str()));
+    }
+    let custom_verb = verb_code(&r.method).is_none();
+    if custom_verb {
+        extra.push((":method", r.method.as_str()));
+    }
+    if extra.is_empty() {
+        return encode_rpc_request(req_id, &r.method, &r.target, bearer, org, &r.body);
+    }
+    let mut f = begin_v2(
+        FRAME_RPC_REQ,
+        REQ_ROOT_WITH_META,
+        r.target.len() + bearer.len() + org.len() + r.body.len() + 64,
+    );
+    f[HEADER] = verb_code(&r.method).unwrap_or(0);
+    f[HEADER + 1] = REQ_FLAG_HAS_META;
+    f[HEADER + 4..HEADER + 8].copy_from_slice(&req_id.to_le_bytes());
     put_var(&mut f, HEADER + 8, r.target.as_bytes());
-    put_var(&mut f, HEADER + 16, b"HTTP/1.1");
-    headers_out(&mut f, HEADER + 24, &r.headers);
+    put_var(&mut f, HEADER + 16, bearer.as_bytes());
+    put_var(&mut f, HEADER + 24, org.as_bytes());
     put_var(&mut f, HEADER + 32, &r.body);
-    finish(f)
+    meta_out(&mut f, HEADER + 40, extra);
+    finish_aligned(f)
 }
 
 pub fn decode_request(f: &[u8]) -> io::Result<Request> {
-    let size = valid(f)?;
-    if frame_type(f) != Some(FRAME_REQUEST) {
-        return Err(bad("not a request frame"));
+    decode_request_with_id(f).map(|(_, r)| r)
+}
+
+pub fn decode_request_with_id(f: &[u8]) -> io::Result<(u32, Request)> {
+    if frame_type(f) != Some(FRAME_RPC_REQ) {
+        return Err(bad("not a pure binary ZAP v2 FRAME_RPC_REQ (0x10)"));
     }
-    let root = HEADER;
-    let text = |slot| read_var(f, size, root + slot).map(|b| String::from_utf8_lossy(b).into_owned());
-    Ok(Request {
-        method: text(0)?,
-        target: text(8)?,
-        headers: headers_in(read_var(f, size, root + 24)?)?,
-        body: read_var(f, size, root + 32)?.to_vec(),
-    })
+    let (root, size) = valid_v2(f, REQ_ROOT_SIZE)?;
+    let verb = verb_name(f[root])?;
+    let flags = f[root + 1];
+    let req_id = u32::from_le_bytes(f[root + 4..root + 8].try_into().unwrap());
+    let text = |slot: usize| -> io::Result<&str> {
+        std::str::from_utf8(read_var(f, size, root + slot)?).map_err(|_| bad("invalid UTF-8"))
+    };
+    let target = text(8)?.to_owned();
+    let bearer = text(16)?;
+    let org = text(24)?;
+    let body = read_var(f, size, root + 32)?.to_vec();
+
+    let mut headers = Vec::new();
+    if !bearer.is_empty() {
+        headers.push(("Authorization".into(), format!("Bearer {bearer}")));
+    }
+    if !org.is_empty() {
+        headers.push(("X-Org-Id".into(), org.to_owned()));
+    }
+    let mut method = verb.to_owned();
+    if (flags & REQ_FLAG_HAS_META) != 0 {
+        if root + REQ_ROOT_WITH_META > size {
+            return Err(bad("truncated request meta slot"));
+        }
+        for (k, v) in meta_in(read_var(f, size, root + 40)?)? {
+            if k == ":method" {
+                method = v;
+            } else {
+                headers.push((k, v));
+            }
+        }
+    }
+    Ok((
+        req_id,
+        Request {
+            method,
+            target,
+            headers,
+            body,
+        },
+    ))
 }
 
 pub fn encode_response(r: &Response) -> Vec<u8> {
-    let mut f = begin(FRAME_RESPONSE);
+    encode_response_for(1, r)
+}
+
+pub fn encode_response_for(req_id: u32, r: &Response) -> Vec<u8> {
+    let mut f = begin_v2(FRAME_RPC_RESP, RESP_ROOT_SIZE, r.body.len() + 64);
     f[HEADER..HEADER + 2].copy_from_slice(&r.status.to_le_bytes());
-    put_var(&mut f, HEADER + 16, b"ZAP-HTTP/1.0");
-    headers_out(&mut f, HEADER + 24, &r.headers);
-    put_var(&mut f, HEADER + 32, &r.body);
-    finish(f)
+    f[HEADER + 4..HEADER + 8].copy_from_slice(&req_id.to_le_bytes());
+    meta_out(
+        &mut f,
+        HEADER + 8,
+        r.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    put_var(&mut f, HEADER + 16, &r.body);
+    finish_aligned(f)
 }
 
 pub fn decode_response(f: &[u8]) -> io::Result<Response> {
-    let size = valid(f)?;
-    if frame_type(f) != Some(FRAME_RESPONSE) {
-        return Err(bad("not a single-frame response"));
+    if frame_type(f) != Some(FRAME_RPC_RESP) {
+        return Err(bad("not a pure binary ZAP v2 FRAME_RPC_RESP (0x11)"));
     }
-    let root = HEADER;
+    let (root, size) = valid_v2(f, RESP_ROOT_SIZE)?;
     Ok(Response {
         status: u16::from_le_bytes([f[root], f[root + 1]]),
-        headers: headers_in(read_var(f, size, root + 24)?)?,
-        body: read_var(f, size, root + 32)?.to_vec(),
+        headers: meta_in(read_var(f, size, root + 8)?)?,
+        body: read_var(f, size, root + 16)?.to_vec(),
     })
+}
+
+pub fn encode_head(status: u16, headers: &[(String, String)]) -> Vec<u8> {
+    let mut f = begin_v2(FRAME_HEAD, RESP_ROOT_SIZE, 64);
+    f[HEADER..HEADER + 2].copy_from_slice(&status.to_le_bytes());
+    meta_out(
+        &mut f,
+        HEADER + 8,
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    finish_aligned(f)
+}
+
+pub fn decode_head(f: &[u8]) -> io::Result<Response> {
+    if frame_type(f) != Some(FRAME_HEAD) {
+        return Err(bad("not a response head"));
+    }
+    let (root, size) = valid_v2(f, RESP_ROOT_SIZE)?;
+    Ok(Response {
+        status: u16::from_le_bytes([f[root], f[root + 1]]),
+        headers: meta_in(read_var(f, size, root + 8)?)?,
+        body: vec![],
+    })
+}
+
+pub fn encode_data(chunk: &[u8]) -> Vec<u8> {
+    let mut f = begin_v2(FRAME_DATA, CHUNK_ROOT_SIZE, chunk.len() + 8);
+    put_var(&mut f, HEADER, chunk);
+    finish_aligned(f)
+}
+
+pub fn data_chunk(f: &[u8]) -> io::Result<&[u8]> {
+    if frame_type(f) != Some(FRAME_DATA) {
+        return Err(bad("not a response data chunk"));
+    }
+    let (root, size) = valid_v2(f, CHUNK_ROOT_SIZE)?;
+    read_var(f, size, root)
+}
+
+pub fn encode_end() -> Vec<u8> {
+    finish_aligned(begin_v2(FRAME_END, CHUNK_ROOT_SIZE, 0))
+}
+
+/// Upgrade a duplex stream (`UnixStream` or `TcpStream`) to Binary WebSocket and
+/// perform one unary/streamed `ZAP\0` v2 RPC roundtrip.
+pub async fn ws_call_stream<S>(stream: S, host: &str, req: &Request) -> io::Result<Response>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (rh, mut wh) = tokio::io::split(stream);
+    let mut reader = BufReader::with_capacity(16 * 1024, rh);
+    ws_client_handshake(&mut reader, &mut wh, host, "/v1/ws", *b"hanzo-zap-ws-v2!").await?;
+    let frame = encode_request(req);
+    let mut scratch = Vec::new();
+    ws_write_client_bin(&mut wh, &frame, [0x5A, 0x41, 0x50, 0x02], &mut scratch).await?;
+    let mut buf = Vec::new();
+    let mut acc: Option<Response> = None;
+    while ws_read_bin_into(&mut reader, &mut wh, true, &mut buf).await? {
+        match frame_type(&buf) {
+            Some(FRAME_RPC_RESP) => return decode_response(&buf),
+            Some(FRAME_HEAD) => acc = Some(decode_head(&buf)?),
+            Some(FRAME_DATA) => {
+                let chunk = data_chunk(&buf)?;
+                if let Some(ref mut r) = acc {
+                    r.body.extend_from_slice(chunk);
+                }
+            }
+            Some(FRAME_END) => {
+                return acc.ok_or_else(|| bad("FRAME_END without FRAME_HEAD"));
+            }
+            _ => return Err(bad("unexpected ZAP frame kind")),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "ZAP WebSocket closed before response",
+    ))
+}
+
+// ---- Router Envelopes (delegated to `hanzoai/zap` `::zap::rpc`) -------------
+
+#[inline]
+pub fn router_cap(f: &[u8]) -> io::Result<&[u8]> {
+    if frame_type(f) != Some(FRAME_ROUTER) {
+        return Err(bad("not a router envelope"));
+    }
+    let c = ::zap::rpc::parse_request_ref(f).map_err(|e| bad(&e.to_string()))?;
+    Ok(c.cap)
+}
+
+#[inline]
+pub fn router_request(method: u32, promise: u32, cap: &[u8], payload: &[u8]) -> Vec<u8> {
+    ::zap::rpc::build_request_parts(method, promise, ::zap::rpc::NO_TARGET, cap, payload)
+}
+
+#[inline]
+pub fn router_request_parts(f: &[u8]) -> io::Result<(u32, u32, &[u8], &[u8])> {
+    if frame_type(f) != Some(FRAME_ROUTER) {
+        return Err(bad("not a router envelope"));
+    }
+    let c = ::zap::rpc::parse_request_ref(f).map_err(|e| bad(&e.to_string()))?;
+    Ok((c.method, c.promise_id, c.cap, c.payload))
+}
+
+#[inline]
+pub fn router_response(status: u32, promise: u32, body: &[u8]) -> Vec<u8> {
+    ::zap::rpc::build_response(status, promise, body)
+}
+
+#[inline]
+pub fn router_response_parts(f: &[u8]) -> io::Result<(u32, u32, &[u8])> {
+    if frame_type(f) != Some(FRAME_ROUTER) {
+        return Err(bad("not a router envelope"));
+    }
+    let r = ::zap::rpc::parse_response_ref(f).map_err(|e| bad(&e.to_string()))?;
+    Ok((r.status, r.promise_id, r.body))
+}
+
+#[inline]
+pub fn router_refusal(status: u32) -> Vec<u8> {
+    let f = ::zap::rpc::build_response(status, 0, &[]);
+    let mut out = Vec::with_capacity(4 + f.len());
+    out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+    out.extend_from_slice(&f);
+    out
 }
 
 #[cfg(test)]
@@ -285,155 +536,138 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_request_round_trips() {
+    fn pure_binary_zap_v2_request_and_response_contain_zero_http_strings() {
         let r = Request {
             method: "POST".into(),
             target: "/v1/dev/session".into(),
-            headers: vec![("Authorization".into(), "Bearer x".into())],
-            body: b"{}".to_vec(),
+            headers: vec![
+                ("Authorization".into(), "Bearer tok-123".into()),
+                ("X-Org-Id".into(), "hanzo".into()),
+            ],
+            body: b"\x01\x02\x03\x04".to_vec(),
         };
         let f = encode_request(&r);
-        assert_eq!(frame_type(&f), Some(FRAME_REQUEST));
+        assert_eq!(frame_type(&f), Some(FRAME_RPC_REQ));
+        assert!(!f.windows(4).any(|w| w == b"HTTP"));
         assert_eq!(decode_request(&f).unwrap(), r);
+
+        let r_extra = Request {
+            method: "PUT".into(),
+            target: "/v1/node/share-policy".into(),
+            headers: vec![
+                ("Authorization".into(), "Bearer tok-456".into()),
+                ("X-Hanzo-Guard".into(), "strict".into()),
+            ],
+            body: b"{}".to_vec(),
+        };
+        assert_eq!(decode_request(&encode_request(&r_extra)).unwrap(), r_extra);
+
+        let resp = Response {
+            status: 204,
+            headers: vec![],
+            body: vec![],
+        };
+        let rf = encode_response(&resp);
+        assert_eq!(frame_type(&rf), Some(FRAME_RPC_RESP));
+        assert!(!rf.windows(4).any(|w| w == b"HTTP"));
+        assert_eq!(decode_response(&rf).unwrap(), resp);
+
+        let resp_json = Response::json(200, &serde_json::json!({"ok": true}));
+        assert_eq!(
+            decode_response(&encode_response(&resp_json)).unwrap(),
+            resp_json
+        );
     }
 
     #[test]
-    fn a_response_round_trips_and_empty_fields_stay_null() {
-        let r = Response { status: 204, headers: vec![], body: vec![] };
-        assert_eq!(decode_response(&encode_response(&r)).unwrap(), r);
-        let r = Response::json(200, &serde_json::json!({"a": 1}));
-        assert_eq!(decode_response(&encode_response(&r)).unwrap(), r);
-    }
-
-    #[test]
-    fn a_truncated_or_forged_frame_is_refused() {
-        let f = encode_request(&Request { method: "GET".into(), target: "/".into(), headers: vec![], body: vec![] });
+    fn legacy_v1_or_truncated_or_forged_frame_is_refused() {
+        let f = encode_request(&Request {
+            method: "GET".into(),
+            target: "/".into(),
+            headers: vec![],
+            body: vec![],
+        });
         assert!(decode_request(&f[..20]).is_err());
-        let mut g = f.clone();
-        g[0] = b'X';
-        assert!(decode_request(&g).is_err());
-        let mut h = f.clone();
-        h[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_request(&h).is_err());
+        let mut bad_magic = f.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_request(&bad_magic).is_err());
+        let mut legacy_v1 = f.clone();
+        legacy_v1[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert!(decode_request(&legacy_v1).is_err());
+        let mut legacy_kind = f.clone();
+        legacy_kind[6..8].copy_from_slice(&(0x01u16 << 8).to_le_bytes());
+        assert!(decode_request(&legacy_kind).is_err());
     }
-}
 
-// ---- the router envelope (Dev sessions) --------------------------------------
+    #[tokio::test]
+    async fn binary_websocket_upgrade_and_zap_v2_roundtrip() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let (rh, mut wh) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(rh);
+            ws_server_accept(&mut reader, &mut wh).await.unwrap();
+            let mut buf = Vec::new();
+            assert!(ws_read_bin_into(&mut reader, &mut wh, false, &mut buf)
+                .await
+                .unwrap());
+            let (req_id, req) = decode_request_with_id(&buf).unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/v1/hanzod");
+            assert_eq!(req.bearer(), Some("jwt-xyz"));
+            let resp = Response::json(200, &serde_json::json!({"ok": true}));
+            ws_write_server_bin(&mut wh, &encode_response_for(req_id, &resp))
+                .await
+                .unwrap();
+        });
 
-/// The `cap` of a router request envelope: for a Dev session, the caller's IAM
-/// bearer. Slots are `{relOffset, length}` measured from the slot itself.
-pub fn router_cap(f: &[u8]) -> io::Result<&[u8]> {
-    let size = valid_router(f)?;
-    let root = u32::from_le_bytes(f[8..12].try_into().unwrap()) as usize;
-    read_var(f, size, root + 12)
-}
-
-fn valid_router(f: &[u8]) -> io::Result<usize> {
-    valid_router_object(f, 28)
-}
-
-fn valid_router_object(f: &[u8], object: usize) -> io::Result<usize> {
-    if f.len() < HEADER || &f[0..4] != MAGIC {
-        return Err(bad("not a ZAP frame"));
+        let req = Request {
+            method: "POST".into(),
+            target: "/v1/hanzod".into(),
+            headers: vec![("Authorization".into(), "Bearer jwt-xyz".into())],
+            body: b"{}".to_vec(),
+        };
+        let got = ws_call_stream(client_io, "localhost", &req).await.unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body, br#"{"ok":true}"#);
+        srv.await.unwrap();
     }
-    if frame_type(f) != Some(FRAME_ROUTER) {
-        return Err(bad("not a router envelope"));
-    }
-    let root = u32::from_le_bytes(f[8..12].try_into().unwrap()) as usize;
-    let size = u32::from_le_bytes(f[12..16].try_into().unwrap()) as usize;
-    if size < HEADER || size > f.len() || root < HEADER || root + object > size {
-        return Err(bad("envelope geometry"));
-    }
-    Ok(size)
-}
-
-/// A router request envelope, byte for byte what `@zap-proto/zap` and the Go router
-/// build: method, promise and target, then the `cap` and `payload` slots.
-pub fn router_request(method: u32, promise: u32, cap: &[u8], payload: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(HEADER + 28 + cap.len() + payload.len());
-    f.extend_from_slice(MAGIC);
-    f.extend_from_slice(&2u16.to_le_bytes());
-    f.extend_from_slice(&(FRAME_ROUTER << 8).to_le_bytes());
-    f.extend_from_slice(&(HEADER as u32).to_le_bytes());
-    f.extend_from_slice(&0u32.to_le_bytes());
-    f.extend_from_slice(&method.to_le_bytes());
-    f.extend_from_slice(&promise.to_le_bytes());
-    f.extend_from_slice(&0u32.to_le_bytes());
-    f.resize(HEADER + 28, 0);
-    put_var(&mut f, HEADER + 12, cap);
-    put_var(&mut f, HEADER + 20, payload);
-    finish(f)
-}
-
-/// `(method, promise, cap, payload)` of a router request envelope.
-pub fn router_request_parts(f: &[u8]) -> io::Result<(u32, u32, &[u8], &[u8])> {
-    let size = valid_router(f)?;
-    let root = u32::from_le_bytes(f[8..12].try_into().unwrap()) as usize;
-    let word = |at: usize| u32::from_le_bytes(f[root + at..root + at + 4].try_into().unwrap());
-    Ok((word(0), word(4), read_var(f, size, root + 12)?, read_var(f, size, root + 20)?))
-}
-
-/// A router response envelope: status, the promise it answers, and a body.
-pub fn router_response(status: u32, promise: u32, body: &[u8]) -> Vec<u8> {
-    let mut f = Vec::with_capacity(HEADER + 20 + body.len());
-    f.extend_from_slice(MAGIC);
-    f.extend_from_slice(&2u16.to_le_bytes());
-    f.extend_from_slice(&(FRAME_ROUTER << 8).to_le_bytes());
-    f.extend_from_slice(&(HEADER as u32).to_le_bytes());
-    f.extend_from_slice(&0u32.to_le_bytes());
-    f.extend_from_slice(&status.to_le_bytes());
-    f.extend_from_slice(&promise.to_le_bytes());
-    f.resize(HEADER + 20, 0);
-    put_var(&mut f, HEADER + 12, body);
-    finish(f)
-}
-
-/// `(status, promise, body)` of a router response envelope.
-pub fn router_response_parts(f: &[u8]) -> io::Result<(u32, u32, &[u8])> {
-    let size = valid_router_object(f, 20)?;
-    let root = u32::from_le_bytes(f[8..12].try_into().unwrap()) as usize;
-    let word = |at: usize| u32::from_le_bytes(f[root + at..root + at + 4].try_into().unwrap());
-    Ok((word(0), word(4), read_var(f, size, root + 12)?))
-}
-
-/// An unauthorized router response (`status` 401), for a session refused before
-/// it reaches a worker. promiseID 0.
-pub fn router_refusal(status: u32) -> Vec<u8> {
-    let mut f = Vec::with_capacity(HEADER + 20);
-    f.extend_from_slice(MAGIC);
-    f.extend_from_slice(&2u16.to_le_bytes());
-    f.extend_from_slice(&(FRAME_ROUTER << 8).to_le_bytes());
-    f.extend_from_slice(&(HEADER as u32).to_le_bytes());
-    f.extend_from_slice(&((HEADER + 20) as u32).to_le_bytes());
-    f.extend_from_slice(&status.to_le_bytes());
-    f.extend_from_slice(&[0u8; 16]);
-    let mut out = ((f.len()) as u32).to_le_bytes().to_vec();
-    out.extend(f);
-    out
 }
 
 #[cfg(test)]
 mod router_tests {
     use super::*;
 
-    /// Built by `@zap-proto/zap` `buildRequest` with cap "tok.en.sig".
     const FROM_TS: &str = "5a415000020000c8100000003b000000000000000700000000000000100000000a0000001200000005000000746f6b2e656e2e73696768656c6c6f";
+    const REQ_FROM_GO: &str = "5a415000020000c810000000340000000100ffff090000000000000010000000060000000e00000002000000746f6b2e656e6869";
+    const RESP_FROM_GO: &str =
+        "5a415000020000c81000000029000000c800000009000000000000000800000005000000626f647921";
 
     fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
-
-    /// Built by the Go router (`rpc.BuildRequest` / `rpc.BuildResponse`).
-    const REQ_FROM_GO: &str = "5a415000020000c810000000340000000100ffff090000000000000010000000060000000e00000002000000746f6b2e656e6869";
-    const RESP_FROM_GO: &str = "5a415000020000c81000000029000000c800000009000000000000000800000005000000626f647921";
 
     #[test]
     fn envelopes_match_the_go_routers_bytes() {
-        assert_eq!(router_request(0xFFFF0001, 9, b"tok.en", b"hi"), unhex(REQ_FROM_GO));
+        assert_eq!(
+            router_request(0xFFFF0001, 9, b"tok.en", b"hi"),
+            unhex(REQ_FROM_GO)
+        );
         assert_eq!(router_response(200, 9, b"body!"), unhex(RESP_FROM_GO));
-        assert_eq!(router_request_parts(&unhex(REQ_FROM_GO)).unwrap(), (0xFFFF0001, 9, &b"tok.en"[..], &b"hi"[..]));
-        assert_eq!(router_response_parts(&unhex(RESP_FROM_GO)).unwrap(), (200, 9, &b"body!"[..]));
-        assert_eq!(router_response_parts(&router_response(409, 1, b"")).unwrap(), (409, 1, &b""[..]));
+        assert_eq!(
+            router_request_parts(&unhex(REQ_FROM_GO)).unwrap(),
+            (0xFFFF0001, 9, &b"tok.en"[..], &b"hi"[..])
+        );
+        assert_eq!(
+            router_response_parts(&unhex(RESP_FROM_GO)).unwrap(),
+            (200, 9, &b"body!"[..])
+        );
+        assert_eq!(
+            router_response_parts(&router_response(409, 1, b"")).unwrap(),
+            (409, 1, &b""[..])
+        );
     }
 
     #[test]
@@ -443,23 +677,4 @@ mod router_tests {
         assert_eq!(router_cap(&f).unwrap(), b"tok.en.sig");
         assert!(router_cap(&f[..30]).is_err());
     }
-}
-
-/// A streamed response's head frame: status and headers, no body.
-pub fn decode_head(f: &[u8]) -> io::Result<Response> {
-    let size = valid(f)?;
-    if frame_type(f) != Some(FRAME_HEAD) {
-        return Err(bad("not a response head"));
-    }
-    Ok(Response {
-        status: u16::from_le_bytes([f[HEADER], f[HEADER + 1]]),
-        headers: headers_in(read_var(f, size, HEADER + 24)?)?,
-        body: vec![],
-    })
-}
-
-/// A data frame's chunk: one bytes slot at the root.
-pub fn data_chunk(f: &[u8]) -> io::Result<&[u8]> {
-    let size = valid(f)?;
-    read_var(f, size, HEADER)
 }

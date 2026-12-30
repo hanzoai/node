@@ -1,10 +1,10 @@
 //! The one local ZAP socket, `<data>/hanzo/hanzod.zap.sock`, mode 0600.
 //!
-//! Three dialects arrive on it and are told apart by the frame type in the first
-//! header: ZAP-HTTP requests (types 1-5, big-endian length prefix; the CLI, the
-//! apps), pure binary SI @ Home ZAP frames (opcodes 0x50-0x5D, big-endian length
-//! prefix; zero JSON, zero HTTP), and router envelopes (type 200, little-endian
-//! prefix; a Dev session).
+//! Pure binary zero-copy ZAP (`ZAP\0` v2) only — zero `ZAP-HTTP`:
+//! - RFC 6455 Binary WebSocket (`OP_BIN = 0x2`) carrying `ZAP\0` v2 RPC frames
+//!   (`0x10..0x14`) and SI @ Home frames (`0x50..0x5D`).
+//! - Direct stream-framed SI @ Home ZAP frames (`0x50..0x5D`, `[u32 BE len]`).
+//! - Multiplexed router envelopes (`FRAME_ROUTER = 200`, `[u32 LE len]`) for Dev sessions.
 
 use crate::daemon::{Daemon, Via};
 use crate::paths;
@@ -230,15 +230,57 @@ pub async fn serve(l: impl Into<BoundListener>, d: Arc<Daemon>) {
 }
 
 async fn connection(mut conn: Stream, d: Arc<Daemon>) -> io::Result<()> {
-    let mut head = [0u8; 4 + zap::HEADER];
-    match conn.read_exact(&mut head).await {
+    let mut p4 = [0u8; 4];
+    match conn.read_exact(&mut p4).await {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
         Err(e) => return Err(e),
     }
+
+    // Primary local RPC transport: RFC 6455 Binary WebSocket (`OP_BIN = 0x2`)
+    // carrying pure binary zero-copy `ZAP\0` v2 frames.
+    if &p4 == b"GET " {
+        let (rh, mut wh) = tokio::io::split(conn);
+        let chained = tokio::io::AsyncReadExt::chain(&b"GET "[..], rh);
+        let mut reader = tokio::io::BufReader::with_capacity(16 * 1024, chained);
+        zap::ws_server_accept(&mut reader, &mut wh).await?;
+        let mut frame = Vec::with_capacity(512);
+        while zap::ws_read_bin_into(&mut reader, &mut wh, false, &mut frame).await? {
+            if crate::si_at_home_zap::peek_op(&frame)
+                .is_some_and(crate::si_at_home_zap::is_request_op)
+            {
+                if let Some(resp_frame) = d.handle_si_at_home_zap(&frame) {
+                    zap::ws_write_server_bin(&mut wh, &resp_frame).await?;
+                    continue;
+                }
+            }
+            let (req_id, req) = match zap::decode_request_with_id(&frame) {
+                Ok(v) => v,
+                Err(_) => return Ok(()),
+            };
+            let (reply, _busy) = d.handle(Via::Socket, req).await;
+            match reply {
+                Reply::Whole(r) => {
+                    zap::ws_write_server_bin(&mut wh, &zap::encode_response_for(req_id, &r)).await?;
+                }
+                Reply::Frames(mut rx) => {
+                    while let Some(f) = rx.recv().await {
+                        zap::ws_write_server_bin(&mut wh, &f).await?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut head = [0u8; 4 + zap::HEADER];
+    head[0..4].copy_from_slice(&p4);
+    conn.read_exact(&mut head[4..]).await?;
     if zap::frame_type(&head[4..]) == Some(FRAME_ROUTER) {
         return session(conn, head, d).await;
     }
+
+    // Raw stream-framed pure binary SI @ Home ZAP (`0x50..0x5D`, `[u32 BE len]`).
     let mut first = Some(head);
     loop {
         let frame = match first.take() {
@@ -252,30 +294,19 @@ async fn connection(mut conn: Stream, d: Arc<Daemon>) -> io::Result<()> {
                 conn.read_exact(&mut f[zap::HEADER..]).await?;
                 f
             }
-            None => match zap::read_frame(&mut conn).await? {
+            None => match crate::si_at_home_zap::read_stream_frame(&mut conn).await? {
                 Some(f) => f,
                 None => return Ok(()),
             },
         };
-        if crate::si_at_home_zap::peek_op(&frame).is_some_and(crate::si_at_home_zap::is_request_op) {
+        if crate::si_at_home_zap::peek_op(&frame).is_some_and(crate::si_at_home_zap::is_request_op)
+        {
             if let Some(resp_frame) = d.handle_si_at_home_zap(&frame) {
                 crate::si_at_home_zap::write_stream_frame(&mut conn, &resp_frame).await?;
                 continue;
             }
         }
-        let req = match zap::decode_request(&frame) {
-            Ok(r) => r,
-            Err(_) => return Ok(()),
-        };
-        let (reply, _busy) = d.handle(Via::Socket, req).await;
-        match reply {
-            Reply::Whole(r) => zap::write_frame(&mut conn, &zap::encode_response(&r)).await?,
-            Reply::Frames(mut rx) => {
-                while let Some(f) = rx.recv().await {
-                    zap::write_frame(&mut conn, &f).await?;
-                }
-            }
-        }
+        return Ok(());
     }
 }
 

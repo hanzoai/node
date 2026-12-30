@@ -1,8 +1,8 @@
 [package]
-name = "zaphttp"
-version = "0.1.0"
+name = "hanzo-zap"
+version = "0.2.0"
 edition.workspace = true
-description = "ZAP-HTTP frames and the router envelope, as hanzod and its clients speak them"
+description = "Pure binary zero-copy ZAP v2 RPC frames, router envelopes, and RFC 6455 Binary WebSocket transport"
 authors.workspace = true
 repository.workspace = true
 license-file = "../LICENSE"
@@ -10,6 +10,7 @@ license-file = "../LICENSE"
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 serde_json = "1"
+zap = { git = "https://factory.hanzo.ai/hanzoai/zap.git", rev = "46a536e80ac02e2519341b4138689e354c17eede", default-features = false, features = ["async"] }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt", "net"] }

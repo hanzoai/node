@@ -81,6 +81,7 @@ mod team;
 mod tee;
 pub mod vm_manager;
 mod vm_node;
+pub mod vm_zap;
 mod worker;
 #[allow(dead_code)]
 mod zt;
@@ -91,7 +92,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use zaphttp as zap;
+use hanzo_zap as zap;
 
 const SIGNIN_ORIGIN: &str = "https://hanzo.ai";
 const CHAIN_RELEASES: &str = "https://github.com/hanzoai/node/releases/download";

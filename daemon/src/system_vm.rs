@@ -22,7 +22,8 @@
 use crate::ledger::Ledger;
 use crate::memory_admission::{self, AdmissionPolicy, JobReservation, PhysicalMemory};
 use crate::proc;
-use crate::zap;
+#[cfg(unix)]
+use crate::vm_zap::VmZapClient;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io;
@@ -810,32 +811,31 @@ impl SystemVm {
     }
 }
 
-/// Send a native binary ZAP frame over a Unix domain socket (`zap+unix://`).
 #[cfg(unix)]
-async fn zap_control_request(
-    sock: &Path,
-    method: &str,
-    target: &str,
-    body: Vec<u8>,
+enum ReadyMode {
+    Zap(VmZapClient),
+    Stdio,
+}
+
+#[cfg(not(unix))]
+enum ReadyMode {
+    Stdio,
+}
+
+#[cfg(unix)]
+async fn zap_control_shutdown(
+    zap_client: Option<&mut VmZapClient>,
+    zap_sock: &Path,
     timeout: Duration,
-) -> io::Result<zap::Response> {
-    let fut = async {
-        let mut stream = tokio::net::UnixStream::connect(sock).await?;
-        let req = zap::Request {
-            method: method.into(),
-            target: target.into(),
-            headers: vec![],
-            body,
-        };
-        zap::write_frame(&mut stream, &zap::encode_request(&req)).await?;
-        let raw = zap::read_frame(&mut stream)
-            .await?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "zap socket closed"))?;
-        zap::decode_response(&raw)
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "zap control timed out"))?
+) -> Result<(), String> {
+    if let Some(client) = zap_client {
+        return client.shutdown(timeout).await;
+    }
+    if zap_sock.exists() {
+        let mut fresh = VmZapClient::new(zap_sock.to_path_buf());
+        return fresh.shutdown(timeout).await;
+    }
+    Err("native ZAP socket not present".into())
 }
 
 async fn wait_for_boot_exit(
@@ -867,12 +867,14 @@ async fn wait_for_boot_exit(
 async fn graceful_shutdown_child(
     child: &mut Child,
     stdin: Option<ChildStdin>,
+    #[cfg(unix)] mut zap_client: Option<VmZapClient>,
+    #[cfg(not(unix))] _zap_client: Option<()>,
     zap_sock: &Path,
     grace: Duration,
 ) {
     #[cfg(unix)]
-    let zap_signaled = if zap_sock.exists() {
-        let _ = zap_control_request(zap_sock, "POST", "/shutdown", Vec::new(), Duration::from_secs(3)).await;
+    let zap_signaled = if zap_client.is_some() || zap_sock.exists() {
+        let _ = zap_control_shutdown(zap_client.as_mut(), zap_sock, Duration::from_secs(3)).await;
         true
     } else {
         false
@@ -1037,28 +1039,10 @@ async fn wait_for_ready(
     zap_sock: &Path,
     timeout: Duration,
     stop_rx: &mut watch::Receiver<bool>,
-) -> Result<bool, String> {
-    let read_fut = async {
+) -> Result<Option<ReadyMode>, String> {
+    let stdio_fut = async {
         let mut line = String::new();
         loop {
-            #[cfg(unix)]
-            if zap_sock.exists() {
-                if let Ok(resp) = zap_control_request(
-                    zap_sock,
-                    "GET",
-                    "/health",
-                    Vec::new(),
-                    Duration::from_millis(250),
-                )
-                .await
-                {
-                    if resp.status < 300 {
-                        return Ok(());
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = zap_sock;
             line.clear();
             let n = reader
                 .read_line(&mut line)
@@ -1074,17 +1058,44 @@ async fn wait_for_ready(
             }
         }
     };
+
+    #[cfg(unix)]
+    let race_fut = async {
+        tokio::select! {
+            client = VmZapClient::wait_until_healthy(zap_sock.to_path_buf()) => {
+                Ok(ReadyMode::Zap(client))
+            }
+            res = stdio_fut => {
+                res?;
+                if zap_sock.exists() {
+                    let mut client = VmZapClient::new(zap_sock.to_path_buf());
+                    if matches!(client.ping(Duration::from_millis(250)).await, Ok(true)) {
+                        return Ok(ReadyMode::Zap(client));
+                    }
+                }
+                Ok(ReadyMode::Stdio)
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let race_fut = async {
+        let _ = zap_sock;
+        stdio_fut.await?;
+        Ok(ReadyMode::Stdio)
+    };
+
     tokio::select! {
-        res = tokio::time::timeout(timeout, read_fut) => {
+        res = tokio::time::timeout(timeout, race_fut) => {
             match res {
-                Ok(Ok(())) => Ok(true),
+                Ok(Ok(mode)) => Ok(Some(mode)),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(format!("timed out after {}s waiting for guest ready", timeout.as_secs())),
             }
         }
         _ = stop_rx.changed() => {
             if *stop_rx.borrow() {
-                Ok(false)
+                Ok(None)
             } else {
                 Err("supervisor interrupted".into())
             }
@@ -1228,7 +1239,7 @@ async fn supervise_loop(
         let (mut stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(i), Some(o)) => (i, o),
             _ => {
-                graceful_shutdown_child(&mut child, None, &zap_sock, cfg.shutdown_grace).await;
+                graceful_shutdown_child(&mut child, None, None, &zap_sock, cfg.shutdown_grace).await;
                 drop(reservation);
                 let delay = record_failure(&state, &ledger, &cfg, "hanzo-vm stdio unavailable".into(), true);
                 if sleep_or_stop(delay, &mut stop_rx).await {
@@ -1246,8 +1257,19 @@ async fn supervise_loop(
         }
 
         let mut reader = BufReader::new(stdout);
+        #[cfg(unix)]
+        let mut zap_client: Option<VmZapClient> = None;
+        #[cfg(not(unix))]
+        let zap_client: Option<()> = None;
+
         match wait_for_ready(&mut reader, &zap_sock, cfg.ready_timeout, &mut stop_rx).await {
-            Ok(true) => {
+            Ok(Some(mode)) => {
+                #[cfg(unix)]
+                if let ReadyMode::Zap(c) = mode {
+                    zap_client = Some(c);
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.phase = SystemVmPhase::Ready;
                 st.ready_at_ms = Some(now_ms());
@@ -1256,18 +1278,18 @@ async fn supervise_loop(
                 st.last_error = None;
                 ledger.record("hanzod", "system_vm.ready", &cfg.name);
             }
-            Ok(false) => {
+            Ok(None) => {
                 {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.phase = SystemVmPhase::Stopping;
                 }
-                graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
                 let _ = std::fs::remove_file(&zap_sock);
                 drop(reservation);
                 break;
             }
             Err(err) => {
-                graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
+                graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
                 let _ = std::fs::remove_file(&zap_sock);
                 drop(reservation);
                 let delay = record_failure(&state, &ledger, &cfg, err, true);
@@ -1278,86 +1300,207 @@ async fn supervise_loop(
             }
         }
 
-        let mut boot_pid: Option<String> = None;
+        let mut stdio_boot_pid: Option<String> = None;
+        #[cfg(unix)]
+        let mut zap_boot_pid: Option<u32> = None;
+
         if let Some(ref boot_cmd) = cfg.boot_cmd {
-            let line = format!("{}\n", build_spawn_request(1, boot_cmd));
-            if let Err(e) = async {
-                stdin.write_all(line.as_bytes()).await?;
-                stdin.flush().await
-            }
-            .await
-            {
-                graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
-                let _ = std::fs::remove_file(&zap_sock);
-                drop(reservation);
-                let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd failed: {e}"), true);
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+            #[cfg(unix)]
+            if let Some(ref mut zc) = zap_client {
+                let argv = ["/bin/sh", "-lc", boot_cmd.as_str()];
+                match zc.spawn(argv.iter().copied(), Duration::from_secs(10)).await {
+                    Ok(pid) => {
+                        zap_boot_pid = Some(pid);
+                        ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
+                    }
+                    Err(e) => {
+                        graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                        let _ = std::fs::remove_file(&zap_sock);
+                        drop(reservation);
+                        let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd over ZAP failed: {e}"), true);
+                        if sleep_or_stop(delay, &mut stop_rx).await {
+                            break;
+                        }
+                        continue;
+                    }
                 }
-                continue;
+            } else {
+                let line = format!("{}\n", build_spawn_request(1, boot_cmd));
+                if let Err(e) = async {
+                    stdin.write_all(line.as_bytes()).await?;
+                    stdin.flush().await
+                }
+                .await
+                {
+                    graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                    let _ = std::fs::remove_file(&zap_sock);
+                    drop(reservation);
+                    let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd failed: {e}"), true);
+                    if sleep_or_stop(delay, &mut stop_rx).await {
+                        break;
+                    }
+                    continue;
+                }
+                stdio_boot_pid = Some("p1".to_string());
+                ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
             }
-            boot_pid = Some("p1".to_string());
-            ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
+
+            #[cfg(not(unix))]
+            {
+                let line = format!("{}\n", build_spawn_request(1, boot_cmd));
+                if let Err(e) = async {
+                    stdin.write_all(line.as_bytes()).await?;
+                    stdin.flush().await
+                }
+                .await
+                {
+                    graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                    let _ = std::fs::remove_file(&zap_sock);
+                    drop(reservation);
+                    let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd failed: {e}"), true);
+                    if sleep_or_stop(delay, &mut stop_rx).await {
+                        break;
+                    }
+                    continue;
+                }
+                stdio_boot_pid = Some("p1".to_string());
+                ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
+            }
         }
 
         // Watchdog: monitor child exit, guest boot_cmd exit, or stop signal.
         let mut drained = String::new();
         let stopped_cleanly = loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        {
-                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.phase = SystemVmPhase::Stopping;
+            #[cfg(unix)]
+            let has_zap_boot = zap_client.is_some() && zap_boot_pid.is_some();
+            #[cfg(not(unix))]
+            let has_zap_boot = false;
+
+            if has_zap_boot {
+                #[cfg(unix)]
+                {
+                    let pid = zap_boot_pid.expect("checked above");
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                {
+                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.phase = SystemVmPhase::Stopping;
+                                }
+                                let stop_started = Instant::now();
+                                if let Some(ref mut zc) = zap_client {
+                                    let _ = zc.kill_pid(pid, Duration::from_secs(2)).await;
+                                    let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
+                                    let _ = zc
+                                        .wait_pid(
+                                            pid,
+                                            false,
+                                            kill_wait.as_millis().min(10_000) as u32,
+                                            kill_wait.saturating_add(Duration::from_secs(1)),
+                                        )
+                                        .await;
+                                }
+                                let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
+                                graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, remaining).await;
+                                let _ = std::fs::remove_file(&zap_sock);
+                                break true;
+                            }
                         }
-                        let stop_started = Instant::now();
-                        if let Some(pid) = boot_pid.clone() {
-                            let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
-                            let _ = stdin.write_all(kill_req.as_bytes()).await;
-                            let _ = stdin.flush().await;
-                            let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
-                            wait_for_boot_exit(&mut reader, &cfg.name, &mut boot_pid, kill_wait).await;
+                        status = child.wait() => {
+                            drop(stdin);
+                            drop(zap_client);
+                            let _ = std::fs::remove_file(&zap_sock);
+                            let reason = match status {
+                                Ok(s) => format!("hanzo-vm exited unexpectedly ({s})"),
+                                Err(e) => format!("wait hanzo-vm failed: {e}"),
+                            };
+                            drop(reservation);
+                            let delay = record_failure(&state, &ledger, &cfg, reason, true);
+                            break sleep_or_stop(delay, &mut stop_rx).await;
                         }
-                        let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
-                        graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, remaining).await;
-                        let _ = std::fs::remove_file(&zap_sock);
-                        break true;
+                        wait_res = async {
+                            let zc = zap_client.as_mut().expect("checked above");
+                            zc.wait_pid(pid, false, 1000, Duration::from_secs(5)).await
+                        } => {
+                            match wait_res {
+                                Ok(None) => continue,
+                                Ok(Some(code)) => {
+                                    let err = format!("guest boot_cmd exited with code {code}");
+                                    graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                                    let _ = std::fs::remove_file(&zap_sock);
+                                    drop(reservation);
+                                    let delay = record_failure(&state, &ledger, &cfg, err, true);
+                                    break sleep_or_stop(delay, &mut stop_rx).await;
+                                }
+                                Err(e) => {
+                                    let err = format!("native ZAP boot_cmd wait failed: {e}");
+                                    graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                                    let _ = std::fs::remove_file(&zap_sock);
+                                    drop(reservation);
+                                    let delay = record_failure(&state, &ledger, &cfg, err, true);
+                                    break sleep_or_stop(delay, &mut stop_rx).await;
+                                }
+                            }
+                        }
                     }
                 }
-                status = child.wait() => {
-                    drop(stdin);
-                    let _ = std::fs::remove_file(&zap_sock);
-                    let reason = match status {
-                        Ok(s) => format!("hanzo-vm exited unexpectedly ({s})"),
-                        Err(e) => format!("wait hanzo-vm failed: {e}"),
-                    };
-                    drop(reservation);
-                    let delay = record_failure(&state, &ledger, &cfg, reason, true);
-                    break sleep_or_stop(delay, &mut stop_rx).await;
-                }
-                read_res = reader.read_line(&mut drained) => {
-                    let msg = std::mem::take(&mut drained);
-                    if matches!(read_res, Ok(0) | Err(_)) {
-                        let status = child.wait().await;
+            } else {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            {
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.phase = SystemVmPhase::Stopping;
+                            }
+                            let stop_started = Instant::now();
+                            if let Some(pid) = stdio_boot_pid.clone() {
+                                let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
+                                let _ = stdin.write_all(kill_req.as_bytes()).await;
+                                let _ = stdin.flush().await;
+                                let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
+                                wait_for_boot_exit(&mut reader, &cfg.name, &mut stdio_boot_pid, kill_wait).await;
+                            }
+                            let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
+                            graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, remaining).await;
+                            let _ = std::fs::remove_file(&zap_sock);
+                            break true;
+                        }
+                    }
+                    status = child.wait() => {
                         drop(stdin);
                         let _ = std::fs::remove_file(&zap_sock);
                         let reason = match status {
-                            Ok(s) => format!("hanzo-vm stdio closed ({s})"),
-                            Err(e) => format!("hanzo-vm stdio error: {e}"),
+                            Ok(s) => format!("hanzo-vm exited unexpectedly ({s})"),
+                            Err(e) => format!("wait hanzo-vm failed: {e}"),
                         };
                         drop(reservation);
                         let delay = record_failure(&state, &ledger, &cfg, reason, true);
-                        if sleep_or_stop(delay, &mut stop_rx).await {
-                            break true;
-                        }
-                        break false;
-                    }
-                    if let Some(err) = handle_stdio_event(&cfg.name, msg.trim(), &mut boot_pid) {
-                        graceful_shutdown_child(&mut child, Some(stdin), &zap_sock, cfg.shutdown_grace).await;
-                        let _ = std::fs::remove_file(&zap_sock);
-                        drop(reservation);
-                        let delay = record_failure(&state, &ledger, &cfg, err, true);
                         break sleep_or_stop(delay, &mut stop_rx).await;
+                    }
+                    read_res = reader.read_line(&mut drained) => {
+                        let msg = std::mem::take(&mut drained);
+                        if matches!(read_res, Ok(0) | Err(_)) {
+                            let status = child.wait().await;
+                            drop(stdin);
+                            let _ = std::fs::remove_file(&zap_sock);
+                            let reason = match status {
+                                Ok(s) => format!("hanzo-vm stdio closed ({s})"),
+                                Err(e) => format!("hanzo-vm stdio error: {e}"),
+                            };
+                            drop(reservation);
+                            let delay = record_failure(&state, &ledger, &cfg, reason, true);
+                            if sleep_or_stop(delay, &mut stop_rx).await {
+                                break true;
+                            }
+                            break false;
+                        }
+                        if let Some(err) = handle_stdio_event(&cfg.name, msg.trim(), &mut stdio_boot_pid) {
+                            graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                            let _ = std::fs::remove_file(&zap_sock);
+                            drop(reservation);
+                            let delay = record_failure(&state, &ledger, &cfg, err, true);
+                            break sleep_or_stop(delay, &mut stop_rx).await;
+                        }
                     }
                 }
             }
