@@ -410,6 +410,17 @@ fn gtt_is_counted_once_a_client() {
 }
 
 #[test]
+fn only_a_process_that_maps_a_gpu_is_asked_for_its_files() {
+    let heap = "aaaad0000000-aaaad0021000 rw-p 00000000 00:00 0 [heap]\n";
+    assert!(!maps_a_gpu(heap));
+    assert!(!maps_a_gpu(""));
+    for device in ["/dev/dri/renderD128", "/dev/kfd"] {
+        let line = format!("7f10a0000000-7f10a0200000 rw-s 100000000 00:06 412 {device}\n");
+        assert!(maps_a_gpu(&format!("{heap}{line}")), "{device}");
+    }
+}
+
+#[test]
 fn job_reservation_update_pid_records_child_pid_and_cleans_up_on_drop() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join("memory-admission.json");
