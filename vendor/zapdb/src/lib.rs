@@ -131,6 +131,10 @@ mod version;
 mod worker_pool;
 mod write_buffer_manager;
 
+/// Canonical cross-language ZAP binary KV snapshot/replication wire format
+#[deny(warnings)]
+pub mod zap_stream;
+
 pub(crate) type HashMap<K, V> =
     std::collections::HashMap<K, V, xxhash_rust::xxh3::Xxh3DefaultBuilder>;
 
@@ -156,6 +160,10 @@ pub use {
     readable::Readable,
     snapshot::Snapshot,
     version::FormatVersion,
+    zap_stream::{
+        backup_database_zap, backup_keyspace_zap, load_database_zap, load_keyspace_zap,
+        read_zap_frame, write_zap_frame, ZapKv, ZapKvList,
+    },
 };
 
 pub use tx::single_writer::{
