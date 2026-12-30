@@ -246,8 +246,8 @@ replicas, reseeding and acknowledgement rules before any transition.
 
 ## Independent release checks
 
-Run the [offline interoperability gate](../../../scripts/check-ha-interop.md)
-against the candidate artifacts. Separately require the existing service
+Use the [isolated interoperability script](../../../scripts/check-ha-interop.sh)
+in Hanzo Factory with the candidate artifacts. Require the existing service
 SLOs over the full rollout observation window, including error rate,
 latency, advancing revisions and uninterrupted lease renewal. Missing
 or stale measurements hold the operation. Quorum alone cannot establish
