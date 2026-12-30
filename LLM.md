@@ -4,7 +4,9 @@ Quasar coalesces advisory peer repair on one worker outside the heartbeat lock. 
 
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
 
-Keeper expiry checks the observed session revision in the same commit as its ephemeral nodes. A refreshed session survives. An absent session must remain absent until commit. Failed heartbeats become eligible on the next request after one second.
+Quasar Tree expiry checks the observed session revision in the same commit as its ephemeral nodes. A refreshed session survives. An absent session must remain absent until commit. Failed heartbeats become eligible on the next request after one second.
+
+After a quorum read or a settled writer reply, a follower may finish waiting when a durable append reaches the target under the same vote and term. Applying a response or installing a snapshot remains uninterrupted.
 
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
 

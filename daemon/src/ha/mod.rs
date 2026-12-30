@@ -13,7 +13,7 @@ pub mod backend;
 pub mod cluster;
 pub mod hardstate;
 pub mod hooks;
-pub mod keeper_adapter;
+pub mod quasar_tree;
 pub mod kv_zap;
 pub mod metrics;
 #[cfg(unix)]
@@ -34,7 +34,7 @@ pub mod zap;
 
 use crate::ha::backend::{BackendError, BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend, QuasarPeerTlsConfig};
-use crate::ha::keeper_adapter::KeeperAdapter;
+use crate::ha::quasar_tree::QuasarTree;
 use crate::ha::metrics::{is_metrics_addr_disabled, HaServerHandle};
 use crate::ha::lease_coordinator::{
     ha_config_key, validate_service_name, HaWriterLease, LeaseCoordinatorConfig,
@@ -79,7 +79,7 @@ pub struct HaConfig {
     pub metrics_addr: String,
     /// Optional native Pure-PQ ZAP Quasar coordination listener (`0x39`–`0x3D`, default port 9182)
     /// directly serving Hanzo Datastore `Coordination::QuasarClient` over `hanzod`'s shared Quasar
-    /// consensus backend (zero separate `quasarkeeper`, zero legacy `:9181` Jute framing).
+    /// consensus backend.
     pub quasar_zap_listen: Option<String>,
     /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`) config for Quasar ZAP.
     pub quasar_zap_tls: QuasarZapTlsConfig,
@@ -411,13 +411,25 @@ impl HaConfig {
             "127.0.0.1:2381".to_string()
         };
 
-        let mut keeper_config_errors: Vec<String> = Vec::new();
+        let mut ha_config_errors: Vec<String> = Vec::new();
 
         let quasar_zap_listen = str_opt(
             &["HANZO_HA_QUASAR_ZAP_LISTEN", "HANZO_QUASAR_ZAP_LISTEN"],
             "quasar_zap_listen",
         )
         .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
+        if let Some(ref addr) = quasar_zap_listen {
+            let is_legacy_9181 = addr
+                .parse::<SocketAddr>()
+                .map(|sa| sa.port() == 9181)
+                .unwrap_or_else(|_| addr.ends_with(":9181"));
+            if is_legacy_9181 {
+                ha_config_errors.push(
+                    "quasar_zap_listen must not bind legacy port :9181; use Pure-PQ Quasar ZAP port :9182"
+                        .into(),
+                );
+            }
+        }
 
         let quasar_zap_require_client_cert = str_opt(
             &[
@@ -473,7 +485,7 @@ impl HaConfig {
             let missing_ca =
                 quasar_zap_tls.require_client_cert && quasar_zap_tls.ca_path.is_none();
             if missing_cert_or_key || missing_ca {
-                keeper_config_errors.push(
+                ha_config_errors.push(
                     "quasar-zap Pure-PQ mTLS requires HANZO_HA_QUASAR_ZAP_TLS_CERT, HANZO_HA_QUASAR_ZAP_TLS_KEY, and HANZO_HA_QUASAR_ZAP_TLS_CA"
                         .into(),
                 );
@@ -516,7 +528,7 @@ impl HaConfig {
                 || lease_tls.key_path.is_none()
                 || lease_tls.ca_path.is_none())
         {
-            keeper_config_errors.push(
+            ha_config_errors.push(
                 "lease-tls Pure-PQ mTLS requires HANZO_HA_LEASE_TLS_{CERT,KEY,CA} or HANZO_HA_QUASAR_ZAP_TLS_{CERT,KEY,CA}"
                     .into(),
             );
@@ -672,7 +684,7 @@ impl HaConfig {
                 || peer_tls.tls.key_path.is_none()
                 || peer_tls.tls.ca_path.is_none())
         {
-            keeper_config_errors.push(
+            ha_config_errors.push(
                 "quasar peer Pure-PQ mTLS (:2380) requires HANZO_HA_PEER_TLS_{CERT,KEY,CA} or HANZO_HA_QUASAR_ZAP_TLS_{CERT,KEY,CA}"
                     .into(),
             );
@@ -688,32 +700,32 @@ impl HaConfig {
         );
         if let Some(dir) = &bootstrap_zap_tls_dir {
             if !std::path::Path::new(dir).is_absolute() || bootstrap_zap_socket.is_none() {
-                keeper_config_errors.push("bootstrap mTLS requires an absolute TLS directory and a socket".into());
+                ha_config_errors.push("bootstrap mTLS requires an absolute TLS directory and a socket".into());
             }
         }
         if let Some(path) = &bootstrap_zap_socket {
             if !path.ends_with(".sock") && bootstrap_zap_tls_dir.is_none() {
-                keeper_config_errors.push("bootstrap VSOCK requires dedicated mTLS credentials".into());
+                ha_config_errors.push("bootstrap VSOCK requires dedicated mTLS credentials".into());
             }
             if !cfg!(unix) || !std::path::Path::new(path).is_absolute() {
-                keeper_config_errors.push("bootstrap ZAP requires an absolute Unix socket path".into());
+                ha_config_errors.push("bootstrap ZAP requires an absolute Unix socket path".into());
             }
         }
         if matches!(adapter.to_ascii_lowercase().as_str(), "kine" | "etcd") {
-            keeper_config_errors.push(format!(
+            ha_config_errors.push(format!(
                 "HANZO_HA_ADAPTER={adapter} is retired: etcd/kine (:2379 gRPC) has been removed; use native Pure-PQ Quasar ZAP (:9182, HANZO_HA_ADAPTER=zap-only)"
             ));
         } else if !matches!(adapter.as_str(), "zap-only" | "native") {
-            keeper_config_errors.push(format!(
+            ha_config_errors.push(format!(
                 "unsupported HANZO_HA_ADAPTER={adapter:?}; only Pure-PQ Quasar ZAP (`zap-only` or `native`) is supported"
             ));
         }
         if adapter == "zap-only" && quasar_zap_listen.is_none() && bootstrap_zap_socket.is_none() {
-            keeper_config_errors
+            ha_config_errors
                 .push("zap-only requires a Quasar ZAP listener or bootstrap socket".into());
         }
         let mut config_error = retired_settings_error(root, env.keys().map(String::as_str));
-        for ke in keeper_config_errors {
+        for ke in ha_config_errors {
             config_error = Some(match config_error {
                 Some(prev) => format!("{prev}; {ke}"),
                 None => ke,
@@ -868,7 +880,7 @@ struct QuasarZapRef {
     tls_enabled: bool,
     chain_id: u32,
     validator_mldsa_pub_key_hex: String,
-    adapter: Arc<KeeperAdapter>,
+    tree: Arc<QuasarTree>,
     metrics: Arc<dyn Fn() -> (u64, usize, usize) + Send + Sync>,
 }
 
@@ -1075,7 +1087,7 @@ impl Ha {
             qcfg.peer_tls = Some(self.cfg.peer_tls.clone());
         }
 
-        // Run Quasar consensus + etcd v3 gRPC + metrics on a dedicated isolated Tokio
+        // Run Quasar consensus + Pure-PQ Quasar ZAP + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
         // Keep defaults lean (2 workers, 4 blocking threads) to minimize idle CPU and
         // per-thread memory overhead; override via `HA_WORKER_THREADS` / `HA_MAX_BLOCKING_THREADS`.
@@ -1161,15 +1173,15 @@ impl Ha {
                     }
                 }
                 let quasar_zap_server = if let Some(qz_addr) = quasar_zap_listen {
-                    let kadapter = match KeeperAdapter::start(Arc::clone(&backend)).await {
-                        Ok(k) => k,
+                    let tree = match QuasarTree::start(Arc::clone(&backend)).await {
+                        Ok(t) => t,
                         Err(e) => {
                             server.stop().await;
                             backend.stop().await;
-                            return Err(format!("quasar znode adapter: {e}"));
+                            return Err(format!("quasar tree: {e}"));
                         }
                     };
-                    match QuasarZapServer::serve(kadapter, &qz_addr, quasar_zap_cfg).await {
+                    match QuasarZapServer::serve(tree, &qz_addr, quasar_zap_cfg).await {
                         Ok(qzh) => Some(qzh),
                         Err(e) => {
                             server.stop().await;
@@ -1244,7 +1256,7 @@ impl Ha {
                 tls_enabled: qz.tls_enabled,
                 chain_id: qz.chain_id,
                 validator_mldsa_pub_key_hex: qz.validator_mldsa_pub_key_hex.clone(),
-                adapter: Arc::clone(qz.adapter()),
+                tree: Arc::clone(qz.tree()),
                 metrics: m,
             }
         });
@@ -1480,7 +1492,7 @@ impl Ha {
                         "tls_mtls": qz.tls_enabled,
                         "chain_id": qz.chain_id,
                         "validator_mldsa_pub_key_hex": qz.validator_mldsa_pub_key_hex,
-                        "last_zxid": qz.adapter.last_committed_index(),
+                        "last_zxid": qz.tree.last_committed_index(),
                         "last_height": last_height,
                         "active_watch_subscribers": active_watch_subscribers,
                         "active_connections": active_connections,
@@ -4403,6 +4415,14 @@ mod tests {
         let legacy_json = json!({ "ha": { "keeper_listen": "127.0.0.1:9181" } });
         let cfg3 = HaConfig::from_sources(&legacy_json, &HashMap::new());
         assert!(cfg3.config_error.is_some());
+
+        let mut legacy_port = HashMap::new();
+        legacy_port.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), "127.0.0.1:9181".into());
+        let cfg4 = HaConfig::from_sources(&Value::Null, &legacy_port);
+        let err4 = cfg4
+            .config_error
+            .expect("legacy :9181 port on quasar_zap_listen must fail closed");
+        assert!(err4.contains(":9181") && err4.contains(":9182"), "err={err4}");
     }
 
     #[tokio::test]

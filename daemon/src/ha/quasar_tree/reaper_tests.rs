@@ -3,15 +3,15 @@
 
 //! The session reaper removes what ended sessions own, and reads the znodes only for that.
 
-use super::tests::open_test_adapter;
+use super::tests::open_test_tree;
 use super::*;
 
-async fn node(adapter: &KeeperAdapter, path: &str, owner: Option<i64>) {
+async fn node(adapter: &QuasarTree, path: &str, owner: Option<i64>) {
     let mode = if owner.is_some() { CreateMode::Ephemeral } else { CreateMode::Persistent };
     adapter.create(path, b"x".to_vec(), mode, owner).await.unwrap();
 }
 
-async fn there(adapter: &KeeperAdapter, path: &str) -> bool {
+async fn there(adapter: &QuasarTree, path: &str) -> bool {
     adapter.exists(path, false).await.unwrap().0.is_some()
 }
 
@@ -43,7 +43,7 @@ async fn expire(backend: &Arc<dyn StorageBackend>, sid: i64) {
 
 #[tokio::test]
 async fn a_quiet_pass_does_not_read_the_znodes() {
-    let (_dir, _backend, adapter) = open_test_adapter().await;
+    let (_dir, _backend, adapter) = open_test_tree().await;
     let live = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
     node(&adapter, "/t", None).await;
     node(&adapter, "/t/live", Some(live)).await;
@@ -58,7 +58,7 @@ async fn a_quiet_pass_does_not_read_the_znodes() {
 
 #[tokio::test]
 async fn one_reading_serves_all_sessions_that_ended() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     node(&adapter, "/t", None).await;
     let live = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
     node(&adapter, "/t/live", Some(live)).await;
@@ -90,7 +90,7 @@ async fn one_reading_serves_all_sessions_that_ended() {
 
 #[tokio::test]
 async fn a_session_whose_record_vanished_loses_its_znodes_in_the_next_pass() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     node(&adapter, "/t", None).await;
     let sid = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
     node(&adapter, "/t/gone", Some(sid)).await;
@@ -107,7 +107,7 @@ async fn a_session_whose_record_vanished_loses_its_znodes_in_the_next_pass() {
 
 #[tokio::test]
 async fn the_first_pass_finds_what_a_restart_left_behind() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     node(&adapter, "/t", None).await;
     let sid = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
     node(&adapter, "/t/gone", Some(sid)).await;
@@ -116,14 +116,14 @@ async fn the_first_pass_finds_what_a_restart_left_behind() {
         .commit_batch(vec![BatchOp::Delete { key: record.key, expected_rev: Some(record.mod_revision) }])
         .await
         .unwrap();
-    let fresh = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+    let fresh = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
     let reaped = fresh.reap_expired_sessions_with_paths().await.unwrap();
     assert_eq!(reaped, vec![(sid, vec!["/t/gone".to_string()])]);
 }
 
 #[tokio::test]
 async fn a_znode_changed_since_the_reading_still_goes_with_its_session() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     node(&adapter, "/t", None).await;
     let sid = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
     node(&adapter, "/t/gone", Some(sid)).await;
@@ -142,7 +142,7 @@ async fn a_znode_changed_since_the_reading_still_goes_with_its_session() {
 
 #[tokio::test]
 async fn a_refresh_after_the_listing_preserves_the_session_and_its_znodes() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     let ttl = Duration::from_secs(60);
     let session = adapter.create_session(ttl).await.unwrap();
     let sid = session.session_id;
@@ -166,7 +166,7 @@ async fn a_refresh_after_the_listing_preserves_the_session_and_its_znodes() {
 
 #[tokio::test]
 async fn expiry_cleanup_cannot_follow_a_replacement_revision() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     let sid = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
     node(&adapter, "/held", Some(sid)).await;
     expire(&backend, sid).await;
@@ -182,7 +182,7 @@ async fn expiry_cleanup_cannot_follow_a_replacement_revision() {
 
 #[tokio::test]
 async fn an_orphan_cleanup_cannot_remove_nodes_of_a_reopened_session() {
-    let (_dir, backend, adapter) = open_test_adapter().await;
+    let (_dir, backend, adapter) = open_test_tree().await;
     let ttl = Duration::from_secs(60);
     let session = adapter.create_session(ttl).await.unwrap();
     let sid = session.session_id;
@@ -214,7 +214,7 @@ async fn an_orphan_cleanup_cannot_remove_nodes_of_a_reopened_session() {
 
 #[tokio::test]
 async fn a_session_that_ends_by_its_lease_loses_its_znodes_in_the_next_pass() {
-    let (_dir, _backend, adapter) = open_test_adapter().await;
+    let (_dir, _backend, adapter) = open_test_tree().await;
     node(&adapter, "/t", None).await;
     let sid = adapter.create_session(Duration::from_secs(1)).await.unwrap().session_id;
     node(&adapter, "/t/is_active", Some(sid)).await;

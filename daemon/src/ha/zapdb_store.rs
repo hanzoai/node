@@ -633,7 +633,7 @@ impl ZapdbWal {
 
     /// Replay for `MvccStore` startup/recovery: drops in-memory `value` payloads for
     /// non-deleted floor entries with `value.len() >= offload_min_bytes` (when > 0) so
-    /// cold compacted keys (e.g. hundreds of thousands of ClickHouse Keeper znodes) do
+    /// cold compacted keys (e.g. hundreds of thousands of QuasarTree znodes) do
     /// not materialize uncompressed in RAM; their keys are returned in `offloaded`.
     pub fn replay_index(
         &self,

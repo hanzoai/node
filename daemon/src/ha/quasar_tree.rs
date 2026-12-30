@@ -1,16 +1,16 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! LP-0400 Keeper-Compatible Protocol Adapter over Quasar Finalized Log.
+//! LP-0400 Quasar Tree Coordination State Machine over Quasar Finalized Log.
 //!
-//! Terminates Datastore `KeeperStorage` coordination semantics (`create`, `set`,
-//! `delete`, `get`, `exists`, `get_children`, atomic `multi` transactions,
-//! sessions, sequential & ephemeral znodes, watches, and read-after-write
-//! barriers) directly in the shared Quasar finalized log (`StorageBackend`).
+//! Terminates hierarchical coordination semantics (`create`, `set`, `delete`,
+//! `get`, `exists`, `get_children`, atomic `multi` transactions, sessions,
+//! sequential & ephemeral nodes, watches, and read-after-write barriers)
+//! directly in the shared Quasar finalized log (`StorageBackend`).
 //!
-//! There is **zero Keeper/NuRaft consensus engine underneath**: every mutation
-//! is ordered and finalized through Quasar (4-voter BLS `QuorumCert` when BFT
-//! mode is active) and watches fire strictly from finalized log revisions.
+//! Every mutation is ordered and finalized through Quasar (4-voter BLS
+//! `QuorumCert` when BFT mode is active) and watches fire strictly from
+//! finalized log revisions.
 
 use crate::ha::backend::{
     BackendError, BackendStatus, BatchOp, EventBatch, KeyValue, StorageBackend,
@@ -35,7 +35,7 @@ const SESSION_PREFIX: &str = "/lp0400/sessions";
 
 pub const SESSION_PASSWORD_LEN: usize = 16;
 
-// ZooKeeper / ClickHouse Keeper ACL permission bitmask.
+// LP-0400 hierarchical node ACL permission bitmask.
 pub const ACL_PERM_READ: i32 = 1;
 pub const ACL_PERM_WRITE: i32 = 2;
 pub const ACL_PERM_CREATE: i32 = 4;
@@ -44,7 +44,7 @@ pub const ACL_PERM_ADMIN: i32 = 16;
 pub const ACL_PERM_ALL: i32 =
     ACL_PERM_READ | ACL_PERM_WRITE | ACL_PERM_CREATE | ACL_PERM_DELETE | ACL_PERM_ADMIN;
 
-/// Persisted ZooKeeper / Keeper ACL entry stored durably with each znode.
+/// Persisted ACL entry stored durably with each tree node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acl {
     pub perms: i32,
@@ -66,15 +66,14 @@ impl Acl {
     }
 }
 
-/// Verified authentication identity bound to a durable Keeper session.
+/// Verified authentication identity bound to a durable QuasarTree session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AuthIdentity {
     pub scheme: String,
     pub id: String,
 }
 
-/// Computes the standard ZooKeeper `DigestAuthenticationProvider` SHA-1 base64 digest
-/// of `"user:password"`.
+/// Computes the legacy SHA-1 base64 digest of `"user:password"` for wire digest auth.
 #[allow(dead_code)]
 pub fn compute_digest_sha1(user: &str, password: &str) -> String {
     let raw = format!("{user}:{password}");
@@ -88,7 +87,7 @@ pub fn compute_digest_sha256(user: &str, password: &str) -> String {
     B64.encode(ring_digest(&RING_SHA256, raw.as_bytes()).as_ref())
 }
 
-/// Parses `HANZO_KEEPER_DIGEST_USERS` (`user:digest,user2:sha256:digest2`).
+/// Parses `HANZO_QUASAR_DIGEST_USERS` (`user:digest,user2:sha256:digest2`).
 /// Rejects malformed entries fail-closed.
 pub fn parse_digest_users(raw: &str) -> Result<HashMap<String, String>, String> {
     let mut out = HashMap::new();
@@ -98,12 +97,12 @@ pub fn parse_digest_users(raw: &str) -> Result<HashMap<String, String>, String> 
             continue;
         }
         let Some((user, expected)) = entry.split_once(':') else {
-            return Err("invalid HANZO_KEEPER_DIGEST_USERS entry: expected 'user:digest'".into());
+            return Err("invalid HANZO_QUASAR_DIGEST_USERS entry: expected 'user:digest'".into());
         };
         let user = user.trim();
         let expected = expected.trim();
         if user.is_empty() || expected.is_empty() {
-            return Err("invalid HANZO_KEEPER_DIGEST_USERS entry: empty user or digest".into());
+            return Err("invalid HANZO_QUASAR_DIGEST_USERS entry: empty user or digest".into());
         }
         validate_configured_digest(expected)?;
         out.insert(user.to_string(), expected.to_string());
@@ -115,7 +114,7 @@ fn validate_configured_digest(expected: &str) -> Result<(), String> {
     if let Some(b64) = expected.strip_prefix("sha256:") {
         let decoded = B64
             .decode(b64)
-            .map_err(|_| "invalid sha256 base64 digest in keeper auth config".to_string())?;
+            .map_err(|_| "invalid sha256 base64 digest in quasar_tree auth config".to_string())?;
         if decoded.len() != 32 {
             return Err("sha256 digest must decode to 32 bytes".into());
         }
@@ -124,7 +123,7 @@ fn validate_configured_digest(expected: &str) -> Result<(), String> {
     if let Some(b64) = expected.strip_prefix("sha1:") {
         let decoded = B64
             .decode(b64)
-            .map_err(|_| "invalid sha1 base64 digest in keeper auth config".to_string())?;
+            .map_err(|_| "invalid sha1 base64 digest in quasar_tree auth config".to_string())?;
         if decoded.len() != 20 {
             return Err("sha1 digest must decode to 20 bytes".into());
         }
@@ -132,28 +131,28 @@ fn validate_configured_digest(expected: &str) -> Result<(), String> {
     }
     let decoded = B64
         .decode(expected)
-        .map_err(|_| "invalid base64 digest in keeper auth config".to_string())?;
+        .map_err(|_| "invalid base64 digest in quasar_tree auth config".to_string())?;
     if decoded.len() != 20 && decoded.len() != 32 {
-        return Err("keeper digest must decode to 20 bytes (sha1) or 32 bytes (sha256)".into());
+        return Err("quasar_tree digest must decode to 20 bytes (sha1) or 32 bytes (sha256)".into());
     }
     Ok(())
 }
 
-/// Authentication and authorization configuration for [`KeeperAdapter`].
+/// Authentication and authorization configuration for [`QuasarTree`].
 #[derive(Clone, Default)]
-pub struct KeeperAuthConfig {
+pub struct QuasarTreeAuthConfig {
     /// Configured `digest` users (`username -> expected base64 sha1/sha256 digest`).
     pub digest_users: HashMap<String, String>,
     /// Optional native Hanzo IAM JWT/OIDC verifier (`daemon/src/auth.rs`) for `iam`/`bearer`.
     pub iam_verifier: Option<Arc<crate::auth::Verifier>>,
-    /// Strict default-deny mode for unauthenticated sessions (`HANZO_KEEPER_REQUIRE_AUTH`).
+    /// Strict default-deny mode for unauthenticated sessions (`HANZO_QUASAR_REQUIRE_AUTH`).
     /// Defaults to `true` whenever `digest_users` or `iam_verifier` is configured.
     pub require_auth: bool,
 }
 
-impl fmt::Debug for KeeperAuthConfig {
+impl fmt::Debug for QuasarTreeAuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeeperAuthConfig")
+        f.debug_struct("QuasarTreeAuthConfig")
             .field("digest_users_count", &self.digest_users.len())
             .field("iam_enabled", &self.iam_verifier.is_some())
             .field("require_auth", &self.require_auth)
@@ -161,7 +160,7 @@ impl fmt::Debug for KeeperAuthConfig {
     }
 }
 
-impl KeeperAuthConfig {
+impl QuasarTreeAuthConfig {
     #[allow(dead_code)]
     pub fn with_digest_users(digest_users: HashMap<String, String>) -> Self {
         let require_auth = !digest_users.is_empty();
@@ -176,28 +175,28 @@ impl KeeperAuthConfig {
         &self,
         user: &str,
         password: &str,
-    ) -> Result<Vec<AuthIdentity>, KeeperError> {
+    ) -> Result<Vec<AuthIdentity>, QuasarTreeError> {
         if user.is_empty() || password.is_empty() {
-            return Err(KeeperError::AuthFailed(
+            return Err(QuasarTreeError::AuthFailed(
                 "empty digest username or password".into(),
             ));
         }
         let Some(expected) = self.digest_users.get(user) else {
-            return Err(KeeperError::AuthFailed("unknown digest user".into()));
+            return Err(QuasarTreeError::AuthFailed("unknown digest user".into()));
         };
         let raw = format!("{user}:{password}");
         if let Some(b64) = expected.strip_prefix("sha256:") {
             let expected_bytes = B64
                 .decode(b64)
-                .map_err(|_| KeeperError::AuthFailed("malformed configured sha256 digest".into()))?;
+                .map_err(|_| QuasarTreeError::AuthFailed("malformed configured sha256 digest".into()))?;
             if expected_bytes.len() != 32 {
-                return Err(KeeperError::AuthFailed(
+                return Err(QuasarTreeError::AuthFailed(
                     "malformed configured sha256 digest length".into(),
                 ));
             }
             let actual = ring_digest(&RING_SHA256, raw.as_bytes());
             if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
-                return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+                return Err(QuasarTreeError::AuthFailed("digest credential mismatch".into()));
             }
             return Ok(vec![
                 AuthIdentity {
@@ -213,15 +212,15 @@ impl KeeperAuthConfig {
         if let Some(b64) = expected.strip_prefix("sha1:") {
             let expected_bytes = B64
                 .decode(b64)
-                .map_err(|_| KeeperError::AuthFailed("malformed configured sha1 digest".into()))?;
+                .map_err(|_| QuasarTreeError::AuthFailed("malformed configured sha1 digest".into()))?;
             if expected_bytes.len() != 20 {
-                return Err(KeeperError::AuthFailed(
+                return Err(QuasarTreeError::AuthFailed(
                     "malformed configured sha1 digest length".into(),
                 ));
             }
             let actual = ring_digest(&SHA1_FOR_LEGACY_USE_ONLY, raw.as_bytes());
             if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
-                return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+                return Err(QuasarTreeError::AuthFailed("digest credential mismatch".into()));
             }
             return Ok(vec![
                 AuthIdentity {
@@ -236,22 +235,22 @@ impl KeeperAuthConfig {
         }
         let expected_bytes = B64
             .decode(expected)
-            .map_err(|_| KeeperError::AuthFailed("malformed configured digest".into()))?;
+            .map_err(|_| QuasarTreeError::AuthFailed("malformed configured digest".into()))?;
         match expected_bytes.len() {
             20 => {
                 let actual = ring_digest(&SHA1_FOR_LEGACY_USE_ONLY, raw.as_bytes());
                 if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
-                    return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+                    return Err(QuasarTreeError::AuthFailed("digest credential mismatch".into()));
                 }
             }
             32 => {
                 let actual = ring_digest(&RING_SHA256, raw.as_bytes());
                 if !bool::from(expected_bytes.as_slice().ct_eq(actual.as_ref())) {
-                    return Err(KeeperError::AuthFailed("digest credential mismatch".into()));
+                    return Err(QuasarTreeError::AuthFailed("digest credential mismatch".into()));
                 }
             }
             _ => {
-                return Err(KeeperError::AuthFailed(
+                return Err(QuasarTreeError::AuthFailed(
                     "unsupported configured digest length".into(),
                 ));
             }
@@ -263,18 +262,18 @@ impl KeeperAuthConfig {
     }
 }
 
-/// Validates wire/API ACL lists and resolves ZooKeeper `auth` pseudo-scheme entries.
+/// Validates wire/API ACL lists and resolves `auth` pseudo-scheme entries.
 pub fn validate_and_resolve_acls(
     acls: &[Acl],
     session_identities: &[AuthIdentity],
-) -> Result<Vec<Acl>, KeeperError> {
+) -> Result<Vec<Acl>, QuasarTreeError> {
     if acls.is_empty() {
-        return Err(KeeperError::InvalidAcl("ACL list must not be empty".into()));
+        return Err(QuasarTreeError::InvalidAcl("ACL list must not be empty".into()));
     }
     let mut resolved = Vec::with_capacity(acls.len());
     for acl in acls {
         if acl.perms <= 0 || (acl.perms & !ACL_PERM_ALL) != 0 {
-            return Err(KeeperError::InvalidAcl(format!(
+            return Err(QuasarTreeError::InvalidAcl(format!(
                 "invalid ACL permission mask: {}",
                 acl.perms
             )));
@@ -282,14 +281,14 @@ pub fn validate_and_resolve_acls(
         let scheme = acl.scheme.trim();
         let id = acl.id.trim();
         if scheme.is_empty() {
-            return Err(KeeperError::InvalidAcl(
+            return Err(QuasarTreeError::InvalidAcl(
                 "ACL scheme must not be empty".into(),
             ));
         }
         match scheme {
             "world" => {
                 if id != "anyone" {
-                    return Err(KeeperError::InvalidAcl(format!(
+                    return Err(QuasarTreeError::InvalidAcl(format!(
                         "world ACL scheme requires id 'anyone', got {id:?}"
                     )));
                 }
@@ -297,7 +296,7 @@ pub fn validate_and_resolve_acls(
             }
             "auth" => {
                 if session_identities.is_empty() {
-                    return Err(KeeperError::InvalidAcl(
+                    return Err(QuasarTreeError::InvalidAcl(
                         "auth ACL scheme requires an authenticated session".into(),
                     ));
                 }
@@ -307,12 +306,12 @@ pub fn validate_and_resolve_acls(
             }
             "digest" => {
                 let Some((u, d)) = id.split_once(':') else {
-                    return Err(KeeperError::InvalidAcl(
+                    return Err(QuasarTreeError::InvalidAcl(
                         "digest ACL id must be 'user:digest'".into(),
                     ));
                 };
                 if u.is_empty() || d.is_empty() {
-                    return Err(KeeperError::InvalidAcl(
+                    return Err(QuasarTreeError::InvalidAcl(
                         "digest ACL id must have non-empty user and digest".into(),
                     ));
                 }
@@ -320,33 +319,33 @@ pub fn validate_and_resolve_acls(
             }
             "iam" | "bearer" => {
                 if id.is_empty() {
-                    return Err(KeeperError::InvalidAcl(
+                    return Err(QuasarTreeError::InvalidAcl(
                         "iam ACL id must not be empty".into(),
                     ));
                 }
                 resolved.push(Acl::new(acl.perms, "iam", id));
             }
             _ => {
-                return Err(KeeperError::InvalidAcl(format!(
+                return Err(QuasarTreeError::InvalidAcl(format!(
                     "unsupported ACL scheme: {scheme:?}"
                 )));
             }
         }
     }
     if resolved.is_empty() {
-        return Err(KeeperError::InvalidAcl(
+        return Err(QuasarTreeError::InvalidAcl(
             "resolved ACL list must not be empty".into(),
         ));
     }
     Ok(resolved)
 }
 
-fn generate_session_password() -> Result<[u8; SESSION_PASSWORD_LEN], KeeperError> {
+fn generate_session_password() -> Result<[u8; SESSION_PASSWORD_LEN], QuasarTreeError> {
     let rng = SystemRandom::new();
     let mut buf = [0u8; SESSION_PASSWORD_LEN];
     for _ in 0..4 {
         rng.fill(&mut buf).map_err(|_| {
-            KeeperError::Backend(BackendError::Internal(
+            QuasarTreeError::Backend(BackendError::Internal(
                 "CSPRNG failure generating session password".into(),
             ))
         })?;
@@ -354,7 +353,7 @@ fn generate_session_password() -> Result<[u8; SESSION_PASSWORD_LEN], KeeperError
             return Ok(buf);
         }
     }
-    Err(KeeperError::Backend(BackendError::Internal(
+    Err(QuasarTreeError::Backend(BackendError::Internal(
         "CSPRNG produced degenerate zero session password".into(),
     )))
 }
@@ -387,9 +386,9 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn validate_znode_path(path: &str) -> Result<String, KeeperError> {
+pub fn validate_znode_path(path: &str) -> Result<String, QuasarTreeError> {
     if path.is_empty() || !path.starts_with('/') {
-        return Err(KeeperError::BadArguments(format!(
+        return Err(QuasarTreeError::BadArguments(format!(
             "znode path must start with '/': {path:?}"
         )));
     }
@@ -397,13 +396,13 @@ pub fn validate_znode_path(path: &str) -> Result<String, KeeperError> {
         return Ok("/".to_string());
     }
     if path.ends_with('/') {
-        return Err(KeeperError::BadArguments(format!(
+        return Err(QuasarTreeError::BadArguments(format!(
             "znode path must not have trailing '/': {path:?}"
         )));
     }
     for seg in path[1..].split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(KeeperError::BadArguments(format!(
+            return Err(QuasarTreeError::BadArguments(format!(
                 "invalid znode path segment {seg:?} in {path:?}"
             )));
         }
@@ -411,10 +410,10 @@ pub fn validate_znode_path(path: &str) -> Result<String, KeeperError> {
     Ok(path.to_string())
 }
 
-fn parent_and_name(path: &str) -> Result<(String, String), KeeperError> {
+fn parent_and_name(path: &str) -> Result<(String, String), QuasarTreeError> {
     let norm = validate_znode_path(path)?;
     if norm == "/" {
-        return Err(KeeperError::BadArguments("root '/' has no parent".into()));
+        return Err(QuasarTreeError::BadArguments("root '/' has no parent".into()));
     }
     let idx = norm.rfind('/').unwrap();
     let parent = if idx == 0 {
@@ -426,7 +425,7 @@ fn parent_and_name(path: &str) -> Result<(String, String), KeeperError> {
     Ok((parent, name))
 }
 
-fn parent_and_name_for_create(path: &str, sequential: bool) -> Result<(String, String), KeeperError> {
+fn parent_and_name_for_create(path: &str, sequential: bool) -> Result<(String, String), QuasarTreeError> {
     if sequential {
         if path == "/" {
             return Ok(("/".to_string(), String::new()));
@@ -482,7 +481,7 @@ impl CreateMode {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ZNodeStat {
+pub struct QuasarTreeStat {
     pub czxid: i64,
     pub mzxid: i64,
     #[serde(default)]
@@ -498,7 +497,7 @@ pub struct ZNodeStat {
     pub num_children: i32,
 }
 
-fn stat_matches(actual: &ZNodeStat, want: &ZNodeStat) -> bool {
+fn stat_matches(actual: &QuasarTreeStat, want: &QuasarTreeStat) -> bool {
     (want.czxid == -1 || want.czxid == actual.czxid)
         && (want.mzxid == -1 || want.mzxid == actual.mzxid)
         && (want.ctime == -1 || want.ctime == actual.ctime)
@@ -515,7 +514,7 @@ fn stat_matches(actual: &ZNodeStat, want: &ZNodeStat) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredZNode {
     data: Vec<u8>,
-    stat: ZNodeStat,
+    stat: QuasarTreeStat,
     #[serde(default)]
     next_seq: u64,
     #[serde(default)]
@@ -523,14 +522,14 @@ struct StoredZNode {
 }
 
 impl StoredZNode {
-    fn encode(&self) -> Result<Vec<u8>, KeeperError> {
+    fn encode(&self) -> Result<Vec<u8>, QuasarTreeError> {
         serde_json::to_vec(self)
-            .map_err(|e| KeeperError::Backend(BackendError::Internal(format!("encode znode: {e}"))))
+            .map_err(|e| QuasarTreeError::Backend(BackendError::Internal(format!("encode znode: {e}"))))
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, KeeperError> {
+    fn decode(bytes: &[u8]) -> Result<Self, QuasarTreeError> {
         serde_json::from_slice(bytes)
-            .map_err(|e| KeeperError::Backend(BackendError::Internal(format!("decode znode: {e}"))))
+            .map_err(|e| QuasarTreeError::Backend(BackendError::Internal(format!("decode znode: {e}"))))
     }
 }
 
@@ -548,21 +547,21 @@ struct StoredSession {
 }
 
 impl StoredSession {
-    fn encode(&self) -> Result<Vec<u8>, KeeperError> {
+    fn encode(&self) -> Result<Vec<u8>, QuasarTreeError> {
         serde_json::to_vec(self).map_err(|e| {
-            KeeperError::Backend(BackendError::Internal(format!("encode session: {e}")))
+            QuasarTreeError::Backend(BackendError::Internal(format!("encode session: {e}")))
         })
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, KeeperError> {
+    fn decode(bytes: &[u8]) -> Result<Self, QuasarTreeError> {
         serde_json::from_slice(bytes).map_err(|e| {
-            KeeperError::Backend(BackendError::Internal(format!("decode session: {e}")))
+            QuasarTreeError::Backend(BackendError::Internal(format!("decode session: {e}")))
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeeperError {
+pub enum QuasarTreeError {
     NoNode(String),
     NoAuth(String),
     NodeExists(String),
@@ -580,36 +579,36 @@ pub enum KeeperError {
     Backend(BackendError),
 }
 
-impl fmt::Display for KeeperError {
+impl fmt::Display for QuasarTreeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoNode(p) => write!(f, "keeper: no node at {p}"),
-            Self::NoAuth(m) => write!(f, "keeper: not authenticated/authorized: {m}"),
-            Self::NodeExists(p) => write!(f, "keeper: node already exists at {p}"),
-            Self::NotEmpty(p) => write!(f, "keeper: node not empty at {p}"),
+            Self::NoNode(p) => write!(f, "quasar_tree: no node at {p}"),
+            Self::NoAuth(m) => write!(f, "quasar_tree: not authenticated/authorized: {m}"),
+            Self::NodeExists(p) => write!(f, "quasar_tree: node already exists at {p}"),
+            Self::NotEmpty(p) => write!(f, "quasar_tree: node not empty at {p}"),
             Self::BadVersion {
                 path,
                 expected,
                 actual,
             } => write!(
                 f,
-                "keeper: bad version at {path}: expected {expected}, actual {actual}"
+                "quasar_tree: bad version at {path}: expected {expected}, actual {actual}"
             ),
             Self::NoChildrenForEphemerals(p) => {
-                write!(f, "keeper: ephemeral parent {p} cannot have children")
+                write!(f, "quasar_tree: ephemeral parent {p} cannot have children")
             }
-            Self::SessionExpired(id) => write!(f, "keeper: session {id} expired or missing"),
-            Self::InvalidAcl(m) => write!(f, "keeper: invalid ACL: {m}"),
-            Self::AuthFailed(m) => write!(f, "keeper: authentication failed: {m}"),
-            Self::BadArguments(m) => write!(f, "keeper: bad arguments: {m}"),
-            Self::Backend(e) => write!(f, "keeper backend: {e}"),
+            Self::SessionExpired(id) => write!(f, "quasar_tree: session {id} expired or missing"),
+            Self::InvalidAcl(m) => write!(f, "quasar_tree: invalid ACL: {m}"),
+            Self::AuthFailed(m) => write!(f, "quasar_tree: authentication failed: {m}"),
+            Self::BadArguments(m) => write!(f, "quasar_tree: bad arguments: {m}"),
+            Self::Backend(e) => write!(f, "quasar_tree backend: {e}"),
         }
     }
 }
 
-impl std::error::Error for KeeperError {}
+impl std::error::Error for QuasarTreeError {}
 
-impl From<BackendError> for KeeperError {
+impl From<BackendError> for QuasarTreeError {
     fn from(e: BackendError) -> Self {
         Self::Backend(e)
     }
@@ -631,14 +630,14 @@ pub enum WatchEventType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeeperWatchEvent {
+pub struct QuasarTreeWatchEvent {
     pub event_type: WatchEventType,
     pub path: String,
     pub zxid: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeeperOp {
+pub enum QuasarTreeOp {
     Create {
         path: String,
         data: Vec<u8>,
@@ -682,14 +681,14 @@ pub enum KeeperOp {
     },
     CheckStat {
         path: String,
-        stat: ZNodeStat,
+        stat: QuasarTreeStat,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeeperOpResult {
-    Create { path: String, stat: ZNodeStat },
-    Set { stat: ZNodeStat },
+pub enum QuasarTreeOpResult {
+    Create { path: String, stat: QuasarTreeStat },
+    Set { stat: QuasarTreeStat },
     Delete,
     Check,
 }
@@ -727,10 +726,10 @@ impl ManifestPartCommitment {
 }
 
 enum WatchSink {
-    Oneshot(oneshot::Sender<KeeperWatchEvent>),
+    Oneshot(oneshot::Sender<QuasarTreeWatchEvent>),
     Session {
         session_id: i64,
-        tx: mpsc::UnboundedSender<KeeperWatchEvent>,
+        tx: mpsc::UnboundedSender<QuasarTreeWatchEvent>,
     },
 }
 
@@ -750,7 +749,7 @@ impl WatchRegistry {
         }
     }
 
-    fn register(&mut self, path: &str, kind: WatchKind) -> oneshot::Receiver<KeeperWatchEvent> {
+    fn register(&mut self, path: &str, kind: WatchKind) -> oneshot::Receiver<QuasarTreeWatchEvent> {
         let (tx, rx) = oneshot::channel();
         self.by_path
             .entry(path.to_string())
@@ -767,10 +766,10 @@ impl WatchRegistry {
         session_id: i64,
         path: &str,
         kind: WatchKind,
-        tx: mpsc::UnboundedSender<KeeperWatchEvent>,
+        tx: mpsc::UnboundedSender<QuasarTreeWatchEvent>,
     ) {
         let entries = self.by_path.entry(path.to_string()).or_default();
-        // Deduplicate per (session_id, path, kind) like ZooKeeper/ClickHouse Keeper.
+        // Deduplicate per (session_id, path, kind).
         for e in entries.iter_mut() {
             if e.kind == kind {
                 if let WatchSink::Session {
@@ -864,7 +863,7 @@ impl WatchRegistry {
                 ),
             };
             if matches {
-                let ev = KeeperWatchEvent {
+                let ev = QuasarTreeWatchEvent {
                     event_type,
                     path: path.to_string(),
                     zxid,
@@ -896,12 +895,12 @@ impl WatchRegistry {
     }
 }
 
-/// LP-0400 Keeper-compatible protocol adapter backed directly by Quasar's finalized log.
-pub struct KeeperAdapter {
+/// LP-0400 hierarchical coordination tree backed directly by Quasar's finalized log.
+pub struct QuasarTree {
     backend: Arc<dyn StorageBackend>,
-    auth_config: KeeperAuthConfig,
+    auth_config: QuasarTreeAuthConfig,
     watches: Arc<Mutex<WatchRegistry>>,
-    finalized_events_tx: broadcast::Sender<KeeperWatchEvent>,
+    finalized_events_tx: broadcast::Sender<QuasarTreeWatchEvent>,
     last_committed_zxid: Arc<AtomicI64>,
     barrier_notify: Arc<Notify>,
     watch_task: Mutex<Option<JoinHandle<()>>>,
@@ -940,17 +939,17 @@ struct Ephemeral {
     revision: i64,
 }
 
-impl KeeperAdapter {
-    /// Opens an LP-0400 Keeper adapter over `backend` with default (permissive local) auth config.
-    pub async fn start(backend: Arc<dyn StorageBackend>) -> Result<Arc<Self>, KeeperError> {
-        Self::start_with_auth(backend, KeeperAuthConfig::default()).await
+impl QuasarTree {
+    /// Opens an LP-0400 QuasarTree over `backend` with default (permissive local) auth config.
+    pub async fn start(backend: Arc<dyn StorageBackend>) -> Result<Arc<Self>, QuasarTreeError> {
+        Self::start_with_auth(backend, QuasarTreeAuthConfig::default()).await
     }
 
-    /// Opens an LP-0400 Keeper adapter over `backend` with explicit authentication & ACL policy.
+    /// Opens an LP-0400 QuasarTree over `backend` with explicit authentication & ACL policy.
     pub async fn start_with_auth(
         backend: Arc<dyn StorageBackend>,
-        auth_config: KeeperAuthConfig,
-    ) -> Result<Arc<Self>, KeeperError> {
+        auth_config: QuasarTreeAuthConfig,
+    ) -> Result<Arc<Self>, QuasarTreeError> {
         const BOOT_READ_TIMEOUT: Duration = Duration::from_secs(2);
         let cur_rev = match tokio::time::timeout(BOOT_READ_TIMEOUT, backend.current_revision()).await
         {
@@ -958,14 +957,14 @@ impl KeeperAdapter {
             Ok(Err(e)) => {
                 let local_rev = backend.status().current_revision;
                 eprintln!(
-                    "hanzod ha keeper: initial linearizable revision read deferred on follower boot (using local rev={local_rev}): {e}"
+                    "hanzod ha quasar_tree: initial linearizable revision read deferred on follower boot (using local rev={local_rev}): {e}"
                 );
                 local_rev
             }
             Err(_) => {
                 let local_rev = backend.status().current_revision;
                 eprintln!(
-                    "hanzod ha keeper: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9182 binds promptly"
+                    "hanzod ha quasar_tree: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9182 binds promptly"
                 );
                 local_rev
             }
@@ -1010,7 +1009,7 @@ impl KeeperAdapter {
         }
         if let Some(e) = root_err {
             eprintln!(
-                "hanzod ha keeper: deferring root znode init after transient boot error (keeping :2379/:9182 live): {e}"
+                "hanzod ha quasar_tree: deferring root znode init after transient boot error (keeping :9182 live): {e}"
             );
             let adapter_bg = Arc::clone(&adapter);
             tokio::spawn(async move {
@@ -1026,7 +1025,7 @@ impl KeeperAdapter {
         let start_from = cur_rev.saturating_add(1);
         let mut wr = adapter.backend.watch(start_from).await;
         if let Some(err) = wr.error {
-            return Err(KeeperError::Backend(err));
+            return Err(QuasarTreeError::Backend(err));
         }
 
         let w_reg = Arc::clone(&watches);
@@ -1042,7 +1041,7 @@ impl KeeperAdapter {
         Ok(adapter)
     }
 
-    pub fn subscribe_finalized_events(&self) -> broadcast::Receiver<KeeperWatchEvent> {
+    pub fn subscribe_finalized_events(&self) -> broadcast::Receiver<QuasarTreeWatchEvent> {
         self.finalized_events_tx.subscribe()
     }
 
@@ -1057,8 +1056,8 @@ impl KeeperAdapter {
     }
 
     /// Seeds `/keeper`, `/keeper/api_version`, and `/keeper/feature_flags` (`[0xFF, 0xE0]`)
-    /// idempotently so ClickHouse Datastore feature detection matches `quasarkeeper`.
-    pub async fn ensure_keeper_system_nodes(&self) -> Result<(), KeeperError> {
+    /// idempotently for Hanzo Datastore `QuasarClient` wire feature negotiation.
+    pub async fn ensure_system_nodes(&self) -> Result<(), QuasarTreeError> {
         let system_nodes: [(&str, &[u8]); 3] = [
             ("/keeper", &[]),
             ("/keeper/api_version", b"1"),
@@ -1075,14 +1074,14 @@ impl KeeperAdapter {
                 )
                 .await
             {
-                Ok(_) | Err(KeeperError::NodeExists(_)) => {}
+                Ok(_) | Err(QuasarTreeError::NodeExists(_)) => {}
                 Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
-    pub fn auth_config(&self) -> &KeeperAuthConfig {
+    pub fn auth_config(&self) -> &QuasarTreeAuthConfig {
         &self.auth_config
     }
 
@@ -1113,7 +1112,7 @@ impl KeeperAdapter {
         session_id: i64,
         path: &str,
         kind: WatchKind,
-        tx: mpsc::UnboundedSender<KeeperWatchEvent>,
+        tx: mpsc::UnboundedSender<QuasarTreeWatchEvent>,
     ) {
         if let Ok(norm) = validate_znode_path(path) {
             self.watches
@@ -1150,14 +1149,22 @@ impl KeeperAdapter {
         self.watches.lock().unwrap().unregister_session(session_id);
     }
 
-    pub async fn is_session_alive(&self, session_id: i64) -> Result<bool, KeeperError> {
+    pub async fn is_session_alive(&self, session_id: i64) -> Result<bool, QuasarTreeError> {
         Ok(match self.load_session(session_id).await? {
             Some((sess, _)) => sess.expires_at_ms > now_millis(),
             None => false,
         })
     }
 
-    pub async fn znode_stats_summary(&self) -> Result<(usize, usize), KeeperError> {
+    #[cfg(test)]
+    pub(crate) async fn session_expires_at_ms(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<u64>, QuasarTreeError> {
+        Ok(self.load_session(session_id).await?.map(|(s, _)| s.expires_at_ms))
+    }
+
+    pub async fn znode_stats_summary(&self) -> Result<(usize, usize), QuasarTreeError> {
         let (_, znode_kvs) = self
             .backend
             .list(
@@ -1185,7 +1192,7 @@ impl KeeperAdapter {
 
     /// LP-0400 §3 / §Security 9 read-after-write barrier: waits until Quasar
     /// linearizable read confirms cluster finality and local committed zxid >= `min_zxid`.
-    pub async fn read_barrier(&self, min_zxid: Option<i64>) -> Result<i64, KeeperError> {
+    pub async fn read_barrier(&self, min_zxid: Option<i64>) -> Result<i64, QuasarTreeError> {
         let rev = self.backend.current_revision().await?;
         let mut cur = self.last_committed_zxid.fetch_max(rev, Ordering::AcqRel).max(rev);
         if let Some(target) = min_zxid {
@@ -1200,8 +1207,8 @@ impl KeeperAdapter {
                     break;
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return Err(KeeperError::Backend(BackendError::Internal(format!(
-                        "keeper read barrier timed out waiting for zxid {target} (at {cur})"
+                    return Err(QuasarTreeError::Backend(BackendError::Internal(format!(
+                        "quasar_tree read barrier timed out waiting for zxid {target} (at {cur})"
                     ))));
                 }
                 let _ = tokio::time::timeout(
@@ -1216,7 +1223,7 @@ impl KeeperAdapter {
 
     fn dispatch_finalized_batch(
         watches: &Arc<Mutex<WatchRegistry>>,
-        finalized_events_tx: &broadcast::Sender<KeeperWatchEvent>,
+        finalized_events_tx: &broadcast::Sender<QuasarTreeWatchEvent>,
         zxid_atomic: &Arc<AtomicI64>,
         barrier_notify: &Arc<Notify>,
         batch: EventBatch,
@@ -1235,7 +1242,7 @@ impl KeeperAdapter {
             }
             if ev.create {
                 reg.fire(zpath, WatchEventType::NodeCreated, zxid);
-                let _ = finalized_events_tx.send(KeeperWatchEvent {
+                let _ = finalized_events_tx.send(QuasarTreeWatchEvent {
                     event_type: WatchEventType::NodeCreated,
                     path: zpath.to_string(),
                     zxid,
@@ -1247,7 +1254,7 @@ impl KeeperAdapter {
                 }
             } else if ev.delete {
                 reg.fire(zpath, WatchEventType::NodeDeleted, zxid);
-                let _ = finalized_events_tx.send(KeeperWatchEvent {
+                let _ = finalized_events_tx.send(QuasarTreeWatchEvent {
                     event_type: WatchEventType::NodeDeleted,
                     path: zpath.to_string(),
                     zxid,
@@ -1273,7 +1280,7 @@ impl KeeperAdapter {
                 };
                 if data_changed {
                     reg.fire(zpath, WatchEventType::NodeDataChanged, zxid);
-                    let _ = finalized_events_tx.send(KeeperWatchEvent {
+                    let _ = finalized_events_tx.send(QuasarTreeWatchEvent {
                         event_type: WatchEventType::NodeDataChanged,
                         path: zpath.to_string(),
                         zxid,
@@ -1290,14 +1297,14 @@ impl KeeperAdapter {
         barrier_notify.notify_waiters();
     }
 
-    async fn ensure_root_initialized(&self) -> Result<(), KeeperError> {
+    async fn ensure_root_initialized(&self) -> Result<(), QuasarTreeError> {
         let (_, existing) = self.backend.get(&znode_key("/"), 0, false).await?;
         if existing.is_some() {
             return Ok(());
         }
         let root = StoredZNode {
             data: Vec::new(),
-            stat: ZNodeStat {
+            stat: QuasarTreeStat {
                 czxid: 1,
                 mzxid: 1,
                 pzxid: 1,
@@ -1316,14 +1323,14 @@ impl KeeperAdapter {
                 Ok(())
             }
             Err(BackendError::KeyExists) => Ok(()),
-            Err(e) => Err(KeeperError::Backend(e)),
+            Err(e) => Err(QuasarTreeError::Backend(e)),
         }
     }
 
     async fn load_znode_with_rev(
         &self,
         path: &str,
-    ) -> Result<(i64, Option<(StoredZNode, KeyValue)>), KeeperError> {
+    ) -> Result<(i64, Option<(StoredZNode, KeyValue)>), QuasarTreeError> {
         let (rev, kv_opt) = self.backend.get(&znode_key(path), 0, false).await?;
         let zxid = self
             .last_committed_zxid
@@ -1347,11 +1354,11 @@ impl KeeperAdapter {
         Ok((zxid, Some((node, kv))))
     }
 
-    async fn load_znode(&self, path: &str) -> Result<Option<(StoredZNode, KeyValue)>, KeeperError> {
+    async fn load_znode(&self, path: &str) -> Result<Option<(StoredZNode, KeyValue)>, QuasarTreeError> {
         Ok(self.load_znode_with_rev(path).await?.1)
     }
 
-    async fn load_session(&self, session_id: i64) -> Result<Option<(StoredSession, KeyValue)>, KeeperError> {
+    async fn load_session(&self, session_id: i64) -> Result<Option<(StoredSession, KeyValue)>, QuasarTreeError> {
         let (_, kv_opt) = self.backend.get(&session_key(session_id), 0, false).await?;
         let Some(kv) = kv_opt else {
             return Ok(None);
@@ -1362,7 +1369,7 @@ impl KeeperAdapter {
 
     // ── Session Management & Authentication ──────────────────────────────────
 
-    pub async fn create_session(&self, ttl: Duration) -> Result<SessionHandle, KeeperError> {
+    pub async fn create_session(&self, ttl: Duration) -> Result<SessionHandle, QuasarTreeError> {
         let ttl_ms = ttl.as_millis().max(1000) as u64;
         let lease_secs = ttl.as_secs().max(1) as i64;
         let password = generate_session_password()?;
@@ -1394,7 +1401,7 @@ impl KeeperAdapter {
                     });
                 }
                 Err(BackendError::KeyExists) => candidate += 1,
-                Err(e) => return Err(KeeperError::Backend(e)),
+                Err(e) => return Err(QuasarTreeError::Backend(e)),
             }
         }
     }
@@ -1406,9 +1413,9 @@ impl KeeperAdapter {
         session_id: i64,
         password: [u8; SESSION_PASSWORD_LEN],
         ttl: Duration,
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         if session_id <= 0 {
-            return Err(KeeperError::BadArguments(
+            return Err(QuasarTreeError::BadArguments(
                 "session_id must be positive".into(),
             ));
         }
@@ -1452,7 +1459,7 @@ impl KeeperAdapter {
                 }
                 self.read_barrier(None).await
             }
-            Err(e) => Err(KeeperError::Backend(e)),
+            Err(e) => Err(QuasarTreeError::Backend(e)),
         }
     }
 
@@ -1464,12 +1471,12 @@ impl KeeperAdapter {
         session_id: i64,
         password: &[u8],
         ttl: Duration,
-    ) -> Result<SessionHandle, KeeperError> {
+    ) -> Result<SessionHandle, QuasarTreeError> {
         if session_id <= 0
             || password.len() != SESSION_PASSWORD_LEN
             || password.iter().all(|&b| b == 0)
         {
-            return Err(KeeperError::SessionExpired(session_id));
+            return Err(QuasarTreeError::SessionExpired(session_id));
         }
         let presented_hash = sha256(password);
         let ttl_ms = ttl.as_millis().max(1000) as u64;
@@ -1477,13 +1484,13 @@ impl KeeperAdapter {
 
         for attempt in 0..4u32 {
             let Some((mut sess, kv)) = self.load_session(session_id).await? else {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             };
             if sess.expires_at_ms <= now_millis() || sess.password_hash.len() != 32 {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             }
             if !bool::from(sess.password_hash.as_slice().ct_eq(&presented_hash)) {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             }
             sess.ttl_ms = ttl_ms;
             sess.expires_at_ms = now_millis().saturating_add(ttl_ms);
@@ -1509,21 +1516,21 @@ impl KeeperAdapter {
             }
             tokio::time::sleep(Duration::from_millis(2 + attempt as u64 * 2)).await;
         }
-        Err(KeeperError::SessionExpired(session_id))
+        Err(QuasarTreeError::SessionExpired(session_id))
     }
 
     /// Verifies client credentials (`digest`, `iam`, `bearer`) and durably binds
     /// the verified identity(ies) onto the session in Quasar. Fails closed with
-    /// `KeeperError::AuthFailed` on empty, malformed, unknown, or invalid credentials.
+    /// `QuasarTreeError::AuthFailed` on empty, malformed, unknown, or invalid credentials.
     pub async fn authenticate_session(
         &self,
         session_id: i64,
         scheme: &str,
         credentials: &[u8],
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         let scheme = scheme.trim();
         if scheme.is_empty() || credentials.is_empty() {
-            return Err(KeeperError::AuthFailed(
+            return Err(QuasarTreeError::AuthFailed(
                 "empty auth scheme or credentials".into(),
             ));
         }
@@ -1531,9 +1538,9 @@ impl KeeperAdapter {
         let verified_ids = match scheme {
             "digest" => {
                 let cred_str = std::str::from_utf8(credentials)
-                    .map_err(|_| KeeperError::AuthFailed("non-UTF8 digest credentials".into()))?;
+                    .map_err(|_| QuasarTreeError::AuthFailed("non-UTF8 digest credentials".into()))?;
                 let Some((user, pass)) = cred_str.split_once(':') else {
-                    return Err(KeeperError::AuthFailed(
+                    return Err(QuasarTreeError::AuthFailed(
                         "digest credentials must be 'user:password'".into(),
                     ));
                 };
@@ -1541,12 +1548,12 @@ impl KeeperAdapter {
             }
             "iam" | "bearer" => {
                 let Some(verifier) = &self.auth_config.iam_verifier else {
-                    return Err(KeeperError::AuthFailed(
+                    return Err(QuasarTreeError::AuthFailed(
                         "IAM verifier is not configured".into(),
                     ));
                 };
                 let raw = std::str::from_utf8(credentials)
-                    .map_err(|_| KeeperError::AuthFailed("non-UTF8 bearer token".into()))?
+                    .map_err(|_| QuasarTreeError::AuthFailed("non-UTF8 bearer token".into()))?
                     .trim();
                 let token = raw
                     .strip_prefix("Bearer ")
@@ -1555,15 +1562,15 @@ impl KeeperAdapter {
                     .trim()
                     .to_string();
                 if token.is_empty() {
-                    return Err(KeeperError::AuthFailed("empty bearer token".into()));
+                    return Err(QuasarTreeError::AuthFailed("empty bearer token".into()));
                 }
                 let verifier = Arc::clone(verifier);
                 let principal = tokio::task::spawn_blocking(move || verifier.verify(&token))
                     .await
                     .map_err(|e| {
-                        KeeperError::AuthFailed(format!("IAM verifier task failed: {e}"))
+                        QuasarTreeError::AuthFailed(format!("IAM verifier task failed: {e}"))
                     })?
-                    .map_err(|e| KeeperError::AuthFailed(format!("IAM token rejected: {e}")))?;
+                    .map_err(|e| QuasarTreeError::AuthFailed(format!("IAM token rejected: {e}")))?;
 
                 let mut ids = vec![AuthIdentity {
                     scheme: "iam".to_string(),
@@ -1578,7 +1585,7 @@ impl KeeperAdapter {
                 ids
             }
             _ => {
-                return Err(KeeperError::AuthFailed(format!(
+                return Err(QuasarTreeError::AuthFailed(format!(
                     "unsupported auth scheme: {scheme:?}"
                 )));
             }
@@ -1586,10 +1593,10 @@ impl KeeperAdapter {
 
         for attempt in 0..8u32 {
             let Some((mut sess, kv)) = self.load_session(session_id).await? else {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             };
             if sess.expires_at_ms <= now_millis() {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             }
             for ident in &verified_ids {
                 if !sess.auth_ids.contains(ident) {
@@ -1612,7 +1619,7 @@ impl KeeperAdapter {
             }
             tokio::time::sleep(Duration::from_millis(2 + attempt as u64 * 2)).await;
         }
-        Err(KeeperError::Backend(BackendError::Internal(
+        Err(QuasarTreeError::Backend(BackendError::Internal(
             "concurrent modification persisting session auth identity".into(),
         )))
     }
@@ -1620,12 +1627,12 @@ impl KeeperAdapter {
     pub async fn session_identities(
         &self,
         session_id: i64,
-    ) -> Result<Vec<AuthIdentity>, KeeperError> {
+    ) -> Result<Vec<AuthIdentity>, QuasarTreeError> {
         let Some((sess, _)) = self.load_session(session_id).await? else {
-            return Err(KeeperError::SessionExpired(session_id));
+            return Err(QuasarTreeError::SessionExpired(session_id));
         };
         if sess.expires_at_ms <= now_millis() {
-            return Err(KeeperError::SessionExpired(session_id));
+            return Err(QuasarTreeError::SessionExpired(session_id));
         }
         Ok(sess.auth_ids)
     }
@@ -1633,7 +1640,7 @@ impl KeeperAdapter {
     async fn load_session_identities(
         &self,
         session_id: Option<i64>,
-    ) -> Result<Vec<AuthIdentity>, KeeperError> {
+    ) -> Result<Vec<AuthIdentity>, QuasarTreeError> {
         match session_id {
             Some(sid) => self.session_identities(sid).await,
             None => Ok(Vec::new()),
@@ -1646,9 +1653,9 @@ impl KeeperAdapter {
         acls: &[Acl],
         identities: &[AuthIdentity],
         required_any_of: i32,
-    ) -> Result<(), KeeperError> {
+    ) -> Result<(), QuasarTreeError> {
         if self.auth_config.require_auth && identities.is_empty() {
-            return Err(KeeperError::NoAuth(format!(
+            return Err(QuasarTreeError::NoAuth(format!(
                 "authentication required for {path}"
             )));
         }
@@ -1668,7 +1675,7 @@ impl KeeperAdapter {
                 }
             }
         }
-        Err(KeeperError::NoAuth(format!(
+        Err(QuasarTreeError::NoAuth(format!(
             "insufficient ACL permissions ({required_any_of:#x}) for {path}"
         )))
     }
@@ -1677,15 +1684,15 @@ impl KeeperAdapter {
         &self,
         session_id: i64,
         ttl: Duration,
-    ) -> Result<(), KeeperError> {
+    ) -> Result<(), QuasarTreeError> {
         let ttl_ms = ttl.as_millis().max(1000) as u64;
         let lease_secs = ttl.as_secs().max(1) as i64;
         for attempt in 0..4u32 {
             let Some((mut sess, kv)) = self.load_session(session_id).await? else {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             };
             if sess.expires_at_ms <= now_millis() {
-                return Err(KeeperError::SessionExpired(session_id));
+                return Err(QuasarTreeError::SessionExpired(session_id));
             }
             sess.ttl_ms = ttl_ms;
             sess.expires_at_ms = now_millis().saturating_add(ttl_ms);
@@ -1704,12 +1711,12 @@ impl KeeperAdapter {
             }
             tokio::time::sleep(Duration::from_millis(2 + attempt as u64 * 2)).await;
         }
-        Err(KeeperError::SessionExpired(session_id))
+        Err(QuasarTreeError::SessionExpired(session_id))
     }
 
     /// Closes a session and atomically deletes all ephemeral znodes it owns in a single
     /// Quasar finalized batch.
-    pub async fn close_session(&self, session_id: i64) -> Result<i64, KeeperError> {
+    pub async fn close_session(&self, session_id: i64) -> Result<i64, QuasarTreeError> {
         let (rev, _) = self.close_session_with_paths(session_id).await?;
         Ok(rev)
     }
@@ -1718,15 +1725,15 @@ impl KeeperAdapter {
     pub async fn close_session_with_paths(
         &self,
         session_id: i64,
-    ) -> Result<(i64, Vec<String>), KeeperError> {
+    ) -> Result<(i64, Vec<String>), QuasarTreeError> {
         self.destroy_session(session_id, None)
             .await?
-            .ok_or(KeeperError::SessionExpired(session_id))
+            .ok_or(QuasarTreeError::SessionExpired(session_id))
     }
 
     /// Reaps any expired sessions whose `expires_at_ms <= now` (or whose backing lease
     /// expired), deleting all owned ephemeral znodes atomically through Quasar.
-    pub async fn reap_expired_sessions(&self) -> Result<Vec<i64>, KeeperError> {
+    pub async fn reap_expired_sessions(&self) -> Result<Vec<i64>, QuasarTreeError> {
         let reaped = self.reap_expired_sessions_with_paths().await?;
         Ok(reaped.into_iter().map(|(sid, _)| sid).collect())
     }
@@ -1738,7 +1745,7 @@ impl KeeperAdapter {
     /// After a pass that left a session behind the next one waits [`REAP_RETRY`].
     pub async fn reap_expired_sessions_with_paths(
         &self,
-    ) -> Result<Vec<(i64, Vec<String>)>, KeeperError> {
+    ) -> Result<Vec<(i64, Vec<String>)>, QuasarTreeError> {
         let mut last = self.reaped.lock().await;
         let now = now_millis();
         let (_, sess_kvs) = self
@@ -1788,7 +1795,7 @@ impl KeeperAdapter {
     }
 
     /// The ephemeral znodes by the session that owns them.
-    async fn ephemerals(&self) -> Result<HashMap<i64, Vec<Ephemeral>>, KeeperError> {
+    async fn ephemerals(&self) -> Result<HashMap<i64, Vec<Ephemeral>>, QuasarTreeError> {
         #[cfg(test)]
         self.sweeps.fetch_add(1, Ordering::Relaxed);
         let (_, kvs) = self
@@ -1818,7 +1825,7 @@ impl KeeperAdapter {
         &self,
         session_id: i64,
         observed: Option<i64>,
-    ) -> Result<Option<BatchOp>, KeeperError> {
+    ) -> Result<Option<BatchOp>, QuasarTreeError> {
         let Some((sess, kv)) = self.load_session(session_id).await? else {
             // The session might reopen before the orphan cleanup commits.
             return Ok(Some(BatchOp::CheckRev {
@@ -1844,7 +1851,7 @@ impl KeeperAdapter {
         &self,
         session_id: i64,
         expired: Option<(i64, Vec<Ephemeral>)>,
-    ) -> Result<Option<(i64, Vec<String>)>, KeeperError> {
+    ) -> Result<Option<(i64, Vec<String>)>, QuasarTreeError> {
         const MAX_CAS_RETRIES: u32 = 8;
         let (observed, mut found) = expired.unzip();
         for attempt in 0..MAX_CAS_RETRIES {
@@ -1895,7 +1902,7 @@ impl KeeperAdapter {
             }
             tokio::time::sleep(Duration::from_millis(2 + (attempt as u64 * 3))).await;
         }
-        Err(KeeperError::Backend(BackendError::Internal(
+        Err(QuasarTreeError::Backend(BackendError::Internal(
             "concurrent modification during session cleanup".into(),
         )))
     }
@@ -1908,7 +1915,7 @@ impl KeeperAdapter {
         data: Vec<u8>,
         mode: CreateMode,
         session_id: Option<i64>,
-    ) -> Result<(String, ZNodeStat, i64), KeeperError> {
+    ) -> Result<(String, QuasarTreeStat, i64), QuasarTreeError> {
         self.create_with_acl(path, data, mode, vec![Acl::world_anyone_all()], session_id)
             .await
     }
@@ -1920,10 +1927,10 @@ impl KeeperAdapter {
         mode: CreateMode,
         acls: Vec<Acl>,
         session_id: Option<i64>,
-    ) -> Result<(String, ZNodeStat, i64), KeeperError> {
+    ) -> Result<(String, QuasarTreeStat, i64), QuasarTreeError> {
         let (results, zxid) = self
             .multi(
-                vec![KeeperOp::Create {
+                vec![QuasarTreeOp::Create {
                     path: path.to_string(),
                     data,
                     mode,
@@ -1933,7 +1940,7 @@ impl KeeperAdapter {
             )
             .await?;
         match results.into_iter().next() {
-            Some(KeeperOpResult::Create { path, stat }) => Ok((path, stat, zxid)),
+            Some(QuasarTreeOpResult::Create { path, stat }) => Ok((path, stat, zxid)),
             _ => unreachable!("single create must yield single Create result"),
         }
     }
@@ -1943,7 +1950,7 @@ impl KeeperAdapter {
         path: &str,
         data: Vec<u8>,
         expected_version: i32,
-    ) -> Result<(ZNodeStat, i64), KeeperError> {
+    ) -> Result<(QuasarTreeStat, i64), QuasarTreeError> {
         self.set_for_session(path, data, expected_version, None)
             .await
     }
@@ -1954,10 +1961,10 @@ impl KeeperAdapter {
         data: Vec<u8>,
         expected_version: i32,
         session_id: Option<i64>,
-    ) -> Result<(ZNodeStat, i64), KeeperError> {
+    ) -> Result<(QuasarTreeStat, i64), QuasarTreeError> {
         let (results, zxid) = self
             .multi(
-                vec![KeeperOp::Set {
+                vec![QuasarTreeOp::Set {
                     path: path.to_string(),
                     data,
                     version: expected_version,
@@ -1966,12 +1973,12 @@ impl KeeperAdapter {
             )
             .await?;
         match results.into_iter().next() {
-            Some(KeeperOpResult::Set { stat }) => Ok((stat, zxid)),
+            Some(QuasarTreeOpResult::Set { stat }) => Ok((stat, zxid)),
             _ => unreachable!("single set must yield single Set result"),
         }
     }
 
-    pub async fn delete(&self, path: &str, expected_version: i32) -> Result<i64, KeeperError> {
+    pub async fn delete(&self, path: &str, expected_version: i32) -> Result<i64, QuasarTreeError> {
         self.delete_for_session(path, expected_version, None).await
     }
 
@@ -1980,10 +1987,10 @@ impl KeeperAdapter {
         path: &str,
         expected_version: i32,
         session_id: Option<i64>,
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         let (_, zxid) = self
             .multi(
-                vec![KeeperOp::Delete {
+                vec![QuasarTreeOp::Delete {
                     path: path.to_string(),
                     version: expected_version,
                 }],
@@ -1998,17 +2005,17 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-    ) -> Result<(Vec<Acl>, ZNodeStat, i64), KeeperError> {
+    ) -> Result<(Vec<Acl>, QuasarTreeStat, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ | ACL_PERM_ADMIN)?;
         Ok((node.acls, node.stat, zxid))
@@ -2021,7 +2028,7 @@ impl KeeperAdapter {
         acls: Vec<Acl>,
         expected_aversion: i32,
         session_id: Option<i64>,
-    ) -> Result<(ZNodeStat, i64), KeeperError> {
+    ) -> Result<(QuasarTreeStat, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let resolved = validate_and_resolve_acls(&acls, &identities)?;
@@ -2030,15 +2037,15 @@ impl KeeperAdapter {
         for attempt in 0..MAX_CAS_RETRIES {
             let Some((mut node, kv)) = self.load_znode(&norm).await? else {
                 if self.auth_config.require_auth && identities.is_empty() {
-                    return Err(KeeperError::NoAuth(format!(
+                    return Err(QuasarTreeError::NoAuth(format!(
                         "authentication required for {norm}"
                     )));
                 }
-                return Err(KeeperError::NoNode(norm));
+                return Err(QuasarTreeError::NoNode(norm));
             };
             self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_ADMIN)?;
             if expected_aversion != -1 && node.stat.aversion != expected_aversion {
-                return Err(KeeperError::BadVersion {
+                return Err(QuasarTreeError::BadVersion {
                     path: norm,
                     expected: expected_aversion,
                     actual: node.stat.aversion,
@@ -2056,7 +2063,7 @@ impl KeeperAdapter {
             }
             tokio::time::sleep(Duration::from_millis(1 + ((attempt as u64) % 5))).await;
         }
-        Err(KeeperError::Backend(BackendError::Internal(
+        Err(QuasarTreeError::Backend(BackendError::Internal(
             "concurrent modification updating ACL".into(),
         )))
     }
@@ -2066,7 +2073,7 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
@@ -2075,7 +2082,7 @@ impl KeeperAdapter {
         } else if let Some((root, _)) = self.load_znode("/").await? {
             self.check_acl_perm(&norm, &root.acls, &identities, ACL_PERM_READ)?;
         } else if self.auth_config.require_auth && identities.is_empty() {
-            return Err(KeeperError::NoAuth(format!(
+            return Err(QuasarTreeError::NoAuth(format!(
                 "authentication required for {norm}"
             )));
         }
@@ -2087,14 +2094,14 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-    ) -> Result<(), KeeperError> {
+    ) -> Result<(), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         if let Some((node, _)) = self.load_znode(&norm).await? {
             return self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ);
         }
         if self.auth_config.require_auth && identities.is_empty() {
-            return Err(KeeperError::NoAuth(format!(
+            return Err(QuasarTreeError::NoAuth(format!(
                 "authentication required for {norm}"
             )));
         }
@@ -2112,18 +2119,18 @@ impl KeeperAdapter {
         &self,
         path: &str,
         watch: bool,
-    ) -> Result<(Vec<u8>, ZNodeStat, i64, Option<oneshot::Receiver<KeeperWatchEvent>>), KeeperError>
+    ) -> Result<(Vec<u8>, QuasarTreeStat, i64, Option<oneshot::Receiver<QuasarTreeWatchEvent>>), QuasarTreeError>
     {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(None).await?;
         let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
         let Some((node, _)) = loaded else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         let rx = if watch {
@@ -2138,8 +2145,8 @@ impl KeeperAdapter {
     pub async fn get_with_watch_tx(
         &self,
         path: &str,
-        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
-    ) -> Result<(Vec<u8>, ZNodeStat, i64), KeeperError> {
+        watch: Option<(i64, mpsc::UnboundedSender<QuasarTreeWatchEvent>)>,
+    ) -> Result<(Vec<u8>, QuasarTreeStat, i64), QuasarTreeError> {
         let sid = watch.as_ref().map(|(s, _)| *s);
         self.get_with_watch_tx_for_session(path, sid, watch).await
     }
@@ -2148,18 +2155,18 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
-    ) -> Result<(Vec<u8>, ZNodeStat, i64), KeeperError> {
+        watch: Option<(i64, mpsc::UnboundedSender<QuasarTreeWatchEvent>)>,
+    ) -> Result<(Vec<u8>, QuasarTreeStat, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
         let Some((node, _)) = loaded else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         if let Some((sid, tx)) = watch {
@@ -2175,7 +2182,7 @@ impl KeeperAdapter {
         &self,
         path: &str,
         watch: bool,
-    ) -> Result<(Option<ZNodeStat>, i64, Option<oneshot::Receiver<KeeperWatchEvent>>), KeeperError>
+    ) -> Result<(Option<QuasarTreeStat>, i64, Option<oneshot::Receiver<QuasarTreeWatchEvent>>), QuasarTreeError>
     {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(None).await?;
@@ -2187,7 +2194,7 @@ impl KeeperAdapter {
             }
             None => {
                 if self.auth_config.require_auth && identities.is_empty() {
-                    return Err(KeeperError::NoAuth(format!(
+                    return Err(QuasarTreeError::NoAuth(format!(
                         "authentication required for {norm}"
                     )));
                 }
@@ -2213,8 +2220,8 @@ impl KeeperAdapter {
     pub async fn exists_with_watch_tx(
         &self,
         path: &str,
-        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
-    ) -> Result<(Option<ZNodeStat>, i64), KeeperError> {
+        watch: Option<(i64, mpsc::UnboundedSender<QuasarTreeWatchEvent>)>,
+    ) -> Result<(Option<QuasarTreeStat>, i64), QuasarTreeError> {
         let sid = watch.as_ref().map(|(s, _)| *s);
         self.exists_with_watch_tx_for_session(path, sid, watch)
             .await
@@ -2224,8 +2231,8 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
-    ) -> Result<(Option<ZNodeStat>, i64), KeeperError> {
+        watch: Option<(i64, mpsc::UnboundedSender<QuasarTreeWatchEvent>)>,
+    ) -> Result<(Option<QuasarTreeStat>, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let (zxid, loaded) = self.load_znode_with_rev(&norm).await?;
@@ -2236,7 +2243,7 @@ impl KeeperAdapter {
             }
             None => {
                 if self.auth_config.require_auth && identities.is_empty() {
-                    return Err(KeeperError::NoAuth(format!(
+                    return Err(QuasarTreeError::NoAuth(format!(
                         "authentication required for {norm}"
                     )));
                 }
@@ -2263,18 +2270,18 @@ impl KeeperAdapter {
         &self,
         path: &str,
         watch: bool,
-    ) -> Result<(Vec<String>, ZNodeStat, i64, Option<oneshot::Receiver<KeeperWatchEvent>>), KeeperError>
+    ) -> Result<(Vec<String>, QuasarTreeStat, i64, Option<oneshot::Receiver<QuasarTreeWatchEvent>>), QuasarTreeError>
     {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(None).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         let rx = if watch {
@@ -2295,8 +2302,8 @@ impl KeeperAdapter {
     pub async fn get_children_with_watch_tx(
         &self,
         path: &str,
-        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
-    ) -> Result<(Vec<String>, ZNodeStat, i64), KeeperError> {
+        watch: Option<(i64, mpsc::UnboundedSender<QuasarTreeWatchEvent>)>,
+    ) -> Result<(Vec<String>, QuasarTreeStat, i64), QuasarTreeError> {
         let sid = watch.as_ref().map(|(s, _)| *s);
         self.get_children_with_watch_tx_for_session(path, sid, watch)
             .await
@@ -2306,18 +2313,18 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-        watch: Option<(i64, mpsc::UnboundedSender<KeeperWatchEvent>)>,
-    ) -> Result<(Vec<String>, ZNodeStat, i64), KeeperError> {
+        watch: Option<(i64, mpsc::UnboundedSender<QuasarTreeWatchEvent>)>,
+    ) -> Result<(Vec<String>, QuasarTreeStat, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         if let Some((sid, tx)) = watch {
@@ -2330,13 +2337,13 @@ impl KeeperAdapter {
         Ok((children, node.stat, zxid))
     }
 
-    async fn list_direct_children(&self, norm: &str) -> Result<Vec<String>, KeeperError> {
+    async fn list_direct_children(&self, norm: &str) -> Result<Vec<String>, QuasarTreeError> {
         let prefix = children_prefix(norm);
         let (_, kvs) = self.backend.children(&prefix, 0, true).await?;
         Ok(kvs.iter().map(|kv| kv.key[prefix.len()..].to_string()).collect())
     }
 
-    /// Lists direct children with ClickHouse Keeper filtering (`0` = all, `1` = persistent,
+    /// Lists direct children with LP-0400 list filtering (`0` = all, `1` = persistent,
     /// `2` = ephemeral) and optional inline child `Stat`s and `Data`.
     pub async fn list_children_detailed(
         &self,
@@ -2345,17 +2352,17 @@ impl KeeperAdapter {
         with_stat: bool,
         with_data: bool,
         session_id: Option<i64>,
-    ) -> Result<(Vec<String>, Vec<ZNodeStat>, Vec<Vec<u8>>, ZNodeStat, i64), KeeperError> {
+    ) -> Result<(Vec<String>, Vec<QuasarTreeStat>, Vec<Vec<u8>>, QuasarTreeStat, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
 
@@ -2363,7 +2370,7 @@ impl KeeperAdapter {
         let need_values = list_filter != 0 || with_stat || with_data;
         let (_, kvs) = self.backend.children(&prefix, 0, !need_values).await?;
 
-        let mut rows: Vec<(String, Option<ZNodeStat>, Option<Vec<u8>>)> = Vec::new();
+        let mut rows: Vec<(String, Option<QuasarTreeStat>, Option<Vec<u8>>)> = Vec::new();
         for kv in kvs {
             let rest = &kv.key[prefix.len()..];
             if !need_values {
@@ -2424,17 +2431,17 @@ impl KeeperAdapter {
         path: &str,
         limit: u32,
         session_id: Option<i64>,
-    ) -> Result<(Vec<String>, i64), KeeperError> {
+    ) -> Result<(Vec<String>, i64), QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
 
@@ -2467,21 +2474,21 @@ impl KeeperAdapter {
         path: &str,
         version: i32,
         session_id: Option<i64>,
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         if version != -1 && node.stat.version != version {
-            return Err(KeeperError::BadVersion {
+            return Err(QuasarTreeError::BadVersion {
                 path: norm,
                 expected: version,
                 actual: node.stat.version,
@@ -2494,15 +2501,15 @@ impl KeeperAdapter {
         &self,
         path: &str,
         session_id: Option<i64>,
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         if self.load_znode(&norm).await?.is_some() {
-            return Err(KeeperError::NodeExists(norm));
+            return Err(QuasarTreeError::NodeExists(norm));
         }
         if self.auth_config.require_auth && identities.is_empty() {
-            return Err(KeeperError::NoAuth(format!(
+            return Err(QuasarTreeError::NoAuth(format!(
                 "authentication required for {norm}"
             )));
         }
@@ -2512,23 +2519,23 @@ impl KeeperAdapter {
     pub async fn check_stat(
         &self,
         path: &str,
-        expected: &ZNodeStat,
+        expected: &QuasarTreeStat,
         session_id: Option<i64>,
-    ) -> Result<i64, KeeperError> {
+    ) -> Result<i64, QuasarTreeError> {
         let norm = validate_znode_path(path)?;
         let identities = self.load_session_identities(session_id).await?;
         let zxid = self.read_barrier(None).await?;
         let Some((node, _)) = self.load_znode(&norm).await? else {
             if self.auth_config.require_auth && identities.is_empty() {
-                return Err(KeeperError::NoAuth(format!(
+                return Err(QuasarTreeError::NoAuth(format!(
                     "authentication required for {norm}"
                 )));
             }
-            return Err(KeeperError::NoNode(norm));
+            return Err(QuasarTreeError::NoNode(norm));
         };
         self.check_acl_perm(&norm, &node.acls, &identities, ACL_PERM_READ)?;
         if !stat_matches(&node.stat, expected) {
-            return Err(KeeperError::BadVersion {
+            return Err(QuasarTreeError::BadVersion {
                 path: norm,
                 expected: expected.version,
                 actual: node.stat.version,
@@ -2537,25 +2544,25 @@ impl KeeperAdapter {
         Ok(zxid)
     }
 
-    /// Executes an atomic multi-op Keeper transaction in a single Quasar finalized batch.
+    /// Executes an atomic multi-op transaction in a single Quasar finalized batch.
     /// All operations see prior operations within the transaction; if any fails (including
     /// ACL authorization checks), zero mutations are submitted to consensus.
     pub async fn multi(
         &self,
-        ops: Vec<KeeperOp>,
+        ops: Vec<QuasarTreeOp>,
         session_id: Option<i64>,
-    ) -> Result<(Vec<KeeperOpResult>, i64), KeeperError> {
+    ) -> Result<(Vec<QuasarTreeOpResult>, i64), QuasarTreeError> {
         self.multi_indexed(ops, session_id).await.map_err(|(_, e)| e)
     }
 
     /// Like [`Self::multi`], but returns `(failed_op_index, error)` when a sub-operation fails,
-    /// matching Apache ZooKeeper / ClickHouse Keeper wire semantics for `Multi` error replies.
+    /// matching LP-0400 wire semantics for `Multi` error replies.
     /// Enforces ACLs on every sub-operation atomically before committing.
     pub async fn multi_indexed(
         &self,
-        ops: Vec<KeeperOp>,
+        ops: Vec<QuasarTreeOp>,
         session_id: Option<i64>,
-    ) -> Result<(Vec<KeeperOpResult>, i64), (usize, KeeperError)> {
+    ) -> Result<(Vec<QuasarTreeOpResult>, i64), (usize, QuasarTreeError)> {
         let identities = self
             .load_session_identities(session_id)
             .await
@@ -2569,11 +2576,11 @@ impl KeeperAdapter {
         // Verify active session id if any op creates an ephemeral node.
         let mut verified_session: Option<i64> = session_id;
         for (idx, op) in ops.iter().enumerate() {
-            if let KeeperOp::Create { mode, .. } | KeeperOp::CreateIfNotExists { mode, .. } = op {
+            if let QuasarTreeOp::Create { mode, .. } | QuasarTreeOp::CreateIfNotExists { mode, .. } = op {
                 if mode.is_ephemeral() && verified_session.is_none() {
                     return Err((
                         idx,
-                        KeeperError::BadArguments(
+                        QuasarTreeError::BadArguments(
                             "ephemeral znode requires active session_id".into(),
                         ),
                     ));
@@ -2591,10 +2598,10 @@ impl KeeperAdapter {
         }
 
         async fn fetch<'a>(
-            adapter: &KeeperAdapter,
+            adapter: &QuasarTree,
             overlay: &'a mut BTreeMap<String, Option<OverlayNode>>,
             path: &str,
-        ) -> Result<Option<OverlayNode>, KeeperError> {
+        ) -> Result<Option<OverlayNode>, QuasarTreeError> {
             if let Some(entry) = overlay.get(path) {
                 return Ok(entry.clone());
             }
@@ -2609,10 +2616,10 @@ impl KeeperAdapter {
         }
 
         async fn has_children(
-            adapter: &KeeperAdapter,
+            adapter: &QuasarTree,
             overlay: &BTreeMap<String, Option<OverlayNode>>,
             path: &str,
-        ) -> Result<bool, KeeperError> {
+        ) -> Result<bool, QuasarTreeError> {
             let prefix = if path == "/" {
                 "/".to_string()
             } else {
@@ -2643,13 +2650,13 @@ impl KeeperAdapter {
         }
 
         async fn allocate_sequential_path(
-            adapter: &KeeperAdapter,
+            adapter: &QuasarTree,
             overlay: &mut BTreeMap<String, Option<OverlayNode>>,
             newly_verified_seq_parents: &mut HashSet<String>,
             parent: &str,
             base_name: &str,
             parent_ov: &mut OverlayNode,
-        ) -> Result<(String, Option<OverlayNode>, u64), KeeperError> {
+        ) -> Result<(String, Option<OverlayNode>, u64), QuasarTreeError> {
             let mut seq = parent_ov.node.next_seq;
             let initial_candidate = format_sequential_path(parent, base_name, seq);
             let initial_entry = fetch(adapter, overlay, &initial_candidate).await?;
@@ -2745,7 +2752,7 @@ impl KeeperAdapter {
 
             for (idx, op) in ops.iter().enumerate() {
                 match op {
-                    KeeperOp::CheckVersion { path, version } => {
+                    QuasarTreeOp::CheckVersion { path, version } => {
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
                         let Some(ov) = fetch(self, &mut overlay, &norm)
                             .await
@@ -2755,19 +2762,19 @@ impl KeeperAdapter {
                             if self.auth_config.require_auth && identities.is_empty() {
                                 return Err((
                                     idx,
-                                    KeeperError::NoAuth(format!(
+                                    QuasarTreeError::NoAuth(format!(
                                         "authentication required for {norm}"
                                     )),
                                 ));
                             }
-                            return Err((idx, KeeperError::NoNode(norm)));
+                            return Err((idx, QuasarTreeError::NoNode(norm)));
                         };
                         self.check_acl_perm(&norm, &ov.node.acls, &identities, ACL_PERM_READ)
                             .map_err(|e| (idx, e))?;
                         if *version != -1 && ov.node.stat.version != *version {
                             return Err((
                                 idx,
-                                KeeperError::BadVersion {
+                                QuasarTreeError::BadVersion {
                                     path: norm,
                                     expected: *version,
                                     actual: ov.node.stat.version,
@@ -2780,9 +2787,9 @@ impl KeeperAdapter {
                                 expected_rev: mr,
                             });
                         }
-                        results.push(KeeperOpResult::Check);
+                        results.push(QuasarTreeOpResult::Check);
                     }
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path,
                         data,
                         mode,
@@ -2799,12 +2806,12 @@ impl KeeperAdapter {
                             if self.auth_config.require_auth && identities.is_empty() {
                                 return Err((
                                     idx,
-                                    KeeperError::NoAuth(format!(
+                                    QuasarTreeError::NoAuth(format!(
                                         "authentication required for {parent}"
                                     )),
                                 ));
                             }
-                            return Err((idx, KeeperError::NoNode(parent)));
+                            return Err((idx, QuasarTreeError::NoNode(parent)));
                         };
                         self.check_acl_perm(
                             &parent,
@@ -2816,7 +2823,7 @@ impl KeeperAdapter {
                         let resolved_acls = validate_and_resolve_acls(acls, &identities)
                             .map_err(|e| (idx, e))?;
                         if parent_ov.node.stat.ephemeral_owner != 0 {
-                            return Err((idx, KeeperError::NoChildrenForEphemerals(parent)));
+                            return Err((idx, QuasarTreeError::NoChildrenForEphemerals(parent)));
                         }
 
                         let (actual_path, prev_entry, allocated_seq) = if mode.is_sequential() {
@@ -2837,7 +2844,7 @@ impl KeeperAdapter {
                                 .await
                                 .map_err(|e| (idx, e))?;
                             if prev.as_ref().is_some_and(|o| !o.deleted) {
-                                return Err((idx, KeeperError::NodeExists(p)));
+                                return Err((idx, QuasarTreeError::NodeExists(p)));
                             }
                             (p, prev, None)
                         };
@@ -2858,7 +2865,7 @@ impl KeeperAdapter {
                         parent_ov.dirty = true;
                         overlay.insert(parent.clone(), Some(parent_ov));
 
-                        let stat = ZNodeStat {
+                        let stat = QuasarTreeStat {
                             czxid: 0,
                             mzxid: 0,
                             ctime: ts_ms,
@@ -2890,12 +2897,12 @@ impl KeeperAdapter {
                                 dirty: true,
                             }),
                         );
-                        results.push(KeeperOpResult::Create {
+                        results.push(QuasarTreeOpResult::Create {
                             path: actual_path,
                             stat,
                         });
                     }
-                    KeeperOp::Set {
+                    QuasarTreeOp::Set {
                         path,
                         data,
                         version,
@@ -2909,19 +2916,19 @@ impl KeeperAdapter {
                             if self.auth_config.require_auth && identities.is_empty() {
                                 return Err((
                                     idx,
-                                    KeeperError::NoAuth(format!(
+                                    QuasarTreeError::NoAuth(format!(
                                         "authentication required for {norm}"
                                     )),
                                 ));
                             }
-                            return Err((idx, KeeperError::NoNode(norm)));
+                            return Err((idx, QuasarTreeError::NoNode(norm)));
                         };
                         self.check_acl_perm(&norm, &ov.node.acls, &identities, ACL_PERM_WRITE)
                             .map_err(|e| (idx, e))?;
                         if *version != -1 && ov.node.stat.version != *version {
                             return Err((
                                 idx,
-                                KeeperError::BadVersion {
+                                QuasarTreeError::BadVersion {
                                     path: norm,
                                     expected: *version,
                                     actual: ov.node.stat.version,
@@ -2935,9 +2942,9 @@ impl KeeperAdapter {
                         ov.dirty = true;
                         let stat = ov.node.stat.clone();
                         overlay.insert(norm, Some(ov));
-                        results.push(KeeperOpResult::Set { stat });
+                        results.push(QuasarTreeOpResult::Set { stat });
                     }
-                    KeeperOp::Delete { path, version } => {
+                    QuasarTreeOp::Delete { path, version } => {
                         let (parent, _) = parent_and_name(path).map_err(|e| (idx, e))?;
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
                         // Enforce DELETE permission on parent BEFORE probing target existence.
@@ -2956,7 +2963,7 @@ impl KeeperAdapter {
                         } else if self.auth_config.require_auth && identities.is_empty() {
                             return Err((
                                 idx,
-                                KeeperError::NoAuth(format!(
+                                QuasarTreeError::NoAuth(format!(
                                     "authentication required for {parent}"
                                 )),
                             ));
@@ -2966,12 +2973,12 @@ impl KeeperAdapter {
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
-                            return Err((idx, KeeperError::NoNode(norm)));
+                            return Err((idx, QuasarTreeError::NoNode(norm)));
                         };
                         if *version != -1 && ov.node.stat.version != *version {
                             return Err((
                                 idx,
-                                KeeperError::BadVersion {
+                                QuasarTreeError::BadVersion {
                                     path: norm,
                                     expected: *version,
                                     actual: ov.node.stat.version,
@@ -2982,7 +2989,7 @@ impl KeeperAdapter {
                             .await
                             .map_err(|e| (idx, e))?
                         {
-                            return Err((idx, KeeperError::NotEmpty(norm)));
+                            return Err((idx, QuasarTreeError::NotEmpty(norm)));
                         }
                         if let Some(mut parent_ov) = parent_ov_opt {
                             parent_ov.node.stat.cversion += 1;
@@ -2994,9 +3001,9 @@ impl KeeperAdapter {
                         ov.deleted = true;
                         ov.dirty = true;
                         overlay.insert(norm, Some(ov));
-                        results.push(KeeperOpResult::Delete);
+                        results.push(QuasarTreeOpResult::Delete);
                     }
-                    KeeperOp::CreateIfNotExists {
+                    QuasarTreeOp::CreateIfNotExists {
                         path,
                         data,
                         mode,
@@ -3013,12 +3020,12 @@ impl KeeperAdapter {
                             if self.auth_config.require_auth && identities.is_empty() {
                                 return Err((
                                     idx,
-                                    KeeperError::NoAuth(format!(
+                                    QuasarTreeError::NoAuth(format!(
                                         "authentication required for {parent}"
                                     )),
                                 ));
                             }
-                            return Err((idx, KeeperError::NoNode(parent)));
+                            return Err((idx, QuasarTreeError::NoNode(parent)));
                         };
                         self.check_acl_perm(
                             &parent,
@@ -3030,7 +3037,7 @@ impl KeeperAdapter {
                         let resolved_acls = validate_and_resolve_acls(acls, &identities)
                             .map_err(|e| (idx, e))?;
                         if parent_ov.node.stat.ephemeral_owner != 0 {
-                            return Err((idx, KeeperError::NoChildrenForEphemerals(parent)));
+                            return Err((idx, QuasarTreeError::NoChildrenForEphemerals(parent)));
                         }
 
                         if !mode.is_sequential() {
@@ -3046,7 +3053,7 @@ impl KeeperAdapter {
                                         expected_rev: mr,
                                     });
                                 }
-                                results.push(KeeperOpResult::Create {
+                                results.push(QuasarTreeOpResult::Create {
                                     path: norm,
                                     stat: existing.node.stat.clone(),
                                 });
@@ -3088,7 +3095,7 @@ impl KeeperAdapter {
                         parent_ov.dirty = true;
                         overlay.insert(parent.clone(), Some(parent_ov));
 
-                        let stat = ZNodeStat {
+                        let stat = QuasarTreeStat {
                             czxid: 0,
                             mzxid: 0,
                             ctime: ts_ms,
@@ -3120,12 +3127,12 @@ impl KeeperAdapter {
                                 dirty: true,
                             }),
                         );
-                        results.push(KeeperOpResult::Create {
+                        results.push(QuasarTreeOpResult::Create {
                             path: actual_path,
                             stat,
                         });
                     }
-                    KeeperOp::TryDelete { path, version } => {
+                    QuasarTreeOp::TryDelete { path, version } => {
                         let (parent, _) = parent_and_name(path).map_err(|e| (idx, e))?;
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
                         let parent_ov_opt = fetch(self, &mut overlay, &parent)
@@ -3147,13 +3154,13 @@ impl KeeperAdapter {
                             .filter(|o| !o.deleted)
                         else {
                             // TryRemove succeeds idempotently when node does not exist.
-                            results.push(KeeperOpResult::Delete);
+                            results.push(QuasarTreeOpResult::Delete);
                             continue;
                         };
                         if *version != -1 && ov.node.stat.version != *version {
                             return Err((
                                 idx,
-                                KeeperError::BadVersion {
+                                QuasarTreeError::BadVersion {
                                     path: norm,
                                     expected: *version,
                                     actual: ov.node.stat.version,
@@ -3164,7 +3171,7 @@ impl KeeperAdapter {
                             .await
                             .map_err(|e| (idx, e))?
                         {
-                            return Err((idx, KeeperError::NotEmpty(norm)));
+                            return Err((idx, QuasarTreeError::NotEmpty(norm)));
                         }
                         if let Some(mut parent_ov) = parent_ov_opt {
                             parent_ov.node.stat.cversion += 1;
@@ -3176,14 +3183,14 @@ impl KeeperAdapter {
                         ov.deleted = true;
                         ov.dirty = true;
                         overlay.insert(norm, Some(ov));
-                        results.push(KeeperOpResult::Delete);
+                        results.push(QuasarTreeOpResult::Delete);
                     }
-                    KeeperOp::RemoveRecursive { path, limit } => {
+                    QuasarTreeOp::RemoveRecursive { path, limit } => {
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
                         if norm == "/" {
                             return Err((
                                 idx,
-                                KeeperError::BadArguments("cannot remove root '/'".into()),
+                                QuasarTreeError::BadArguments("cannot remove root '/'".into()),
                             ));
                         }
                         let (parent, _) = parent_and_name(&norm).map_err(|e| (idx, e))?;
@@ -3205,7 +3212,7 @@ impl KeeperAdapter {
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
-                            results.push(KeeperOpResult::Delete);
+                            results.push(QuasarTreeOpResult::Delete);
                             continue;
                         };
                         let _ = root_ov;
@@ -3220,7 +3227,7 @@ impl KeeperAdapter {
                             .backend
                             .list(&kv_prefix, &kv_end, 0, 0, true)
                             .await
-                            .map_err(|e| (idx, KeeperError::Backend(e)))?;
+                            .map_err(|e| (idx, QuasarTreeError::Backend(e)))?;
 
                         let mut to_delete: Vec<String> = vec![norm.clone()];
                         for kv in kvs {
@@ -3244,7 +3251,7 @@ impl KeeperAdapter {
                         if *limit > 0 && to_delete.len() > (*limit as usize) {
                             return Err((
                                 idx,
-                                KeeperError::BadArguments(format!(
+                                QuasarTreeError::BadArguments(format!(
                                     "remove_recursive subtree size {} exceeds limit {}",
                                     to_delete.len(),
                                     limit
@@ -3269,34 +3276,34 @@ impl KeeperAdapter {
                             parent_ov.dirty = true;
                             overlay.insert(parent, Some(parent_ov));
                         }
-                        results.push(KeeperOpResult::Delete);
+                        results.push(QuasarTreeOpResult::Delete);
                     }
-                    KeeperOp::CheckNotExists { path } => {
+                    QuasarTreeOp::CheckNotExists { path } => {
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
                         if fetch(self, &mut overlay, &norm)
                             .await
                             .map_err(|e| (idx, e))?
                             .is_some_and(|o| !o.deleted)
                         {
-                            return Err((idx, KeeperError::NodeExists(norm)));
+                            return Err((idx, QuasarTreeError::NodeExists(norm)));
                         }
-                        results.push(KeeperOpResult::Check);
+                        results.push(QuasarTreeOpResult::Check);
                     }
-                    KeeperOp::CheckStat { path, stat } => {
+                    QuasarTreeOp::CheckStat { path, stat } => {
                         let norm = validate_znode_path(path).map_err(|e| (idx, e))?;
                         let Some(ov) = fetch(self, &mut overlay, &norm)
                             .await
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
-                            return Err((idx, KeeperError::NoNode(norm)));
+                            return Err((idx, QuasarTreeError::NoNode(norm)));
                         };
                         self.check_acl_perm(&norm, &ov.node.acls, &identities, ACL_PERM_READ)
                             .map_err(|e| (idx, e))?;
                         if !stat_matches(&ov.node.stat, stat) {
                             return Err((
                                 idx,
-                                KeeperError::BadVersion {
+                                QuasarTreeError::BadVersion {
                                     path: norm,
                                     expected: stat.version,
                                     actual: ov.node.stat.version,
@@ -3309,9 +3316,9 @@ impl KeeperAdapter {
                                 expected_rev: mr,
                             });
                         }
-                        results.push(KeeperOpResult::Check);
+                        results.push(QuasarTreeOpResult::Check);
                     }
-                    KeeperOp::SetAcl {
+                    QuasarTreeOp::SetAcl {
                         path,
                         acls,
                         version,
@@ -3324,14 +3331,14 @@ impl KeeperAdapter {
                             .map_err(|e| (idx, e))?
                             .filter(|o| !o.deleted)
                         else {
-                            return Err((idx, KeeperError::NoNode(norm)));
+                            return Err((idx, QuasarTreeError::NoNode(norm)));
                         };
                         self.check_acl_perm(&norm, &ov.node.acls, &identities, ACL_PERM_ADMIN)
                             .map_err(|e| (idx, e))?;
                         if *version != -1 && ov.node.stat.aversion != *version {
                             return Err((
                                 idx,
-                                KeeperError::BadVersion {
+                                QuasarTreeError::BadVersion {
                                     path: norm,
                                     expected: *version,
                                     actual: ov.node.stat.aversion,
@@ -3343,7 +3350,7 @@ impl KeeperAdapter {
                         ov.dirty = true;
                         let stat = ov.node.stat.clone();
                         overlay.insert(norm, Some(ov));
-                        results.push(KeeperOpResult::Set { stat });
+                        results.push(QuasarTreeOpResult::Set { stat });
                     }
                 }
             }
@@ -3387,7 +3394,7 @@ impl KeeperAdapter {
                 .backend
                 .commit_batch(batch_ops)
                 .await
-                .map_err(|e| (0, KeeperError::Backend(e)))?;
+                .map_err(|e| (0, QuasarTreeError::Backend(e)))?;
             if ok {
                 if !newly_verified_seq_parents.is_empty() {
                     self.verified_seq_parents
@@ -3398,15 +3405,15 @@ impl KeeperAdapter {
                 let zxid = self.read_barrier(Some(rev)).await.map_err(|e| (0, e))?;
                 for res in &mut results {
                     match res {
-                        KeeperOpResult::Create { stat, .. } => {
+                        QuasarTreeOpResult::Create { stat, .. } => {
                             stat.czxid = rev;
                             stat.mzxid = rev;
                             stat.pzxid = rev;
                         }
-                        KeeperOpResult::Set { stat } => {
+                        QuasarTreeOpResult::Set { stat } => {
                             stat.mzxid = rev;
                         }
-                        KeeperOpResult::Delete | KeeperOpResult::Check => {}
+                        QuasarTreeOpResult::Delete | QuasarTreeOpResult::Check => {}
                     }
                 }
                 return Ok((results, zxid));
@@ -3416,8 +3423,8 @@ impl KeeperAdapter {
 
         Err((
             0,
-            KeeperError::Backend(BackendError::Internal(
-                "keeper transaction aborted due to concurrent modification".into(),
+            QuasarTreeError::Backend(BackendError::Internal(
+                "quasar_tree transaction aborted due to concurrent modification".into(),
             )),
         ))
     }
@@ -3432,11 +3439,11 @@ mod tests {
     use crate::ha::cluster::{QuasarBackend, QuasarConfig};
     use tempfile::TempDir;
 
-    pub(super) async fn open_test_adapter() -> (TempDir, Arc<dyn StorageBackend>, Arc<KeeperAdapter>) {
+    pub(super) async fn open_test_tree() -> (TempDir, Arc<dyn StorageBackend>, Arc<QuasarTree>) {
         let dir = TempDir::new().unwrap();
         let cfg = QuasarConfig {
             data_dir: dir.path().to_path_buf(),
-            node_id: "keeper-seq-test".into(),
+            node_id: "quasar-tree-seq-test".into(),
             listen_addr: String::new(),
             advertise_addr: String::new(),
             peers: Vec::new(),
@@ -3451,7 +3458,7 @@ mod tests {
         let qb = QuasarBackend::open(cfg).await.unwrap();
         let backend: Arc<dyn StorageBackend> = Arc::new(qb);
         backend.start().await.unwrap();
-        let adapter = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+        let adapter = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
         (dir, backend, adapter)
     }
 
@@ -3482,7 +3489,7 @@ mod tests {
 
     #[tokio::test]
     async fn sequential_create_advances_past_migrated_children_zero_cversion_and_lagging_seq() {
-        let (_dir, backend, adapter) = open_test_adapter().await;
+        let (_dir, backend, adapter) = open_test_tree().await;
 
         // Case 1: Migrated parent with pre-existing log-0000000000..log-0000000005 and cversion=0, next_seq=0.
         adapter
@@ -3517,13 +3524,13 @@ mod tests {
         let (res, _) = adapter
             .multi(
                 vec![
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path: "/log/log-".into(),
                         data: b"entry-7".to_vec(),
                         mode: CreateMode::PersistentSequential,
                         acls: vec![Acl::world_anyone_all()],
                     },
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path: "/log/log-".into(),
                         data: b"entry-8".to_vec(),
                         mode: CreateMode::PersistentSequential,
@@ -3535,11 +3542,11 @@ mod tests {
             .await
             .expect("multi sequential create must advance monotonically");
         match &res[0] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log/log-0000000007"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/log/log-0000000007"),
             other => panic!("unexpected op 0 result: {other:?}"),
         }
         match &res[1] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log/log-0000000008"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/log/log-0000000008"),
             other => panic!("unexpected op 1 result: {other:?}"),
         }
 
@@ -3565,13 +3572,13 @@ mod tests {
         let (res_gap, _) = adapter
             .multi(
                 vec![
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path: "/log_gap/log-".into(),
                         data: b"entry-4899".to_vec(),
                         mode: CreateMode::PersistentSequential,
                         acls: vec![Acl::world_anyone_all()],
                     },
-                    KeeperOp::CreateIfNotExists {
+                    QuasarTreeOp::CreateIfNotExists {
                         path: "/log_gap/log-".into(),
                         data: b"entry-4900".to_vec(),
                         mode: CreateMode::PersistentSequential,
@@ -3583,11 +3590,11 @@ mod tests {
             .await
             .expect("multi sequential create on gapped migrated parent must jump past max");
         match &res_gap[0] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004899"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004899"),
             other => panic!("unexpected op 0 result: {other:?}"),
         }
         match &res_gap[1] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004900"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004900"),
             other => panic!("unexpected op 1 result: {other:?}"),
         }
 
@@ -3596,7 +3603,7 @@ mod tests {
         overwrite_parent_counters(&backend, "/log_gap", 9798, 4889).await;
         let (res_wedge, _) = adapter
             .multi(
-                vec![KeeperOp::Create {
+                vec![QuasarTreeOp::Create {
                     path: "/log_gap/log-".into(),
                     data: b"entry-4901".to_vec(),
                     mode: CreateMode::PersistentSequential,
@@ -3607,7 +3614,7 @@ mod tests {
             .await
             .expect("lagging next_seq collision must self-heal past max existing child");
         match &res_wedge[0] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004901"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/log_gap/log-0000004901"),
             other => panic!("unexpected op 0 result: {other:?}"),
         }
         // Verify pre-existing log-0000004889 data was NOT overwritten.
@@ -3619,7 +3626,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_sequential_creates_in_multi_never_collide() {
-        let (_dir, backend, adapter) = open_test_adapter().await;
+        let (_dir, backend, adapter) = open_test_tree().await;
         adapter
             .create("/concurrent", Vec::new(), CreateMode::Persistent, None)
             .await
@@ -3644,13 +3651,13 @@ mod tests {
                 let (res, _) = ad
                     .multi(
                         vec![
-                            KeeperOp::Create {
+                            QuasarTreeOp::Create {
                                 path: "/concurrent/log-".into(),
                                 data: format!("w{worker}-a").into_bytes(),
                                 mode: CreateMode::PersistentSequential,
                                 acls: vec![Acl::world_anyone_all()],
                             },
-                            KeeperOp::Create {
+                            QuasarTreeOp::Create {
                                 path: "/concurrent/log-".into(),
                                 data: format!("w{worker}-b").into_bytes(),
                                 mode: CreateMode::PersistentSequential,
@@ -3663,7 +3670,7 @@ mod tests {
                     .expect("concurrent multi sequential create must succeed");
                 let mut paths = Vec::new();
                 for r in res {
-                    if let KeeperOpResult::Create { path, .. } = r {
+                    if let QuasarTreeOpResult::Create { path, .. } = r {
                         paths.push(path);
                     }
                 }
@@ -3688,7 +3695,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_startup_lagging_nonzero_next_seq_self_heals_past_max_existing() {
-        let (_dir, backend, adapter) = open_test_adapter().await;
+        let (_dir, backend, adapter) = open_test_tree().await;
 
         // Simulate ClickHouse /log where entries 0..642037 were already GC'd and only
         // log-0000642038..log-0000642039 remain, plus a second distinct prefix `block-`
@@ -3734,20 +3741,20 @@ mod tests {
         // Drop the old adapter and start a fresh one to simulate process restart with
         // an empty `verified_seq_parents` cache.
         drop(adapter);
-        let restarted = KeeperAdapter::start(Arc::clone(&backend)).await.unwrap();
+        let restarted = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
         // First, an aborted multi() containing a sequential create MUST NOT mark the
         // prefix verified before the healed next_seq is actually committed.
         let abort_err = restarted
             .multi(
                 vec![
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path: "/ch_log/log-".into(),
                         data: b"aborted".to_vec(),
                         mode: CreateMode::PersistentSequential,
                         acls: vec![Acl::world_anyone_all()],
                     },
-                    KeeperOp::CheckVersion {
+                    QuasarTreeOp::CheckVersion {
                         path: "/ch_log".into(),
                         version: 999_999,
                     },
@@ -3756,7 +3763,7 @@ mod tests {
             )
             .await
             .expect_err("multi with bad CheckVersion must abort");
-        assert!(matches!(abort_err, KeeperError::BadVersion { .. }));
+        assert!(matches!(abort_err, QuasarTreeError::BadVersion { .. }));
 
         // Persisted counter is still lagging after the aborted tx.
         let (lagging_parent, _) = restarted.load_znode("/ch_log").await.unwrap().unwrap();
@@ -3800,13 +3807,13 @@ mod tests {
         let (res, _) = restarted
             .multi(
                 vec![
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path: "/ch_log/log-".into(),
                         data: b"entry-642041".to_vec(),
                         mode: CreateMode::PersistentSequential,
                         acls: vec![Acl::world_anyone_all()],
                     },
-                    KeeperOp::Create {
+                    QuasarTreeOp::Create {
                         path: "/ch_log/log-".into(),
                         data: b"entry-642042".to_vec(),
                         mode: CreateMode::PersistentSequential,
@@ -3818,11 +3825,11 @@ mod tests {
             .await
             .expect("subsequent fast-path allocations must stay monotonic");
         match &res[0] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/ch_log/log-0000642041"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/ch_log/log-0000642041"),
             other => panic!("unexpected op 0 result: {other:?}"),
         }
         match &res[1] {
-            KeeperOpResult::Create { path, .. } => assert_eq!(path, "/ch_log/log-0000642042"),
+            QuasarTreeOpResult::Create { path, .. } => assert_eq!(path, "/ch_log/log-0000642042"),
             other => panic!("unexpected op 1 result: {other:?}"),
         }
 
