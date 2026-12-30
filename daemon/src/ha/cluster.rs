@@ -86,7 +86,7 @@ enum Serving {
     #[default]
     Ready,
     Failing { since: Instant, last: Instant, count: u32, level: u32 },
-    PassedOver { until: Instant, level: u32 },
+    PassedOver { since: Instant, until: Instant, level: u32, revision: i64 },
     SteppedDown { until: Instant },
 }
 
@@ -103,13 +103,13 @@ impl Serving {
         *self = Self::SteppedDown { until };
     }
 
-    fn failed(&mut self, now: Instant, lease: Duration) -> Option<(Duration, u32, Duration)> {
+    fn failed(&mut self, now: Instant, lease: Duration, revision: i64) -> Option<(Duration, u32, Duration)> {
         // Allow a writer a full lease plus scheduling/transport slack between
         // observations. Time spent deliberately paused isn't idle time.
         let gap = lease.saturating_mul(2);
         let (since, count, level) = match *self {
             Self::PassedOver { until, .. } | Self::SteppedDown { until } if now < until => return None,
-            Self::PassedOver { until, level } if now.duration_since(until) <= gap => (now, 1, level),
+            Self::PassedOver { until, level, .. } if now.duration_since(until) <= gap => (now, 1, level),
             Self::Failing { since, last, count, level } if now.duration_since(last) <= gap => {
                 (since, count.saturating_add(1), level)
             }
@@ -121,7 +121,7 @@ impl Serving {
             return None;
         }
         let pause = lease * (1 << level);
-        *self = Self::PassedOver { until: now + pause, level: (level + 1).min(3) };
+        *self = Self::PassedOver { since: now, until: now + pause, level: (level + 1).min(3), revision };
         Some((pause, count, elapsed))
     }
 }
@@ -2169,14 +2169,64 @@ impl QuasarBackend {
     /// four, then at most eight lease timeouts. Success resets the run.
     fn depose(&self, id: &str) {
         let event = {
+            let st = self.state.read().unwrap();
             let mut serving = self.serving.lock().unwrap();
-            serving.entry(id.to_string()).or_default().failed(Instant::now(), self.cfg.lease_timeout)
+            let revision = self.store.current_revision()
+                .max(st.alive.get(id).map_or(0, |p| p.revision));
+            serving.entry(id.to_string()).or_default()
+                .failed(Instant::now(), self.cfg.lease_timeout, revision)
         };
         if let Some((pause, count, elapsed)) = event {
             eprintln!(
                 "quasar {}: {id} passed over as writer for {:?}: {} writes in {:?} did not commit",
                 self.cfg.node_id, pause, count, elapsed
             );
+        }
+    }
+
+    // A passed-over member receives no forwarded writes, so the ordinary
+    // success path can never clear its pause while we compete for its term.
+    // Restore only a lower-ID writer that we durably followed
+    // and that has since advanced the same tail on a fresh majority. This
+    // changes local routing only. No vote, write or read is certified here.
+    fn reconsider_writer(&self, membership: i64, started: Instant, replies: &[HeartbeatMsg]) {
+        if self.bft.is_some() || replies.is_empty() {
+            return;
+        }
+        // Never wait behind an apply, nor sample a half-installed local tip.
+        let Ok(_apply) = self.sync_mu.try_lock() else { return };
+        let st = self.state.read().unwrap();
+        let writer = &st.voted_for;
+        if writer.is_empty() || writer >= &self.cfg.node_id
+            || membership != self.membership_rev.load(Ordering::Acquire)
+            || !self.is_member(&self.cfg.node_id)
+        {
+            return;
+        }
+        let mut serving = self.serving.lock().unwrap();
+        let Some(Serving::PassedOver { since, revision, .. }) = serving.get(writer) else { return };
+        let (term, rev, last, _) = self.store.meta();
+        if started < *since || started.elapsed() > self.cfg.lease_timeout
+            || rev <= *revision || term != st.term || term != last || term == 0
+        {
+            return;
+        }
+        let quorum = self.quorum();
+        let mut confirmed = HashSet::new();
+        let mut direct = false;
+        for r in replies {
+            if r.term != term || r.revision != rev || r.last_entry_term != term
+                || !self.is_remote_member(&r.node_id)
+            {
+                continue;
+            }
+            confirmed.insert(&r.node_id);
+            if &r.node_id == writer && &r.writer_id == writer && r.alive_count as usize >= quorum {
+                direct = true;
+            }
+        }
+        if direct && confirmed.len() + 1 >= quorum {
+            serving.remove(writer);
         }
     }
 
@@ -2293,6 +2343,10 @@ impl QuasarBackend {
     }
 
     async fn ingest_heartbeat(&self, msg: HeartbeatMsg) {
+        self.observe_heartbeat(&msg).await;
+    }
+
+    async fn observe_heartbeat(&self, msg: &HeartbeatMsg) {
         if !self.is_remote_member(&msg.node_id) {
             return;
         }
@@ -2460,7 +2514,7 @@ impl QuasarBackend {
                 let this = Arc::clone(self);
                 let pl = payload.clone();
                 tokio::spawn(async move {
-                    this.probe_one(&peer, pl, bg_fail_timeout).await;
+                    let _ = this.probe_one(&peer, pl, bg_fail_timeout).await;
                     let mut st = this.state.write().unwrap();
                     st.peer_probing.remove(&peer.id);
                 });
@@ -2472,12 +2526,22 @@ impl QuasarBackend {
             let this = Arc::clone(self);
             let pl = payload.clone();
             handles.push(tokio::spawn(async move {
-                this.probe_one(&peer, pl, probe_timeout).await;
+                this.probe_one(&peer, pl, probe_timeout).await
             }));
         }
+        // Collect only replies from the configured peers dialed this round.
+        // Delayed background probes and inbound claims cannot restore a writer.
+        let contested = self.bft.is_none() && self.serving.lock().unwrap().values()
+            .any(|s| matches!(s, Serving::PassedOver { .. }));
+        let mut replies = Vec::new();
         for h in handles {
-            let _ = h.await;
+            if let Ok(Some(reply)) = h.await {
+                if contested {
+                    replies.push(reply);
+                }
+            }
         }
+        self.reconsider_writer(membership, now_probe, &replies);
 
         let (best_peer, raised_term): (Option<(PeerState, bool)>, Option<u64>) = {
             let mut st = self.state.write().unwrap();
@@ -2587,7 +2651,7 @@ impl QuasarBackend {
         }
     }
 
-    async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) {
+    async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) -> Option<HeartbeatMsg> {
         match self
             .transport
             .call(&peer.addr, MSG_HEARTBEAT_REQ, payload, timeout)
@@ -2597,14 +2661,15 @@ impl QuasarBackend {
                 // The member dialed is the member that answers.
                 if let Ok(resp) = decode_heartbeat(&resp_frame.payload) {
                     if resp.node_id == peer.id {
-                        self.ingest_heartbeat(resp).await;
-                        return;
+                        self.observe_heartbeat(&resp).await;
+                        return Some(resp);
                     }
                 }
             }
             _ => {}
         }
         self.mark_peer_failed(&peer.id);
+        None
     }
 
     /// Pulls what this node lacks from `peer_addr`. The exchange with the peer

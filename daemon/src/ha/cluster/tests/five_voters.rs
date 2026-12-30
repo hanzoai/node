@@ -110,6 +110,33 @@ async fn five_voters_pq_majority_survives_two_losses_and_fences_a_minority() {
         .unwrap();
     committed(&voters, KEY, b"five", first).await;
 
+    // All five submit concurrently, including four independent forwarders.
+    // A healthy majority commits them in the original writer's term.
+    let term = voters["dgx"].store.meta().2;
+    let mut pending = FuturesUnordered::new();
+    for (id, voter) in &voters {
+        pending.push(async move {
+            let key = format!("/test/five/concurrent/{id}");
+            let rev = voter.create(&key, id.as_bytes().to_vec(), 0).await.unwrap();
+            (key, id, rev)
+        });
+    }
+    let mut writes = Vec::new();
+    while let Some(write) = pending.next().await {
+        writes.push(write);
+    }
+    drop(pending);
+    writes.sort_by_key(|(_, _, rev)| *rev);
+    assert_eq!(writes.len(), VOTERS.len());
+    for (i, (key, id, rev)) in writes.into_iter().enumerate() {
+        assert_eq!(rev, first + i as i64 + 1);
+        committed(&voters, &key, id.as_bytes(), rev).await;
+    }
+    for member in voters.values() {
+        assert_eq!(member.store.meta().2, term);
+        assert_eq!(member.cluster_role().1, "dgx");
+    }
+
     // Start with Van. Continue through two failures to prove each remaining
     // vote matters. A surviving follower must be able to serve the transaction.
     stop(&mut voters, "van").await;
