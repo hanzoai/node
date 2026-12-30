@@ -1483,8 +1483,17 @@ impl Ha {
             self.mode.lock().unwrap().clone()
         };
 
+        let coordinator = self.coord_ref.lock().unwrap().clone();
+        let (leases_ready, leases) = match coordinator {
+            Some(coordinator) => {
+                let (ready, decisions) = coordinator.status();
+                (ready, Some(decisions))
+            }
+            None => (self.cfg.coordinator.is_none(), None),
+        };
+
         json!({
-            "ok": native && bstat.ready(),
+            "ok": native && bstat.ready() && leases_ready,
             "running": native,
             "last_sync_error": bstat.last_sync_error,
             "sync_failures": bstat.sync_failures,
@@ -1572,13 +1581,8 @@ impl Ha {
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
-            "leases": self
-                .coord_ref
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|c| json!(c.decisions()))
-                .unwrap_or(Value::Null),
+            "leases_ready": leases_ready,
+            "leases": leases,
             "latest_anchor": self
                 .latest_anchor_cache
                 .lock()

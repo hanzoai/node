@@ -800,6 +800,16 @@ pub struct Decision {
 }
 
 impl Decision {
+    // Only evaluate after status_at. A blind hold keeps its fencing semantics,
+    // but cannot establish that a writer was verified.
+    fn lease_ready(&self) -> bool {
+        use Outcome::*;
+        matches!(
+            (self.outcome, self.authorized),
+            (Follower, false) | (Held | Renewed | TookOver | Reacquired | Granted, true)
+        )
+    }
+
     /// A faster advisory position read can put this tick just before
     /// updated_at + interval. Wake at that boundary instead of losing a
     /// whole interval. Charge all work, including fencing, to the delay.
@@ -850,6 +860,7 @@ struct ElectorState {
 
 #[derive(Debug, Clone, Copy)]
 struct RuntimePolicy {
+    generation: u64,
     enabled: bool,
     takeover: bool,
     lease_ttl: Duration,
@@ -893,6 +904,7 @@ impl Elector {
 
     pub(crate) fn with_verifier(cfg: &LeaseCoordinatorConfig, service: ServiceLease, verify: Verifier) -> Self {
         let runtime = RuntimePolicy {
+            generation: 0,
             enabled: true,
             takeover: service.takeover,
             lease_ttl: cfg.lease_ttl,
@@ -925,6 +937,10 @@ impl Elector {
 
     pub fn apply_policy(&self, policy: &ServiceHaPolicy) {
         let mut guard = self.policy.lock().unwrap();
+        if guard.enabled != policy.enabled {
+            // Ignore decisions that predate a service being re-enabled.
+            guard.generation = guard.generation.wrapping_add(1);
+        }
         guard.enabled = policy.enabled;
         guard.takeover = policy.takeover;
         guard.lease_ttl = Duration::from_millis(policy.lease_ttl_ms);
@@ -1838,12 +1854,18 @@ impl Elector {
     }
 }
 
+#[derive(Clone)]
+struct Observation {
+    generation: u64,
+    decision: Decision,
+}
+
 pub struct LeaseCoordinatorHandle {
     shutdown: Arc<AtomicBool>,
     notify: Arc<Notify>,
     electors: Vec<Arc<Elector>>,
     backend: Arc<dyn StorageBackend>,
-    last: Arc<StdMutex<Vec<Option<Decision>>>>,
+    last: Arc<StdMutex<Vec<Option<Observation>>>>,
 }
 
 impl LeaseCoordinatorHandle {
@@ -1871,11 +1893,14 @@ impl LeaseCoordinatorHandle {
             ha_handle.spawn(async move {
                 while !s.load(Ordering::Acquire) {
                     let began = Instant::now();
-                    let every = elector.runtime_policy().renew_interval;
+                    let policy = elector.runtime_policy();
                     let start = SystemTime::now();
                     let step = elector.reconcile(&b, start).await;
-                    let delay = step.next_delay(start, began.elapsed(), every);
-                    l.lock().unwrap()[slot] = Some(step);
+                    let delay = step.next_delay(start, began.elapsed(), policy.renew_interval);
+                    l.lock().unwrap()[slot] = Some(Observation {
+                        generation: policy.generation,
+                        decision: step,
+                    });
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = n.notified() => {}
@@ -1933,11 +1958,24 @@ impl LeaseCoordinatorHandle {
         self.electors.iter().map(|e| e.current_policy()).collect()
     }
 
-    /// The decisions of the latest step, for `/v1/ha` status.
-    pub fn decisions(&self) -> Vec<Decision> {
+    /// Evaluate all configured leases at one instant, without probing storage.
+    /// A pending first check must not disappear from the aggregate.
+    pub(super) fn status(&self) -> (bool, Vec<Decision>) {
         let last = self.last.lock().unwrap().clone();
         let now = SystemTime::now();
-        last.into_iter().flatten().map(|d| d.status_at(now)).collect()
+        let mut ready = true;
+        let mut decisions = Vec::with_capacity(last.len());
+        for (elector, observation) in self.electors.iter().zip(last) {
+            let policy = elector.runtime_policy();
+            let step = observation
+                .filter(|o| o.generation == policy.generation)
+                .map(|o| o.decision.status_at(now));
+            if policy.enabled {
+                ready &= step.as_ref().is_some_and(Decision::lease_ready);
+            }
+            decisions.extend(step);
+        }
+        (ready, decisions)
     }
 
     /// `POST /v1/ha/grant`: `None` when this node does not serve `service`.
@@ -2592,6 +2630,75 @@ mod tests {
         system_time_to_rfc3339(t)
     }
 
+    #[tokio::test]
+    async fn daemon_health_tracks_pending_expired_and_disabled_leases() {
+        use crate::ha::{BackendStatus, Ha, HaConfig};
+        use crate::ledger::Ledger;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = single(dir.path()).await;
+        let mut kv = probed(CANONICAL_KV_MASTER_KEY, "192.0.2.2:6380");
+        kv.name = "kv";
+        let config = only(vec![probed(CANONICAL_PG_WRITER_KEY, A_PG), kv]);
+        let mut cfg = HaConfig::from_sources(&serde_json::Value::Null, &Default::default());
+        cfg.coordinator = Some(config.clone());
+        let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
+        ha.running_flag.store(true, Ordering::Release);
+        let health = || {
+            ha.status_value(BackendStatus {
+                node_id: "a".into(),
+                writer_id: "a".into(),
+                has_quorum: true,
+                ..Default::default()
+            })
+        };
+        assert_eq!(health()["ok"], false);
+        let coord = Arc::new(LeaseCoordinatorHandle::start(config, backend, &tokio::runtime::Handle::current()));
+        coord.stop();
+        *ha.coord_ref.lock().unwrap() = Some(coord.clone());
+        assert_eq!(health()["leases_ready"], false);
+        let observe = |expiry| {
+            let decision = Decision {
+                service: "pg",
+                outcome: Outcome::Follower,
+                authorized: false,
+                lease: Some(HaWriterLease {
+                    key: CANONICAL_PG_WRITER_KEY.into(),
+                    node: "b".into(),
+                    addr: B_PG.into(),
+                    ip: String::new(),
+                    arch: String::new(),
+                    epoch: 4,
+                    ttl_seconds: 30,
+                    expires_at: at(expiry),
+                    updated_at: at(expiry - 30),
+                }),
+                detail: String::new(),
+            };
+            coord.last.lock().unwrap()[0] = Some(Observation {
+                generation: coord.electors[0].runtime_policy().generation,
+                decision,
+            });
+            health()
+        };
+        // SQL has a current holder, but KV has not reported yet.
+        assert_eq!(observe(30)["ok"], false);
+        let mut policies = coord.active_policies();
+        policies[1].enabled = false;
+        assert!(coord.apply_policy(&policies[1]));
+        assert_eq!(health()["ok"], true);
+        policies[0].enabled = false;
+        assert!(coord.apply_policy(&policies[0]));
+        policies[0].enabled = true;
+        assert!(coord.apply_policy(&policies[0]));
+        assert_eq!(health()["ok"], false);
+        assert_eq!(observe(30)["ok"], true);
+        let expired = observe(-1);
+        assert_eq!(expired["ok"], false);
+        assert_eq!(expired["leases"][0]["outcome"], "expired");
+        assert_eq!(expired["leases_ready"], false);
+    }
+
     #[test]
     fn cached_status_drops_writer_authority_at_expiry_without_touching_the_elector() {
         let expiry = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
@@ -2612,15 +2719,21 @@ mod tests {
             }),
             detail: String::new(),
         };
-        assert!(step.clone().status_at(expiry - Duration::from_nanos(1)).authorized);
+        let before = expiry - Duration::from_nanos(1);
+        assert!(step.clone().status_at(before).lease_ready());
         let stale = step.clone().status_at(expiry);
+        assert!(!stale.lease_ready());
         assert!(!stale.authorized);
         assert_eq!(stale.outcome, Outcome::Expired);
         assert_eq!(stale.lease.unwrap().epoch, 293);
         assert!(step.authorized);
+        step.outcome = Outcome::Misconfigured;
+        assert!(!step.clone().status_at(before).lease_ready());
         step.authorized = false;
         step.outcome = Outcome::Follower;
+        assert!(step.clone().status_at(before).lease_ready());
         let follower = step.clone().status_at(expiry);
+        assert!(!follower.lease_ready());
         assert_eq!(follower.outcome, Outcome::Expired);
         assert!(!follower.authorized);
         assert!(follower.detail.contains("last observed lease expired"));
