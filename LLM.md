@@ -588,6 +588,8 @@ worker never grades, sees no gold and writes no job-level identity. A shard's it
 
 A member acknowledges nothing it has not first made durable.
 
+- **Session creation.** Quasar counts the first heartbeat interval from the start of creation. If creation
+  takes the full TTL, the server checks that the session is still live before acknowledging it.
 - **Term and vote.** `quasar.state` in the data dir holds the highest term the member has joined and the
   writer it follows in that term (magic, term, vote, CRC32). `hardstate::save` writes a temporary file,
   fsyncs it, renames it over the old one and fsyncs the directory. `follow` (appends, pushed snapshots,
