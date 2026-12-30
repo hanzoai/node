@@ -1451,6 +1451,7 @@ impl Ha {
 
     fn status_value(&self, bstat: BackendStatus) -> Value {
         let native = self.is_native_running();
+        let coord = self.coord_ref.lock().unwrap().clone();
         let mode = if self.cfg.config_error.is_some() {
             "error".to_string()
         } else if self.cfg.disabled {
@@ -1538,13 +1539,8 @@ impl Ha {
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
-            "leases": self
-                .coord_ref
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|c| json!(c.decisions()))
-                .unwrap_or(Value::Null),
+            "leases": coord.as_ref().map(|c| c.decisions()),
+            "lease_progress": coord.as_ref().map(|c| c.progress()),
         })
     }
 

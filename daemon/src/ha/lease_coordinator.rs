@@ -857,8 +857,18 @@ struct RuntimePolicy {
     fencing: bool,
 }
 
+/// Time spent in the current coordinator phase, even before its first decision.
+#[derive(Serialize)]
+pub(super) struct LeaseProgress {
+    service: &'static str,
+    phase: &'static str,
+    elapsed_ms: u64,
+}
+
 /// The fenced writer-lease state machine for one service on this node.
 pub struct Elector {
+    // Health reads must never wait for the asynchronous elector lock.
+    phase: StdMutex<(&'static str, Instant)>,
     node_id: String,
     service: ServiceLease,
     policy: StdMutex<RuntimePolicy>,
@@ -905,6 +915,7 @@ impl Elector {
             policy: StdMutex::new(runtime),
             verify,
             promotion: cfg.promotion.clone(),
+            phase: StdMutex::new(("starting", Instant::now())),
             read_slots: Arc::new(Semaphore::new(2)),
             position_slot: Arc::new(Semaphore::new(1)),
             state: AsyncMutex::new(ElectorState {
@@ -1019,6 +1030,9 @@ impl Elector {
             },
             detail: detail.to_string(),
         };
+        if outcome != Outcome::Granted {
+            self.mark_phase("ledger");
+        }
         match StateLedger::append(backend, entry).await {
             Ok(_) => {
                 state.last_recorded = Some((outcome, lease.epoch));
@@ -1152,6 +1166,10 @@ impl Elector {
             Ok(p) => p,
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("marshal: {e}")),
         };
+        // An operator grant shares the CAS code, but runs outside the elector loop.
+        if won != Outcome::Granted {
+            self.mark_phase("lease-swap");
+        }
         let result = match rev {
             None => match backend.create(self.service.key, payload, 0).await {
                 Ok(new_rev) => Ok(Some(new_rev)),
@@ -1166,6 +1184,9 @@ impl Elector {
         // A write whose outcome is unknown may have committed. The record is
         // read back before anything is decided: if it is the lease just
         // written, the swap was won.
+        if won != Outcome::Granted && matches!(&result, Err(BackendError::OutcomeUnknown(_))) {
+            self.mark_phase("lease-readback");
+        }
         let result = match result {
             Err(BackendError::OutcomeUnknown(why)) => match self.read(backend, self.read_deadline(), "lease-readback").await {
                 Ok(Read::Valid(landed, lease)) if lease == next => Ok(Some(landed)),
@@ -1215,6 +1236,7 @@ impl Elector {
             // quorum read and CAS. A late write retains its original timestamp.
             let budget = (policy.renew_interval / 2).min(Duration::from_secs(2));
             let mut phase = "position-hook";
+            self.mark_phase(phase);
             let deadline = start + budget;
             let publication = self.publish_position(backend, hook, now, deadline, &mut phase);
             if tokio::time::timeout_at(deadline, publication).await.is_err() {
@@ -1233,6 +1255,7 @@ impl Elector {
             let remaining = d.lease.as_ref().and_then(HaWriterLease::expiry)
                 .and_then(|expiry| expiry.duration_since(now + start.elapsed()).ok())
                 .unwrap_or_default();
+            self.mark_phase("fence-hook");
             self.fence(&hook, &d, remaining.min(policy.lease_ttl)).await;
             if began.elapsed() >= policy.renew_interval {
                 self.report_phase("fence", "slow hook", began);
@@ -1243,6 +1266,19 @@ impl Elector {
             d = self.decide(Outcome::Expired, d.lease, "lease expired before completion".into());
         }
         d
+    }
+
+    fn mark_phase(&self, phase: &'static str) {
+        *self.phase.lock().unwrap() = (phase, Instant::now());
+    }
+
+    fn progress(&self) -> LeaseProgress {
+        let (phase, began) = *self.phase.lock().unwrap();
+        LeaseProgress {
+            service: self.service.name,
+            phase,
+            elapsed_ms: began.elapsed().as_millis() as u64,
+        }
     }
 
     fn report_phase(&self, phase: &str, detail: &str, began: Instant) {
@@ -1318,6 +1354,7 @@ impl Elector {
             return self.report_phase("position-encode", "serialization failed", began);
         };
         *phase = "position-read";
+        self.mark_phase(*phase);
         let reader = Arc::clone(backend);
         let read_key = key.clone();
         let (slot, (_, existing)) = match Self::position_io(slot, deadline, async move {
@@ -1327,6 +1364,7 @@ impl Elector {
             Err(e) => return self.report_phase(phase, &e.to_string(), began),
         };
         *phase = "position-write";
+        self.mark_phase(*phase);
         let writer = Arc::clone(backend);
         let result = Self::position_io(slot, deadline, async move {
             match existing {
@@ -1452,6 +1490,7 @@ impl Elector {
                 "waiting out the old holder's fencing grace".into(),
             );
         }
+        self.mark_phase("positions-read");
         let records = match self.read_positions(backend, now, policy.lease_ttl).await {
             Ok(r) => r,
             Err(e) => return self.decide(Outcome::QuorumLost, Some(lease), e.to_string()),
@@ -1479,6 +1518,7 @@ impl Elector {
         }
         let (name, key) = (self.service.name, self.service.key);
         let Some(committed) = won.lease.as_ref() else { return won };
+        self.mark_phase("promote-hook");
         let failure = match hook.notify_holder(name, committed, key, policy.lease_ttl, true).await {
             Err(e) => Some(format!("promote failed: {e}")),
             Ok(()) if self.verify_local().await != Verdict::Primary => {
@@ -1487,6 +1527,7 @@ impl Elector {
             Ok(()) => None,
         };
         if let Some(detail) = failure {
+            self.mark_phase("demote-hook");
             if let Err(e) = hook.demote(name, epoch, &self.node_id, key, None).await {
                 self.hook_failed("demote", &e);
             }
@@ -1503,6 +1544,7 @@ impl Elector {
     ) -> Decision {
         let began = Instant::now();
         let clock = || now + began.elapsed();
+        self.mark_phase("lease-read");
         let (mut st, record) = match self.read_locked(backend).await {
             Ok(value) => value,
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("lease read: {e}")),
@@ -1527,6 +1569,7 @@ impl Elector {
             let sent = clock();
             let left = expires.duration_since(sent).unwrap_or_default();
             let verifying = Instant::now();
+            self.mark_phase("writer-probe");
             let mut verdict = self.verified(left.saturating_sub(COMMIT_MARGIN)).await;
             if verifying.elapsed() >= policy.renew_interval || verdict == Verdict::Unreachable {
                 self.report_phase("writer-probe", &format!("{verdict:?}"), verifying);
@@ -1540,6 +1583,7 @@ impl Elector {
                 && clock() + COMMIT_MARGIN < expires
             {
                 if let Some(hook) = self.hook() {
+                    self.mark_phase("position-hook");
                     if let Ok(pos) = hook.position().await {
                         if pos.role == "primary" && pos.fenced_epoch == lease.epoch {
                             if hook
@@ -1552,6 +1596,7 @@ impl Elector {
                                 .is_ok()
                             {
                                 let left2 = expires.duration_since(clock()).unwrap_or_default();
+                                self.mark_phase("writer-probe");
                                 verdict = self.verified(left2.saturating_sub(COMMIT_MARGIN)).await;
                             }
                         }
@@ -1574,6 +1619,7 @@ impl Elector {
                     }
                 };
                 if let Some(hook) = self.hook().filter(|_| now.duration_since(since).unwrap_or_default() < BLIND_HOLD) {
+                    self.mark_phase("position-hook");
                     refusal = match hook.position().await {
                         Ok(p) if p.role == "primary" && p.ready && p.fenced_epoch == lease.epoch => None,
                         Ok(p) => Some(format!(
@@ -1690,6 +1736,7 @@ impl Elector {
         }
 
         let sent = clock();
+        self.mark_phase("writer-probe");
         let verdict = self.verify_local().await;
         let now = clock();
         if verdict == Verdict::Misconfigured {
@@ -1874,6 +1921,7 @@ impl LeaseCoordinatorHandle {
                     let step = elector.reconcile(&b, start).await;
                     let delay = step.next_delay(start, began.elapsed(), every);
                     l.lock().unwrap()[slot] = Some(step);
+                    elector.mark_phase("idle");
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = n.notified() => {}
@@ -1936,6 +1984,10 @@ impl LeaseCoordinatorHandle {
         let last = self.last.lock().unwrap().clone();
         let now = SystemTime::now();
         last.into_iter().flatten().map(|d| d.status_at(now)).collect()
+    }
+
+    pub(super) fn progress(&self) -> Vec<LeaseProgress> {
+        self.electors.iter().map(|e| e.progress()).collect()
     }
 
     /// `POST /v1/ha/grant`: `None` when this node does not serve `service`.
@@ -2814,6 +2866,24 @@ mod tests {
         });
         assert_eq!(d.outcome, Outcome::Granted, "{}", d.detail);
         assert_eq!(d.lease.unwrap().epoch, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_is_readable_while_the_first_lease_read_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let elector = local("a", A_PG, false, Verdict::Primary).elector;
+        let held = elector.state.lock().await;
+        let step = elector.reconcile(&store, SystemTime::now());
+        tokio::pin!(step);
+        assert!(futures_util::poll!(&mut step).is_pending());
+        tokio::time::advance(Duration::from_millis(75)).await;
+        assert_eq!(
+            serde_json::to_value(elector.progress()).unwrap(),
+            serde_json::json!({"service": "pg", "phase": "lease-read", "elapsed_ms": 75})
+        );
+        drop(held);
+        assert_eq!(step.await.outcome, Outcome::NoGrant);
     }
 
     #[tokio::test(start_paused = true)]

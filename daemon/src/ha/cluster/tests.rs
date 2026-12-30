@@ -3209,6 +3209,240 @@ async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
 }
 
 #[tokio::test]
+async fn heartbeat_repair_does_not_block_probes_or_release_a_read_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = QuasarBackend::open_with_overrides(cfg(dir.path(), "n2"), HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    assert!(append(&b, "n0", 3, vec![]).await.ok);
+    b.ingest_heartbeat(beat("n0", 1)).await;
+
+    // Stand in for a snapshot still arriving over the network. A heartbeat
+    // can report a newer revision without that revision being readable.
+    let held = b.pull_mu.lock().await;
+    let probe = || tokio::time::timeout(Duration::from_secs(1), b.probe_peers());
+    probe().await.expect("probe waited on the snapshot");
+    let repair = b
+        .probe_repair
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .abort_handle();
+    probe().await.expect("next probe waited on the snapshot");
+    assert_eq!(
+        b.probe_repair.lock().unwrap().as_ref().unwrap().id(),
+        repair.id(),
+        "a second repair queued for the same backend"
+    );
+    {
+        let read = b.catch_up_read("127.0.0.1:1", 1);
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        assert_eq!(b.store.current_revision(), 0);
+    }
+    assert!(!repair.is_finished());
+    tokio::time::timeout(Duration::from_secs(3), b.stop())
+        .await
+        .expect("shutdown waited on the snapshot");
+    assert!(repair.is_finished());
+    assert!(b.probe_repair.lock().unwrap().is_none());
+    drop(held);
+}
+
+#[tokio::test]
+async fn heartbeat_repair_does_not_substitute_for_writer_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = QuasarBackend::open_with_overrides(cfg(dir.path(), "n0"), HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    // The peer reports a higher revision and then goes away. Its heartbeat
+    // counts for liveness, but its missing tail must still prevent a write.
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    assert!(b.ensure_writer_synced().await.is_err());
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    assert_eq!(b.store.current_revision(), 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn heartbeat_repair_rejects_a_short_writer_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers[1].addr = sync_peer(SyncResp {
+        term: 1,
+        compact_revision: 0,
+        current_revision: 1,
+        is_snapshot: false,
+        snapshot: None,
+        entries: vec![tail(1, 1, "/partial", "one")],
+    })
+    .await;
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 2)).await;
+    assert!(matches!(
+        b.ensure_writer_synced().await,
+        Err(BackendError::NoLeader)
+    ));
+    assert_eq!(b.store.current_revision(), 1);
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn heartbeat_repair_rechecks_the_live_tip_after_a_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "n0");
+    c.peers[1].addr = sync_peer(SyncResp {
+        term: 1,
+        compact_revision: 0,
+        current_revision: 1,
+        is_snapshot: false,
+        snapshot: None,
+        entries: vec![tail(1, 1, "/old-tip", "one")],
+    })
+    .await;
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    let held = b.pull_mu.lock().await;
+    let sync = b.ensure_writer_synced();
+    tokio::pin!(sync);
+    assert!(futures_util::poll!(&mut sync).is_pending());
+    let advance = async {
+        // The probe releases its lock before the writer waits on pull_mu.
+        // Its original target is satisfied, but a newer heartbeat is not.
+        drop(b.probe_mu.lock().await);
+        b.ingest_heartbeat(beat("n1", 2)).await;
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(sync, advance);
+    assert!(matches!(result, Err(BackendError::NoLeader)));
+    assert_eq!(b.store.current_revision(), 1);
+    assert_eq!(b.cluster_role().1, "n0", "still within election grace");
+    assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn heartbeat_repair_rechecks_the_persisted_claim_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 0)).await;
+    let stale = b.claim_term(b.next_term(1)).await.unwrap();
+    let current = b.claim_term(b.next_term(stale)).await.unwrap();
+    let refused = |term| {
+        assert!(matches!(
+            b.finish_writer_sync(term),
+            Err(BackendError::NoLeader)
+        ));
+        assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
+    };
+    refused(stale); // A newer term, even with our own vote.
+    b.state.write().unwrap().alive.remove("n1");
+    refused(current); // Lost quorum while persisting.
+    b.ingest_heartbeat(beat("n1", 0)).await;
+    assert!(matches!(
+        b.follow(current, Some("n1")).await,
+        Ok(Grant::Granted(_))
+    ));
+    refused(current); // The same term, but a different vote.
+    let next = b.claim_term(b.next_term(current)).await.unwrap();
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    refused(next); // A newer log tip after the pre-claim check.
+    b.store
+        .commit_records(&[tail(1, 1, "/tip", "one")])
+        .unwrap();
+    assert_eq!(b.finish_writer_sync(next).unwrap(), next);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn heartbeat_repair_discards_a_replaced_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut c = cfg(dir.path(), "n2");
+    c.peers[0].addr = listener.local_addr().unwrap().to_string();
+    let b = QuasarBackend::open_with_overrides(c, HashMap::new())
+        .await
+        .unwrap();
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n0", 1)).await;
+    let peer = b.state.read().unwrap().alive["n0"].clone();
+
+    // A reconfiguration during a queued pull prevents the RPC itself.
+    let held = b.pull_mu.lock().await;
+    let pull = b.catch_up_peer(&peer, false);
+    tokio::pin!(pull);
+    assert!(futures_util::poll!(&mut pull).is_pending());
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    b.membership.write().unwrap().peers[0].addr = "127.0.0.1:1".into();
+    drop(held);
+    assert!(matches!(pull.await, Err(BackendError::NoLeader)));
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+
+    // A reconfiguration during the exchange invalidates the response.
+    b.membership.write().unwrap().peers[0].addr = peer.addr.clone();
+    let reply = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let (req, _) = read_frame_async(&mut reader).await.unwrap().unwrap();
+        assert_eq!(req.msg_type, MSG_SYNC_REQ);
+        b.membership.write().unwrap().peers.remove(0);
+        let out = ZapFrame {
+            msg_type: MSG_SYNC_RESP,
+            flags: 0,
+            req_id: req.req_id,
+            payload: encode_sync_resp(&SyncResp {
+                term: 1,
+                compact_revision: 0,
+                current_revision: 1,
+                is_snapshot: false,
+                snapshot: None,
+                entries: vec![tail(1, 1, "/obsolete", "one")],
+            }),
+        };
+        write_frame_async(reader.get_mut(), &out).await.unwrap();
+    };
+    let (pull, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(b.catch_up_peer(&peer, false), reply)
+    })
+    .await
+    .expect("pull did not finish");
+    assert!(matches!(pull, Err(BackendError::NoLeader)));
+    assert_eq!(b.store.current_revision(), 0);
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn heartbeat_repair_drains_an_apply_at_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    // Stand in for a worker between certificate and record persistence.
+    let (resume, blocked) = tokio::sync::oneshot::channel();
+    let (applied, done) = tokio::sync::oneshot::channel();
+    *b.probe_repair.lock().unwrap() = Some(tokio::spawn(async move {
+        blocked.await.unwrap();
+        applied.send(()).unwrap();
+    }));
+    let shutdown = b.stop();
+    tokio::pin!(shutdown);
+    assert!(futures_util::poll!(&mut shutdown).is_pending());
+    resume.send(()).unwrap();
+    shutdown.await;
+    done.await.expect("shutdown aborted a started apply");
+}
+
+#[tokio::test]
 async fn read_index_wakes_on_push_while_another_pull_still_holds_the_gate() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;

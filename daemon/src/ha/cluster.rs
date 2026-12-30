@@ -1654,6 +1654,8 @@ pub struct QuasarBackend {
     /// only other pulls ever wait on it.
     pull_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
+    /// At most one best-effort pull from heartbeat observations.
+    probe_repair: StdMutex<Option<JoinHandle<()>>>,
     peer_limits: StdRwLock<HashMap<String, PeerLimits>>,
     forward_slots: Semaphore,
     closed: AtomicBool,
@@ -1804,6 +1806,7 @@ impl QuasarBackend {
             sync_mu: AsyncMutex::new(()),
             pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
+            probe_repair: StdMutex::new(None),
             peer_limits: StdRwLock::new(peer_limits),
             forward_slots: Semaphore::new(MAX_FORWARD_WRITES),
             closed: AtomicBool::new(false),
@@ -2171,6 +2174,23 @@ impl QuasarBackend {
         );
     }
 
+    fn live_ids(&self, st: &ClusterState, now: Instant) -> Vec<String> {
+        let mut ids: Vec<String> = st
+            .alive
+            .iter()
+            .filter(|(id, ps)| {
+                *id == &self.cfg.node_id
+                    || now.duration_since(ps.last_seen) <= self.cfg.lease_timeout
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            ids.push(self.cfg.node_id.clone());
+        }
+        ids.sort();
+        ids
+    }
+
     pub fn cluster_role(&self) -> (bool, String, String, u64, Vec<String>) {
         if !self.is_clustered() {
             let (t, _, _, _) = self.store.meta();
@@ -2188,19 +2208,7 @@ impl QuasarBackend {
         }
         let st = self.state.read().unwrap();
         let now = Instant::now();
-        let mut ids: Vec<String> = st
-            .alive
-            .iter()
-            .filter(|(id, ps)| {
-                *id == &self.cfg.node_id
-                    || now.duration_since(ps.last_seen) <= self.cfg.lease_timeout
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        if ids.is_empty() {
-            ids.push(self.cfg.node_id.clone());
-        }
-        ids.sort();
+        let ids = self.live_ids(&st, now);
         let writer_id = self.electable(&st, &ids, now)[0].clone();
         let writer_addr = st
             .alive
@@ -2839,7 +2847,7 @@ impl QuasarBackend {
 
         if let Some((bp, force_snap)) = best_peer {
             if !self.writing(bp.revision) {
-                let _ = self.catch_up_from(&bp.addr, bp.revision, force_snap).await;
+                self.schedule_repair(bp, force_snap);
             }
         }
         // A follower with overdue leases sleeps until the existing consensus
@@ -2851,6 +2859,20 @@ impl QuasarBackend {
                 self.expiry_writer.notify_one();
             }
         }
+    }
+
+    // A snapshot can outlast the peer lease. Neither the heartbeat loop nor
+    // another caller of probe_peers should wait for it. The writer and read
+    // barriers still await their own required catch-up under pull_mu.
+    fn schedule_repair(self: &Arc<Self>, peer: PeerState, force_snapshot: bool) {
+        let mut slot = self.probe_repair.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) || slot.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let this = Arc::clone(self);
+        *slot = Some(tokio::spawn(async move {
+            let _ = this.catch_up_peer(&peer, force_snapshot).await;
+        }));
     }
 
     async fn probe_one(&self, peer: &PeerInfo, payload: Vec<u8>, timeout: Duration) {
@@ -2873,6 +2895,48 @@ impl QuasarBackend {
         self.mark_peer_failed(&peer.id);
     }
 
+    fn check_peer(&self, peer: &PeerState) -> Result<(), BackendError> {
+        if self.closed.load(Ordering::Acquire)
+            || self.halted()
+            || peer.addr.is_empty()
+            || self.peer_addr(&peer.id).as_deref() != Some(peer.addr.as_str())
+        {
+            return Err(BackendError::NoLeader);
+        }
+        Ok(())
+    }
+
+    // Only a lock wait or a network exchange may be cancelled. Register
+    // before checking closed so shutdown cannot miss a waiter. Revalidate
+    // the heartbeat's peer after each wait, including entry to sync_mu.
+    async fn peer_wait<T>(
+        &self,
+        peer: Option<&PeerState>,
+        wait: impl std::future::Future<Output = T>,
+    ) -> Result<T, BackendError> {
+        let Some(peer) = peer else {
+            return Ok(wait.await);
+        };
+        let stopped = self.stop_notify.notified();
+        self.check_peer(peer)?;
+        let result = tokio::select! {
+            _ = stopped => return Err(BackendError::NoLeader),
+            result = wait => result,
+        };
+        self.check_peer(peer)?;
+        Ok(result)
+    }
+
+    async fn catch_up_peer(
+        &self,
+        peer: &PeerState,
+        force_snapshot: bool,
+    ) -> Result<(), BackendError> {
+        let guard = self.peer_wait(Some(peer), self.pull_mu.lock()).await?;
+        self.pull_locked(guard, &peer.addr, peer.revision, force_snapshot, Some(peer))
+            .await
+    }
+
     /// Pulls what this node lacks from `peer_addr`. The exchange with the peer
     /// holds no lock that incoming appends need: only the apply step takes
     /// `sync_mu`, so a peer that stops answering stalls this pull and nothing
@@ -2886,14 +2950,12 @@ impl QuasarBackend {
         if peer_addr.is_empty() {
             return Ok(());
         }
-        if let Some(ref bft) = self.bft {
-            return self.catch_up_bft_from(bft, peer_addr, min_rev).await;
-        }
         self.pull_locked(
             self.pull_mu.lock().await,
             peer_addr,
             min_rev,
             force_snapshot,
+            None,
         )
         .await
     }
@@ -2952,7 +3014,8 @@ impl QuasarBackend {
         } else if self.bft.is_some() || peer_addr.is_empty() {
             self.catch_up_from(peer_addr, target, false).await?;
         } else if let Ok(guard) = self.pull_mu.try_lock() {
-            self.pull_locked(guard, peer_addr, target, false).await?;
+            self.pull_locked(guard, peer_addr, target, false, None)
+                .await?;
         } else if let Some(expected) = self.read_follower() {
             let start = Instant::now();
             // Subscribe before sampling the applied revision. Notifications
@@ -2986,7 +3049,8 @@ impl QuasarBackend {
                 return Err(BackendError::NoLeader);
             }
             if let Some(guard) = guard {
-                self.pull_locked(guard, peer_addr, target, false).await?;
+                self.pull_locked(guard, peer_addr, target, false, None)
+                    .await?;
             }
         } else {
             self.catch_up_from(peer_addr, target, false).await?;
@@ -3007,7 +3071,11 @@ impl QuasarBackend {
         peer_addr: &str,
         min_rev: i64,
         force_snapshot: bool,
+        peer: Option<&PeerState>,
     ) -> Result<(), BackendError> {
+        if let Some(ref bft) = self.bft {
+            return self.catch_up_bft_from(bft, peer_addr, min_rev, peer).await;
+        }
         let (_, local_rev, local_last_term, local_compact) = self.store.meta();
         if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
             return Ok(());
@@ -3019,9 +3087,8 @@ impl QuasarBackend {
         // Ask from one revision back: the entry this node holds at its own tip
         // comes back with the rest, so a peer whose log forked from this one is
         // seen before anything is applied.
-        let resp = self
-            .sync_rpc(peer_addr, local_rev.saturating_sub(1), force_snapshot)
-            .await?;
+        let rpc = self.sync_rpc(peer_addr, local_rev.saturating_sub(1), force_snapshot);
+        let resp = self.peer_wait(peer, rpc).await??;
         let reach = hardstate::reach(self.state.read().unwrap().term);
         let in_bounds = resp.term <= reach
             && records_within(resp.term, &resp.entries)
@@ -3042,7 +3109,7 @@ impl QuasarBackend {
 
         if resp.is_snapshot {
             if let Some(snap) = resp.snapshot {
-                self.install_pulled_snapshot(snap, decided, peer_addr)
+                self.install_pulled_snapshot(snap, decided, peer_addr, peer)
                     .await?;
                 return Ok(());
             }
@@ -3050,7 +3117,7 @@ impl QuasarBackend {
 
         if !resp.entries.is_empty() {
             let committed = {
-                let _apply = self.sync_mu.lock().await;
+                let _apply = self.peer_wait(peer, self.sync_mu.lock()).await?;
                 match self.store.check_log(&resp.entries) {
                     LogCheck::Ok => self.store.commit_records_async(resp.entries).await,
                     LogCheck::CompactedPast { compact_rev } => {
@@ -3077,7 +3144,8 @@ impl QuasarBackend {
                 }
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.
-                let snap_resp = match self.sync_rpc(peer_addr, local_rev, true).await {
+                let rpc = self.sync_rpc(peer_addr, local_rev, true);
+                let snap_resp = match self.peer_wait(peer, rpc).await? {
                     Ok(r) => r,
                     Err(_) => return Err(commit_err),
                 };
@@ -3085,7 +3153,10 @@ impl QuasarBackend {
                     Some(snap)
                         if snapshot_within(&snap) && snapshot_fits(&snap) && snap.term <= reach =>
                     {
-                        match self.install_pulled_snapshot(snap, decided, peer_addr).await {
+                        match self
+                            .install_pulled_snapshot(snap, decided, peer_addr, peer)
+                            .await
+                        {
                             Ok(true) => Ok(()),
                             Ok(false) | Err(_) => Err(commit_err),
                         }
@@ -3097,7 +3168,7 @@ impl QuasarBackend {
 
         let cur_rev = self.store.current_revision();
         if resp.compact_revision > local_compact && resp.compact_revision <= cur_rev {
-            let _apply = self.sync_mu.lock().await;
+            let _apply = self.peer_wait(peer, self.sync_mu.lock()).await?;
             let _ = self
                 .store
                 .commit_records_async(vec![WalRecord {
@@ -3133,8 +3204,9 @@ impl QuasarBackend {
         snap: SnapshotData,
         decided: (i64, u64),
         peer_addr: &str,
+        peer: Option<&PeerState>,
     ) -> Result<bool, BackendError> {
-        let _apply = self.sync_mu.lock().await;
+        let _apply = self.peer_wait(peer, self.sync_mu.lock()).await?;
         let (_, held_rev, held_term, _) = self.store.meta();
         if snap.current_revision == held_rev {
             // One term has one writer, so the same last entry at the same
@@ -3184,10 +3256,40 @@ impl QuasarBackend {
             .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))
     }
 
+    // Election allows a lagging member one lease to catch up. A writer
+    // cannot use that grace to extend a log behind a live member's tip.
+    fn ready_to_claim(&self, st: &ClusterState) -> bool {
+        if self.closed.load(Ordering::Acquire) || self.halted() {
+            return false;
+        }
+        let now = Instant::now();
+        let ids = self.live_ids(st, now);
+        let rev = self.store.current_revision();
+        ids.len() >= self.quorum()
+            && ids
+                .iter()
+                .all(|id| *id == self.cfg.node_id || st.alive[id].revision <= rev)
+            && self.electable(st, &ids, now)[0] == self.cfg.node_id
+    }
+
+    fn finish_writer_sync(&self, term: u64) -> Result<u64, BackendError> {
+        // A heartbeat can supersede a promise while it is being persisted.
+        // Publish readiness only against the same state we just checked.
+        let mut st = self.state.write().unwrap();
+        if st.term != term || st.voted_for != self.cfg.node_id || !self.ready_to_claim(&st) {
+            return Err(BackendError::NoLeader);
+        }
+        st.writer_synced_term = term;
+        Ok(term)
+    }
+
     async fn ensure_writer_synced(self: &Arc<Self>) -> Result<u64, BackendError> {
         {
             let st = self.state.read().unwrap();
-            if st.writer_synced_term != 0 && st.writer_synced_term == st.term {
+            if st.writer_synced_term != 0
+                && st.writer_synced_term == st.term
+                && st.voted_for == self.cfg.node_id
+            {
                 return Ok(st.term);
             }
         }
@@ -3242,7 +3344,14 @@ impl QuasarBackend {
         }
 
         if let Some((bp, force_snap)) = best_peer {
-            if let Err(e) = self.catch_up_from(&bp.addr, bp.revision, force_snap).await {
+            let synced = self.catch_up_peer(&bp, force_snap).await.and_then(|()| {
+                self.check_peer(&bp)?;
+                if self.store.current_revision() < bp.revision {
+                    return Err(BackendError::NoLeader);
+                }
+                Ok(())
+            });
+            if let Err(e) = synced {
                 self.note_sync(Some(format!(
                     "cannot become writer: catch-up from {} (revision {}, local {}) failed: {e}",
                     bp.id,
@@ -3252,12 +3361,16 @@ impl QuasarBackend {
                 return Err(e);
             }
         }
-        self.note_sync(None);
+        // The last exchange may have outlived the writer election.
+        if !self.ready_to_claim(&self.state.read().unwrap()) {
+            return Err(BackendError::NoLeader);
+        }
 
         // Every term this node writes under is on disk before an append
         // carries it.
         let new_term = self.claim_term(self.next_term(max_term)).await?;
-        self.state.write().unwrap().writer_synced_term = new_term;
+        self.finish_writer_sync(new_term)?;
+        self.note_sync(None);
         Ok(new_term)
     }
 
@@ -3266,22 +3379,22 @@ impl QuasarBackend {
         bft: &Arc<QuasarBftEngine>,
         peer_addr: &str,
         min_rev: i64,
+        peer: Option<&PeerState>,
     ) -> Result<(), BackendError> {
-        let _pull = self.pull_mu.lock().await;
         let local_rev = self.store.current_revision();
         if min_rev > 0 && local_rev >= min_rev {
             return Ok(());
         }
         let from_height = bft.committed_tip().0;
+        let rpc = self.transport.call(
+            peer_addr,
+            MSG_BFT_SYNC_REQ,
+            encode_bft_sync_req(&BftSyncReq { from_height }),
+            self.cfg.rpc_timeout,
+        );
         let resp_frame = self
-            .transport
-            .call(
-                peer_addr,
-                MSG_BFT_SYNC_REQ,
-                encode_bft_sync_req(&BftSyncReq { from_height }),
-                self.cfg.rpc_timeout,
-            )
-            .await
+            .peer_wait(peer, rpc)
+            .await?
             .map_err(|e| BackendError::Internal(format!("quasar-bft sync rpc: {e}")))?;
         if resp_frame.msg_type != MSG_BFT_SYNC_RESP {
             return Err(BackendError::Internal(
@@ -3300,7 +3413,7 @@ impl QuasarBackend {
                 self.persist_bft_term_if_needed(t).await?;
             }
         }
-        let _apply = self.sync_mu.lock().await;
+        let _apply = self.peer_wait(peer, self.sync_mu.lock()).await?;
         // While the sync RPC was in flight a pushed commit can have met
         // this read barrier. Discard the obsolete response under the same
         // lock as push delivery. Never resubmit its already committed tip.
@@ -3318,6 +3431,11 @@ impl QuasarBackend {
             }
             let bft_clone = Arc::clone(bft);
             let rec_bytes_clone = rec_bytes.clone();
+            // Once persistence begins the certificate and records must finish
+            // together, even if shutdown starts in the middle.
+            if let Some(peer) = peer {
+                self.check_peer(peer)?;
+            }
             tokio::task::spawn_blocking(move || {
                 bft_clone.admit_and_persist_cert_with_bundle(&cert, Some(&rec_bytes_clone))
             })
@@ -5576,6 +5694,11 @@ impl StorageBackend for Arc<QuasarBackend> {
         let tasks = std::mem::take(&mut *self.bg_tasks.lock().unwrap());
         for t in tasks {
             t.abort();
+        }
+        let repair = self.probe_repair.lock().unwrap().take();
+        if let Some(task) = repair {
+            // stop_notify interrupts waits; an apply in progress must drain.
+            let _ = task.await;
         }
         self.transport.close().await;
         // A promise on its way to the disk ends before the folder is given up.

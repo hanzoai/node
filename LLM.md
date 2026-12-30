@@ -1,5 +1,7 @@
 # node
 
+Quasar coalesces advisory peer repair on one worker outside the heartbeat lock. Writer recovery still waits for durability and rechecks the term, self-vote, live quorum and highest reported revision before publication. HA health includes each local lease elector’s phase and elapsed milliseconds, including before its first decision.
+
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
 
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
