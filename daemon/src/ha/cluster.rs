@@ -107,7 +107,17 @@ const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_WANT_ACK: u16 = 0x4000;
 const SYNC_ACCEPTED: u16 = 0x8000;
 const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
-const PEER_POOL_SIZE: usize = 32;
+// Bound idle pooled `:2380` peer sockets to 4 per peer (down from 32) so
+// follower write bursts cannot retain dozens of ESTAB Pure-PQ mTLS sockets.
+// `MSG_HEARTBEAT_REQ` and `MSG_READ_INDEX_REQ` already share 1 `MuxPeerConn`
+// per peer, `MSG_APPEND_REQ` is 1-in-flight via `PeerLimits::append`, and
+// `MSG_SYNC_REQ`/`MSG_SNAPSHOT` serialize via `pull_mu`. Keeping pooled
+// connections for disk/quorum RPCs preserves 100% rolling-upgrade wire
+// compatibility with sequential `0.6.23` peers; once all fleet nodes run
+// concurrent `serve_frame_loop`, `MSG_FORWARD_WRITE_REQ` can share a second
+// `MuxPeerConn` over the same `req_id`-correlated framing with zero wire break.
+const PEER_POOL_SIZE: usize = 4;
+const POOL_EVICT_INTERVAL: Duration = Duration::from_secs(5);
 // Idle pooling does not constrain concurrent RPCs. A slow minority must not
 // accumulate a socket (and a Pure-PQ handshake) per read that already won
 // quorum elsewhere. Read admission never consumes the append permit.
@@ -911,9 +921,12 @@ impl ZapTransport {
         };
         let allowed = self.allowed_peer_sources(&backend).await;
         if !is_allowed_peer_source(&peer_ip, &allowed) {
-            eprintln!(
-                "quasar[{}]: refused peer ZAP connection from non-member source {}",
-                backend.cfg.node_id, peer_ip
+            crate::proc::rate_limited_eprintln(
+                &format!("quasar.peer.refused.{peer_ip}.source"),
+                &format!(
+                    "quasar[{}]: refused peer ZAP connection from non-member source {}",
+                    backend.cfg.node_id, peer_ip
+                ),
             );
             return;
         }
@@ -923,24 +936,33 @@ impl ZapTransport {
             {
                 Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
-                    eprintln!(
+                    crate::proc::rate_limited_eprintln(
+                        &format!("quasar.peer.refused.{peer_ip}.tls"),
+                        &format!(
                             "quasar[{}]: refused peer connection from {} (Pure-PQ mTLS handshake failed): {e}",
                             backend.cfg.node_id, peer_ip
-                        );
+                        ),
+                    );
                     return;
                 }
                 Err(_) => {
-                    eprintln!(
+                    crate::proc::rate_limited_eprintln(
+                        &format!("quasar.peer.refused.{peer_ip}.timeout"),
+                        &format!(
                             "quasar[{}]: refused peer connection from {} (Pure-PQ mTLS handshake timed out)",
                             backend.cfg.node_id, peer_ip
-                        );
+                        ),
+                    );
                     return;
                 }
             };
             if let Err(why) = verify_negotiated_server_tls(tls_stream.get_ref().1, tcfg) {
-                eprintln!(
-                    "quasar[{}]: refused peer connection from {} ({why})",
-                    backend.cfg.node_id, peer_ip
+                crate::proc::rate_limited_eprintln(
+                    &format!("quasar.peer.refused.{peer_ip}.verify"),
+                    &format!(
+                        "quasar[{}]: refused peer connection from {} ({why})",
+                        backend.cfg.node_id, peer_ip
+                    ),
                 );
                 return;
             }
@@ -1051,13 +1073,21 @@ impl ZapTransport {
 
     fn take_pooled(&self, addr: &str) -> Option<PooledConn> {
         let mut pools = self.pools.lock().unwrap();
-        let list = pools.get_mut(addr)?;
-        while let Some(pc) = list.pop() {
-            if pc.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(&pc) {
-                return Some(pc);
+        let mut found = None;
+        let mut remove_entry = false;
+        if let Some(list) = pools.get_mut(addr) {
+            while let Some(pc) = list.pop() {
+                if pc.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(&pc) {
+                    found = Some(pc);
+                    break;
+                }
             }
+            remove_entry = list.is_empty();
         }
-        None
+        if remove_entry {
+            pools.remove(addr);
+        }
+        found
     }
 
     fn put_pooled(&self, addr: &str, mut pc: PooledConn) {
@@ -1066,15 +1096,25 @@ impl ZapTransport {
         }
         pc.last_used = Instant::now();
         let mut pools = self.pools.lock().unwrap();
-        if let Some(list) = pools.get_mut(addr) {
-            if list.len() < PEER_POOL_SIZE {
-                list.push(pc);
-            }
-        } else {
-            let mut list = Vec::with_capacity(PEER_POOL_SIZE);
+        let list = pools
+            .entry(addr.to_string())
+            .or_insert_with(|| Vec::with_capacity(PEER_POOL_SIZE));
+        // Prune expired or peer-closed sockets at the bottom of the LIFO pool
+        // so steady-state traffic cannot pin stale FDs in CLOSE_WAIT.
+        list.retain(|c| c.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(c));
+        if list.len() < PEER_POOL_SIZE {
             list.push(pc);
-            pools.insert(addr.to_string(), list);
         }
+    }
+
+    /// Drops expired or peer-closed idle sockets across all peer pools so burst
+    /// sockets release promptly after traffic subsides or a writer handoff occurs.
+    fn evict_idle_pools(&self) {
+        let mut pools = self.pools.lock().unwrap();
+        pools.retain(|_, list| {
+            list.retain(|c| c.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(c));
+            !list.is_empty()
+        });
     }
 
     async fn dial_peer_stream(&self, addr: &str, timeout: Duration) -> io::Result<PeerStream> {
@@ -2658,6 +2698,7 @@ impl QuasarBackend {
         const AUTO_COMPACT_RETAIN_REVS: i64 = 8_192;
         let compact_in_flight = Arc::new(AtomicBool::new(false));
         let mut last_compact_check = Instant::now();
+        let mut last_pool_evict = Instant::now();
         loop {
             tokio::select! {
                 _ = self.stop_notify.notified() => return,
@@ -2670,6 +2711,10 @@ impl QuasarBackend {
                     }
                     self.sync_membership_from_store();
                     self.probe_peers().await;
+                    if last_pool_evict.elapsed() >= POOL_EVICT_INTERVAL {
+                        last_pool_evict = Instant::now();
+                        self.transport.evict_idle_pools();
+                    }
                     if last_compact_check.elapsed() >= Duration::from_secs(30) {
                         last_compact_check = Instant::now();
                         let target_rev = {

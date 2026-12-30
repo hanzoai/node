@@ -43,8 +43,9 @@ use crate::ha::lease_coordinator::{
 };
 use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle};
 use crate::ha::quasar_zap::{
-    QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle, QuasarZapTlsConfig,
-    CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
+    ChainRpcSlot, QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle,
+    QuasarZapTlsConfig, CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG,
+    HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
 use crate::ha::upgrade::{
@@ -808,16 +809,6 @@ impl HaConfig {
             params.join("&")
         )
     }
-
-    pub fn probe_addr(&self) -> SocketAddr {
-        let normalized = self
-            .listen_addr
-            .replace("0.0.0.0:", "127.0.0.1:")
-            .replace("[::]:", "127.0.0.1:");
-        normalized
-            .parse()
-            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 2379)))
-    }
 }
 
 struct DedicatedHaRuntime(Option<tokio::runtime::Runtime>);
@@ -900,6 +891,7 @@ pub struct Ha {
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
+    chain_rpc_slot: ChainRpcSlot,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
     latest_anchor_cache: Arc<StdMutex<Option<StateLedgerAnchor>>>,
     runtime: AsyncMutex<Option<RunningHa>>,
@@ -969,6 +961,7 @@ impl Ha {
             coord_ref: StdMutex::new(None),
             upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
+            chain_rpc_slot: ChainRpcSlot::default(),
             public_state_cache: Arc::new(StdMutex::new(None)),
             latest_anchor_cache: Arc::new(StdMutex::new(None)),
             runtime: AsyncMutex::new(None),
@@ -979,6 +972,13 @@ impl Ha {
     /// `PUT /v1/ha/config/engines/<node>` updates reconcile immediately on matching nodes.
     pub fn attach_engine(&self, engine: Arc<crate::engine::Engine>) {
         *self.engine_ref.lock().unwrap() = Some(engine);
+    }
+
+    /// Attach the in-process embedded chain RPC dispatcher so `:9182` serves
+    /// both Quasar HA/KV/Tree (`0x39`–`0x4F`) and Chain Native ZAP (`0x82`/`0x83`)
+    /// over one unified Pure-PQ mTLS 1.3 multiplexer.
+    pub fn attach_chain_rpc(&self, dispatch: crate::chain_native_zap::ChainRpcDispatch) {
+        self.chain_rpc_slot.set(dispatch);
     }
 
     /// Logical node identifier for this daemon's HA/Quasar identity.
@@ -1033,16 +1033,6 @@ impl Ha {
             }
         }
         None
-    }
-
-    #[allow(dead_code)]
-    async fn probe_addr_open(addr: SocketAddr) -> bool {
-        tokio::time::timeout(
-            Duration::from_millis(250),
-            tokio::net::TcpStream::connect(addr),
-        )
-        .await
-        .is_ok_and(|res| res.is_ok())
     }
 
     pub fn is_native_running(&self) -> bool {
@@ -1125,6 +1115,7 @@ impl Ha {
                 .quasar_zap_cluster_seed
                 .as_ref()
                 .map(|s| s.as_bytes().to_vec()),
+            chain_rpc: self.chain_rpc_slot.clone(),
             ..Default::default()
         };
 
@@ -1486,7 +1477,12 @@ impl Ha {
                         "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
                         "kem": CANONICAL_PQ_KEM,
                         "sig": CANONICAL_PQ_SIG,
-                        "opcodes": "0x39-0x3D",
+                        "opcodes": if self.chain_rpc_slot.is_attached() {
+                            "0x39-0x3D,0x82-0x83"
+                        } else {
+                            "0x39-0x3D"
+                        },
+                        "chain_rpc_mux": self.chain_rpc_slot.is_attached(),
                         "consensus": "quasar",
                         "tls_mtls": qz.tls_enabled,
                         "chain_id": qz.chain_id,

@@ -676,6 +676,9 @@ async fn run() -> std::io::Result<()> {
     let ha_sub = ha::Ha::new(ledger.clone());
     ha_sub.register_public_rpc_provider();
     ha_sub.attach_engine(engine.clone());
+    if let Some(ref emb) = embedded_chain {
+        ha_sub.attach_chain_rpc(emb.rpc_dispatch());
+    }
     engine.attach_ha(ha_sub.clone());
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());

@@ -3745,3 +3745,85 @@ async fn catch_up_confirmed_bounds_own_sync_rpc_even_if_peer_acks_and_stalls() {
     peer.abort();
     StorageBackend::stop(&b).await;
 }
+
+#[tokio::test]
+async fn peer_pool_caps_idle_sockets_and_evicts_closed_peers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let close_all = Arc::new(Notify::new());
+    let close_srv = Arc::clone(&close_all);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = listener.accept().await else {
+                return;
+            };
+            let close_conn = Arc::clone(&close_srv);
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                loop {
+                    tokio::select! {
+                        _ = close_conn.notified() => return,
+                        res = read_frame_async(&mut br) => {
+                            let Ok(Some((req, _))) = res else {
+                                return;
+                            };
+                            // Brief delay so all 16 burst callers overlap concurrently.
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let out = ZapFrame {
+                                msg_type: MSG_APPEND_RESP,
+                                flags: 0,
+                                req_id: req.req_id,
+                                payload: Vec::new(),
+                            };
+                            if write_frame_async(br.get_mut(), &out).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let t = ZapTransport::new(Duration::from_secs(2));
+    let mut handles = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let t = Arc::clone(&t);
+        let addr = addr.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = t
+                .call(&addr, MSG_APPEND_REQ, vec![1], Duration::from_secs(2))
+                .await
+                .expect("append call");
+            assert_eq!(resp.msg_type, MSG_APPEND_RESP);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let retained = t
+        .pools
+        .lock()
+        .unwrap()
+        .get(&addr)
+        .map_or(0, |v| v.len());
+    assert!(
+        retained <= PEER_POOL_SIZE && retained <= 4,
+        "burst of 16 concurrent RPCs must retain at most PEER_POOL_SIZE ({PEER_POOL_SIZE}) idle sockets, got {retained}"
+    );
+    assert!(retained >= 1, "at least one live socket should remain pooled");
+
+    // Once the peer closes its side, `evict_idle_pools` must immediately drop all stale FDs.
+    close_all.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    t.evict_idle_pools();
+    assert!(
+        t.pools.lock().unwrap().is_empty(),
+        "evict_idle_pools must reap all peer-closed sockets"
+    );
+
+    srv.abort();
+    t.close().await;
+}

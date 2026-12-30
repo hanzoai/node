@@ -253,6 +253,9 @@ pub struct Flags {
     pub pq_finality_height: Option<u64>,
     pub pq_finality_heights: BTreeMap<String, u64>,
     pub strict_sealed: bool,
+    /// Disable the plaintext HTTP JSON-RPC listener (`:19630`) while keeping
+    /// the in-process [`crate::rpc::Rpc`] handler live for Pure-PQ binary ZAP.
+    pub disable_http_rpc: bool,
 }
 
 impl Flags {
