@@ -556,7 +556,7 @@ fn parse_query_params(query: Option<&str>) -> (Option<u64>, usize) {
 }
 
 /// Live snapshot of one chain registered in `Rpc`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct LiveChain {
     meta: ChainMeta,
     kind: ExplorerChainKind,
