@@ -138,23 +138,40 @@ fn independent_process_proves_guard_and_exclusive_admission() {
         assert_eq!(unsafe { libc::poll(&mut poll, 1, 10_000) }, 1);
         return;
     }
+    // A concurrent fork in another test can temporarily inherit a locked
+    // descriptor until exec, even with CLOEXEC. Exercise the whole sequence
+    // in its own process so the only forks here are the real observers.
+    const SUPERVISOR: &str = "HANZO_TEST_ONLY_VM_SUPERVISOR";
+    let command = || {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            concat!(
+                module_path!(),
+                "::independent_process_proves_guard_and_exclusive_admission"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            "--test-threads=1",
+        ])
+        .env_clear();
+        cmd
+    };
+    if std::env::var_os(SUPERVISOR).is_none() {
+        let result = command().env(SUPERVISOR, "1").output().unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("test result: ok. 1 passed;"),
+            "{result:?}"
+        );
+        return;
+    }
     let (tmp, root) = fixture();
     let cfg = config();
     let s = site(&root, &cfg);
     let spawn_observer = || {
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                concat!(
-                    module_path!(),
-                    "::independent_process_proves_guard_and_exclusive_admission"
-                )
-                .split_once("::")
-                .unwrap()
-                .1,
-                "--test-threads=1",
-            ])
-            .env_clear()
+        command()
             .env(CHILD, tmp.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
