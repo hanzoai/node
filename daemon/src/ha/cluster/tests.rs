@@ -800,6 +800,7 @@ async fn a_request_that_never_left_is_marked_not_sent() {
             MSG_HEARTBEAT_REQ,
             heartbeat_payload(),
             Duration::from_millis(500),
+            None,
         )
         .await
     {
@@ -826,6 +827,7 @@ async fn a_request_that_was_written_is_marked_unknown_when_the_reply_is_lost() {
             MSG_HEARTBEAT_REQ,
             heartbeat_payload(),
             Duration::from_millis(500),
+            None,
         )
         .await
     {
@@ -856,14 +858,14 @@ async fn a_connection_the_peer_closed_is_not_reused() {
     let t = ZapTransport::new(Duration::from_millis(500));
     let timeout = Duration::from_millis(500);
     assert!(t
-        .call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout)
+        .call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout, None)
         .await
         .is_ok());
     tokio::time::sleep(Duration::from_millis(150)).await;
     // Writing into the closed connection would succeed and the read would fail
     // after the request had left: not a fate a non-idempotent caller can use.
     assert!(
-        t.call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout)
+        t.call_once(&addr, MSG_HEARTBEAT_REQ, heartbeat_payload(), timeout, None)
             .await
             .is_ok(),
         "a request was written into a connection the peer had already closed"
@@ -1309,7 +1311,7 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
     b.ingest_heartbeat(hello("n1", &s1)).await;
 
     // Both replicas take the records and never answer: the write is unknown.
-    let first = b.create_inner("/k", b"x".to_vec(), 0, false).await;
+    let first = b.create_inner("/k", b"x".to_vec(), 0, false, None).await;
     assert!(
         matches!(first, Err(BackendError::OutcomeUnknown(_))),
         "{first:?}"
@@ -1323,7 +1325,7 @@ async fn a_failed_write_makes_the_next_one_claim_a_new_term() {
     );
 
     // The retry is a new write: it claims a term above the first and names it.
-    let second = b.create_inner("/k", b"y".to_vec(), 0, false).await;
+    let second = b.create_inner("/k", b"y".to_vec(), 0, false, None).await;
     assert!(
         matches!(second, Err(BackendError::OutcomeUnknown(_))),
         "{second:?}"
@@ -2210,6 +2212,7 @@ async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
         slots.push(GroupSlot {
             id: id as u64,
             op,
+            deadline: None,
             tx,
         });
         answers.push(rx);
@@ -2257,6 +2260,7 @@ async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own(
         slots.push(GroupSlot {
             id: id as u64,
             op,
+            deadline: None,
             tx,
         });
         answers.push(rx);
@@ -3289,6 +3293,114 @@ async fn shutdown_interrupts_snapshot_repair_before_retry_without_losing_prior_u
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn admission_expiry_withdraws_only_a_still_queued_cas() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let held = b.write_mu.lock().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let update = || GroupOp::Update {
+        key: "/lease".into(),
+        value: b"next".to_vec(),
+        revision: 7,
+        lease: 0,
+    };
+    let mut taken = Box::pin(b.grouped_before(update(), Some(deadline)));
+    assert!(futures_util::poll!(&mut taken).is_pending());
+    let active = b.group.lock().unwrap().pop().unwrap();
+    let mut waiting = Box::pin(b.grouped_before(update(), Some(deadline)));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(waiting.await, Err(BackendError::NoLeader)));
+    assert!(b.group.lock().unwrap().is_empty());
+    assert!(futures_util::poll!(&mut taken).is_pending());
+    active
+        .tx
+        .send(Ok(GroupOut::Changed(8, None, true)))
+        .unwrap();
+    assert!(matches!(taken.await, Ok(GroupOut::Changed(8, _, true))));
+    assert!(matches!(
+        b.retry_before(Some(deadline)).await,
+        Err(BackendError::NoLeader)
+    ));
+    drop(held);
+    b.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_rechecks_admission_before_preparing_its_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    b.ingest_heartbeat(hello("n1", "127.0.0.1:1")).await;
+    let term = b.claim_term(b.next_term(1)).await.unwrap();
+    b.finish_writer_sync(term).unwrap();
+    b.store
+        .commit_records(&[tail(term, 1, "/k", "old")])
+        .unwrap();
+    let (tx, stale) = oneshot::channel();
+    let (ordinary, result) = oneshot::channel();
+    let batch = vec![
+        GroupSlot {
+            id: 1,
+            op: GroupOp::Update {
+                key: "/k".into(),
+                value: b"stale".to_vec(),
+                revision: 1,
+                lease: 0,
+            },
+            deadline: Some(tokio::time::Instant::now() + Duration::from_secs(1)),
+            tx,
+        },
+        GroupSlot {
+            id: 2,
+            op: GroupOp::Create {
+                key: "/k".into(),
+                value: b"duplicate".to_vec(),
+                lease: 0,
+            },
+            deadline: None,
+            tx: ordinary,
+        },
+    ];
+    tokio::time::advance(Duration::from_secs(1)).await;
+    b.commit_group(batch).await;
+    assert!(matches!(stale.await.unwrap(), Err(BackendError::NoLeader)));
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(BackendError::KeyExists)
+    ));
+    assert_eq!(value_of(&b, "/k"), Some(b"old".to_vec()));
+    assert_eq!(b.store.current_revision(), 1);
+    b.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_local_cas_cannot_take_a_ready_writer_slot_after_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = cfg(dir.path(), "n0");
+    config.peers.clear();
+    config.listen_addr.clear();
+    config.quorum = 1;
+    let b = QuasarBackend::open(config).await.unwrap();
+    let rev = b.create("/k", b"old".to_vec(), 0).await.unwrap();
+    let held = b.write_mu.lock().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut proposal = b.compare_before("/k", b"stale".to_vec(), Some(rev), deadline);
+    assert!(futures_util::poll!(&mut proposal).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(held);
+    assert!(matches!(proposal.await, Err(BackendError::NoLeader)));
+    assert!(matches!(
+        b.compare_before("/new", vec![1], None, deadline).await,
+        Err(BackendError::NoLeader)
+    ));
+    assert_eq!(b.store.current_revision(), rev);
+    assert_eq!(value_of(&b, "/k"), Some(b"old".to_vec()));
+    b.stop().await;
+}
+
 #[tokio::test]
 async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
     let dir = tempfile::tempdir().unwrap();
@@ -3780,6 +3892,51 @@ async fn forward_admission_timeout_sends_nothing_and_does_not_depose() {
     b.stop().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_expired_cas_leaves_the_probe_queue_without_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    let held = b.probe_mu.lock().await;
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    let delta = Duration::from_millis(10);
+    let until = tokio::time::Instant::now() + delta;
+    let mut proposal = b.compare_before("/lease", vec![1], Some(7), until);
+    assert!(futures_util::poll!(&mut proposal).is_pending());
+    tokio::time::advance(delta).await;
+    let answer = tokio::time::timeout(Duration::from_secs(1), proposal)
+        .await
+        .expect("expired proposal waited for another probe");
+    assert!(matches!(answer, Err(BackendError::NoLeader)));
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+    drop(held);
+    b.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_cas_cannot_take_a_released_forward_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n0", 0)).await;
+    assert_eq!(b.cluster_role().1, "n0");
+    let held = b
+        .forward_slots
+        .try_acquire_many(MAX_FORWARD_WRITES as u32)
+        .unwrap();
+    let seq = b.transport.req_seq.load(Ordering::Relaxed);
+    let delta = Duration::from_millis(10);
+    let until = tokio::time::Instant::now() + delta;
+    let mut pending = b.compare_before("/lease", vec![1], Some(7), until);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    tokio::time::advance(delta).await;
+    drop(held);
+    assert!(matches!(pending.await, Err(BackendError::NoLeader)));
+    assert_eq!(seq, b.transport.req_seq.load(Ordering::Relaxed));
+    assert!(b.serving.lock().unwrap().is_empty());
+    b.stop().await;
+}
+
 #[tokio::test]
 async fn forward_admission_rechecks_writer_before_sending() {
     let dir = tempfile::tempdir().unwrap();
@@ -3966,7 +4123,7 @@ async fn forwarded_cas_finishes_on_verified_push_without_waiting_for_unrelated_p
         };
         let seq = b.transport.req_seq.load(Ordering::Relaxed);
         let permit = b.forward_slots.try_acquire().unwrap();
-        let pending = b.hand_to_writer(&addr, req, permit, Duration::from_secs(1));
+        let pending = b.hand_to_writer(&addr, req, permit, Duration::from_secs(1), None);
         tokio::pin!(pending);
         // Either another pull owns the lock or the writer has received
         // our own sync request but has yet to return its snapshot.

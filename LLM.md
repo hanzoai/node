@@ -1,5 +1,7 @@
 # node
 
+Quasar lease proposals retain one local admission deadline through contention and retries. Renewal also reserves the commit margin on the current epoch. An admitted batch settles normally. Forwarded writes carry no deadline to the peer.
+
 Quasar coalesces advisory peer repair on one worker outside the heartbeat lock. Writer recovery still waits for durability and rechecks the term, self-vote, live quorum and highest reported revision before publication. HA health includes each local lease elector’s phase and elapsed milliseconds, including before its first decision.
 
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.

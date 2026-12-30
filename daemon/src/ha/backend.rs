@@ -225,6 +225,30 @@ pub trait StorageBackend: Send + Sync {
         revision: i64,
         lease: i64,
     ) -> Result<(i64, Option<KeyValue>, bool), BackendError>;
+    /// Reject a stale conditional write before admission. Once admitted, wait
+    /// for its actual result. Backends with a queue also check at dequeue.
+    async fn compare_before(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        revision: Option<i64>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<i64>, BackendError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(BackendError::NoLeader);
+        }
+        match revision {
+            None => match self.create(key, value, 0).await {
+                Ok(rev) => Ok(Some(rev)),
+                Err(BackendError::KeyExists) => Ok(None),
+                Err(e) => Err(e),
+            },
+            Some(rev) => self
+                .update(key, value, rev, 0)
+                .await
+                .map(|(n, _, ok)| ok.then_some(n)),
+        }
+    }
     async fn delete(
         &self,
         key: &str,

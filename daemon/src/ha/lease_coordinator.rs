@@ -1153,6 +1153,7 @@ impl Elector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn swap(
         &self,
         backend: &Arc<dyn StorageBackend>,
@@ -1161,7 +1162,23 @@ impl Elector {
         rev: Option<i64>,
         next: HaWriterLease,
         won: Outcome,
+        held_until: Option<SystemTime>,
     ) -> Decision {
+        let start = Instant::now();
+        // Retries must not restart the proposal's lifetime. A renewal must
+        // also retain the commit margin on the previously observed epoch.
+        let mut end = next.expiry().unwrap_or(UNIX_EPOCH);
+        if won == Outcome::Renewed {
+            end = end.min(
+                held_until
+                    .and_then(|t| t.checked_sub(COMMIT_MARGIN))
+                    .unwrap_or(UNIX_EPOCH),
+            );
+        }
+        let left = end.duration_since(now).unwrap_or_default();
+        if left.is_zero() {
+            return self.decide(Outcome::Expired, None, "lease proposal expired".into());
+        }
         let payload = match serde_json::to_vec(&next) {
             Ok(p) => p,
             Err(e) => return self.decide(Outcome::QuorumLost, None, format!("marshal: {e}")),
@@ -1170,17 +1187,9 @@ impl Elector {
         if won != Outcome::Granted {
             self.mark_phase("lease-swap");
         }
-        let result = match rev {
-            None => match backend.create(self.service.key, payload, 0).await {
-                Ok(new_rev) => Ok(Some(new_rev)),
-                Err(BackendError::KeyExists) => Ok(None),
-                Err(e) => Err(e),
-            },
-            Some(rev) => backend
-                .update(self.service.key, payload, rev, 0)
-                .await
-                .map(|(new_rev, _, ok)| if ok { Some(new_rev) } else { None }),
-        };
+        let result = backend
+            .compare_before(self.service.key, payload, rev, start + left)
+            .await;
         // A write whose outcome is unknown may have committed. The record is
         // read back before anything is decided: if it is the lease just
         // written, the swap was won.
@@ -1206,6 +1215,7 @@ impl Elector {
                     lease: Some(next),
                     detail: String::new(),
                 }
+                .status_at(now + start.elapsed())
             }
             Ok(None) => self.decide(
                 Outcome::Lost,
@@ -1482,6 +1492,7 @@ impl Elector {
         now: SystemTime,
         policy: RuntimePolicy,
     ) -> Decision {
+        let began = Instant::now();
         let expires = lease.expiry().unwrap_or(UNIX_EPOCH);
         if now < expires + policy.renew_interval {
             return self.decide(
@@ -1511,7 +1522,15 @@ impl Elector {
         let epoch = lease.epoch.max(st.high_water) + 1;
         let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
-            .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
+            .swap(
+                backend,
+                st,
+                now + began.elapsed(),
+                Some(rev),
+                next,
+                Outcome::TookOver,
+                None,
+            )
             .await;
         if !won.authorized {
             return won;
@@ -1714,7 +1733,17 @@ impl Elector {
             let kept = if due {
                 let next = self.mint(lease.epoch, sent, policy.lease_ttl);
                 let writing = Instant::now();
-                let result = self.swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed).await;
+                let result = self
+                    .swap(
+                        backend,
+                        &mut st,
+                        now,
+                        Some(rev),
+                        next,
+                        Outcome::Renewed,
+                        Some(expires),
+                    )
+                    .await;
                 if writing.elapsed() >= policy.renew_interval || !result.authorized {
                     self.report_phase("lease-renew", &format!("{:?}", result.outcome), writing);
                 }
@@ -1773,13 +1802,29 @@ impl Elector {
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::Reacquired)
+                .swap(
+                    backend,
+                    &mut st,
+                    now,
+                    Some(rev),
+                    next,
+                    Outcome::Reacquired,
+                    None,
+                )
                 .await;
         }
         if policy.takeover {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
-                .swap(backend, &mut st, now, Some(rev), next, Outcome::TookOver)
+                .swap(
+                    backend,
+                    &mut st,
+                    now,
+                    Some(rev),
+                    next,
+                    Outcome::TookOver,
+                    None,
+                )
                 .await;
         }
         let detail = format!(
@@ -1877,7 +1922,7 @@ impl Elector {
         }
         // Let the CAS and ledger write settle. The committed record is still
         // evidence of the epoch, even if its reply is too late to authorize.
-        self.swap(backend, &mut st, now, rev, next, Outcome::Granted)
+        self.swap(backend, &mut st, now, rev, next, Outcome::Granted, None)
             .await
             .status_at(clock())
     }
@@ -2884,6 +2929,33 @@ mod tests {
         );
         drop(held);
         assert_eq!(step.await.outcome, Outcome::NoGrant);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewal_admission_ends_before_the_held_epoch_even_with_a_fresh_proposal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let elector = local("a", A_PG, false, Verdict::Primary).elector;
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let end = now + COMMIT_MARGIN;
+        seed(&store, "a", A_PG, 7, system_time_to_rfc3339(end)).await;
+        let (rev, old) = stored(&store).await.unwrap();
+        let mut state = elector.state.lock().await;
+        let next = elector.mint(7, now, Duration::from_secs(30));
+        let decision = elector
+            .swap(
+                &store,
+                &mut state,
+                now,
+                Some(rev),
+                next,
+                Outcome::Renewed,
+                old.expiry(),
+            )
+            .await;
+        assert_eq!(decision.outcome, Outcome::Expired);
+        assert!(!decision.authorized);
+        assert_eq!(stored(&store).await, Some((rev, old)));
     }
 
     #[tokio::test(start_paused = true)]

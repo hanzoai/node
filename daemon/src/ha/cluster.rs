@@ -73,9 +73,34 @@ const SNAPSHOT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 /// waits for `pull_mu` / follower progress before returning retryable `NoLeader`.
 const CATCH_UP_MAX_WAIT: Duration = Duration::from_secs(10);
 
+type Admission = Option<tokio::time::Instant>;
+
+fn expired(deadline: Admission) -> bool {
+    deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+}
+
+// Only the lock wait can be cancelled. A ready lock can win at the
+// deadline, so check again before using it.
+async fn acquire_before<T>(
+    deadline: Admission,
+    lock: impl std::future::Future<Output = T>,
+) -> Result<T, BackendError> {
+    let Some(at) = deadline else {
+        return Ok(lock.await);
+    };
+    let guard = tokio::time::timeout_at(at, lock)
+        .await
+        .map_err(|_| BackendError::NoLeader)?;
+    if expired(deadline) {
+        return Err(BackendError::NoLeader);
+    }
+    Ok(guard)
+}
+
 struct GroupSlot {
     id: u64,
     op: GroupOp,
+    deadline: Admission,
     tx: oneshot::Sender<GroupResult>,
 }
 
@@ -94,13 +119,24 @@ struct Queued<'a> {
     id: u64,
 }
 
+impl Queued<'_> {
+    /// False means a batch already took ownership, so its result must settle.
+    fn withdraw(&mut self) -> bool {
+        if let Some(queue) = self.queue.take() {
+            let mut q = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let n = q.len();
+            q.retain(|s| s.id != self.id);
+            return q.len() != n;
+        }
+        false
+    }
+}
+
 impl Drop for Queued<'_> {
     fn drop(&mut self) {
-        if let Some(queue) = self.queue {
-            if let Ok(mut q) = queue.lock() {
-                q.retain(|s| s.id != self.id);
-            }
-        }
+        self.withdraw();
     }
 }
 
@@ -1153,7 +1189,7 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<ZapFrame> {
-        self.exchange(addr, msg_type, payload, timeout, 2)
+        self.exchange(addr, msg_type, payload, timeout, 2, None)
             .await
             .map(|a| a.frame)
             .map_err(|f| f.err)
@@ -1167,8 +1203,9 @@ impl ZapTransport {
         msg_type: u8,
         payload: Vec<u8>,
         timeout: Duration,
+        admission: Admission,
     ) -> Result<ZapFrame, CallFail> {
-        self.exchange(addr, msg_type, payload, timeout, 1)
+        self.exchange(addr, msg_type, payload, timeout, 1, admission)
             .await
             .map(|a| a.frame)
     }
@@ -1180,6 +1217,7 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
         attempts: usize,
+        admission: Admission,
     ) -> Result<Answer, CallFail> {
         if self.closed.load(Ordering::Acquire) {
             return Err(CallFail {
@@ -1338,9 +1376,11 @@ impl ZapTransport {
         let call_started = tokio::time::Instant::now();
         let call_deadline = call_started + timeout;
         let call_start_deadline = call_started + start_budget;
+        // Admission can cut short a dial. Once the frame starts, the original
+        // RPC budget and uncertain-outcome handling own this exchange.
+        let dial_until = admission.map_or(call_start_deadline, |at| at.min(call_start_deadline));
         for attempt in 0..attempts {
-            let remaining_start =
-                call_start_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining_start = dial_until.saturating_duration_since(tokio::time::Instant::now());
             if remaining_start.is_zero() {
                 last_err.get_or_insert_with(|| {
                     io::Error::new(
@@ -1364,6 +1404,12 @@ impl ZapTransport {
                 },
             };
 
+            if expired(admission) {
+                return Err(CallFail {
+                    fate,
+                    err: io::Error::new(io::ErrorKind::TimedOut, "write admission expired"),
+                });
+            }
             let deadline = call_deadline;
             let start_deadline = call_start_deadline;
             match tokio::time::timeout_at(
@@ -2721,7 +2767,14 @@ impl QuasarBackend {
     }
 
     pub async fn probe_peers(self: &Arc<Self>) {
-        let _probe_guard = self.probe_mu.lock().await;
+        self.probe_before(None).await;
+    }
+
+    async fn probe_before(self: &Arc<Self>, deadline: Admission) {
+        // Only the wait to start is cancellable. A probe may persist a promise.
+        let Ok(_probe_guard) = acquire_before(deadline, self.probe_mu.lock()).await else {
+            return;
+        };
         if self.closed.load(Ordering::Acquire) || self.halted() {
             return;
         }
@@ -4025,6 +4078,7 @@ impl QuasarBackend {
                 encode_append_req(&req),
                 timeout,
                 2,
+                None,
             )
             .await
         {
@@ -4148,7 +4202,7 @@ impl QuasarBackend {
         }
         match self
             .transport
-            .exchange(&peer.addr, MSG_APPEND_REQ, repair.append, timeout, 1)
+            .exchange(&peer.addr, MSG_APPEND_REQ, repair.append, timeout, 1, None)
             .await
         {
             Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => {
@@ -4307,6 +4361,15 @@ impl QuasarBackend {
         writer_addr: &str,
         req: ForwardWriteReq,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
+        self.forward_before(writer_addr, req, None).await
+    }
+
+    async fn forward_before(
+        &self,
+        writer_addr: &str,
+        req: ForwardWriteReq,
+        deadline: Admission,
+    ) -> Result<Option<ForwardWriteResp>, BackendError> {
         // There is one elected writer. Bound all handoffs together, even
         // across a change of writer, without borrowing a replication slot.
         // Local contention is not evidence against a peer: fail before the
@@ -4321,7 +4384,8 @@ impl QuasarBackend {
                     return Err(BackendError::NoLeader);
                 }
                 let wait = (budget / 4).min(Duration::from_millis(250));
-                let permit = tokio::time::timeout_at(started + wait, self.forward_slots.acquire())
+                let until = deadline.map_or(started + wait, |at| at.min(started + wait));
+                let permit = tokio::time::timeout_at(until, self.forward_slots.acquire())
                     .await
                     .map_err(|_| BackendError::NoLeader)?
                     .map_err(|_| BackendError::NoLeader)?;
@@ -4338,9 +4402,17 @@ impl QuasarBackend {
                 (permit, budget.saturating_sub(elapsed))
             }
         };
+        // An expired proposal is still unsent. Once handed off the peer
+        // may commit it, so its normal response and recovery rules apply.
+        if expired(deadline) {
+            return Err(BackendError::NoLeader);
+        }
         let handed = self
-            .hand_to_writer(writer_addr, req, permit, remaining)
+            .hand_to_writer(writer_addr, req, permit, remaining, deadline)
             .await;
+        if matches!(&handed, Ok(None)) && expired(deadline) {
+            return Err(BackendError::NoLeader);
+        }
         if let Some(writer) = self.peers().into_iter().find(|p| p.addr == writer_addr) {
             match &handed {
                 Ok(Some(_)) => self.served(&writer.id),
@@ -4356,6 +4428,7 @@ impl QuasarBackend {
         req: ForwardWriteReq,
         permit: tokio::sync::SemaphorePermit<'_>,
         timeout: Duration,
+        deadline: Admission,
     ) -> Result<Option<ForwardWriteResp>, BackendError> {
         let result = self
             .transport
@@ -4364,6 +4437,7 @@ impl QuasarBackend {
                 MSG_FORWARD_WRITE_REQ,
                 encode_forward_write_req(&req),
                 timeout,
+                deadline,
             )
             .await;
         // Catch-up can wait on a snapshot. It owns a separate gate.
@@ -4403,6 +4477,10 @@ impl QuasarBackend {
     }
 
     async fn wait_retry(self: &Arc<Self>) -> Result<(), BackendError> {
+        self.retry_before(None).await
+    }
+
+    async fn retry_before(self: &Arc<Self>, deadline: Admission) -> Result<(), BackendError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(BackendError::NoLeader);
         }
@@ -4422,8 +4500,14 @@ impl QuasarBackend {
                 .saturating_sub(jitter / 2)
                 .saturating_add(nanos % jitter),
         );
+        if deadline.is_some_and(|at| tokio::time::Instant::now() + delay >= at) {
+            return Err(BackendError::NoLeader);
+        }
         tokio::time::sleep(delay).await;
-        self.probe_peers().await;
+        if expired(deadline) {
+            return Err(BackendError::NoLeader);
+        }
+        self.probe_before(deadline).await;
         Ok(())
     }
 
@@ -4436,12 +4520,21 @@ impl QuasarBackend {
     /// answered only by the batch that took it, and a caller that goes away
     /// before then takes its write back.
     async fn grouped(self: &Arc<Self>, op: GroupOp) -> GroupResult {
-        if self.closed.load(Ordering::Acquire) {
+        self.grouped_before(op, None).await
+    }
+
+    async fn grouped_before(self: &Arc<Self>, op: GroupOp, deadline: Admission) -> GroupResult {
+        if self.closed.load(Ordering::Acquire) || expired(deadline) {
             return Err(BackendError::NoLeader);
         }
         let (tx, mut rx) = oneshot::channel();
         let id = self.group_seq.fetch_add(1, Ordering::Relaxed);
-        self.group.lock().unwrap().push(GroupSlot { id, op, tx });
+        self.group.lock().unwrap().push(GroupSlot {
+            id,
+            op,
+            deadline,
+            tx,
+        });
         let mut queued = Queued {
             queue: Some(&self.group),
             id,
@@ -4452,7 +4545,11 @@ impl QuasarBackend {
             let guard = tokio::select! {
                 biased;
                 answer = &mut rx => break answer.ok(),
-                guard = Arc::clone(&self.write_mu).lock_owned() => guard,
+                lock = acquire_before(deadline, Arc::clone(&self.write_mu).lock_owned()) => match lock {
+                    Ok(guard) => guard,
+                    Err(e) if queued.withdraw() => return Err(e),
+                    Err(_) => break rx.await.ok(),
+                },
             };
             // The previous owner may have replied between the two polls.
             match rx.try_recv() {
@@ -4493,7 +4590,7 @@ impl QuasarBackend {
         self.group_max.store(n, Ordering::Relaxed);
     }
 
-    async fn commit_group(self: &Arc<Self>, batch: Vec<GroupSlot>) {
+    async fn commit_group(self: &Arc<Self>, mut batch: Vec<GroupSlot>) {
         if batch.is_empty() {
             return;
         }
@@ -4506,6 +4603,14 @@ impl QuasarBackend {
             Ok(t) => t,
             Err(e) => return fail_all(batch, e),
         };
+        // Synchronization may have consumed the remaining admission window.
+        // Drop only unsent proposals, never cancel replication or local commit.
+        for slot in batch.extract_if(.., |slot| expired(slot.deadline)) {
+            let _ = slot.tx.send(Err(BackendError::NoLeader));
+        }
+        if batch.is_empty() {
+            return;
+        }
         let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
         let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);
         if !records.is_empty() {
@@ -4532,9 +4637,10 @@ impl QuasarBackend {
         value: Vec<u8>,
         lease: i64,
         allow_forward: bool,
+        deadline: Admission,
     ) -> Result<i64, BackendError> {
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = acquire_before(deadline, self.write_mu.lock()).await?;
             let term = self.store.meta().0.max(1);
             let (rec, _, _) = self
                 .store
@@ -4547,9 +4653,12 @@ impl QuasarBackend {
 
         let max_attempts = if allow_forward { 6 } else { 1 };
         for _ in 0..max_attempts {
+            if expired(deadline) {
+                return Err(BackendError::NoLeader);
+            }
             let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
             if !has_quorum {
-                self.probe_peers().await;
+                self.probe_before(deadline).await;
                 let r = self.cluster_role();
                 has_quorum = r.0;
                 writer_id = r.1;
@@ -4563,7 +4672,7 @@ impl QuasarBackend {
                     return Err(BackendError::NoLeader);
                 }
                 match self
-                    .forward_write(
+                    .forward_before(
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_CREATE,
@@ -4572,6 +4681,7 @@ impl QuasarBackend {
                             revision: 0,
                             lease,
                         },
+                        deadline,
                     )
                     .await?
                 {
@@ -4582,18 +4692,21 @@ impl QuasarBackend {
                         return Ok(resp.rev);
                     }
                     None => {
-                        self.wait_retry().await?;
+                        self.retry_before(deadline).await?;
                         continue;
                     }
                 }
             }
 
             match self
-                .grouped(GroupOp::Create {
-                    key: key.to_string(),
-                    value: value.clone(),
-                    lease,
-                })
+                .grouped_before(
+                    GroupOp::Create {
+                        key: key.to_string(),
+                        value: value.clone(),
+                        lease,
+                    },
+                    deadline,
+                )
                 .await
             {
                 Ok(GroupOut::Created(rev)) => return Ok(rev),
@@ -4603,7 +4716,7 @@ impl QuasarBackend {
                     ))
                 }
                 Err(BackendError::NoLeader) if allow_forward => {
-                    self.wait_retry().await?;
+                    self.retry_before(deadline).await?;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -4619,9 +4732,10 @@ impl QuasarBackend {
         revision: i64,
         lease: i64,
         allow_forward: bool,
+        deadline: Admission,
     ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
         if !self.cfg.is_clustered() {
-            let _wg = self.write_mu.lock().await;
+            let _wg = acquire_before(deadline, self.write_mu.lock()).await?;
             let term = self.store.meta().0.max(1);
             let (rec_opt, cur_rev, _, kv, ok) =
                 self.store.prepare_update(term, key, value, revision, lease);
@@ -4636,9 +4750,12 @@ impl QuasarBackend {
 
         let max_attempts = if allow_forward { 6 } else { 1 };
         for _ in 0..max_attempts {
+            if expired(deadline) {
+                return Err(BackendError::NoLeader);
+            }
             let (mut has_quorum, mut writer_id, mut writer_addr, _, _) = self.cluster_role();
             if !has_quorum {
-                self.probe_peers().await;
+                self.probe_before(deadline).await;
                 let r = self.cluster_role();
                 has_quorum = r.0;
                 writer_id = r.1;
@@ -4652,7 +4769,7 @@ impl QuasarBackend {
                     return Err(BackendError::NoLeader);
                 }
                 match self
-                    .forward_write(
+                    .forward_before(
                         &writer_addr,
                         ForwardWriteReq {
                             op: WRITE_OP_UPDATE,
@@ -4661,6 +4778,7 @@ impl QuasarBackend {
                             revision,
                             lease,
                         },
+                        deadline,
                     )
                     .await?
                 {
@@ -4671,19 +4789,22 @@ impl QuasarBackend {
                         return Ok((resp.rev, resp.kv, resp.ok));
                     }
                     None => {
-                        self.wait_retry().await?;
+                        self.retry_before(deadline).await?;
                         continue;
                     }
                 }
             }
 
             match self
-                .grouped(GroupOp::Update {
-                    key: key.to_string(),
-                    value: value.clone(),
-                    revision,
-                    lease,
-                })
+                .grouped_before(
+                    GroupOp::Update {
+                        key: key.to_string(),
+                        value: value.clone(),
+                        revision,
+                        lease,
+                    },
+                    deadline,
+                )
                 .await
             {
                 Ok(GroupOut::Changed(rev, kv, ok)) => return Ok((rev, kv, ok)),
@@ -4693,7 +4814,7 @@ impl QuasarBackend {
                     ))
                 }
                 Err(BackendError::NoLeader) if allow_forward => {
-                    self.wait_retry().await?;
+                    self.retry_before(deadline).await?;
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -5667,7 +5788,13 @@ impl QuasarBackend {
         let op_err: Option<BackendError> = match req.op {
             WRITE_OP_CREATE => {
                 match self
-                    .create_inner(&req.key, req.value.unwrap_or_default(), req.lease, false)
+                    .create_inner(
+                        &req.key,
+                        req.value.unwrap_or_default(),
+                        req.lease,
+                        false,
+                        None,
+                    )
                     .await
                 {
                     Ok(rev) => {
@@ -5686,6 +5813,7 @@ impl QuasarBackend {
                         req.revision,
                         req.lease,
                         false,
+                        None,
                     )
                     .await
                 {
@@ -5877,12 +6005,12 @@ impl StorageBackend for Arc<QuasarBackend> {
         // Seed /registry/health on brand-new datastores (matching Kine rev=2 convention).
         if self.store.current_revision() == 0 {
             match self
-                .create_inner(HEALTH_KEY, HEALTH_VAL.to_vec(), 0, true)
+                .create_inner(HEALTH_KEY, HEALTH_VAL.to_vec(), 0, true, None)
                 .await
             {
                 Ok(rev) if rev == 1 => {
                     let _ = self
-                        .update_inner(HEALTH_KEY, HEALTH_VAL.to_vec(), rev, 0, true)
+                        .update_inner(HEALTH_KEY, HEALTH_VAL.to_vec(), rev, 0, true, None)
                         .await;
                 }
                 Ok(_) | Err(BackendError::KeyExists) => {}
@@ -6008,7 +6136,7 @@ impl StorageBackend for Arc<QuasarBackend> {
     }
 
     async fn create(&self, key: &str, value: Vec<u8>, lease: i64) -> Result<i64, BackendError> {
-        self.create_inner(key, value, lease, true).await
+        self.create_inner(key, value, lease, true, None).await
     }
 
     async fn update(
@@ -6018,7 +6146,28 @@ impl StorageBackend for Arc<QuasarBackend> {
         revision: i64,
         lease: i64,
     ) -> Result<(i64, Option<KeyValue>, bool), BackendError> {
-        self.update_inner(key, value, revision, lease, true).await
+        self.update_inner(key, value, revision, lease, true, None)
+            .await
+    }
+
+    async fn compare_before(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        revision: Option<i64>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<i64>, BackendError> {
+        match revision {
+            None => match self.create_inner(key, value, 0, true, Some(deadline)).await {
+                Ok(rev) => Ok(Some(rev)),
+                Err(BackendError::KeyExists) => Ok(None),
+                Err(e) => Err(e),
+            },
+            Some(rev) => self
+                .update_inner(key, value, rev, 0, true, Some(deadline))
+                .await
+                .map(|(n, _, ok)| ok.then_some(n)),
+        }
     }
 
     async fn delete(
