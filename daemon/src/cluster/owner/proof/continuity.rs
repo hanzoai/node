@@ -149,3 +149,7 @@ fn forward_and_rollback_preserve_one_guest_and_lease_sequence() {
         .follows(new));
     }
 }
+
+#[cfg(test)]
+#[path = "continuity/callers.rs"]
+mod callers;

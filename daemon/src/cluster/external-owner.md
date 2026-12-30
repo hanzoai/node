@@ -299,3 +299,33 @@ rollback to an automatically updated VMM path. `sync::apply_now` defers
 the `hanzod` artifact when HA-gated, but that check does not reserve
 other component paths. Verify independent immutable executable placement
 and digest retention through both daemon turns, including cold recovery.
+
+## Rehearsing active callers before a Van canary
+
+The test-only `owner/proof/continuity/callers.rs` models an independent
+worker's two baseline observations, then its observer upgrade and rollback.
+It requires a distinct observer invocation at each replacement, the same
+worker, Pod UID, container and open client stream, one completion per
+interval with another request outstanding, zero errors and advancing
+Quasar revisions. It models DGX retaining its direct daemon, guest boot
+and SQL writer epoch with advancing renewals. The synthetic lease is
+30 seconds with over 10 seconds remaining at each sample. These fixtures
+are not measurements and cannot authorize a change.
+
+For a separate isolated integration rehearsal use a disposable worker
+with its own disk, a test-only SQL writer and synthetic records. Record
+each request start, completion and deadline on the client, without retry,
+on a long-lived stream and independently on fresh connections. Include
+quorum reads and fresh native IAM verification during the observer gap.
+Check for missing sequence numbers, reconnects and traffic gaps, even
+if sampled Node leases advance. Repeat on rollback without changing the
+supervisor. Require actual disruption budgets, service latency and
+independent engine progress evidence separately. Never use a production
+volume or rely on the live DGX writer for a rehearsal.
+
+This exercise assumes the independent owner already exists. It cannot
+convert a direct child. The legacy alphabetical coordinator described
+above cannot stage Van first with DGX writing. The
+[ordered protocol](../ha/upgrade/README.md) requires support and current
+reports from every voter before its Van-only first revision. Neither
+protocol can bootstrap independent ownership on a running direct guest.
