@@ -376,13 +376,13 @@ impl ModelLaunchSpec {
             }
             ModelLaunchSpec::Local(m) => {
                 a.push("text".into());
-                let gfile_override = ecfg
+                let files = ecfg
                     .get("gguf_files")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && names(ecfg, m))
                     .map(str::to_string)
                     .or_else(|| m.gguf_file.clone());
-                if let Some(gfile) = gfile_override {
+                if let Some(gfile) = files {
                     a.push("--format".into());
                     a.push("gguf".into());
                     a.push("-m".into());
@@ -428,6 +428,14 @@ impl ModelLaunchSpec {
         a.push(ctx_len.to_string());
         a
     }
+}
+
+/// Whether `engine.model` in `hanzod.json` is `m`, by its id or its place on disk. The
+/// files set beside it are that model's, and no other's.
+fn names(ecfg: &Value, m: &LocalModel) -> bool {
+    ecfg.get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|set| set == m.id || Path::new(set).starts_with(&m.path))
 }
 
 pub struct Engine {
@@ -4331,6 +4339,34 @@ mod tests {
             panic!("expected whole reply")
         };
         assert_eq!(c_resp.status, 404);
+    }
+
+    #[test]
+    fn the_files_set_for_one_model_are_not_asked_of_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let ModelLaunchSpec::Local(mini) = dummy_launch_spec(dir.path()) else {
+            unreachable!()
+        };
+        let files = |set: Value, m: &LocalModel| {
+            let args = ModelLaunchSpec::Local(m.clone()).args("127.0.0.1", 36900, &set);
+            let at = args.iter().position(|a| a == "-f")?;
+            Some(args[at + 1].clone())
+        };
+        let set = |model: &str| json!({ "model": model, "gguf_files": "main.gguf;ple.gguf" });
+        let both = Some("main.gguf;ple.gguf".to_string());
+        assert_eq!(files(set(&mini.id), &mini), both);
+        assert_eq!(files(set(&dir.path().display().to_string()), &mini), both);
+
+        let mut whole = mini.clone();
+        whole.id = "zen7-nvfp4".into();
+        whole.path = dir.path().join("nvfp4");
+        whole.gguf_file = None;
+        assert_eq!(files(set(&mini.id), &whole), None);
+        let mut other = mini.clone();
+        other.id = "zen-eco".into();
+        other.path = dir.path().join("eco");
+        assert_eq!(files(set(&mini.id), &other), mini.gguf_file);
+        assert_eq!(files(json!({"gguf_files": "main.gguf"}), &whole), None);
     }
 
     #[test]
