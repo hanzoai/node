@@ -41,6 +41,7 @@
 pub mod document;
 pub mod engine;
 pub mod evm;
+pub mod explorer;
 pub mod gate;
 pub mod genesis;
 pub mod held;
@@ -88,7 +89,7 @@ pub use native_chains::{
 pub use pq::Identity;
 pub use qchain::{EpochCommitment, QBlock, QChainVm};
 pub use relay::Relay;
-pub use rpc::{ChainMeta, Rpc};
+pub use rpc::{ChainMeta, Rpc, RpcResponse};
 pub use run::{run, Node};
 pub use spec::{Brand, Environment, Network, NetworkEntry, NetworkRegistry, SigningDomain, Spec};
 pub use vm::{Block, Vm};
