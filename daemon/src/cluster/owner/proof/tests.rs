@@ -194,10 +194,19 @@ fn independent_process_proves_guard_and_exclusive_admission() {
     }
     m.1 = Some(true);
     let mut gate = s.admit(&m).unwrap();
+    let first = continuity::sample(pid, m.0.invocation, 100);
+    let second = continuity::sample(pid, m.0.invocation, 105);
+    let mut direct = second;
+    direct.vm_parent = pid;
+    assert_eq!(
+        gate.baseline(&s, &m, first, direct),
+        Err(Denied::Continuity)
+    );
+    gate.baseline(&s, &m, first, second).unwrap();
     assert!(matches!(s.admit(&m), Err(Denied::Busy)));
     m.0.invocation = [2; 16];
     assert_eq!(gate.recheck(&s, &m), Err(Denied::Daemon));
-    assert_eq!(gate.rebind(&s, &m), Err(Denied::Daemon));
+    assert_eq!(gate.rebind(&s, &m, second), Err(Denied::Daemon));
     m.0.invocation = [1; 16];
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
@@ -216,18 +225,23 @@ fn independent_process_proves_guard_and_exclusive_admission() {
             std::thread::sleep(Duration::from_millis(10));
         }
         m.0.pid = pid;
-        assert_eq!(gate.rebind(&s, &m), Err(Denied::Daemon));
+        let observation = continuity::sample(pid, [i as u8 + 2; 16], 110 + 5 * i as u64);
+        assert_eq!(gate.rebind(&s, &m, observation), Err(Denied::Daemon));
         m.0.invocation = [i as u8 + 2; 16];
         m.0.sha256 = [9; 32];
-        assert_eq!(gate.rebind(&s, &m), Err(Denied::Daemon));
+        assert_eq!(gate.rebind(&s, &m, observation), Err(Denied::Daemon));
         m.0.sha256 = *digest;
         m.1 = Some(false);
-        assert_eq!(gate.rebind(&s, &m), Err(Denied::Units));
+        assert_eq!(gate.rebind(&s, &m, observation), Err(Denied::Units));
         assert!(gate.daemon == old);
         m.1 = Some(true);
         assert!(matches!(s.admit(&m), Err(Denied::Busy)));
         assert_eq!(gate.recheck(&s, &m), Err(Denied::Daemon));
-        gate.rebind(&s, &m).unwrap();
+        let mut drift = observation;
+        drift.guest.boot = [9; 16];
+        assert_eq!(gate.rebind(&s, &m, drift), Err(Denied::Continuity));
+        assert!(gate.daemon == old);
+        gate.rebind(&s, &m, observation).unwrap();
         gate.recheck(&s, &m).unwrap();
         assert!(matches!(s.admit(&m), Err(Denied::Busy)));
         drop(next.stdin.take());
