@@ -38,6 +38,7 @@ mod inventory;
 mod ledger;
 mod lifecycle;
 mod link;
+mod local_db;
 mod local_models;
 pub mod local_zap;
 pub mod zap_client;

@@ -77,31 +77,24 @@ fn interrupted(run: &mut LocalResearchRun) {
 
 /// Turns `running` rows older than `STALE_RUN_SECONDS` into interrupted runs, so an id
 /// whose process died does not answer 409 forever. Returns how many it turned.
-pub(super) fn sweep_stale(c: &Connection) -> io::Result<usize> {
+pub(super) fn sweep_stale(store: &ResearchStore) -> io::Result<usize> {
     let cutoff = rfc3339_utc(now_secs().saturating_sub(STALE_RUN_SECONDS));
-    let mut stmt = c
-        .prepare("SELECT id, payload FROM research_runs WHERE payload LIKE '%\"status\":\"running\"%'")
-        .map_err(io::Error::other)?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .map_err(io::Error::other)?
-        .collect::<Result<Vec<(String, String)>, _>>()
-        .map_err(io::Error::other)?;
+    let mut batch = store.db.batch().durability(Some(PersistMode::Buffer));
     let mut swept = 0;
-    for (id, raw) in rows {
-        let Ok(mut run) = serde_json::from_str::<LocalResearchRun>(&raw) else {
+    for item in store.runs.iter() {
+        let (key, raw) = item.into_inner().map_err(zapdb_io)?;
+        let Ok(mut stored) = serde_json::from_slice::<StoredRun>(raw.as_ref()) else {
             continue;
         };
-        if run.status == "running" && run.started_at < cutoff {
-            interrupted(&mut run);
-            let payload = serde_json::to_string(&run).map_err(io::Error::other)?;
-            c.execute(
-                "UPDATE research_runs SET payload = ?1 WHERE id = ?2",
-                params![payload, id],
-            )
-            .map_err(io::Error::other)?;
+        if stored.run.status == "running" && stored.run.started_at < cutoff {
+            interrupted(&mut stored.run);
+            let payload = serde_json::to_vec(&stored).map_err(io::Error::other)?;
+            batch.insert(&store.runs, key, payload);
             swept += 1;
         }
+    }
+    if swept > 0 {
+        batch.commit().map_err(zapdb_io)?;
     }
     Ok(swept)
 }
@@ -559,6 +552,7 @@ mod tests {
         assert!(research.reserve_run(&young).unwrap().is_none());
 
         // A new process opens the same database.
+        drop(research);
         let restarted = research_in(dir.path());
         let swept = restarted.get_run("stale").unwrap().unwrap();
         assert_eq!(swept.status, "faulted");

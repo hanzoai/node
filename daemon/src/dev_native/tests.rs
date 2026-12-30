@@ -6,7 +6,6 @@ use super::core_fallback::{
 };
 use super::*;
 use dev_protocol::{Config, Read, Write};
-use rusqlite::{params, Connection};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -37,87 +36,128 @@ fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
-fn sqlite_session_lifecycle_and_snapshot_restore() {
+fn zapdb_session_lifecycle_and_snapshot_restore() {
     let dir = tempdir().unwrap();
+    let db_path = dir.path().join("dev.zapdb");
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-    let dev = DevNative::with_db_path(dir.path().join("dev.sqlite"), ledger, None);
+    let created_id;
+    {
+        let dev = DevNative::with_db_path(db_path.clone(), ledger.clone(), None);
 
-    let created = dev
-        .create_session(
-            "hanzo/zach",
-            CreateSessionReq {
-                label: Some("test-session".into()),
-                workspace: Some(dir.path().display().to_string()),
-                model: Some("zen-max".into()),
-                prelude: Some("Be concise.".into()),
-            },
-        )
-        .unwrap();
-    assert_eq!(created.runtime, "hanzo-gen");
-    assert_eq!(created.status, "active");
+        let created = dev
+            .create_session(
+                "hanzo/zach",
+                CreateSessionReq {
+                    label: Some("test-session".into()),
+                    workspace: Some(dir.path().display().to_string()),
+                    model: Some("zen-max".into()),
+                    prelude: Some("Be concise.".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(created.runtime, "hanzo-gen");
+        assert_eq!(created.status, "active");
+        created_id = created.id.clone();
 
-    let health = dev.health(false);
-    assert_eq!(health["runtime"], "hanzo-gen");
-    assert_eq!(health["harness"], "hanzo-gen");
-    assert_eq!(health["harness_version"], "0.2.0");
+        let health = dev.health(false);
+        assert_eq!(health["runtime"], "hanzo-gen");
+        assert_eq!(health["harness"], "hanzo-gen");
+        assert_eq!(health["harness_version"], "0.2.0");
+        assert_eq!(health["storage_engine"], "zapdb-3");
+        assert_eq!(health["sessions"], 1);
+        assert_eq!(health["active_sessions"], 1);
 
-    let list = dev.list_sessions().unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].id, created.id);
+        let list = dev.list_sessions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, created.id);
 
-    let suspended = dev.set_status("hanzo/zach", &created.id, "suspended").unwrap();
-    assert_eq!(suspended.status, "suspended");
+        let suspended = dev.set_status("hanzo/zach", &created.id, "suspended").unwrap();
+        assert_eq!(suspended.status, "suspended");
+        assert_eq!(dev.health(false)["active_sessions"], 0);
 
-    let resumed = dev.set_status("hanzo/zach", &created.id, "active").unwrap();
+        // Record ledger events and verify persistence + ordering across reopen.
+        dev.ledger_record(&created.id, 1, "exec", "step 1", "out1", false).unwrap();
+        dev.ledger_record(&created.id, 2, "exec", "step 2", "out2", true).unwrap();
+        // Duplicate (session_id, action_id) is ignored (INSERT OR IGNORE semantics).
+        dev.ledger_record(&created.id, 1, "exec", "dup", "mutated", true).unwrap();
+        assert_eq!(
+            dev.ledger_lookup(&created.id, 1, "exec").unwrap(),
+            Some(("out1".into(), false))
+        );
+        assert_eq!(dev.ledger_lookup(&created.id, 1, "other").unwrap(), None);
+        assert_eq!(dev.next_ledger_action_id(&created.id, 0).unwrap(), 3);
+        assert_eq!(dev.next_ledger_action_id(&created.id, 10).unwrap(), 11);
+    }
+
+    // Reopen fresh DevNative on same ZapDB directory to verify durability.
+    let dev = DevNative::with_db_path(db_path, ledger, None);
+    let reopened = dev.get_session_summary(&created_id).unwrap();
+    assert_eq!(reopened.status, "suspended");
+    assert_eq!(reopened.label, "test-session");
+    let events = dev.list_action_events(&created_id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action_id, 1);
+    assert_eq!(events[1].action_id, 2);
+    assert!(events[1].failed);
+
+    let resumed = dev.set_status("hanzo/zach", &created_id, "active").unwrap();
     assert_eq!(resumed.status, "active");
 
-    assert!(dev.delete_session("hanzo/zach", &created.id).unwrap());
+    // Delete cascades across sessions, snapshots, action_ledger, and checkpoints.
+    assert!(dev.delete_session("hanzo/zach", &created_id).unwrap());
+    assert!(!dev.delete_session("hanzo/zach", &created_id).unwrap());
     assert!(dev.list_sessions().unwrap().is_empty());
+    assert!(dev.list_action_events(&created_id).unwrap().is_empty());
+    assert!(dev.list_checkpoints(&created_id).unwrap().is_empty());
+    assert_eq!(
+        dev.get_session_summary(&created_id).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
 }
 
 #[test]
-fn sqlite_migration_adds_backend_session_id_without_data_loss() {
+fn zapdb_legacy_session_without_backend_session_id_deserializes_cleanly() {
     let dir = tempdir().unwrap();
-    let db_file = dir.path().join("legacy.sqlite");
+    let db_path = dir.path().join("legacy.zapdb");
     {
-        // Create legacy pre-v0.5.0 schema WITHOUT `backend_session_id`.
-        let c = Connection::open(&db_file).unwrap();
-        c.execute_batch(
-            "CREATE TABLE sessions (
-                 id TEXT PRIMARY KEY,
-                 label TEXT NOT NULL,
-                 workspace TEXT NOT NULL,
-                 model TEXT,
-                 prelude TEXT,
-                 status TEXT NOT NULL DEFAULT 'active',
-                 next_turn_id INTEGER NOT NULL DEFAULT 1,
-                 snapshot BLOB NOT NULL,
-                 created_at INTEGER NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );",
-        )
-        .unwrap();
+        // Write a pre-v0.5.0 session JSON payload WITHOUT `backend_session_id`.
+        let db = crate::local_db::open_local_db(&db_path).unwrap();
+        let sessions = crate::local_db::open_keyspace(&db, "sessions").unwrap();
+        let snapshots = crate::local_db::open_keyspace(&db, "snapshots").unwrap();
         let snap = dev_core::Session::new(Config {
             model: Some("enso".into()),
             prelude: None,
         })
         .snapshot()
         .unwrap();
-        c.execute(
-            "INSERT INTO sessions (id, label, workspace, model, prelude, status, next_turn_id, snapshot, created_at, updated_at)
-             VALUES ('dev_legacy_1', 'legacy-work', '/tmp/ws', 'enso', NULL, 'active', 2, ?1, 1000, 2000)",
-            params![snap],
-        )
-        .unwrap();
+        let legacy_json = json!({
+            "id": "dev_legacy_1",
+            "label": "legacy-work",
+            "workspace": "/tmp/ws",
+            "model": "enso",
+            "prelude": null,
+            "status": "active",
+            "next_turn_id": 2,
+            "created_at": 1000,
+            "updated_at": 2000
+        });
+        sessions
+            .insert(b"dev_legacy_1", serde_json::to_vec(&legacy_json).unwrap())
+            .unwrap();
+        snapshots.insert(b"dev_legacy_1", snap).unwrap();
+        db.persist(zapdb::PersistMode::SyncAll).unwrap();
     }
 
     let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
-    let dev = DevNative::with_db_path(db_file, ledger, None);
+    let dev = DevNative::with_db_path(db_path, ledger, None);
     let sessions = dev.list_sessions().unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, "dev_legacy_1");
     assert_eq!(sessions[0].label, "legacy-work");
     assert_eq!(sessions[0].backend_session_id, None);
+    let loaded = dev.load_session_full("dev_legacy_1").unwrap();
+    assert_eq!(loaded.backend_session_id, None);
+    assert_eq!(loaded.summary.next_turn_id, 2);
 }
 
 #[cfg(unix)]
@@ -584,4 +624,80 @@ fn an_agent_is_listed_while_its_turn_runs() {
     assert_eq!(watch.borrow()[0].task, session.id);
     drop(shown);
     assert!(watch.borrow().is_empty());
+}
+
+#[test]
+fn zapdb_checkpoints_order_desc_persist_and_cascade_on_delete() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    for argv in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "z@hanzo.ai"][..],
+        &["config", "user.name", "Z"][..],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(argv)
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(ws.join("a.txt"), "hello\n").unwrap();
+    for argv in [&["add", "."][..], &["commit", "-m", "c1"][..]] {
+        assert!(std::process::Command::new("git")
+            .args(argv)
+            .current_dir(&ws)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let db_path = dir.path().join("dev.zapdb");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let sid;
+    let other_sid;
+    {
+        let dev = DevNative::with_db_path(db_path.clone(), ledger.clone(), None);
+        let s1 = dev
+            .create_session(
+                "hanzo/z",
+                CreateSessionReq {
+                    label: Some("s1".into()),
+                    workspace: Some(ws.display().to_string()),
+                    model: None,
+                    prelude: None,
+                },
+            )
+            .unwrap();
+        let s2 = dev
+            .create_session(
+                "hanzo/z",
+                CreateSessionReq {
+                    label: Some("s2".into()),
+                    workspace: Some(ws.display().to_string()),
+                    model: None,
+                    prelude: None,
+                },
+            )
+            .unwrap();
+        sid = s1.id;
+        other_sid = s2.id;
+        dev.record_checkpoint(&sid, 1, &ws);
+        dev.record_checkpoint(&sid, 10, &ws);
+        dev.record_checkpoint(&sid, 2, &ws);
+        dev.record_checkpoint(&other_sid, 1, &ws);
+    }
+
+    // Reopen and verify DESC ordering and per-session isolation.
+    let dev = DevNative::with_db_path(db_path, ledger, None);
+    let cps = dev.list_checkpoints(&sid).unwrap();
+    let seqs: Vec<u64> = cps.iter().map(|c| c.seq).collect();
+    assert_eq!(seqs, vec![10, 2, 1]);
+    assert_eq!(dev.list_checkpoints(&other_sid).unwrap().len(), 1);
+
+    // Deleting `sid` cascades its checkpoints without affecting `other_sid`.
+    assert!(dev.delete_session("hanzo/z", &sid).unwrap());
+    assert!(dev.list_checkpoints(&sid).unwrap().is_empty());
+    assert_eq!(dev.list_checkpoints(&other_sid).unwrap().len(), 1);
 }
