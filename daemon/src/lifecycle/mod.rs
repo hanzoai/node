@@ -9,6 +9,7 @@
 //! 3. Workloads / Applications (`hanzo-app-<slug>` multi-project isolation + Sandboxes + Dev)
 
 mod backoff;
+pub mod host_service;
 pub mod project;
 pub mod reconciler;
 pub mod state;
@@ -23,6 +24,7 @@ use crate::ledger::Ledger;
 use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
+use host_service::HostServiceSpec;
 use reconciler::{
     AppActionReq, AppExecOutcome, AppProcessObs, BootOutcome, EnvironmentActionReq,
     LifecycleExecutor, Observation, Reconciler, ResetReq, RuntimeActionReq, SandboxActionReq,
@@ -51,6 +53,7 @@ pub struct SystemExecutor {
     dev: Arc<Dev>,
     paths: StorePaths,
     app_children: Mutex<BTreeMap<String, Child>>,
+    service_children: Mutex<BTreeMap<String, Child>>,
     engine_was_alive: AtomicBool,
 }
 
@@ -69,6 +72,7 @@ impl SystemExecutor {
             dev,
             paths,
             app_children: Mutex::new(BTreeMap::new()),
+            service_children: Mutex::new(BTreeMap::new()),
             engine_was_alive: AtomicBool::new(false),
         })
     }
@@ -83,6 +87,128 @@ impl SystemExecutor {
         } else {
             false
         }
+    }
+
+    #[cfg(test)]
+    pub async fn kill_service_child(&self, name: &str) -> bool {
+        let mut children = self.service_children.lock().await;
+        if let Some(child) = children.get_mut(name) {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn service_child_pid(&self, name: &str) -> Option<u32> {
+        self.service_children
+            .lock()
+            .await
+            .get(name)
+            .and_then(|c| c.id())
+    }
+
+    fn service_endpoint(&self, name: &str, default_port: u16) -> Option<String> {
+        if name == "cloud" {
+            self.upstream
+                .lock()
+                .unwrap()
+                .map(|a| format!("http://{a}"))
+                .or_else(|| default_service_endpoint("cloud"))
+        } else {
+            default_service_endpoint(name)
+                .or_else(|| Some(format!("http://127.0.0.1:{default_port}")))
+        }
+    }
+
+    pub(crate) async fn stop_host_service(&self, name: &str) -> bool {
+        let existing = self.service_children.lock().await.remove(name);
+        if let Some(mut child) = existing {
+            proc::terminate(&mut child, Duration::from_secs(5)).await;
+            self.append_app_log(name, &format!("stopped host service {name}"));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) async fn reconcile_host_service(
+        &self,
+        spec: &HostServiceSpec,
+        bin: &Path,
+        force_restart: bool,
+    ) -> io::Result<(String, Option<String>)> {
+        if force_restart {
+            self.stop_host_service(spec.name).await;
+        } else {
+            let mut children = self.service_children.lock().await;
+            if let Some(existing) = children.get_mut(spec.name) {
+                if matches!(existing.try_wait(), Ok(None)) {
+                    drop(children);
+                    return Ok((
+                        "running".to_string(),
+                        self.service_endpoint(spec.name, spec.default_port),
+                    ));
+                }
+                children.remove(spec.name);
+            }
+        }
+
+        let data_root = self.paths.service_data_root();
+        let service_data_dir = data_root.join(spec.name);
+        let _ = std::fs::create_dir_all(&service_data_dir);
+        let quasar_zap_addr = host_service::resolve_quasar_zap_addr();
+        let pq_tls_dir = host_service::resolve_pq_tls_dir(&data_root);
+        let env_vars =
+            host_service::host_service_env(spec, &data_root, &quasar_zap_addr, &pq_tls_dir);
+
+        let _ = std::fs::create_dir_all(&self.paths.logs_dir);
+        let log_path = self.paths.logs_dir.join(format!("{}.log", spec.name));
+        let (stdout_cfg, stderr_cfg) = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            Ok(out) => match out.try_clone() {
+                Ok(err) => (Stdio::from(out), Stdio::from(err)),
+                Err(_) => (Stdio::from(out), Stdio::null()),
+            },
+            Err(_) => (Stdio::null(), Stdio::null()),
+        };
+
+        let mut cmd = proc::bg_tokio_cmd(bin);
+        cmd.args(spec.default_args)
+            .envs(env_vars)
+            .stdin(Stdio::null())
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg)
+            .kill_on_drop(true);
+        let child = cmd.spawn()?;
+        let pid = child.id();
+        let previous = self
+            .service_children
+            .lock()
+            .await
+            .insert(spec.name.to_string(), child);
+        if let Some(mut old) = previous {
+            proc::terminate(&mut old, Duration::from_secs(5)).await;
+        }
+
+        self.append_app_log(
+            spec.name,
+            &format!(
+                "started host service {} ({}, port={}, pid={pid:?}, zap=zap+pq://{quasar_zap_addr})",
+                spec.name,
+                bin.display(),
+                spec.default_port,
+            ),
+        );
+        Ok((
+            "running".to_string(),
+            self.service_endpoint(spec.name, spec.default_port),
+        ))
     }
 
     fn find_host_bin(name: &str) -> Option<PathBuf> {
@@ -275,6 +401,50 @@ impl LifecycleExecutor for SystemExecutor {
                 }
             }
 
+            let mut service_processes = BTreeMap::new();
+            let mut exited_service_logs: Vec<(String, String)> = Vec::new();
+            {
+                let mut children = self.service_children.lock().await;
+                let names: Vec<String> = children.keys().cloned().collect();
+                for name in names {
+                    let outcome = match children.get_mut(&name).map(|c| c.try_wait()) {
+                        Some(Ok(None)) => {
+                            service_processes.insert(name.clone(), true);
+                            None
+                        }
+                        Some(Ok(Some(status))) => Some(status.to_string()),
+                        Some(Err(e)) => Some(e.to_string()),
+                        None => None,
+                    };
+                    if let Some(reason) = outcome {
+                        children.remove(&name);
+                        exited_service_logs.push((name.clone(), reason));
+                        service_processes.insert(name, false);
+                    }
+                }
+            }
+            for (name, reason) in exited_service_logs {
+                self.append_app_log(&name, &format!("host service exited unexpectedly: {reason}"));
+            }
+            for (name, svc) in &state.platform.services {
+                if name.as_str() != "engine"
+                    && svc.desired == "running"
+                    && svc.actual == "running"
+                    && !service_processes.contains_key(name)
+                    && !ext.k3s_tcp_reachable
+                    && host_service::host_service_spec(name)
+                        .and_then(|spec| {
+                            host_service::resolve_host_service_bin(&spec, Self::find_host_bin)
+                        })
+                        .is_some()
+                {
+                    if name.as_str() == "cloud" && cloud_running == Some(true) {
+                        continue;
+                    }
+                    service_processes.insert(name.clone(), false);
+                }
+            }
+
             Observation {
                 runtime_running,
                 components,
@@ -285,6 +455,7 @@ impl LifecycleExecutor for SystemExecutor {
                 dev_status,
                 dev_detail,
                 app_processes,
+                service_processes,
             }
         })
     }
@@ -390,6 +561,15 @@ impl LifecycleExecutor for SystemExecutor {
                 self.append_app_log(&slug, "drained by runtime stop");
             }
 
+            let drained_services = {
+                let mut services = self.service_children.lock().await;
+                std::mem::take(&mut *services)
+            };
+            for (name, mut child) in drained_services {
+                proc::terminate(&mut child, Duration::from_secs(5)).await;
+                self.append_app_log(&name, "drained by runtime stop");
+            }
+
             for app in state.applications.values() {
                 let _ = self
                     .kubectl_if_ready(&[
@@ -482,6 +662,7 @@ impl LifecycleExecutor for SystemExecutor {
                 if name == "engine" {
                     self.engine.stop().await;
                 } else {
+                    self.stop_host_service(name).await;
                     let _ = self
                         .kubectl_if_ready(&[
                             "-n",
@@ -512,6 +693,13 @@ impl LifecycleExecutor for SystemExecutor {
                     .map(|p| format!("http://127.0.0.1:{p}/v1"))
                     .or_else(|| default_service_endpoint("engine"));
                 return Ok(("running".to_string(), ep));
+            }
+
+            if let Some(spec) = host_service::host_service_spec(name) {
+                if let Some(bin) = host_service::resolve_host_service_bin(&spec, Self::find_host_bin)
+                {
+                    return self.reconcile_host_service(&spec, &bin, force_restart).await;
+                }
             }
 
             let _ = self.kubectl_if_ready(&["create", "namespace", "hanzo"]).await;

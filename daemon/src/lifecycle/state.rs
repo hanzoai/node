@@ -20,8 +20,20 @@ pub const DEFAULT_CLOUD_IMAGE: &str = "ghcr.io/hanzoai/cloud-oss:main";
 pub const STRICT_CLOUD_IMAGE: &str = "oci.hanzo.ai/hanzoai/cloud-oss:main";
 pub const DEFAULT_SANDBOX_IMAGE: &str = "ghcr.io/hanzoai/sandbox:latest";
 
-pub const PLATFORM_SERVICES: [&str; 9] = [
-    "cloud", "iam", "engine", "datastore", "analytics", "insights", "storage", "commerce", "search",
+pub const PLATFORM_SERVICES: [&str; 13] = [
+    "edge",
+    "sql",
+    "kv",
+    "storage",
+    "datastore",
+    "git",
+    "cloud",
+    "iam",
+    "engine",
+    "analytics",
+    "insights",
+    "commerce",
+    "search",
 ];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -64,21 +76,29 @@ pub fn effective_cloud_image(current: &str, strict_registry: bool) -> String {
 
 pub fn canonical_service_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "edge" | "hanzo-edge" | "ingress" | "gateway" => Some("edge"),
+        "sql" | "hanzo-sql" | "sqld" | "postgres" | "postgresql" | "pg" => Some("sql"),
+        "kv" | "hanzo-kv" | "redis" | "valkey" => Some("kv"),
+        "git" | "hanzo-git" | "factory" => Some("git"),
         "cloud" | "hanzo-cloud" | "cloud-oss" => Some("cloud"),
         "iam" | "hanzo-iam" => Some("iam"),
         "engine" | "hanzo-engine" | "ai" => Some("engine"),
-        "datastore" | "clickhouse" | "db" => Some("datastore"),
+        "datastore" | "hanzo-datastore" | "clickhouse" | "db" => Some("datastore"),
         "analytics" | "umami" => Some("analytics"),
         "insights" | "posthog" => Some("insights"),
-        "storage" | "minio" | "s3" => Some("storage"),
+        "storage" | "hanzo-s3" | "minio" | "s3" => Some("storage"),
         "commerce" | "hanzo-commerce" => Some("commerce"),
-        "search" | "meilisearch" => Some("search"),
+        "search" | "hanzo-search" | "meilisearch" => Some("search"),
         _ => None,
     }
 }
 
 pub fn default_service_endpoint(name: &str) -> Option<String> {
     let ep = match name {
+        "edge" => "http://127.0.0.1:8080",
+        "sql" => "postgres://127.0.0.1:5432",
+        "kv" => "redis://127.0.0.1:6379",
+        "git" => "http://127.0.0.1:3030",
         "cloud" => "http://127.0.0.1:8000",
         "iam" => "http://127.0.0.1:8001",
         "engine" => "http://127.0.0.1:3690/v1/ai",
@@ -641,6 +661,13 @@ impl StorePaths {
             logs_dir: data.join("lifecycle").join("logs"),
             k3s_api_addr,
         }
+    }
+
+    pub fn service_data_root(&self) -> PathBuf {
+        self.primary_file
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("services")
     }
 
     pub fn inspect_external(&self) -> ExternalUpProbe {
