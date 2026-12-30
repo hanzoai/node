@@ -2690,7 +2690,7 @@ impl Ha {
                 "id={} version={} targets={} paused={} cancelled={}",
                 plan.id,
                 plan.version,
-                plan.artifacts.len(),
+                plan.targets().len(),
                 plan.paused,
                 plan.cancelled
             ),

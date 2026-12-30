@@ -16,8 +16,9 @@
 //! Safety invariants:
 //! 1. **Quorum gate**: refuses to upgrade when HA quorum is degraded or taking one
 //!    node offline would risk quorum loss (`voters - 1 < quorum` for N >= 2).
-//! 2. **Followers first, leader strictly last**: deterministic roll order sorts
-//!    non-leader followers by `node_id` and places the Quasar writer/leader last.
+//! 2. **Followers first, leader strictly last**: an ordered plan lists voters,
+//!    platforms and a stop point. Legacy plans sort followers by `node_id`.
+//!    Both place the Quasar writer last. See `upgrade/README.md`.
 //!    The leader never takes its turn until every follower is alive, healthy, and
 //!    reports `binary_sha256 == target_sha256`.
 //! 3. **Fail-closed verification**: exact SHA-256 verification, executable +
@@ -42,6 +43,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+mod ordered;
+pub use ordered::{OrderedUpgrade, UpgradeVoter};
 
 /// Canonical Quasar key storing the cluster-wide [`ClusterUpgradePlan`].
 pub const UPGRADE_PLAN_KEY: &str = "/hanzo/ha/upgrade/plan";
@@ -125,6 +129,10 @@ pub struct ClusterUpgradePlan {
     /// Map keyed by `<os>-<arch>` (e.g. `linux-amd64`, `linux-arm64`, `darwin-arm64`).
     #[serde(default)]
     pub artifacts: BTreeMap<String, UpgradeArtifact>,
+    /// Explicit order, target binding and canary stop. Mutually exclusive with
+    /// top-level artifacts, which older coordinators would install on sight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordered: Option<OrderedUpgrade>,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default)]
@@ -136,6 +144,14 @@ pub struct ClusterUpgradePlan {
 }
 
 impl ClusterUpgradePlan {
+    pub fn targets(&self) -> &BTreeMap<String, UpgradeArtifact> {
+        self.ordered.as_ref().map_or(&self.artifacts, |o| &o.artifacts)
+    }
+
+    fn order(&self, members: &[String], leader: &str) -> Vec<String> {
+        self.ordered.as_ref().map_or_else(|| compute_roll_order(members, leader), OrderedUpgrade::ids)
+    }
+
     /// Normalize fields (filling defaults for `id`, `created_at_ms`, `created_by`,
     /// lowercasing target keys and SHA-256 digests) and validate strictly.
     pub fn normalize_and_validate(mut self, actor: &str) -> Result<Self, String> {
@@ -164,6 +180,10 @@ impl ClusterUpgradePlan {
         } else {
             self.created_by = self.created_by.trim().to_string();
         }
+        if self.ordered.is_some() {
+            self.validate()?;
+            return Ok(self);
+        }
         if self.artifacts.is_empty() && !self.cancelled {
             return Err("upgrade plan 'artifacts' map must contain at least one <os>-<arch> entry".into());
         }
@@ -189,6 +209,12 @@ impl ClusterUpgradePlan {
         }
         if self.version.trim().is_empty() {
             return Err("upgrade plan 'version' must not be empty".into());
+        }
+        if let Some(order) = &self.ordered {
+            if !self.artifacts.is_empty() {
+                return Err("ordered plans cannot include legacy artifacts".into());
+            }
+            return order.validate();
         }
         if self.artifacts.is_empty() && !self.cancelled {
             return Err("upgrade plan 'artifacts' must not be empty".into());
@@ -227,6 +253,10 @@ pub struct NodeUpgradeStatus {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
 }
 
 /// Pure decision returned by [`evaluate_upgrade_turn`].
@@ -320,7 +350,7 @@ fn peer_ready(
     let Some(artifact) = st
         .target
         .as_ref()
-        .and_then(|t| plan.artifacts.get(&t.trim().to_ascii_lowercase()))
+        .and_then(|t| plan.targets().get(&t.trim().to_ascii_lowercase()))
     else {
         return false;
     };
@@ -353,7 +383,10 @@ pub fn evaluate_upgrade_turn(
         return UpgradeTurnDecision::Paused;
     }
     let target_key = local_target.trim().to_ascii_lowercase();
-    let Some(artifact) = plan.artifacts.get(&target_key) else {
+    if plan.ordered.is_some() && plan.validate().is_err() {
+        return UpgradeTurnDecision::QuorumDegraded { reason: "invalid ordered plan".into() };
+    }
+    let Some(artifact) = plan.targets().get(&target_key) else {
         return UpgradeTurnDecision::NoArtifactForTarget { target: target_key };
     };
     // A partial membership rollout may have a unanimous local view yet
@@ -398,6 +431,13 @@ pub fn evaluate_upgrade_turn(
             reason: "waiting for all Quasar voters and an elected member writer".into(),
         };
     }
+    if let Some(order) = &plan.ordered {
+        if !order.matches(&all_members, status, local_node_id, &target_key) {
+            return UpgradeTurnDecision::QuorumDegraded {
+                reason: "ordered plan requires exact voters, platform and writer last".into(),
+            };
+        }
+    }
     if !local_binary_sha256.trim().is_empty()
         && local_binary_sha256
             .trim()
@@ -406,6 +446,9 @@ pub fn evaluate_upgrade_turn(
         return UpgradeTurnDecision::AlreadyUpToDate;
     }
 
+    if plan.ordered.as_ref().is_some_and(|order| !order.admitted(local_node_id)) {
+        return UpgradeTurnDecision::Paused;
+    }
     if total_members > 1 && total_members - 1 < effective_quorum {
         return UpgradeTurnDecision::QuorumDegraded {
             reason: format!(
@@ -426,7 +469,8 @@ pub fn evaluate_upgrade_turn(
 
     // 3. Deterministic roll order: followers first (sorted), leader strictly last.
     let leader_id = status.writer_id.trim();
-    let roll_order = compute_roll_order(&all_members, leader_id);
+    let roll_order = plan.order(&all_members, leader_id);
+    let now = now_timestamp_ms();
     let is_leader = !leader_id.is_empty() && local_node_id == leader_id;
 
     let mut preceding = true;
@@ -436,7 +480,8 @@ pub fn evaluate_upgrade_turn(
             preceding = false;
         } else if !node_statuses
             .get(id)
-            .is_some_and(|st| peer_ready(st, id, plan, preceding))
+            .is_some_and(|st| peer_ready(st, id, plan, preceding)
+                && plan.ordered.as_ref().is_none_or(|o| o.confirms(id, st, status, now)))
         {
             waiting_on.push(id.clone());
         }
@@ -487,6 +532,14 @@ pub trait UpgradeInstallOps: Send + Sync {
     fn target(&self) -> String;
     fn current_version(&self) -> String;
     fn current_binary_sha256(&self) -> String;
+    // An older one-shot installer cannot be used by an ordered plan.
+    fn stage_ordered(
+        &self,
+        _plan: &ClusterUpgradePlan,
+        _artifact: &UpgradeArtifact,
+    ) -> Result<StagedUpgrade, String> {
+        Err("installer cannot separate staging and activation".into())
+    }
     fn download_verify_and_swap(
         &self,
         plan: &ClusterUpgradePlan,
@@ -514,11 +567,25 @@ impl UpgradeInstallOps for DefaultUpgradeInstallOps {
             .unwrap_or_default()
     }
 
+    fn stage_ordered(
+        &self,
+        plan: &ClusterUpgradePlan,
+        artifact: &UpgradeArtifact,
+    ) -> Result<StagedUpgrade, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
+        // Ordered releases never use the signed-in desktop user's identity.
+        stage_upgrade(plan, artifact, &exe, None)
+    }
+
     fn download_verify_and_swap(
         &self,
         plan: &ClusterUpgradePlan,
         artifact: &UpgradeArtifact,
     ) -> Result<String, String> {
+        if plan.ordered.is_some() {
+            return Err("ordered plan requires post-stage admission".into());
+        }
         let exe = std::env::current_exe()
             .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
         download_verify_sanity_check_and_swap_path(plan, artifact, &exe, resolve_bearer_token().as_deref())
@@ -538,6 +605,40 @@ pub fn download_verify_sanity_check_and_swap_path(
     dest: &Path,
     bearer: Option<&str>,
 ) -> Result<String, String> {
+    if plan.ordered.is_some() {
+        return Err("ordered plan requires post-stage admission".into());
+    }
+    stage_upgrade(plan, artifact, dest, bearer)?.install()
+}
+
+pub struct StagedUpgrade {
+    path: std::path::PathBuf,
+    dest: std::path::PathBuf,
+    sha: String,
+}
+
+impl Drop for StagedUpgrade {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl StagedUpgrade {
+    fn install(self) -> Result<String, String> {
+        if pins::sha256_file(&self.path).ok().as_deref() != Some(self.sha.as_str()) {
+            return Err("staged binary changed before installation".into());
+        }
+        atomic_swap_binary(&self.path, &self.dest, true)?;
+        Ok(self.sha.clone())
+    }
+}
+
+fn stage_upgrade(
+    plan: &ClusterUpgradePlan,
+    artifact: &UpgradeArtifact,
+    dest: &Path,
+    bearer: Option<&str>,
+) -> Result<StagedUpgrade, String> {
     let release_art = ReleaseArtifact {
         name: "hanzod".into(),
         version: plan.version.clone(),
@@ -551,8 +652,7 @@ pub fn download_verify_sanity_check_and_swap_path(
         let _ = std::fs::remove_file(&staged);
         return Err(format!("sanity check failed for staged hanzod binary: {e}"));
     }
-    atomic_swap_binary(&staged, dest, true)?;
-    Ok(verified_sha)
+    Ok(StagedUpgrade { path: staged, dest: dest.to_path_buf(), sha: verified_sha })
 }
 
 /// Configuration for [`ClusterUpgradeCoordinator`].
@@ -634,6 +734,7 @@ impl ClusterUpgradeCoordinator {
         backend: &Arc<dyn StorageBackend>,
         plan: &ClusterUpgradePlan,
     ) -> Result<i64, BackendError> {
+        plan.validate().map_err(BackendError::Internal)?;
         let payload = serde_json::to_vec(plan)
             .map_err(|e| BackendError::Internal(format!("marshal upgrade plan: {e}")))?;
         upsert_key(backend, UPGRADE_PLAN_KEY, payload).await
@@ -653,9 +754,10 @@ impl ClusterUpgradeCoordinator {
         }
         let payload = serde_json::to_vec(&plan)
             .map_err(|e| BackendError::Internal(format!("marshal cancelled plan: {e}")))?;
-        let (_, _, ok) = backend.update(UPGRADE_PLAN_KEY, payload.clone(), rev, 0).await?;
+        let (_, _, ok) = backend.update(UPGRADE_PLAN_KEY, payload, rev, 0).await?;
         if !ok {
-            let _ = upsert_key(backend, UPGRADE_PLAN_KEY, payload).await?;
+            // A concurrent plan superseded the one the operator cancelled.
+            return Err(BackendError::Internal("upgrade plan changed before cancellation".into()));
         }
         Ok(Some(plan))
     }
@@ -728,9 +830,15 @@ impl ClusterUpgradeCoordinator {
         let (revision, plan) = Self::read_plan(backend).await?
             .map_or((0, None), |(revision, plan)| (revision, Some(plan)));
         let lock = Self::read_lock(backend).await?.map(|(_, l)| l);
-        let nodes = Self::nodes_since(backend, revision).await?;
+        let mut nodes = Self::nodes_since(backend, revision).await?;
+        if plan.as_ref().is_some_and(|p| p.ordered.is_some()) {
+            nodes.retain(|_, s| s.plan_revision == Some(revision));
+        }
         let (all_members, required_quorum) = rollout_voters(&bstat, expected_members, quorum_size, &node_id);
-        let roll_order = compute_roll_order(&all_members, bstat.writer_id.trim());
+        let roll_order = plan.as_ref().map_or_else(
+            || compute_roll_order(&all_members, bstat.writer_id.trim()),
+            |p| p.order(&all_members, bstat.writer_id.trim()),
+        );
 
         let local_decision = match &plan {
             Some(p) => evaluate_upgrade_turn(
@@ -770,7 +878,7 @@ impl ClusterUpgradeCoordinator {
         node_id: &str,
         is_leader: bool,
         phase: &str,
-        plan_id: Option<&str>,
+        observation: (&str, i64, u64),
         last_error: Option<String>,
         force: bool,
     ) {
@@ -784,7 +892,9 @@ impl ClusterUpgradeCoordinator {
             updated_at_ms: now,
             last_error,
             target: Some(self.ops.target()),
-            plan_id: plan_id.map(str::to_string),
+            plan_id: Some(observation.0.to_owned()),
+            plan_revision: Some(observation.1),
+            term: Some(observation.2),
         };
         let should_write = force || {
             let prev = self.last_reported.lock().unwrap();
@@ -797,6 +907,8 @@ impl ClusterUpgradeCoordinator {
                         || p.is_leader != st.is_leader
                         || p.last_error != st.last_error
                         || p.plan_id != st.plan_id
+                        || p.plan_revision != st.plan_revision
+                        || p.term != st.term
                         || now.saturating_sub(p.updated_at_ms) >= STATUS_HEARTBEAT_INTERVAL_MS
                 }
             }
@@ -831,7 +943,11 @@ impl ClusterUpgradeCoordinator {
         let local_sha = self.ops.current_binary_sha256();
 
         let lock = Self::read_lock(&self.backend).await.ok().flatten();
-        let nodes = Self::nodes_since(&self.backend, revision).await.unwrap_or_default();
+        let mut nodes = Self::nodes_since(&self.backend, revision).await.unwrap_or_default();
+        if plan.ordered.is_some() {
+            nodes.retain(|_, s| s.plan_revision == Some(revision));
+        }
+        let observation = (plan.id.as_str(), revision, bstat.term);
 
         let decision = evaluate_upgrade_turn(
             &plan,
@@ -848,12 +964,12 @@ impl ClusterUpgradeCoordinator {
         match &decision {
             UpgradeTurnDecision::AlreadyUpToDate => {
                 *self.failed_attempt.lock().unwrap() = None;
-                self.report_node_status(&node_id, is_leader, "complete", Some(&plan.id), None, false)
+                self.report_node_status(&node_id, is_leader, "complete", observation, None, false)
                     .await;
                 return decision;
             }
             UpgradeTurnDecision::Cancelled => {
-                self.report_node_status(&node_id, is_leader, "idle", Some(&plan.id), None, false)
+                self.report_node_status(&node_id, is_leader, "idle", observation, None, false)
                     .await;
                 return decision;
             }
@@ -861,7 +977,7 @@ impl ClusterUpgradeCoordinator {
                 // 'waiting' is a peer readiness acknowledgement. A voter
                 // refusing a turn must not accidentally unblock another.
                 self.report_node_status(
-                    &node_id, is_leader, "error", Some(&plan.id), Some(reason.clone()), false,
+                    &node_id, is_leader, "error", observation, Some(reason.clone()), false,
                 ).await;
                 return decision;
             }
@@ -880,7 +996,7 @@ impl ClusterUpgradeCoordinator {
                     },
                 );
                 let phase = if prev_err.is_some() { "error" } else { "waiting" };
-                self.report_node_status(&node_id, is_leader, phase, Some(&plan.id), prev_err, false)
+                self.report_node_status(&node_id, is_leader, phase, observation, prev_err, false)
                     .await;
                 return decision;
             }
@@ -904,6 +1020,7 @@ impl ClusterUpgradeCoordinator {
 
                 // Acquire distributed TTL-leased rolling lock via CAS (create_revision == 0).
                 let lock_ttl = self.cfg.lock_ttl_secs.max(10);
+                let acquired = std::time::Instant::now();
                 let acquired_at_ms = now_timestamp_ms();
                 let lease_id = (acquired_at_ms as i64).max(1);
                 let my_lock = UpgradeLock {
@@ -927,7 +1044,7 @@ impl ClusterUpgradeCoordinator {
                             &node_id,
                             *proceed_is_leader,
                             "waiting",
-                            Some(&plan.id),
+                            observation,
                             None,
                             false,
                         )
@@ -948,7 +1065,7 @@ impl ClusterUpgradeCoordinator {
                     &node_id,
                     *proceed_is_leader,
                     "downloading",
-                    Some(&plan.id),
+                    observation,
                     None,
                     true,
                 )
@@ -959,12 +1076,35 @@ impl ClusterUpgradeCoordinator {
                 let ops = Arc::clone(&self.ops);
                 let plan_clone = plan.clone();
                 let art_clone = artifact.clone();
-                let install_res = tokio::task::spawn_blocking(move || {
-                    ops.download_verify_and_swap(&plan_clone, &art_clone)
-                })
-                .await
-                .map_err(|e| format!("upgrade install task join: {e}"))
-                .and_then(|r| r);
+                let install_res = if plan.ordered.is_some() {
+                    let staged = tokio::task::spawn_blocking(move || {
+                        ops.stage_ordered(&plan_clone, &art_clone)
+                    }).await.map_err(|e| format!("stage task join: {e}")).and_then(|r| r);
+                    match staged {
+                        Ok(file) if file.sha == artifact.sha256 => {
+                            let admission = self.confirm_ordered(
+                                &plan, revision, &my_lock, lock_rev, bstat.term, &local_sha,
+                            ).await;
+                            let ttl = Duration::from_secs(lock_ttl as u64);
+                            if !admission || acquired.elapsed() + Duration::from_secs(5) >= ttl {
+                                Err("ordered upgrade lost admission while staging".into())
+                            } else {
+                                tokio::task::spawn_blocking(move || file.install())
+                                    .await.map_err(|e| format!("activate task join: {e}"))
+                                    .and_then(|r| r)
+                            }
+                        }
+                        Ok(_) => Err("staged digest did not match the plan".into()),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        ops.download_verify_and_swap(&plan_clone, &art_clone)
+                    })
+                    .await
+                    .map_err(|e| format!("upgrade install task join: {e}"))
+                    .and_then(|r| r)
+                };
 
                 match install_res {
                     Ok(_verified_sha) => {
@@ -972,7 +1112,7 @@ impl ClusterUpgradeCoordinator {
                             &node_id,
                             *proceed_is_leader,
                             "reloading",
-                            Some(&plan.id),
+                            observation,
                             None,
                             true,
                         )
@@ -1004,7 +1144,7 @@ impl ClusterUpgradeCoordinator {
                             &node_id,
                             *proceed_is_leader,
                             "error",
-                            Some(&plan.id),
+                            observation,
                             Some(err),
                             true,
                         )
@@ -1211,6 +1351,7 @@ mod tests {
             id: id.into(),
             version: version.into(),
             artifacts,
+            ordered: None,
             created_at_ms: 1_700_000_000_000,
             created_by: "admin".into(),
             paused: false,
@@ -1260,7 +1401,305 @@ mod tests {
             last_error: err.map(str::to_string),
             target: Some(target.into()),
             plan_id: Some("upg-1".into()),
+            plan_revision: None,
+            term: None,
         }
+    }
+
+    #[tokio::test]
+    async fn ordered_stage_rechecks_lock_term_voters_and_writer_leases() {
+        use crate::ha::lease_coordinator::{
+            CANONICAL_KV_MASTER_KEY, CANONICAL_PG_WRITER_KEY, system_time_to_rfc3339,
+        };
+        use std::time::SystemTime;
+        type C = ClusterUpgradeCoordinator;
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=shared&sync=false",
+            dir.path().join("db").display()
+        );
+        let inner: Arc<dyn StorageBackend> = Arc::new(
+            QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap())
+                .await
+                .unwrap(),
+        );
+        inner.start().await.unwrap();
+        let members: Vec<String> = ["van", "evo", "dgx"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let writer = Arc::new(StdMutex::new("dgx".to_string()));
+        let view: Arc<dyn StorageBackend> = Arc::new(NodeBackendView {
+            inner: inner.clone(),
+            node_id: "van".into(),
+            writer_id: writer.clone(),
+            alive_peers: Arc::new(StdMutex::new(members.clone())),
+            step_down_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let exe = dir.path().join("running");
+        std::fs::write(&exe, b"original").unwrap();
+        let ops = Arc::new(TempExeOps {
+            target: "linux-amd64".into(),
+            exe_path: exe.clone(),
+            version: StdMutex::new("0.6.20".into()),
+            reloads: Arc::new(AtomicUsize::new(0)),
+        });
+        let old = ops.current_binary_sha256();
+        let c = C::new(
+            ClusterUpgradeConfig {
+                node_id: "van".into(),
+                expected_members: members.clone(),
+                quorum_size: 2,
+                lock_ttl_secs: 60,
+                poll_interval: Duration::from_secs(5),
+                leader_step_down_settle: Duration::from_millis(5),
+            },
+            view.clone(),
+            ops,
+        );
+        let mut p = make_plan("upg-1", "0.6.24", &"a".repeat(64), &"b".repeat(64));
+        p.ordered = Some(OrderedUpgrade {
+            voters: members
+                .iter()
+                .map(|id| UpgradeVoter {
+                    node_id: id.clone(),
+                    target: if id == "dgx" {
+                        "linux-arm64".into()
+                    } else {
+                        "linux-amd64".into()
+                    },
+                })
+                .collect(),
+            through: "van".into(),
+            artifacts: std::mem::take(&mut p.artifacts),
+        });
+        let rev = C::write_plan(&view, &p).await.unwrap();
+        let lock = UpgradeLock {
+            node_id: "van".into(),
+            plan_id: p.id.clone(),
+            acquired_at_ms: now_timestamp_ms(),
+            lease_id: 123,
+        };
+        let lr = view
+            .create(UPGRADE_LOCK_KEY, serde_json::to_vec(&lock).unwrap(), 60)
+            .await
+            .unwrap();
+        let term = view.status().term;
+        assert!(term > 0);
+        for v in &p.ordered.as_ref().unwrap().voters {
+            let mut obs = node_st(
+                &v.node_id,
+                &old,
+                &v.target,
+                v.node_id == "dgx",
+                if v.node_id == "van" {
+                    "downloading"
+                } else {
+                    "waiting"
+                },
+                None,
+            );
+            obs.term = Some(term);
+            obs.updated_at_ms = now_timestamp_ms();
+            obs.plan_revision = Some(rev);
+            C::write_node_status(&view, &obs).await.unwrap();
+        }
+        let gate = || c.confirm_ordered(&p, rev, &lock, lr, term, &old);
+        assert!(!gate().await);
+        let lease = |k: &str, owner: &str, remaining: u64| {
+            let now = SystemTime::now();
+            serde_json::to_vec(&serde_json::json!({"key":k,"node":owner,"epoch":24,"addr":"test","ttl_seconds":30,"updated_at":system_time_to_rfc3339(now),"expires_at":system_time_to_rfc3339(now+Duration::from_secs(remaining))})).unwrap()
+        };
+        for k in [
+            CANONICAL_PG_WRITER_KEY,
+            CANONICAL_KV_MASTER_KEY,
+            "/hanzo/ha/git/writer",
+        ] {
+            upsert_key(&view, k, lease(k, "dgx", 30)).await.unwrap();
+        }
+        assert!(gate().await);
+        assert!(!c.confirm_ordered(&p, rev, &lock, lr + 1, term, &old).await);
+        assert!(!c.confirm_ordered(&p, rev, &lock, lr, term + 1, &old).await);
+        for (who, left) in [("van", 30), ("ra", 30), ("dgx", 2)] {
+            upsert_key(
+                &view,
+                CANONICAL_PG_WRITER_KEY,
+                lease(CANONICAL_PG_WRITER_KEY, who, left),
+            )
+            .await
+            .unwrap();
+            assert!(!gate().await);
+        }
+        upsert_key(
+            &view,
+            CANONICAL_PG_WRITER_KEY,
+            lease(CANONICAL_PG_WRITER_KEY, "dgx", 30),
+        )
+        .await
+        .unwrap();
+        assert!(gate().await);
+        *writer.lock().unwrap() = "evo".into();
+        assert!(!gate().await);
+        *writer.lock().unwrap() = "dgx".into();
+        C::cancel_plan(&view, "test").await.unwrap();
+        assert!(!gate().await);
+        let stage_path = dir.path().join("stage");
+        std::fs::write(&stage_path, b"changed").unwrap();
+        let stage = StagedUpgrade {
+            path: stage_path.clone(),
+            dest: exe.clone(),
+            sha: old,
+        };
+        assert!(stage.install().is_err());
+        assert!(!stage_path.exists());
+        assert_eq!(std::fs::read(exe).unwrap(), b"original");
+        inner.stop().await;
+    }
+
+    #[test]
+    fn ordered_upgrade_pins_architecture_stops_and_voter_reports() {
+        let new = "a".repeat(64);
+        let arm = "c".repeat(64);
+        let old = "b".repeat(64);
+        let mut plan = make_plan("upg-1", "0.6.24", &new, &arm);
+        let members = [
+            ("van", "linux-amd64"),
+            ("evo", "linux-amd64"),
+            ("dgx", "linux-arm64"),
+        ];
+        let ordered = OrderedUpgrade {
+            voters: members
+                .iter()
+                .map(|(name, os)| UpgradeVoter {
+                    node_id: (*name).into(),
+                    target: (*os).into(),
+                })
+                .collect(),
+            through: "van".into(),
+            artifacts: std::mem::take(&mut plan.artifacts),
+        };
+        plan.ordered = Some(ordered.clone());
+        plan = plan.normalize_and_validate("test").unwrap();
+        let data = serde_json::to_value(&plan).unwrap();
+        assert_eq!(data["artifacts"], serde_json::json!({}));
+        let mut legacy = data.clone();
+        legacy.as_object_mut().unwrap().remove("ordered");
+        let legacy = serde_json::from_value::<ClusterUpgradePlan>(legacy).unwrap();
+        assert!(legacy.targets().is_empty());
+        assert!(legacy.validate().is_err());
+        let mut reports = BTreeMap::new();
+        for (name, target) in members {
+            let mut s = node_st(name, &old, target, name == "dgx", "waiting", None);
+            s.updated_at_ms = now_timestamp_ms();
+            s.plan_revision = Some(55);
+            s.term = Some(3);
+            reports.insert(name.to_string(), s);
+        }
+        let decide = |plan: &ClusterUpgradePlan,
+                      me: &str,
+                      writer: &str,
+                      peers: &BTreeMap<String, NodeUpgradeStatus>| {
+            let state = make_status(me, writer, true, &["evo", "dgx", "van"]);
+            let target = if me == "dgx" {
+                "linux-arm64"
+            } else {
+                "linux-amd64"
+            };
+            evaluate_upgrade_turn(
+                plan,
+                me,
+                target,
+                &old,
+                &state,
+                &state.members,
+                2,
+                peers,
+                None,
+            )
+        };
+        assert!(
+            matches!(decide(&plan,"van","dgx",&reports), UpgradeTurnDecision::Proceed{ref roll_order,is_leader:false,..} if roll_order==&["van","evo","dgx"])
+        );
+        assert_eq!(
+            decide(&plan, "evo", "dgx", &reports),
+            UpgradeTurnDecision::Paused
+        );
+        assert!(matches!(
+            decide(&plan, "van", "evo", &reports),
+            UpgradeTurnDecision::QuorumDegraded { .. }
+        ));
+        for failure in 0..6 {
+            let mut changed = reports.clone();
+            let evo = changed.get_mut("evo").unwrap();
+            match failure {
+                0 => evo.term = Some(4),
+                1 => evo.plan_revision = None,
+                2 => evo.target = Some("linux-arm64".into()),
+                3 => evo.updated_at_ms = 1,
+                4 => evo.is_leader = true,
+                _ => evo.updated_at_ms = u64::MAX,
+            }
+            assert!(matches!(
+                decide(&plan, "van", "dgx", &changed),
+                UpgradeTurnDecision::WaitingForPeer { .. }
+            ));
+        }
+        plan.ordered.as_mut().unwrap().through = "evo".into();
+        assert!(matches!(
+            decide(&plan, "evo", "dgx", &reports),
+            UpgradeTurnDecision::WaitingForPeer { .. }
+        ));
+        let complete = |reports: &mut BTreeMap<String, NodeUpgradeStatus>, name: &str| {
+            let s = reports.get_mut(name).unwrap();
+            s.phase = "complete".into();
+            s.binary_sha256 = new.clone();
+        };
+        complete(&mut reports, "van");
+        assert!(matches!(
+            decide(&plan, "evo", "dgx", &reports),
+            UpgradeTurnDecision::Proceed {
+                is_leader: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            decide(&plan, "dgx", "dgx", &reports),
+            UpgradeTurnDecision::Paused
+        );
+        plan.ordered.as_mut().unwrap().through = "dgx".into();
+        assert!(matches!(
+            decide(&plan, "dgx", "dgx", &reports),
+            UpgradeTurnDecision::WaitingForPeersBeforeLeader { .. }
+        ));
+        complete(&mut reports, "evo");
+        assert!(
+            matches!(decide(&plan,"dgx","dgx",&reports),UpgradeTurnDecision::Proceed{is_leader:true,ref artifact,..} if artifact.sha256==arm)
+        );
+        for case in 0..6 {
+            let mut invalid = plan.clone();
+            let spec = invalid.ordered.as_mut().unwrap();
+            match case {
+                0 => spec.voters[1].node_id = "van".into(),
+                1 => spec.voters[0].target = "linux-arm".into(),
+                2 => spec.through = "unjoined".into(),
+                3 => invalid.artifacts = ordered.artifacts.clone(),
+                4 => {
+                    spec.artifacts.get_mut("linux-amd64").unwrap().url = "http://invalid/unsafe".into()
+                }
+                _ => spec.voters.clear(),
+            }
+            assert!(invalid.validate().is_err());
+            assert!(matches!(
+                decide(&invalid, "dgx", "dgx", &reports),
+                UpgradeTurnDecision::QuorumDegraded { .. }
+            ));
+        }
+        let mut wrong = plan.clone();
+        wrong.ordered.as_mut().unwrap().voters[1].node_id = "ra".into();
+        assert!(matches!(
+            decide(&wrong, "van", "dgx", &reports),
+            UpgradeTurnDecision::QuorumDegraded { .. }
+        ));
     }
 
     #[test]
@@ -1759,6 +2198,7 @@ mod tests {
             id: "upg-roll-3".into(),
             version: "0.6.21".into(),
             artifacts,
+            ordered: None,
             created_at_ms: now_timestamp_ms(),
             created_by: "admin".into(),
             paused: false,
@@ -1979,6 +2419,7 @@ mod tests {
             id: "upg-bad-sha".into(),
             version: "0.6.21".into(),
             artifacts: arts1,
+            ordered: None,
             created_at_ms: now_timestamp_ms(),
             created_by: "admin".into(),
             paused: false,
@@ -2015,6 +2456,7 @@ mod tests {
             id: "upg-bad-bin".into(),
             version: "0.6.22".into(),
             artifacts: arts2,
+            ordered: None,
             created_at_ms: now_timestamp_ms(),
             created_by: "admin".into(),
             paused: false,
