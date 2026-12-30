@@ -3,7 +3,7 @@ resolver = "2"
 members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap", "vendor/lux-node"]
 
 # CI runners have no credential for the private lux-rs repos. Public mirrors
-# under luxfi hold the exact same tags and commits; resolve them there.
+# under luxdao hold the exact same tags and commits; resolve them there.
 [patch."ssh://git@github.com/lux-rs/evm.git"]
 lux-evm = { path = "vendor/lux-evm" }
 [patch."https://github.com/lux-rs/evm.git"]

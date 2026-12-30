@@ -3,7 +3,7 @@
 
 //! Full Lux Quasar 4-Voter BFT Consensus & Durable State Persistence.
 //!
-//! Wires upstream `lux-consensus` (`luxfi/consensus@44e5c476`) directly into `hanzod`:
+//! Wires upstream `lux-consensus` (`luxdao/consensus@44e5c476`) directly into `hanzod`:
 //! - `MIN_BFT_COMMITTEE = 4`: fails closed if `< 4` validators can sign.
 //! - Dual export gates via `QuorumCert::verify_weighted`:
 //!   1. Signing stake strictly exceeds `floor(2 * total_signer_stake / 3)`

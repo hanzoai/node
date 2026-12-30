@@ -3,7 +3,7 @@
 
 //! Explicit versioned BLS12-381 Proof-of-Possession (PoP) handling for
 //! `hanzo-chain`, bringing full LP-10603 chain-scoped PoP parity with Go
-//! (`luxfi/consensus/validator/pop`) and C++ (`lux-cpp/node/src/committee.cpp`)
+//! (`lux.network/consensus/validator/pop`) and C++ (`lux-cpp/node/src/committee.cpp`)
 //! without silently breaking existing mainnet registration domains.
 //!
 //! Three explicit wire formats exist across the Lux/Hanzo stack and MUST NEVER
@@ -14,7 +14,7 @@
 //!   Matches `lux_node::engine::Committee::claim`, Go `pop.ChainMessage`, and
 //!   C++ `lux::node::Committee::claim` byte-for-byte.
 //! - [`PopVersion::V1NodeBound`]: legacy registration PoP (frozen by
-//!   `luxfi/consensus` `vectors/pop.json`):
+//!   `lux.network/consensus` `vectors/pop.json`):
 //!   `node_id(20) || bls_pk_compressed(48)` (68 bytes).
 //! - [`PopVersion::LegacyPubkeyOnly`]: P-chain genesis `AddValidatorTx` PoP
 //!   (`lux_node::luxd::proof_of_possession`):

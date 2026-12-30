@@ -94,7 +94,7 @@ pub struct UniverseTarget {
 
 /// Canonical 4-universe sovereign LAN topology:
 /// - `hanzo-inc/universe` (live local production Cloud + KMS/MPC + SQL/KV/Datastore/Ingress/Gateway + Hanzo chains)
-/// - `luxfi/universe` (live Lux chains, `api.lux.network`, `bridge.lux.network` pinned to `van`)
+/// - `luxdao/universe` (live Lux chains, `api.lux.network`, `bridge.lux.network` pinned to `van`)
 /// - `zooai/universe` (live Zoo mainnet/testnet/devnet pinned to `van`)
 /// - `hanzoai/universe` (OSS reference edition, disabled in live production)
 pub fn default_sovereign_universes() -> Vec<UniverseTarget> {
@@ -116,8 +116,8 @@ pub fn default_sovereign_universes() -> Vec<UniverseTarget> {
             ],
         },
         UniverseTarget {
-            id: "luxfi".into(),
-            repo: "https://github.com/luxfi/universe".into(),
+            id: "luxdao".into(),
+            repo: "https://git.hanzo.ai/luxdao/universe".into(),
             git_ref: "main".into(),
             env: "production".into(),
             enabled: true,
@@ -958,10 +958,10 @@ mod tests {
         assert!(by_id["hanzo-inc"].services.iter().any(|s| s == "kms"));
         assert!(by_id["hanzo-inc"].services.iter().any(|s| s == "mpc"));
         assert!(by_id["hanzo-inc"].services.iter().any(|s| s == "sql"));
-        assert!(by_id["luxfi"].enabled);
-        assert_eq!(by_id["luxfi"].target_node.as_deref(), Some("van"));
-        assert!(by_id["luxfi"].services.iter().any(|s| s == "bridge.lux.network"));
-        assert!(by_id["luxfi"].services.iter().any(|s| s == "api.lux.network"));
+        assert!(by_id["luxdao"].enabled);
+        assert_eq!(by_id["luxdao"].target_node.as_deref(), Some("van"));
+        assert!(by_id["luxdao"].services.iter().any(|s| s == "bridge.lux.network"));
+        assert!(by_id["luxdao"].services.iter().any(|s| s == "api.lux.network"));
         assert!(by_id["zooai"].enabled);
         assert_eq!(by_id["zooai"].target_node.as_deref(), Some("van"));
         assert!(!by_id["hanzoai-oss"].enabled);
