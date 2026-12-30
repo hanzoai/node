@@ -60,6 +60,9 @@ pub struct EmbeddedMultiConfig {
     pub pq_finality_height: Option<u64>,
     pub pq_finality_heights: BTreeMap<String, u64>,
     pub strict_sealed: bool,
+    /// When `HANZO_ZAP_ONLY=1`, skips binding the legacy plaintext HTTP `:19630`
+    /// listener and serves chain RPCs exclusively over Pure-PQ binary ZAP (`:9182` / `:19653`).
+    pub zap_only: bool,
 }
 
 impl EmbeddedMultiConfig {
@@ -299,6 +302,10 @@ impl EmbeddedMultiConfig {
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(auto_discovered);
 
+        let zap_only = get("HANZO_ZAP_ONLY")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+
         Ok(Some(Self {
             data,
             committee,
@@ -315,6 +322,7 @@ impl EmbeddedMultiConfig {
             pq_finality_height,
             pq_finality_heights,
             strict_sealed,
+            zap_only,
         }))
     }
 }
@@ -425,16 +433,23 @@ impl EmbeddedMultiChain {
                 flags.pq_finality_height = bg_cfg.pq_finality_height;
                 flags.pq_finality_heights = bg_cfg.pq_finality_heights.clone();
                 flags.strict_sealed = bg_cfg.strict_sealed;
+                flags.disable_http_rpc = bg_cfg.zap_only;
 
+                let rpc_label = if bg_cfg.zap_only {
+                    "disabled(zap-only)".to_string()
+                } else {
+                    bg_cfg.rpc.to_string()
+                };
                 eprintln!(
-                    "{}: starting embedded multi-chain validator (data={} rpc={} mesh={} peers={} networks={:?} strict_sealed={} pq_finality={:?}/{:?})",
+                    "{}: starting embedded multi-chain validator (data={} rpc={} mesh={} peers={} networks={:?} strict_sealed={} zap_only={} pq_finality={:?}/{:?})",
                     brand.daemon_name(),
                     bg_cfg.data.display(),
-                    bg_cfg.rpc,
+                    rpc_label,
                     bg_cfg.mesh,
                     bg_cfg.peers.len(),
                     bg_cfg.networks,
                     bg_cfg.strict_sealed,
+                    bg_cfg.zap_only,
                     bg_cfg.pq_finality_height,
                     bg_cfg.pq_finality_heights.len()
                 );
@@ -568,6 +583,11 @@ impl EmbeddedMultiChain {
             .and_then(|g| g.as_ref().map(|h| h.listen_addr()))
     }
 
+    /// In-process zero-HTTP chain RPC dispatcher for the unified Pure-PQ ZAP multiplexer (`:9182`).
+    pub fn rpc_dispatch(&self) -> crate::chain_native_zap::ChainRpcDispatch {
+        crate::chain_native_zap::dispatch_from_rpc_slot(self.rpc_slot.clone())
+    }
+
     /// Zero-JSON chain summary counts for binary ZAP push frames:
     /// `(chain_running, chain_count, peers_connected, peers_expected)`.
     pub fn binary_counts(&self) -> (bool, u16, u16, u16) {
@@ -593,17 +613,26 @@ impl EmbeddedMultiChain {
         };
         match &*guard {
             EmbeddedState::Starting => {
-                format!("Validator: starting (RPC :{})", self.config.rpc.port())
+                if self.config.zap_only {
+                    "Validator: starting (Pure-PQ ZAP-only)".to_string()
+                } else {
+                    format!("Validator: starting (RPC :{})", self.config.rpc.port())
+                }
             }
             EmbeddedState::Running(m) => {
                 let connected = m.total_peers_connected();
                 let expected = m.total_peers_expected();
+                let endpoint = if self.config.zap_only {
+                    "ZAP-only".to_string()
+                } else {
+                    format!(":{}", m.rpc.port())
+                };
                 format!(
-                    "Validator: {} chains · {}/{} mesh links · :{}",
+                    "Validator: {} chains · {}/{} mesh links · {}",
                     m.slots.len(),
                     connected,
                     expected,
-                    m.rpc.port()
+                    endpoint
                 )
             }
             EmbeddedState::Stopped => "Validator: stopped".to_string(),
@@ -620,7 +649,8 @@ impl EmbeddedMultiChain {
                 "status": "starting",
                 "running": false,
                 "brand": self.brand.id(),
-                "rpc": self.config.rpc.to_string(),
+                "rpc": (!self.config.zap_only).then(|| self.config.rpc.to_string()),
+                "zap_only": self.config.zap_only,
                 "mesh": self.config.mesh.to_string(),
                 "data": self.config.data.display().to_string(),
             }),
@@ -650,7 +680,8 @@ impl EmbeddedMultiChain {
                     "running": true,
                     "brand": self.brand.id(),
                     "node_id": hex::encode(m.node_id),
-                    "rpc": m.rpc.to_string(),
+                    "rpc": (!self.config.zap_only).then(|| m.rpc.to_string()),
+                    "zap_only": self.config.zap_only,
                     "native_zap": self.native_zap_addr().map(|a| a.to_string()),
                     "mesh": self.config.mesh.to_string(),
                     "chain_count": m.slots.len(),
@@ -895,5 +926,32 @@ mod tests {
             .unwrap()
             .expect("enabled");
         assert_eq!(cfg3.networks, vec!["testnet", "devnet"]);
+        assert!(!cfg3.zap_only);
+    }
+
+    #[test]
+    fn zap_only_gates_legacy_http_rpc_cleanly() {
+        let mut env = HashMap::new();
+        env.insert("HANZO_CHAIN_MULTI".into(), "1".into());
+        let cfg_default = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+            .unwrap()
+            .expect("enabled");
+        assert!(!cfg_default.zap_only, "legacy HTTP :19630 defaults on when HANZO_ZAP_ONLY is unset");
+
+        for truthy in ["1", "true", "TRUE", "yes", "on"] {
+            env.insert("HANZO_ZAP_ONLY".into(), truthy.into());
+            let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+                .unwrap()
+                .expect("enabled");
+            assert!(cfg.zap_only, "HANZO_ZAP_ONLY={truthy} must disable legacy HTTP :19630");
+        }
+
+        for falsy in ["0", "false", "no", "off"] {
+            env.insert("HANZO_ZAP_ONLY".into(), falsy.into());
+            let cfg = EmbeddedMultiConfig::from_map(&env, Some(PathBuf::from("/home/z")))
+                .unwrap()
+                .expect("enabled");
+            assert!(!cfg.zap_only, "HANZO_ZAP_ONLY={falsy} must keep legacy HTTP :19630 enabled");
+        }
     }
 }

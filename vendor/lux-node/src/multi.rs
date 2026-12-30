@@ -727,7 +727,7 @@ impl MultiNode {
         let mut slot_ids = Vec::with_capacity(slots.len());
         for (i, cfg) in slots.iter().enumerate() {
             let bind = slot_addr(mesh_base, i)?;
-            if rpc_at.port() != 0 && bind == rpc_at {
+            if !flags.disable_http_rpc && rpc_at.port() != 0 && bind == rpc_at {
                 return Err(format!(
                     "--rpc ({rpc_at}) collides with mesh slot {i} ({} at {bind})",
                     cfg.key()
@@ -745,6 +745,7 @@ impl MultiNode {
             spec.agent(),
             &data,
             rpc_at,
+            flags.disable_http_rpc,
             window,
             flags.archive.as_deref(),
             prepared,
@@ -790,6 +791,7 @@ impl MultiNode {
             agent.into(),
             data,
             rpc_at,
+            false,
             window,
             None,
             prepared,
@@ -807,6 +809,7 @@ impl MultiNode {
         agent: String,
         data: &Path,
         rpc_at: SocketAddr,
+        disable_http_rpc: bool,
         window: Duration,
         archive: Option<&str>,
         prepared: Vec<(ChainConfig, lux_evm::genesis::Genesis, Id, SocketAddr)>,
@@ -1125,8 +1128,11 @@ impl MultiNode {
         if let Some(url) = archive {
             rpc = rpc.with_archive(url).map_err(|e| format!("--archive {e}"))?;
         }
-        let serving =
-            rpc.listen(rpc_at).map_err(|e| format!("cannot serve JSON-RPC at {rpc_at}: {e}"))?;
+        let serving = if disable_http_rpc {
+            rpc.in_process_only()
+        } else {
+            rpc.listen(rpc_at).map_err(|e| format!("cannot serve JSON-RPC at {rpc_at}: {e}"))?
+        };
         let metrics = Arc::new(MultiMetrics {
             node_id: me,
             rpc: serving.addr(),
@@ -1230,7 +1236,11 @@ impl MultiNode {
         println!("  data          {}", data.display());
         println!("  committee     {source}");
         println!("  window        {} ms a proposer", window.as_millis());
-        println!("  rpc           http://{}", self.serving.addr());
+        if self.serving.has_http_listener() {
+            println!("  rpc           http://{}", self.serving.addr());
+        } else {
+            println!("  rpc           disabled (HANZO_ZAP_ONLY=1; Pure-PQ binary ZAP only)");
+        }
         for slot in &self.slots {
             let routes: Vec<String> =
                 slot.aliases.iter().map(|a| format!("/v1/chain/{a}/rpc")).collect();
@@ -1250,7 +1260,9 @@ impl MultiNode {
         println!(
             "  native        Q (/v1/chain/Q/rpc), B (/v1/chain/B/rpc), M/T (/v1/chain/M/rpc, /v1/chain/T/rpc), F (/v1/chain/F/rpc), Z (/v1/chain/Z/rpc), A (/v1/chain/A/rpc)"
         );
-        println!("  discovery     http://{}/v1/chains", self.serving.addr());
+        if self.serving.has_http_listener() {
+            println!("  discovery     http://{}/v1/chains", self.serving.addr());
+        }
     }
 
     /// Drive all chains on lightweight per-chain threads until `running` is

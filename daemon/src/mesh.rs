@@ -688,6 +688,7 @@ pub struct MeshFabric {
     seeds: Mutex<BTreeSet<String>>,
     storage_pressure: Mutex<StoragePressureState>,
     ledger: Arc<Ledger>,
+    rns_router: Mutex<Option<Arc<crate::mesh_rns::RnsRouter>>>,
     wake: Notify,
     on_change: Mutex<Option<Arc<Notify>>>,
     stopped: AtomicBool,
@@ -739,6 +740,7 @@ impl MeshFabric {
             seeds: Mutex::new(seeds),
             storage_pressure: Mutex::new(StoragePressureState::default()),
             ledger,
+            rns_router: Mutex::new(None),
             wake: Notify::new(),
             on_change: Mutex::new(None),
             stopped: AtomicBool::new(false),
@@ -768,6 +770,18 @@ impl MeshFabric {
 
     pub fn rack(&self) -> &str {
         &self.rack
+    }
+
+    pub fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    pub fn attach_rns_router(&self, router: Arc<crate::mesh_rns::RnsRouter>) {
+        *self.rns_router.lock().unwrap() = Some(router);
+    }
+
+    pub fn rns_router(&self) -> Option<Arc<crate::mesh_rns::RnsRouter>> {
+        self.rns_router.lock().unwrap().clone()
     }
 
     pub fn datacenter(&self) -> String {
@@ -1210,7 +1224,7 @@ impl MeshFabric {
         let seeds: Vec<String> = self.seeds.lock().unwrap().iter().cloned().collect();
         let bind_addr = self.cfg.lock().unwrap().bind_addr;
         let transport = if bind_addr.ip().is_loopback() { "zt" } else { "lan" };
-        json!({
+        let mut status = json!({
             "ok": true,
             "transport": transport,
             "bind_addr": bind_addr.to_string(),
@@ -1218,13 +1232,98 @@ impl MeshFabric {
             "peers": peers,
             "seed_peers": seeds,
             "placement": plan,
-        })
+        });
+        if let Some(rns) = self.rns_router() {
+            if let Some(obj) = status.as_object_mut() {
+                obj.insert(
+                    "rns".into(),
+                    json!({
+                        "dest_hash": rns.local_dest_hash().to_hex(),
+                        "rns_fqdn": rns.identity().rns_fqdn(),
+                        "route_count": rns.route_count(),
+                    }),
+                );
+            }
+        }
+        status
     }
 
     async fn handle(self: &Arc<Self>, who: &str, req: Request) -> Response {
         let sub = req.path().strip_prefix("/v1/mesh").unwrap_or("").trim_matches('/');
         match (req.method.as_str(), sub) {
             ("GET", "" | "health" | "topology") => Response::json(200, &self.status_json()),
+            ("GET", "rns") => match self.rns_router() {
+                Some(rns) => Response::json(200, &rns.status_json()),
+                None => Response::error(503, "RNS discovery router not initialized"),
+            },
+            ("GET", path) if path == "rns/resolve" || path.starts_with("rns/resolve/") => {
+                let Some(rns) = self.rns_router() else {
+                    return Response::error(503, "RNS discovery router not initialized");
+                };
+                let qname = path
+                    .strip_prefix("rns/resolve/")
+                    .map(str::to_string)
+                    .or_else(|| {
+                        req.target.split_once('?').and_then(|(_, qs)| {
+                            qs.split('&').find_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                if k == "q" || k == "name" || k == "qname" {
+                                    Some(v.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    })
+                    .unwrap_or_default();
+                if qname.trim().is_empty() {
+                    return Response::error(400, "missing query parameter ?q=<name>.zt");
+                }
+                let caller = req
+                    .header("x-hanzo-org")
+                    .map(|org| {
+                        let owner = req.header("x-hanzo-owner").unwrap_or(org);
+                        let subject = req.header("x-hanzo-subject").unwrap_or(who);
+                        crate::mesh_rns::IamPrincipal::new(owner, org, subject)
+                    });
+                let resp = crate::mesh_rns::RnsResolveResponse {
+                    ok: true,
+                    qname: qname.clone(),
+                    records: rns.resolve_zt_for_caller(&qname, caller.as_ref()),
+                    err: String::new(),
+                };
+                Response::json(200, &serde_json::to_value(&resp).unwrap_or_default())
+            }
+            ("POST", "rns/announce") => {
+                let Some(rns) = self.rns_router() else {
+                    return Response::error(503, "RNS discovery router not initialized");
+                };
+                let ann = if req.body.starts_with(crate::mesh_rns::RNS_WIRE_MAGIC) {
+                    crate::mesh_rns::RnsAnnounce::decode_wire(&req.body)
+                        .map_err(|e| e.to_string())
+                } else {
+                    serde_json::from_slice::<crate::mesh_rns::RnsAnnounce>(&req.body)
+                        .map_err(|e| format!("invalid RnsAnnounce JSON: {e}"))
+                };
+                let ann = match ann {
+                    Ok(a) => a,
+                    Err(e) => return Response::error(400, &e),
+                };
+                match rns.ingest_announce(ann, Some(format!("http:{who}")), None) {
+                    Ok(res) => {
+                        let ack = crate::mesh_rns::RnsAnnounceAck {
+                            ok: true,
+                            accepted: res.accepted,
+                            dest_hash: res.dest_hash.to_hex(),
+                            hops: res.hops,
+                            should_rebroadcast: res.should_rebroadcast,
+                            err: String::new(),
+                        };
+                        Response::json(200, &serde_json::to_value(&ack).unwrap_or_default())
+                    }
+                    Err(e) => Response::error(400, &e.to_string()),
+                }
+            }
             ("GET", "peers") => {
                 let peers: Vec<Value> = self
                     .peers
@@ -1249,7 +1348,10 @@ impl MeshFabric {
                 let reached = self.probe_once().await;
                 Response::json(200, &json!({ "ok": true, "reached": reached, "mesh": self.status_json() }))
             }
-            _ => Response::error(404, "use GET /v1/mesh, GET /v1/mesh/peers, POST /v1/mesh/peers, or POST /v1/mesh/probe"),
+            _ => Response::error(
+                404,
+                "use GET /v1/mesh, GET /v1/mesh/rns, GET /v1/mesh/rns/resolve?q=<name>.zt, POST /v1/mesh/rns/announce, GET /v1/mesh/peers, POST /v1/mesh/peers, or POST /v1/mesh/probe",
+            ),
         }
     }
 }

@@ -32,11 +32,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -55,6 +55,10 @@ pub const ZAP_OP_LEASE_CREATE: u16 = 0x42;
 pub const ZAP_OP_LEASE_CREATE_RESP: u16 = 0x43;
 pub const ZAP_OP_LEASE_CAS: u16 = 0x44;
 pub const ZAP_OP_LEASE_CAS_RESP: u16 = 0x45;
+
+// RNS-inspired Pure-PQ cryptographic discovery & `.zt` / `.rns.zt` resolution (`0x55`–`0x56`).
+pub const ZAP_OP_MESH_ANNOUNCE: u16 = 0x55;
+pub const ZAP_OP_MESH_RESOLVE: u16 = 0x56;
 
 pub const LEASE_ERR_OK: u8 = 0;
 pub const LEASE_ERR_CONFLICT: u8 = 1;
@@ -380,7 +384,6 @@ fn encode_correlated_zap_raw_with(
     out
 }
 
-#[allow(dead_code)]
 pub fn wrap_zap_correlated(corr_id: u32, flag: u32, zap_msg: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ZAP_CORRELATED_HDR_SIZE + zap_msg.len());
     out.extend_from_slice(&corr_id.to_le_bytes());
@@ -763,6 +766,10 @@ impl QuasarValidatorSigner {
         hex::encode(&self.mldsa_pub_raw)
     }
 
+    pub fn mldsa_signing_key(&self) -> Arc<SigningKey<MlDsa65>> {
+        Arc::clone(&self.mldsa_sk)
+    }
+
     pub fn sign_mldsa65(&self, message: &[u8]) -> Result<Vec<u8>, String> {
         let sig = self
             .mldsa_sk
@@ -880,6 +887,11 @@ pub struct QuasarZapTlsConfig {
     pub cert_pem: Option<String>,
     pub key_pem: Option<String>,
     pub ca_pem: Option<String>,
+    /// Optional directory containing per-org federated Pure-PQ root CAs
+    /// (`hanzo.pem`, `lux.pem`, `zoo.pem`, via `HANZO_PQ_FEDERATED_CA_DIR`).
+    pub federated_ca_dir: Option<PathBuf>,
+    /// Optional inline per-org federated Pure-PQ root CA PEMs (for tests & KMS).
+    pub federated_ca_bundle: Vec<crate::mesh_rns::FederatedCaPem>,
 }
 
 impl Default for QuasarZapTlsConfig {
@@ -893,11 +905,17 @@ impl Default for QuasarZapTlsConfig {
             cert_pem: None,
             key_pem: None,
             ca_pem: None,
+            federated_ca_dir: None,
+            federated_ca_bundle: Vec::new(),
         }
     }
 }
 
 impl QuasarZapTlsConfig {
+    pub fn has_federated_cas(&self) -> bool {
+        self.federated_ca_dir.is_some() || !self.federated_ca_bundle.is_empty()
+    }
+
     pub fn has_any_material(&self) -> bool {
         self.cert_path.is_some()
             || self.key_path.is_some()
@@ -905,6 +923,7 @@ impl QuasarZapTlsConfig {
             || self.cert_pem.is_some()
             || self.key_pem.is_some()
             || self.ca_pem.is_some()
+            || !self.federated_ca_bundle.is_empty()
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -921,6 +940,33 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
             .iter()
             .copied()
             .filter(|(scheme, _)| matches!(*scheme, SignatureScheme::ML_DSA_65))
+            .collect();
+        let mut pq_all = Vec::new();
+        for (_, algs) in &pq_mapping {
+            for alg in *algs {
+                pq_all.push(*alg);
+            }
+        }
+        WebPkiSupportedAlgorithms {
+            all: Box::leak(pq_all.into_boxed_slice()),
+            mapping: Box::leak(pq_mapping.into_boxed_slice()),
+        }
+    })
+}
+
+/// Pure-PQ ML-DSA signature verification algorithms admitting both `ML-DSA-65`
+/// (node leaf certs) and `ML-DSA-87` (federated per-org root CAs); classical/hybrid forbidden.
+pub(crate) fn pure_pq_federated_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
+    static CACHED: OnceLock<WebPkiSupportedAlgorithms> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let base = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+        let pq_mapping: Vec<_> = base
+            .mapping
+            .iter()
+            .copied()
+            .filter(|(scheme, _)| {
+                matches!(*scheme, SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87)
+            })
             .collect();
         let mut pq_all = Vec::new();
         for (_, algs) in &pq_mapping {
@@ -953,6 +999,14 @@ pub fn mlkem1024_provider() -> CryptoProvider {
 pub fn build_pure_pq_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         signature_verification_algorithms: pure_pq_mldsa_sig_algs(),
+        ..mlkem1024_provider()
+    })
+}
+
+/// ML-KEM-1024 key exchange with `ML-DSA-65` + `ML-DSA-87` for Per-Org Name-Constrained PQ CA federation.
+pub fn build_pure_pq_federated_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        signature_verification_algorithms: pure_pq_federated_mldsa_sig_algs(),
         ..mlkem1024_provider()
     })
 }
@@ -1008,9 +1062,15 @@ pub(crate) fn verify_local_key_is_mldsa(
     Ok(())
 }
 
-/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65`).
+/// Builds a fail-closed Pure-PQ mTLS 1.3 `TlsAcceptor` (`MLKEM1024` + `ML-DSA-65`, plus
+/// `ML-DSA-87` domain-scoped org root CAs when Per-Org PQ CA Federation is configured).
 pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcceptor, String> {
-    let provider = build_pure_pq_crypto_provider();
+    let federated = cfg.has_federated_cas();
+    let provider = if federated {
+        build_pure_pq_federated_crypto_provider()
+    } else {
+        build_pure_pq_crypto_provider()
+    };
     let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "server certificate")?;
     let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "server private key")?;
     let certs = parse_certs_from_pem(&cert_bytes, "server")?;
@@ -1023,21 +1083,33 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
         .map_err(|e| format!("quasar-zap TLS: TLS 1.3 config failed: {e}"))?;
 
     let server_cfg = if cfg.require_client_cert {
-        let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "client CA bundle")?;
-        let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
-        let mut roots = RootCertStore::empty();
-        for c in ca_certs {
-            roots
-                .add(c)
-                .map_err(|e| format!("quasar-zap TLS: add CA cert: {e}"))?;
+        if federated {
+            let store = crate::mesh_rns::FederatedPqTrustStore::from_tls_config(cfg)
+                .map_err(|e| format!("quasar-zap TLS: {e}"))?;
+            let verifier = store
+                .build_client_verifier()
+                .map_err(|e| format!("quasar-zap TLS: {e}"))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
+        } else {
+            let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "client CA bundle")?;
+            let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
+            let mut roots = RootCertStore::empty();
+            for c in ca_certs {
+                roots
+                    .add(c)
+                    .map_err(|e| format!("quasar-zap TLS: add CA cert: {e}"))?;
+            }
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| format!("quasar-zap TLS: build client verifier: {e}"))?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
         }
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-            .build()
-            .map_err(|e| format!("quasar-zap TLS: build client verifier: {e}"))?;
-        builder
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("quasar-zap TLS: server cert/key rejected: {e}"))?
     } else {
         builder
             .with_no_client_auth()
@@ -1052,20 +1124,38 @@ pub fn build_pure_pq_server_acceptor(cfg: &QuasarZapTlsConfig) -> Result<TlsAcce
 pub fn build_pure_pq_client_connector(
     cfg: &QuasarZapTlsConfig,
 ) -> Result<tokio_rustls::TlsConnector, String> {
-    let provider = build_pure_pq_crypto_provider();
-    let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "CA bundle")?;
-    let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
-    let mut roots = RootCertStore::empty();
-    for c in ca_certs {
-        roots
-            .add(c)
-            .map_err(|e| format!("quasar-zap client TLS: add CA cert: {e}"))?;
-    }
+    let federated = cfg.has_federated_cas();
+    let provider = if federated {
+        build_pure_pq_federated_crypto_provider()
+    } else {
+        build_pure_pq_crypto_provider()
+    };
 
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| format!("quasar-zap client TLS: TLS 1.3 config failed: {e}"))?
-        .with_root_certificates(roots);
+    let builder = if federated {
+        let store = crate::mesh_rns::FederatedPqTrustStore::from_tls_config(cfg)
+            .map_err(|e| format!("quasar-zap client TLS: {e}"))?;
+        let verifier = store
+            .build_server_verifier()
+            .map_err(|e| format!("quasar-zap client TLS: {e}"))?;
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("quasar-zap client TLS: TLS 1.3 config failed: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+    } else {
+        let ca_bytes = load_pem_bytes(&cfg.ca_pem, &cfg.ca_path, "CA bundle")?;
+        let ca_certs = parse_certs_from_pem(&ca_bytes, "CA")?;
+        let mut roots = RootCertStore::empty();
+        for c in ca_certs {
+            roots
+                .add(c)
+                .map_err(|e| format!("quasar-zap client TLS: add CA cert: {e}"))?;
+        }
+        rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("quasar-zap client TLS: TLS 1.3 config failed: {e}"))?
+            .with_root_certificates(roots)
+    };
 
     let client_cfg = if cfg.cert_pem.is_some() || cfg.cert_path.is_some() {
         let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "client certificate")?;
@@ -1829,6 +1919,72 @@ impl QuasarChainTracker {
 
 // ── Server Configuration & Handle ───────────────────────────────────────────────
 
+/// Dynamic slot holding the optional in-process Chain RPC dispatcher multiplexed
+/// onto the unified Pure-PQ ZAP listener (`:9182`, opcode `0x82` -> `0x83`).
+#[derive(Clone, Default)]
+pub struct ChainRpcSlot(Arc<StdRwLock<Option<crate::chain_native_zap::ChainRpcDispatch>>>);
+
+impl ChainRpcSlot {
+    pub fn new(dispatch: Option<crate::chain_native_zap::ChainRpcDispatch>) -> Self {
+        Self(Arc::new(StdRwLock::new(dispatch)))
+    }
+
+    pub fn set(&self, dispatch: crate::chain_native_zap::ChainRpcDispatch) {
+        if let Ok(mut w) = self.0.write() {
+            *w = Some(dispatch);
+        }
+    }
+
+    pub fn get(&self) -> Option<crate::chain_native_zap::ChainRpcDispatch> {
+        self.0.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.0.read().ok().is_some_and(|g| g.is_some())
+    }
+}
+
+impl std::fmt::Debug for ChainRpcSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainRpcSlot")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
+/// Dynamic slot holding the node's shared [`crate::mesh_rns::RnsRouter`] multiplexed
+/// onto the unified Pure-PQ ZAP listener (`:9182`, opcodes `0x55` / `0x56`).
+#[derive(Clone, Default)]
+pub struct RnsRouterSlot(Arc<StdRwLock<Option<Arc<crate::mesh_rns::RnsRouter>>>>);
+
+impl RnsRouterSlot {
+    pub fn new(router: Option<Arc<crate::mesh_rns::RnsRouter>>) -> Self {
+        Self(Arc::new(StdRwLock::new(router)))
+    }
+
+    pub fn set(&self, router: Arc<crate::mesh_rns::RnsRouter>) {
+        if let Ok(mut w) = self.0.write() {
+            *w = Some(router);
+        }
+    }
+
+    pub fn get(&self) -> Option<Arc<crate::mesh_rns::RnsRouter>> {
+        self.0.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.0.read().ok().is_some_and(|g| g.is_some())
+    }
+}
+
+impl std::fmt::Debug for RnsRouterSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RnsRouterSlot")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QuasarZapServerConfig {
     pub node_id: String,
@@ -1847,6 +2003,10 @@ pub struct QuasarZapServerConfig {
     pub max_outbound_bytes: usize,
     /// Per-connection outbound queue frame cap before slow-consumer eviction.
     pub max_outbound_frames: usize,
+    /// Optional in-process Chain RPC dispatcher multiplexed onto `:9182` (`0x82`/`0x83`).
+    pub chain_rpc: ChainRpcSlot,
+    /// Optional shared RNS cryptographic discovery router multiplexed onto `:9182` (`0x55`/`0x56`).
+    pub rns_router: RnsRouterSlot,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -1862,6 +2022,8 @@ impl Default for QuasarZapServerConfig {
             write_timeout: ZAP_DEFAULT_WRITE_TIMEOUT,
             max_outbound_bytes: ZAP_DEFAULT_MAX_OUTBOUND_BYTES,
             max_outbound_frames: ZAP_DEFAULT_MAX_OUTBOUND_FRAMES,
+            chain_rpc: ChainRpcSlot::default(),
+            rns_router: RnsRouterSlot::default(),
         }
     }
 }
@@ -1873,6 +2035,7 @@ pub struct QuasarZapServerHandle {
     pub validator_mldsa_pub_key_hex: String,
     tree: Arc<QuasarTree>,
     chain: Arc<QuasarChainTracker>,
+    rns_router: RnsRouterSlot,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -1885,6 +2048,10 @@ pub struct QuasarZapServerHandle {
 impl QuasarZapServerHandle {
     pub fn tree(&self) -> &Arc<QuasarTree> {
         &self.tree
+    }
+
+    pub fn rns_router(&self) -> Option<Arc<crate::mesh_rns::RnsRouter>> {
+        self.rns_router.get()
     }
 
     pub fn last_height(&self) -> u64 {
@@ -1978,6 +2145,26 @@ impl QuasarZapServer {
         let bound_addr = listener
             .local_addr()
             .map_err(|e| format!("quasar-zap: local_addr: {e}"))?;
+
+        let rns_router = cfg.rns_router.clone();
+        if !rns_router.is_attached() {
+            if let Ok(id) = crate::mesh_rns::RnsIdentity::from_tls_or_validator(
+                &cfg.node_id,
+                &cfg.tls,
+                signers.first(),
+                cfg.cluster_seed.as_deref(),
+            ) {
+                let mut svcs = vec!["quasar".to_string()];
+                if cfg.chain_rpc.is_attached() {
+                    svcs.push("chain".to_string());
+                }
+                rns_router.set(Arc::new(crate::mesh_rns::RnsRouter::new(
+                    id,
+                    vec![format!("zap+pq://{bound_addr}")],
+                    svcs,
+                )));
+            }
+        }
 
         let chain = Arc::new(QuasarChainTracker::new(cfg.chain_id, signers));
         // Initialize tracker height from current backend revision so initial reads are monotonic.
@@ -2101,6 +2288,8 @@ impl QuasarZapServer {
         let accept_notify = Arc::clone(&shutdown_notify);
         let server_node_id = cfg.node_id.clone();
         let tls_cfg = cfg.tls.clone();
+        let chain_rpc = cfg.chain_rpc.clone();
+        let accept_rns = rns_router.clone();
         let max_conns = cfg.max_connections.max(1);
         let conn_limits = ConnIoLimits {
             write_timeout: cfg.write_timeout.max(Duration::from_millis(50)),
@@ -2119,6 +2308,8 @@ impl QuasarZapServer {
                 accept_subs,
                 accept_emitted,
                 apply_gate,
+                chain_rpc,
+                accept_rns,
                 accept_conns,
                 next_conn_id,
                 max_conns,
@@ -2136,6 +2327,7 @@ impl QuasarZapServer {
             validator_mldsa_pub_key_hex,
             tree: adapter,
             chain,
+            rns_router,
             watch_subs,
             active_connections,
             shutdown,
@@ -2317,6 +2509,8 @@ async fn accept_loop(
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
     apply_gate: Arc<AsyncMutex<()>>,
+    chain_rpc: ChainRpcSlot,
+    rns_router: RnsRouterSlot,
     active_connections: Arc<AtomicUsize>,
     next_conn_id: Arc<AtomicU64>,
     max_conns: usize,
@@ -2362,6 +2556,8 @@ async fn accept_loop(
         let subs = Arc::clone(&watch_subs);
         let emitted = Arc::clone(&local_emitted_zxids);
         let gate = Arc::clone(&apply_gate);
+        let chain_rpc_conn = chain_rpc.clone();
+        let rns_router_conn = rns_router.clone();
         let conns = Arc::clone(&active_connections);
         let shut = Arc::clone(&shutdown);
         let shut_notify = Arc::clone(&shutdown_notify);
@@ -2397,6 +2593,8 @@ async fn accept_loop(
                     subs,
                     emitted,
                     gate,
+                    chain_rpc_conn,
+                    rns_router_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2415,6 +2613,8 @@ async fn accept_loop(
                     subs,
                     emitted,
                     gate,
+                    chain_rpc_conn,
+                    rns_router_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2618,6 +2818,85 @@ async fn flush_with_timeout<W: AsyncWrite + Unpin>(
     }
 }
 
+#[inline]
+fn zap_header_op(raw: &[u8]) -> Option<u16> {
+    if raw.len() < ZAP_HEADER_SIZE || &raw[0..4] != b"ZAP\0" {
+        return None;
+    }
+    let ver = u16::from_le_bytes([raw[4], raw[5]]);
+    if ver != 1 && ver != ZAP_WIRE_VERSION_2 {
+        return None;
+    }
+    let flags = u16::from_le_bytes([raw[6], raw[7]]);
+    Some(flags >> 8)
+}
+
+/// Serves direct `:19653`-compatible `[be32 frame_len][ZAP\0 0x82 OpRequest]`
+/// Chain RPC frames multiplexed onto the unified Pure-PQ ZAP listener (`:9182`).
+async fn serve_direct_chain_zap<R, W>(
+    mut reader: BufReader<R>,
+    mut writer: W,
+    mut read_buf: Vec<u8>,
+    chain_rpc: ChainRpcSlot,
+    write_timeout: Duration,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    const DIRECT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+    let mut resp_msg = Vec::with_capacity(4096);
+    let mut wbuf = Vec::with_capacity(4096);
+    let mut have_first = true;
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        if !have_first {
+            let shut_fut = shutdown_notify.notified();
+            tokio::pin!(shut_fut);
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let got = tokio::select! {
+                _ = &mut shut_fut => break,
+                res = tokio::time::timeout(
+                    DIRECT_IDLE_TIMEOUT,
+                    crate::chain_native_zap::read_zap_frame(&mut reader, &mut read_buf),
+                ) => matches!(res, Ok(Ok(true))),
+            };
+            if !got {
+                break;
+            }
+        }
+        have_first = false;
+
+        if crate::chain_native_zap::dispatch_op_request_into(
+            &read_buf,
+            chain_rpc.get(),
+            &mut resp_msg,
+        )
+        .await
+        .is_err()
+        {
+            break;
+        }
+        if !matches!(
+            tokio::time::timeout(
+                write_timeout,
+                crate::chain_native_zap::write_zap_frame(&mut writer, &mut wbuf, &resp_msg),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            break;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<R, W>(
     conn_id: u64,
@@ -2629,6 +2908,8 @@ async fn serve_connection<R, W>(
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
     apply_gate: Arc<AsyncMutex<()>>,
+    chain_rpc: ChainRpcSlot,
+    rns_router: RnsRouterSlot,
     conn_limits: ConnIoLimits,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -2641,19 +2922,68 @@ async fn serve_connection<R, W>(
     let mut reader = BufReader::with_capacity(16 * 1024, raw_reader);
     let mut read_buf = Vec::<u8>::with_capacity(4096);
 
-    // 1. ZAP v2 NodeID Handshake ([4B LE len][80B ZAP handshake]).
-    match tokio::time::timeout(
-        Duration::from_secs(10),
-        read_le_frame_into(&mut reader, &mut read_buf),
-    )
-    .await
-    {
-        Ok(Ok(true)) => {}
-        _ => return,
-    }
-    if decode_zap_node_id_handshake(&read_buf).is_none() {
+    // 1. Auto-detect framing on the first 4-byte length prefix:
+    //    - Standard Quasar ZAP v2 NodeID Handshake (`[4B LE len=80][80B ZAP handshake]`), or
+    //    - Direct `:19653`-compatible Chain Native ZAP (`[4B BE len][ZAP\0 0x82 OpRequest]`).
+    let mut len_buf = [0u8; 4];
+    let first_hdr = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut got = 0usize;
+        while got < 4 {
+            let n = reader.read(&mut len_buf[got..]).await?;
+            if n == 0 {
+                return Ok::<bool, io::Error>(false);
+            }
+            got += n;
+        }
+        Ok(true)
+    })
+    .await;
+    if !matches!(first_hdr, Ok(Ok(true))) {
         return;
     }
+    let len_le = u32::from_le_bytes(len_buf) as usize;
+    let len_be = u32::from_be_bytes(len_buf) as usize;
+    let is_quasar_handshake = len_le == ZAP_HEADER_SIZE + 64
+        || (len_le >= ZAP_HEADER_SIZE + 64 && len_le <= 1024 && len_be > ZAP_MAX_FRAME_SIZE);
+    if !is_quasar_handshake {
+        if !(crate::chain_native_zap::ZAP_HEADER_SIZE..=crate::chain_native_zap::MAX_FRAME_SIZE)
+            .contains(&len_be)
+        {
+            return;
+        }
+        read_buf.resize(len_be, 0);
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut read_buf)).await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+        if zap_header_op(&read_buf) != Some(crate::chain_native_zap::MSG_TYPE_OP_REQUEST) {
+            return;
+        }
+        serve_direct_chain_zap(
+            reader,
+            writer,
+            read_buf,
+            chain_rpc,
+            conn_limits.write_timeout,
+            shutdown,
+            shutdown_notify,
+        )
+        .await;
+        return;
+    }
+
+    read_buf.resize(len_le, 0);
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut read_buf)).await,
+        Ok(Ok(_))
+    ) {
+        return;
+    }
+    let Some(peer_node_id) = decode_zap_node_id_handshake(&read_buf) else {
+        return;
+    };
     let srv_hs = encode_zap_node_id_handshake(server_node_id);
     if tokio::time::timeout(
         conn_limits.write_timeout.min(Duration::from_secs(10)),
@@ -2675,6 +3005,7 @@ async fn serve_connection<R, W>(
     let writer_abort = Arc::new(AtomicBool::new(false));
     let writer_abort_notify = Arc::new(Notify::new());
     let kv_state = Arc::new(crate::ha::quasar_zap_kv::KvConnState::new());
+    let chain_rpc_sem = Arc::new(Semaphore::new(64));
 
     // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
     //    replies, and 0x3C watch pushes multiplex on ONE TCP/TLS stream with zero HOL blocking,
@@ -3099,6 +3430,40 @@ async fn serve_connection<R, W>(
         if flag != ZAP_REQ_FLAG_REQ {
             continue;
         }
+        // Check `MsgTypeOpRequest (0x82)` BEFORE `decode_zap_raw_view`, because
+        // `edge.OpRequest` uses a 64-byte structured root object instead of a
+        // single root bytes slot (`0x39`–`0x4F`).
+        if zap_header_op(inner_zap) == Some(crate::chain_native_zap::MSG_TYPE_OP_REQUEST) {
+            let raw_op_req = inner_zap.to_vec();
+            let dispatch = chain_rpc.get();
+            let out_tx_rpc = out_tx.clone();
+            let chain_sem = Arc::clone(&chain_rpc_sem);
+            tokio::spawn(async move {
+                let Ok(_permit) = chain_sem.acquire_owned().await else {
+                    return;
+                };
+                let resp_msg = match crate::chain_native_zap::dispatch_op_request_frame(
+                    &raw_op_req,
+                    dispatch,
+                )
+                .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        let body = serde_json::json!({ "error": err }).to_string();
+                        crate::chain_native_zap::encode_op_response(
+                            400,
+                            0,
+                            &[("Content-Type", "application/json")],
+                            body.as_bytes(),
+                        )
+                    }
+                };
+                let frame = wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &resp_msg);
+                let _ = out_tx_rpc.send(frame);
+            });
+            continue;
+        }
         let Some((op, payload)) = decode_zap_raw_view(inner_zap) else {
             continue;
         };
@@ -3287,6 +3652,90 @@ async fn serve_connection<R, W>(
                     out_tx.clone(),
                     Arc::clone(&kv_state),
                 );
+            }
+            ZAP_OP_MESH_ANNOUNCE => {
+                let ack = match rns_router.get() {
+                    Some(router) => match crate::mesh_rns::RnsAnnounce::decode_wire(payload) {
+                        Ok(ann) => match router.ingest_announce(ann, Some(peer_node_id.clone()), None)
+                        {
+                            Ok(res) => crate::mesh_rns::RnsAnnounceAck {
+                                ok: true,
+                                accepted: res.accepted,
+                                dest_hash: res.dest_hash.to_hex(),
+                                hops: res.hops,
+                                should_rebroadcast: res.should_rebroadcast,
+                                err: String::new(),
+                            },
+                            Err(e) => crate::mesh_rns::RnsAnnounceAck {
+                                ok: false,
+                                accepted: false,
+                                dest_hash: String::new(),
+                                hops: 0,
+                                should_rebroadcast: false,
+                                err: e.to_string(),
+                            },
+                        },
+                        Err(e) => crate::mesh_rns::RnsAnnounceAck {
+                            ok: false,
+                            accepted: false,
+                            dest_hash: String::new(),
+                            hops: 0,
+                            should_rebroadcast: false,
+                            err: e.to_string(),
+                        },
+                    },
+                    None => crate::mesh_rns::RnsAnnounceAck {
+                        ok: false,
+                        accepted: false,
+                        dest_hash: String::new(),
+                        hops: 0,
+                        should_rebroadcast: false,
+                        err: "RNS router not attached on this node".into(),
+                    },
+                };
+                let body = serde_json::to_vec(&ack).unwrap_or_default();
+                if !out_tx.send(encode_correlated_zap_raw(
+                    corr_id,
+                    ZAP_REQ_FLAG_RESP,
+                    ZAP_OP_MESH_ANNOUNCE,
+                    &body,
+                )) {
+                    break ReadExit::Abort;
+                }
+            }
+            ZAP_OP_MESH_RESOLVE => {
+                let resp = match (
+                    rns_router.get(),
+                    crate::mesh_rns::decode_rns_resolve_req_with_caller(payload),
+                ) {
+                    (Some(router), Some((qname, caller))) => crate::mesh_rns::RnsResolveResponse {
+                        ok: true,
+                        qname: qname.to_string(),
+                        records: router.resolve_zt_for_caller(qname, caller.as_ref()),
+                        err: String::new(),
+                    },
+                    (None, Some((qname, _))) => crate::mesh_rns::RnsResolveResponse {
+                        ok: false,
+                        qname: qname.to_string(),
+                        records: Vec::new(),
+                        err: "RNS router not attached on this node".into(),
+                    },
+                    (_, None) => crate::mesh_rns::RnsResolveResponse {
+                        ok: false,
+                        qname: String::new(),
+                        records: Vec::new(),
+                        err: "malformed MESH_RESOLVE query payload".into(),
+                    },
+                };
+                let body = serde_json::to_vec(&resp).unwrap_or_default();
+                if !out_tx.send(encode_correlated_zap_raw(
+                    corr_id,
+                    ZAP_REQ_FLAG_RESP,
+                    ZAP_OP_MESH_RESOLVE,
+                    &body,
+                )) {
+                    break ReadExit::Abort;
+                }
             }
             _ => {
                 let ack = encode_quasar_finalized_ack(&QuasarFinalizedAck {
@@ -7031,6 +7480,225 @@ pub(crate) mod tests {
         );
 
         drop(cli);
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unified_9182_multiplexes_chain_rpc_0x82_correlated_and_direct_over_pure_pq_mtls() {
+        let pki = generate_ephemeral_pure_pq_pki("unified-9182");
+        let srv_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let cli_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem.clone()),
+            key_pem: Some(pki.client_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+
+        let dispatch: crate::chain_native_zap::ChainRpcDispatch = Arc::new(
+            |method: &str, path: &str, _host: Option<&str>, body: &[u8]| match (method, path) {
+                ("GET", "/v1/health") => {
+                    hanzo_chain::RpcResponse::json(200, br#"{"healthy":true,"mux":"9182"}"#.to_vec())
+                }
+                ("POST", "/v1/chain/hanzo/rpc") => {
+                    let v: serde_json::Value =
+                        serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}));
+                    let id = v.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    hanzo_chain::RpcResponse::json(
+                        200,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": "0x9063"
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                }
+                _ => hanzo_chain::RpcResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
+            },
+        );
+
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-unified-9182".into(),
+            tls: srv_tls,
+            chain_rpc: ChainRpcSlot::new(Some(dispatch)),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+        let connector = build_pure_pq_client_connector(&cli_tls).expect("pq client connector");
+
+        // 1. Correlated multiplexed mode: Quasar 0x3A read AND Chain 0x82 OpRequest on ONE
+        //    Pure-PQ mTLS 1.3 connection after standard NodeID handshake.
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.expect("pure-pq mtls");
+            verify_negotiated_client_tls(tls.get_ref().1).expect("ML-KEM-1024 negotiated");
+
+            write_le_frame(&mut tls, &encode_zap_node_id_handshake("unified-cli"))
+                .await
+                .unwrap();
+            let srv_hs = read_le_frame(&mut tls).await.unwrap().unwrap();
+            assert_eq!(
+                decode_zap_node_id_handshake(&srv_hs).as_deref(),
+                Some("hanzod-unified-9182")
+            );
+
+            // Send correlated 0x82 Chain RPC frame over :9182.
+            let op_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "POST /v1/chain/hanzo/rpc",
+                "hanzo",
+                "ingress-0",
+                "",
+                &[("Content-Type", "application/json")],
+                br#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId","params":[]}"#,
+            );
+            let corr_frame = wrap_zap_correlated(42, ZAP_REQ_FLAG_REQ, &op_req);
+            write_le_frame(&mut tls, &corr_frame).await.unwrap();
+
+            let resp_raw = read_le_frame(&mut tls).await.unwrap().unwrap();
+            let (corr_id, flag, inner) =
+                unwrap_zap_correlated(&resp_raw).expect("correlated 0x83 frame");
+            assert_eq!(corr_id, 42);
+            assert_eq!(flag, ZAP_REQ_FLAG_RESP);
+            let op_resp = crate::chain_native_zap::decode_op_response(inner)
+                .expect("valid 0x83 OpResponse");
+            assert_eq!(op_resp.status, 200);
+            let body: serde_json::Value = serde_json::from_slice(op_resp.payload).unwrap();
+            assert_eq!(body["id"], 7);
+            assert_eq!(body["result"], "0x9063");
+
+            // Continue using the exact same Pure-PQ mTLS connection for Quasar 0x40 LeaseGet.
+            let lease_frame = encode_correlated_zap_raw(
+                43,
+                ZAP_REQ_FLAG_REQ,
+                ZAP_OP_LEASE_GET,
+                &encode_lease_get_req("/hanzo/ha/leases/sql"),
+            );
+            write_le_frame(&mut tls, &lease_frame).await.unwrap();
+            let lease_raw = read_le_frame(&mut tls).await.unwrap().unwrap();
+            let (l_corr, l_flag, l_inner) =
+                unwrap_zap_correlated(&lease_raw).expect("correlated lease frame");
+            assert_eq!(l_corr, 43);
+            assert_eq!(l_flag, ZAP_REQ_FLAG_RESP);
+            let (l_op, _) = decode_zap_raw_view(l_inner).expect("lease resp op");
+            assert_eq!(l_op, ZAP_OP_LEASE_GET_RESP);
+        }
+
+        // 2. Direct `:19653`-compatible mode on `:9182`: `[be32 len][0x82 OpRequest]` with
+        //    no NodeID handshake so existing ingress clients work unchanged on `:9182`.
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.expect("pure-pq mtls");
+            let mut wbuf = Vec::new();
+            let mut rbuf = Vec::new();
+
+            let health_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "GET /v1/health",
+                "",
+                "",
+                "",
+                &[],
+                &[],
+            );
+            crate::chain_native_zap::write_zap_frame(&mut tls, &mut wbuf, &health_req)
+                .await
+                .unwrap();
+            assert!(
+                crate::chain_native_zap::read_zap_frame(&mut tls, &mut rbuf)
+                    .await
+                    .unwrap()
+            );
+            let resp = crate::chain_native_zap::decode_op_response(&rbuf).unwrap();
+            assert_eq!(resp.status, 200);
+            let v: serde_json::Value = serde_json::from_slice(resp.payload).unwrap();
+            assert_eq!(v["healthy"], true);
+            assert_eq!(v["mux"], "9182");
+
+            // Persistent reuse: second request on the same direct stream.
+            let rpc_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "POST /v1/chain/hanzo/rpc",
+                "",
+                "",
+                "",
+                &[],
+                br#"{"jsonrpc":"2.0","id":9,"method":"eth_chainId","params":[]}"#,
+            );
+            crate::chain_native_zap::write_zap_frame(&mut tls, &mut wbuf, &rpc_req)
+                .await
+                .unwrap();
+            assert!(
+                crate::chain_native_zap::read_zap_frame(&mut tls, &mut rbuf)
+                    .await
+                    .unwrap()
+            );
+            let resp2 = crate::chain_native_zap::decode_op_response(&rbuf).unwrap();
+            assert_eq!(resp2.status, 200);
+            let v2: serde_json::Value = serde_json::from_slice(resp2.payload).unwrap();
+            assert_eq!(v2["id"], 9);
+            assert_eq!(v2["result"], "0x9063");
+        }
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unified_9182_returns_503_op_response_when_chain_rpc_not_attached() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-no-chain".into(),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+
+        let mut stream = TcpStream::connect(handle.listen_addr).await.unwrap();
+        write_le_frame(&mut stream, &encode_zap_node_id_handshake("no-chain-cli"))
+            .await
+            .unwrap();
+        let _ = read_le_frame(&mut stream).await.unwrap().unwrap();
+
+        let op_req = crate::chain_native_zap::encode_op_request(
+            false,
+            0,
+            0,
+            "GET /v1/health",
+            "",
+            "",
+            "",
+            &[],
+            &[],
+        );
+        write_le_frame(&mut stream, &wrap_zap_correlated(1, ZAP_REQ_FLAG_REQ, &op_req))
+            .await
+            .unwrap();
+        let raw = read_le_frame(&mut stream).await.unwrap().unwrap();
+        let (corr_id, flag, inner) = unwrap_zap_correlated(&raw).unwrap();
+        assert_eq!(corr_id, 1);
+        assert_eq!(flag, ZAP_REQ_FLAG_RESP);
+        let resp = crate::chain_native_zap::decode_op_response(inner).unwrap();
+        assert_eq!(resp.status, 503);
+
         handle.stop().await;
         backend.stop().await;
     }

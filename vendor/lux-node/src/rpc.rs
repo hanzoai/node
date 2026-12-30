@@ -563,6 +563,19 @@ impl Rpc {
         Some((meta, vm))
     }
 
+    /// Wrap the in-process RPC dispatcher without binding a plaintext HTTP TCP
+    /// socket (used when `HANZO_ZAP_ONLY=1` routes all chain RPCs over Pure-PQ ZAP).
+    pub fn in_process_only(self) -> Serving {
+        Serving {
+            addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            running: Arc::new(AtomicBool::new(false)),
+            #[cfg(unix)]
+            wake_wr: None,
+            rpc: Arc::new(self),
+            thread: None,
+        }
+    }
+
     /// Bind and serve until the returned handle is stopped.
     pub fn listen(self, bind: SocketAddr) -> std::io::Result<Serving> {
         let listener = TcpListener::bind(bind)?;
@@ -1129,6 +1142,11 @@ pub struct Serving {
 impl Serving {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// True when a plaintext HTTP TCP listener is bound (`false` in ZAP-only mode).
+    pub fn has_http_listener(&self) -> bool {
+        self.thread.is_some()
     }
 
     /// Shared in-process RPC dispatcher backing this server.

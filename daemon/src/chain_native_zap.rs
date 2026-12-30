@@ -612,15 +612,19 @@ fn discover_pq_tls_bundle(
         dirs_to_check
             .iter()
             .find_map(|d| find_first_existing(d, &["ca.crt", "ca.pem"]))
-    })?;
+    })
+    .filter(|p| p.is_file());
 
-    if cert_path.is_file() && key_path.is_file() && ca_path.is_file() {
+    let federated_ca_dir = first_env(&["HANZO_PQ_FEDERATED_CA_DIR"]).filter(|p| p.is_dir());
+
+    if cert_path.is_file() && key_path.is_file() && (ca_path.is_some() || federated_ca_dir.is_some()) {
         Some(QuasarZapTlsConfig {
             enabled: true,
             require_client_cert: true,
             cert_path: Some(cert_path),
             key_path: Some(key_path),
-            ca_path: Some(ca_path),
+            ca_path,
+            federated_ca_dir,
             ..Default::default()
         })
     } else {
@@ -752,6 +756,72 @@ pub fn dispatch_from_rpc_slot(
             ),
         }
     })
+}
+
+/// Executes a single raw `MsgTypeOpRequest (0x82)` ZAP frame against an optional
+/// in-process chain RPC dispatcher and writes the encoded `MsgTypeOpResponse (0x83)`
+/// bytes directly into `resp_msg` (cleared first).
+pub async fn dispatch_op_request_into(
+    raw_op_req: &[u8],
+    dispatch: Option<ChainRpcDispatch>,
+    resp_msg: &mut Vec<u8>,
+) -> Result<(), String> {
+    let req = decode_op_request(raw_op_req)?;
+    let req_headers = req.headers()?;
+    let host = req_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-host"))
+        .or_else(|| req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")))
+        .map(|(_, v)| (*v).to_string());
+    let resp = match dispatch {
+        Some(d) => match parse_op_id(req.op_id, req.payload) {
+            Some((method, path)) => {
+                let method = method.to_string();
+                let path = path.to_string();
+                let body = req.payload.to_vec();
+                tokio::task::spawn_blocking(move || d(&method, &path, host.as_deref(), &body))
+                    .await
+                    .map_err(|e| format!("chain-native-zap: dispatch join error: {e}"))?
+            }
+            None => hanzo_chain::RpcResponse::json(
+                400,
+                br#"{"error":"invalid or missing op_id"}"#.to_vec(),
+            ),
+        },
+        None => hanzo_chain::RpcResponse::json(
+            503,
+            br#"{"healthy":false,"error":"chain RPC not attached on this node"}"#.to_vec(),
+        ),
+    };
+
+    let mut resp_headers: Vec<(&str, &str)> = Vec::with_capacity(4);
+    if !resp.body.is_empty() {
+        resp_headers.push(("Content-Type", resp.content_type));
+        if resp.is_html() {
+            resp_headers.push(("X-Content-Type-Options", "nosniff"));
+            resp_headers.push(("Content-Security-Policy", hanzo_chain::explorer::HTML_CSP));
+            resp_headers.push(("Referrer-Policy", "no-referrer"));
+        }
+    }
+    encode_op_response_into(
+        resp_msg,
+        u32::from(resp.status),
+        0,
+        &resp_headers,
+        &resp.body,
+    );
+    Ok(())
+}
+
+/// Executes a single raw `MsgTypeOpRequest (0x82)` ZAP frame against an optional
+/// in-process chain RPC dispatcher and returns the encoded `MsgTypeOpResponse (0x83)` bytes.
+pub async fn dispatch_op_request_frame(
+    raw_op_req: &[u8],
+    dispatch: Option<ChainRpcDispatch>,
+) -> Result<Vec<u8>, String> {
+    let mut resp_msg = Vec::with_capacity(512);
+    dispatch_op_request_into(raw_op_req, dispatch, &mut resp_msg).await?;
+    Ok(resp_msg)
 }
 
 /// Parses `OpRequest.op_id` (`"GET /v1/health"`, `"POST /v1/chain/C/rpc"`, or bare `"/v1/health"`).
@@ -1031,39 +1101,7 @@ async fn handle_connection(
             break;
         }
 
-        let req = decode_op_request(&rbuf)?;
-        let req_headers = req.headers()?;
-        let host = req_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-host"))
-            .or_else(|| req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")))
-            .map(|(_, v)| (*v).to_string());
-        let resp = match parse_op_id(req.op_id, req.payload) {
-            Some((method, path)) => {
-                let method = method.to_string();
-                let path = path.to_string();
-                let body = req.payload.to_vec();
-                let d = dispatch.clone();
-                tokio::task::spawn_blocking(move || d(&method, &path, host.as_deref(), &body))
-                    .await
-                    .map_err(|e| format!("chain-native-zap: dispatch join error: {e}"))?
-            }
-            None => hanzo_chain::RpcResponse::json(
-                400,
-                br#"{"error":"invalid or missing op_id"}"#.to_vec(),
-            ),
-        };
-
-        let mut resp_headers: Vec<(&str, &str)> = Vec::with_capacity(4);
-        if !resp.body.is_empty() {
-            resp_headers.push(("Content-Type", resp.content_type));
-            if resp.is_html() {
-                resp_headers.push(("X-Content-Type-Options", "nosniff"));
-                resp_headers.push(("Content-Security-Policy", hanzo_chain::explorer::HTML_CSP));
-                resp_headers.push(("Referrer-Policy", "no-referrer"));
-            }
-        }
-        encode_op_response_into(&mut resp_msg, u32::from(resp.status), 0, &resp_headers, &resp.body);
+        dispatch_op_request_into(&rbuf, Some(dispatch.clone()), &mut resp_msg).await?;
         write_zap_frame(&mut tls, &mut wbuf, &resp_msg).await?;
         requests_served.fetch_add(1, Ordering::Relaxed);
     }

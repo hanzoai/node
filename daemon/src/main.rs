@@ -67,6 +67,8 @@ mod me;
 mod memory_admission;
 mod mesh;
 mod mesh_cloud;
+#[allow(dead_code)]
+mod mesh_rns;
 mod mine;
 mod network_worker;
 #[allow(dead_code)]
@@ -602,7 +604,28 @@ async fn ha_serve_only() -> std::io::Result<()> {
             )
         })?;
     let ha_sub = ha::Ha::new(ledger);
+    let rns_lan = match mesh_rns::build_node_rns_router(
+        &ha_sub,
+        mesh::detect_lan_ip(),
+        None,
+        false,
+    ) {
+        Ok(router) => {
+            ha_sub.attach_rns_router(router.clone());
+            mesh_rns::start_lan_discovery(router, mesh_rns::RnsLanConfig::from_env())
+                .await
+                .ok()
+                .flatten()
+        }
+        Err(e) => {
+            eprintln!("hanzod ha-serve: RNS discovery init skipped: {e}");
+            None
+        }
+    };
     if !ha_sub.ensure_running().await? {
+        if let Some(rl) = rns_lan {
+            rl.stop().await;
+        }
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "hanzod ha: no store is configured (set `ha` in hanzod.json or HANZO_HA_ENABLED=1)",
@@ -621,6 +644,9 @@ async fn ha_serve_only() -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+    if let Some(rl) = rns_lan {
+        rl.stop().await;
     }
     ha_sub.stop_embedded().await;
     for h in ha_hooks {
@@ -676,6 +702,9 @@ async fn run() -> std::io::Result<()> {
     let ha_sub = ha::Ha::new(ledger.clone());
     ha_sub.register_public_rpc_provider();
     ha_sub.attach_engine(engine.clone());
+    if let Some(ref emb) = embedded_chain {
+        ha_sub.attach_chain_rpc(emb.rpc_dispatch());
+    }
     engine.attach_ha(ha_sub.clone());
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
@@ -705,6 +734,22 @@ async fn run() -> std::io::Result<()> {
     );
     network_worker.set_shared_zap(shared_zap.clone());
     let mesh_fabric = mesh::MeshFabric::new(mesh::MeshConfig::from_env_and_disk(), ledger.clone());
+    let rns_router = match mesh_rns::build_node_rns_router(
+        &ha_sub,
+        mesh_fabric.advertise_ip(),
+        Some(mesh_fabric.hostname()),
+        embedded_chain.is_some(),
+    ) {
+        Ok(router) => {
+            ha_sub.attach_rns_router(router.clone());
+            mesh_fabric.attach_rns_router(router.clone());
+            Some(router)
+        }
+        Err(e) => {
+            eprintln!("hanzod: RNS cryptographic discovery init skipped: {e}");
+            None
+        }
+    };
     let storage_core = storage::StorageCore::new(mesh_fabric.clone(), ledger.clone());
     let sync_core = sync::SyncCore::new(mesh_fabric.clone(), ledger.clone(), engine.clone());
     sync_core.attach_ha(ha_sub.clone());
@@ -886,6 +931,40 @@ async fn run() -> std::io::Result<()> {
         tokio::spawn(http::serve(l, d.clone()));
     }
     let _ = mesh_fabric.spawn_background().await;
+    let (rns_lan_handle, zt_browser_proxy_handle) = match rns_router {
+        Some(router) => {
+            let lan = match mesh_rns::start_lan_discovery(
+                router.clone(),
+                mesh_rns::RnsLanConfig::from_env(),
+            )
+            .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("hanzod: RNS LAN multicast discovery: {e}");
+                    None
+                }
+            };
+            let proxy = match mesh_rns::ZtBrowserProxyConfig::from_env(
+                ha_sub.quasar_zap_tls_config(),
+                None,
+            ) {
+                Ok(pcfg) => match mesh_rns::start_zt_browser_proxy(router, pcfg).await {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("hanzod: loopback .zt browser bridge: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    eprintln!("hanzod: loopback .zt browser bridge config: {e}");
+                    None
+                }
+            };
+            (lan, proxy)
+        }
+        None => (None, None),
+    };
     storage_core.spawn_watcher();
     sync_core.spawn_background();
     let tray_handle = tray::maybe_spawn(
@@ -930,6 +1009,12 @@ async fn run() -> std::io::Result<()> {
     }
     supervisor.shutdown();
     sync_core.stop();
+    if let Some(rl) = rns_lan_handle {
+        rl.stop().await;
+    }
+    if let Some(bp) = zt_browser_proxy_handle {
+        bp.stop().await;
+    }
     mesh_fabric.shutdown();
     tasks_worker.shutdown();
     network_worker.shutdown();
