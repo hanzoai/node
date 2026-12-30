@@ -22,6 +22,25 @@ use tokio::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(not(unix))]
 use tokio::net::{TcpListener as Listener, TcpStream as Stream};
 
+/// One resident per brand and Linux network namespace, even across users,
+/// private home directories and different HTTP ports. The kernel drops the
+/// abstract address on exit, including a crash. No PID files or polling.
+#[cfg(target_os = "linux")]
+pub(crate) fn claim(brand: crate::brand::Brand) -> io::Result<std::os::unix::net::UnixDatagram> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let name = brand.daemon_name();
+    let addr = SocketAddr::from_abstract_name(format!("ai.hanzo.{name}").as_bytes())?;
+    UnixDatagram::bind_addr(&addr).map_err(|err| {
+        if err.kind() == io::ErrorKind::AddrInUse {
+            io::Error::new(err.kind(), format!("{name} is already running"))
+        } else {
+            err
+        }
+    })
+}
+
 /// Exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` guard held for the
 /// lifetime of a Unix `hanzod` listener so concurrent `launchd`/Desktop
 /// launches can never race and unlink each other's live socket.
