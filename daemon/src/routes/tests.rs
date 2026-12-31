@@ -569,13 +569,86 @@ async fn node_capabilities_endpoint_returns_universal_qualification_and_rejects_
     assert_eq!(doc["kem"], "ML-KEM-1024");
     assert_eq!(doc["sig"], "ML-DSA-65");
     assert!(doc["device_id"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(doc["supported_roles"].as_array().is_some_and(|a| !a.is_empty()));
-    assert!(doc["active_roles"].as_array().is_some_and(|a| !a.is_empty()));
+    let canonical_roles: std::collections::BTreeSet<&str> = [
+        "validator",
+        "full",
+        "light",
+        "compute",
+        "gpu",
+        "storage",
+        "inference",
+        "training",
+        "build",
+        "relay",
+        "gateway",
+        "research",
+        "private",
+        "offline",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(canonical_roles.len(), 14);
+    assert_eq!(crate::node_capabilities::NodeRole::ALL.len(), 14);
+    for role in crate::node_capabilities::NodeRole::ALL {
+        assert!(
+            canonical_roles.contains(role.as_str()),
+            "unexpected canonical role {:?}",
+            role
+        );
+    }
+    let supported_roles = doc["supported_roles"]
+        .as_array()
+        .expect("supported_roles array");
+    assert!(!supported_roles.is_empty());
+    let mut seen_roles = std::collections::BTreeSet::new();
+    for r in supported_roles {
+        let name = r.as_str().expect("role string");
+        assert!(
+            canonical_roles.contains(name),
+            "unknown role returned by GET /v1/node/capabilities: {name}"
+        );
+        assert!(seen_roles.insert(name), "duplicate role {name}");
+    }
+    let active_roles = doc["active_roles"].as_array().expect("active_roles array");
+    assert!(!active_roles.is_empty());
+    for r in active_roles {
+        let name = r.as_str().expect("active role string");
+        assert!(
+            canonical_roles.contains(name),
+            "unknown active role returned by GET /v1/node/capabilities: {name}"
+        );
+    }
     assert!(doc["platform"].as_str().is_some_and(|s| s.contains('/')));
     assert!(doc["cpu_cores"].as_u64().unwrap_or(0) >= 1);
     assert_eq!(doc["runtime"], "hanzo-vm");
     assert_eq!(doc["active_chains"], 15);
     assert_eq!(doc["supported_chains"], 15);
+    let chain_names: Vec<&str> = doc["chain_names"]
+        .as_array()
+        .expect("chain_names array")
+        .iter()
+        .map(|v| v.as_str().expect("chain name"))
+        .collect();
+    assert_eq!(
+        chain_names,
+        vec![
+            "lux/mainnet",
+            "lux/testnet",
+            "lux/devnet",
+            "hanzo/mainnet",
+            "hanzo/testnet",
+            "hanzo/devnet",
+            "zoo/mainnet",
+            "zoo/testnet",
+            "zoo/devnet",
+            "Q",
+            "B",
+            "M",
+            "F",
+            "Z",
+            "A",
+        ]
+    );
     assert!(doc["hardware_fingerprint"]
         .as_str()
         .is_some_and(|s| s.starts_with("sha256:") && s.len() == 71));

@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-pub const DEFAULT_UNIVERSE_REPO: &str = "https://github.com/hanzoai/universe";
+pub const DEFAULT_UNIVERSE_REPO: &str = "https://git.hanzo.ai/hanzoai/universe";
 pub const DEFAULT_UNIVERSE_REF: &str = "main";
 pub const DEFAULT_UNIVERSE_ENV: &str = "local";
 pub const DEFAULT_INTERVAL_SECS: u64 = 300;
@@ -101,7 +101,7 @@ pub fn default_sovereign_universes() -> Vec<UniverseTarget> {
     vec![
         UniverseTarget {
             id: "hanzo-inc".into(),
-            repo: "https://github.com/hanzo-inc/universe".into(),
+            repo: "https://git.hanzo.ai/hanzo-inc/universe".into(),
             git_ref: "main".into(),
             env: "production".into(),
             enabled: true,
@@ -130,7 +130,7 @@ pub fn default_sovereign_universes() -> Vec<UniverseTarget> {
         },
         UniverseTarget {
             id: "zooai".into(),
-            repo: "https://github.com/zooai/universe".into(),
+            repo: "https://git.hanzo.ai/zooai/universe".into(),
             git_ref: "main".into(),
             env: "production".into(),
             enabled: true,
@@ -537,7 +537,7 @@ impl UniverseReconciler {
 
     fn enable_sovereign_topology(&self, who: &str) -> io::Result<Value> {
         self.apply_patch(who, UniverseConfigPatch {
-            repo: Some("https://github.com/hanzo-inc/universe".into()),
+            repo: Some("https://git.hanzo.ai/hanzo-inc/universe".into()),
             env: Some("production".into()),
             universes: Some(default_sovereign_universes()),
             ..UniverseConfigPatch::default()
@@ -890,10 +890,10 @@ mod tests {
 
     #[test]
     fn edition_classification_oss_saas_and_local() {
-        assert_eq!(classify_edition("https://github.com/hanzoai/universe"), "oss");
-        assert_eq!(classify_edition("git@github.com:hanzoai/universe.git"), "oss");
-        assert_eq!(classify_edition("https://github.com/hanzo-inc/universe"), "saas");
-        assert_eq!(classify_edition("ssh://git@github.com/hanzo-inc/universe.git"), "saas");
+        assert_eq!(classify_edition("https://git.hanzo.ai/hanzoai/universe"), "oss");
+        assert_eq!(classify_edition("git@git.hanzo.zt:hanzoai/universe.git"), "oss");
+        assert_eq!(classify_edition("https://git.hanzo.ai/hanzo-inc/universe"), "saas");
+        assert_eq!(classify_edition("ssh://git@git.hanzo.zt/hanzo-inc/universe.git"), "saas");
         assert_eq!(classify_edition("/Users/z/work/hanzo/universe"), "local");
         assert_eq!(classify_edition("./universe"), "local");
         assert_eq!(classify_edition("file:///tmp/universe"), "local");
@@ -940,7 +940,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("hanzo").join("universe.json");
         let cfg = UniverseConfig {
-            repo: "https://github.com/hanzo-inc/universe".into(), git_ref: "release/2026.12".into(),
+            repo: "https://git.hanzo.ai/hanzo-inc/universe".into(), git_ref: "release/2026.12".into(),
             env: "production".into(), auto_reconcile: true, interval_secs: 120,
             universes: default_sovereign_universes(),
             chain_ops_url: DEFAULT_CHAIN_OPS_URL.into(),

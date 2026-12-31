@@ -4758,8 +4758,8 @@ mod tests {
             ZapKvValue::Int64(0)
         );
 
-        let mut rx1 = engine.subscribe(b("events:deploy")).unwrap();
-        let mut rx2 = engine.subscribe(b("events:deploy")).unwrap();
+        let mut rx1 = engine.subscribe(&b("events:deploy")).unwrap();
+        let mut rx2 = engine.subscribe(&b("events:deploy")).unwrap();
 
         assert_eq!(
             engine

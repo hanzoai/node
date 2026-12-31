@@ -812,6 +812,78 @@ async fn system_executor_recovers_killed_os_child_process() {
     rec.app_action("hanzo/z", AppActionReq { action: "stop".into(), name: Some("sleeper-app".into()), ..Default::default() }).await.unwrap();
 }
 
+#[tokio::test]
+async fn system_executor_graceful_runtime_stop_drains_os_child_and_supervisor_shuts_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StorePaths::for_root(tmp.path(), dead_probe_port());
+    let ledger = Arc::new(Ledger::open(tmp.path().join("ledger")));
+    let pins = Arc::new(Pins::load(&tmp.path().join("pins.json")));
+    let upstream: crate::cloud::Upstream = Arc::new(Mutex::new(None));
+    let engine = Arc::new(Engine::new(pins));
+    let cluster = ClusterCore::new(ledger.clone(), upstream.clone());
+    let dev = Arc::new(Dev::new(ledger.clone(), Some(engine.clone())));
+    let sys_exec = SystemExecutor::new(cluster, engine, upstream, dev, paths.clone());
+    let rec = Arc::new(Reconciler::new(StateStore::new(paths), sys_exec, ledger));
+    let lifecycle = Lifecycle::with_reconciler(rec.clone());
+    let supervisor = lifecycle.spawn_supervisor(Duration::from_millis(50));
+
+    let cmd_toml = if cfg!(target_os = "windows") {
+        "[project]\nname = \"Drain App\"\nslug = \"drain-app\"\ncommand = [\"cmd.exe\", \"/C\", \"ping\", \"-n\", \"30\", \"127.0.0.1\"]\n"
+    } else {
+        "[project]\nname = \"Drain App\"\nslug = \"drain-app\"\ncommand = [\"sh\", \"-c\", \"sleep 30\"]\n"
+    };
+    let app_dir = create_app_repo(tmp.path(), "drain-app", "hanzo.toml", cmd_toml);
+
+    let started = rec
+        .app_action(
+            "hanzo/z",
+            AppActionReq { action: "start".into(), project_dir: Some(app_dir), ..Default::default() },
+        )
+        .await
+        .unwrap();
+    assert_eq!(started["application"]["actual"], "running");
+    assert!(started["application"]["pid"].as_u64().is_some());
+
+    // Graceful runtime stop drains the running OS child process cleanly and snapshots desired state.
+    let stopped = rec.runtime_action("hanzo/z", rt_req("stop")).await.unwrap();
+    assert_eq!(stopped["runtime"]["desired"], "stopped");
+    assert_eq!(stopped["runtime"]["actual"], "stopped");
+    assert_eq!(stopped["workloads"]["applications"]["drain-app"]["actual"], "stopped");
+    assert!(stopped["workloads"]["applications"]["drain-app"]["pid"].is_null());
+    assert!(stopped["runtime"]["saved_desired_snapshot"].is_object());
+
+    // Verify the drained app recorded the graceful drain log line.
+    let logs = rec
+        .app_action(
+            "hanzo/z",
+            AppActionReq {
+                action: "logs".into(),
+                name: Some("drain-app".into()),
+                tail: Some(20),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let log_lines: Vec<&str> = logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        log_lines.iter().any(|l| l.contains("drained by runtime stop")),
+        "expected graceful drain log entry, got: {log_lines:?}"
+    );
+
+    // Reconciling after graceful stop must NOT restart drained workloads.
+    let after = rec.reconcile_once("supervisor").await.unwrap();
+    assert!(after["recovered"].as_array().unwrap().is_empty());
+
+    // Supervisor shuts down cleanly without hanging.
+    supervisor.shutdown();
+}
+
 #[test]
 fn assign_endpoints_uses_zero_trust_zt_host_without_cluster_local() {
     let tmp = tempfile::tempdir().unwrap();

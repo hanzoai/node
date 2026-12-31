@@ -1,7 +1,7 @@
 # lux-node
 
 A running Lux consensus node in Rust: a validator mesh over ZAP frames,
-driving the finality rule from [`lux-consensus`](https://github.com/luxfi/consensus).
+driving the finality rule from [`lux-consensus`](https://git.hanzo.ai/luxdao/consensus).
 
 Three layers and no fourth.
 
