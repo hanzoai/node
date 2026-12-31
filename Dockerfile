@@ -6,10 +6,7 @@
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src
 
-# git, because cargo needs it here. lux-node is a private git dependency and
-# cargo's built-in fetcher resolved neither the URL rewrite nor the tag it is
-# locked to — it authenticated and then reported the revision missing. Handing
-# the fetch to git itself resolves both, and this base ships no git binary.
+# git, because cargo may fetch locked workspace git dependencies over HTTPS.
 RUN apt-get update \
  && apt-get install --no-install-recommends -y git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -20,23 +17,15 @@ COPY Cargo.toml Cargo.lock ./
 COPY LICENSE README.md ./
 COPY chain chain
 COPY daemon daemon
+COPY o11y o11y
+COPY vendor vendor
 COPY zap zap
 
 # Locked, and the lockfile ships: a resolver left free to drift builds a tree
-# nobody ran.
-#
-# lux-node is a git dependency on a private repository, named by an ssh:// URL
-# that Cargo.lock records, so the credential arrives here and the URL is
-# rewritten rather than edited — editing it would invalidate the lock. The
-# secret is readable only by this command and lands in no layer. Without it
-# cargo stops at "failed to authenticate when downloading repository".
-RUN --mount=type=secret,id=gh_token \
-    export GIT_CONFIG_GLOBAL=/tmp/gitcred && \
-    tok=$(cat /run/secrets/gh_token) && \
-    printf '[url "https://x-access-token:%s@github.com/"]\n\tinsteadOf = https://github.com/\n\tinsteadOf = ssh://git@github.com/\n' "$tok" > "$GIT_CONFIG_GLOBAL" && \
-    cargo build --release --locked -p hanzo-chain \
- && test -s target/release/hanzo-chain \
- && rm -f /tmp/gitcred
+# nobody ran. Core chain crates (`lux-node`, `lux-evm`, `lux-consensus`) are
+# vendored under `vendor/` so no private repository credential is required.
+RUN GIT_TERMINAL_PROMPT=0 cargo build --release --locked -p hanzo-chain \
+ && test -s target/release/hanzo-chain
 
 # cc, not static: hanzo-chain links libc and libgcc and nothing else, so the image is
 # the binary plus the two libraries it names.

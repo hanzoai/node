@@ -125,17 +125,24 @@ fn uid_in_supplementary_group(uid: u32, target_gid: u32) -> bool {
     if pwd.pw_gid == target_gid {
         return true;
     }
+    #[cfg(target_vendor = "apple")]
+    type GroupElem = libc::c_int;
+    #[cfg(not(target_vendor = "apple"))]
+    type GroupElem = libc::gid_t;
+
     let mut ngroups: libc::c_int = 64;
-    let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
-    let got = unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, groups.as_mut_ptr(), &mut ngroups) };
+    let mut groups: Vec<GroupElem> = vec![0; ngroups as usize];
+    let base_gid = pwd.pw_gid as GroupElem;
+    let got = unsafe { libc::getgrouplist(pwd.pw_name, base_gid, groups.as_mut_ptr(), &mut ngroups) };
     if got < 0 && ngroups > 0 {
         groups.resize(ngroups as usize, 0);
-        if unsafe { libc::getgrouplist(pwd.pw_name, pwd.pw_gid, groups.as_mut_ptr(), &mut ngroups) } < 0 {
+        if unsafe { libc::getgrouplist(pwd.pw_name, base_gid, groups.as_mut_ptr(), &mut ngroups) } < 0 {
             return false;
         }
     }
     let len = (ngroups.max(0) as usize).min(groups.len());
-    groups[..len].contains(&target_gid)
+    let target = target_gid as GroupElem;
+    groups[..len].contains(&target)
 }
 
 fn peer_authorized(

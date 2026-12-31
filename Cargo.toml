@@ -12,7 +12,7 @@ lux-evm = { path = "vendor/lux-evm" }
 [workspace.package]
 edition = "2021"
 authors = ["Hanzo AI, Inc."]
-repository = "https://github.com/hanzoai/node"
+repository = "https://git.hanzo.ai/hanzoai/node"
 license-file = "LICENSE"
 
 [profile.release]

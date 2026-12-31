@@ -45,20 +45,20 @@ names a block the way the network names it.
   collapses). The price is a `keccak` per first read of an account or slot in
   a transaction, and iteration is in trie order, not address order.
 
-- **The genesis is checked against Go, not against ourselves.** `luxfi/genesis`
+- **The genesis is checked against Go, not against ourselves.** `luxdao/genesis`
   records mainnet's state root `0x2d1cedac…` and hash `0x3f4fa2a0…`; both come
   out of `World` unchanged. A live node's own numbers are checked too — see the
   node repo's `genesis::luxd_conformance`.
 
 - **A header is read the way Go's `DecodeHeader` reads it.** Its field count
-  names the candidate shapes and they are tried in `luxfi/geth`
+  names the candidate shapes and they are tried in `luxdao/geth`
   `core/types/decode.go`'s order — coreth's (ExtDataHash at position 15) before
   Lux's (base fee there), Lux's 20 and 21 before Ethereum's — the first that
   reads every position winning. That order is data: `header::LAYOUTS`, 15 to
   24 fields, plus the two shapes `DecodeBlock` makes of a 17-field header when
   its block has a fourth item (the hash becomes the withdrawals root). A header
   keeps its `Layout` and re-encodes to the bytes it arrived as. Held to Go by
-  `evm_header_layouts.json` (luxfi/conformance, Go's own oracle, 40 cases) here
+  `evm_header_layouts.json` (luxdao/conformance, Go's own oracle, 40 cases) here
   and in the node.
 
 - **The ordinary block is `[baseFee, ""]` — seventeen fields, the seventeenth
@@ -90,7 +90,7 @@ names a block the way the network names it.
 
 - **A block's header is derived from its parent, never chosen.** `Env::next`
   is the one way to a child's environment and `block::rule` the one check of a
-  header, both against luxfi/evm v1.104.56 (luxd v1.37.9): gas limit =
+  header, both against luxdao/evm v1.104.56 (luxd v1.37.9): gas limit =
   `feeConfig.gasLimit`; extra = the fee window rolled from the parent's (80
   bytes), then from Durango `predicate.Results{}.Bytes()` = six zero bytes
   (86 in all — Go's live VM refuses 80); base fee from the window
@@ -186,7 +186,7 @@ names a block the way the network names it.
 
 - **The C-chain's BLS12-381 is the PRE-FINAL EIP-2537 assignment.** G1Add,
   G1Mul, G1MSM, G2Add, G2Mul, G2MSM, Pairing at 0x0b–0x11
-  (`luxfi/precompile@v0.19.21 bls12381/contract.go`). revm's set is the final
+  (`luxdao/precompile@v0.19.21 bls12381/contract.go`). revm's set is the final
   one, so from 0x0c onward the same address names a different operation in
   each: 0x0d is a G1 multi-scalar multiplication to the chain and a G2 addition
   to revm. The chain has no map-to-curve precompile at all. Mainnet has had all

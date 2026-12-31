@@ -8,7 +8,7 @@
 # so a build that can only see this checkout cannot link. Build it from the
 # directory that holds them:
 #
-#     docker build -f node/Dockerfile -t ghcr.io/luxfi/lux-rs-node .
+#     docker build -f node/Dockerfile -t ghcr.io/luxdao/lux-rs-node .
 #
 # run from the lux-rs checkout's parent, with lux/crypto beside lux-rs. That is
 # the layout the crate already declares; the Dockerfile states it rather than

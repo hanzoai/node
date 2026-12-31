@@ -50,7 +50,7 @@ Std only — no async runtime, a reader and a writer thread per peer.
 - `src/held.rs` — `<data>/held`, the proposal a validator signed, synced before
   the vote; re-offered on restart, removed once its height is decided. A file
   that is not a proposal is moved to `held.damaged` and the node starts.
-- `src/plugin.rs` — that seam across a socket, on `luxfi/api/zap`'s numbers.
+- `src/plugin.rs` — that seam across a socket, on `luxdao/api/zap`'s numbers.
 - `src/pq.rs` — the peer post-quantum handshake, byte for byte the one
   `mesh/peer/handshake.go` runs: ML-DSA-65 identity, ML-KEM sessions, INIT/RESP.
 - `src/keys.rs` — what a validator holds (ML-DSA + BLS) and what it publishes.
@@ -93,7 +93,7 @@ serves its last `RETAINED` (512) heights and no further.
 ## Layout it assumes
 
 `lux-node` depends on the published `lux-consensus`, which is
-`luxfi/consensus/pkg/rust` and nothing else. There was a sibling checkout —
+`luxdao/consensus/pkg/rust` and nothing else. There was a sibling checkout —
 `lux-rs/consensus`, a filtered copy of that crate carrying a vote plane it
 lacked — and the dep pointed at it by path. The vote plane is upstream now, so
 the copy is gone and there is one crate answering the name.
@@ -136,7 +136,7 @@ Run it:
   `HandshakeConfig` with a profile, a scheme and the refusal switch and leaves
   `ChainID` at its zero value, so that is what a peer must send back. It is a
   32-byte field in the transcript; filling it in is a chain mismatch.
-- **Not protobuf.** `luxfi/proto node/zap/p2p` is a positional codec: 4-byte BE
+- **Not protobuf.** `luxdao/proto node/zap/p2p` is a positional codec: 4-byte BE
   length, one tag byte, fields in declaration order, big-endian. A fixed-width
   id is still length-prefixed.
 
@@ -172,7 +172,7 @@ Block one also differs from the genesis in `difficulty` (1, not 0) and carries
 
 ## Reading a block the way Go does
 
-`Sealed::read` is luxfi/geth `core/types.DecodeBlock`: a list of at least three
+`Sealed::read` is luxdao/geth `core/types.DecodeBlock`: a list of at least three
 items — header, transactions, uncles — and whatever follows taken as raw items
 (`rlp.Stream.Raw`: a canonical length within the list, the payload not looked
 at) and ignored, except that a fourth turns a 17-field header's hash into its
@@ -184,7 +184,7 @@ A block keeps the bytes it arrived as and is named by keccak256 of its
 header's, as Go names it; the header re-encodes to exactly those bytes.
 
 `evm::tests::every_header_shape_go_reads_is_read_as_go_reads_it` holds all 40
-cases of luxfi/conformance `evm_header_layouts.json` — Go's own oracle — to
+cases of luxdao/conformance `evm_header_layouts.json` — Go's own oracle — to
 Go's fields and name, through the header reader and the block reader. Against
 the reader before it, 28 of the 40 disagreed.
 
@@ -349,7 +349,7 @@ Settled by that loop and by source:
   `ids.Empty` and the set root is zeros.
 
 - **The Rust encoder IS the Go encoder.** `luxd::vote_message_conformance` holds
-  a vector printed by a Go program linked against `luxfi/consensus@v1.36.81`:
+  a vector printed by a Go program linked against `luxdao/consensus@v1.36.81`:
   226 bytes, matched exactly, including the degrade that binds the outer ids
   when the canonical ones are unset. This is no longer an argument.
 - **The oracle is sound.** The solver self-tests by verifying luxd's own proof
@@ -409,8 +409,8 @@ envelope and the `nodeID || u32 len || sig` vote payload exactly as
 ## Importing a chain from its RLP export
 
 `--import-chain-data <file>`, the same flag name and the same startup timing as
-Go's (`luxfi/node config/keys.go` → the C-chain's `import-chain-data`, read in
-`luxfi/evm plugin/evm/vm.go` right after the chain initialises, before the RPC
+Go's (`luxdao/node config/keys.go` → the C-chain's `import-chain-data`, read in
+`luxdao/evm plugin/evm/vm.go` right after the chain initialises, before the RPC
 is up). One runbook covers all three runtimes.
 
     luxd --data d --committee committee.txt --network testnet \
@@ -470,8 +470,8 @@ Checked against Go's own import of the same file (`tests/import.rs`, with
 `0x722e2b39…381a5`, state root `0x4e19366f…137f35`, timestamp 1746815479 —
 identical to what `luxd --import-chain-data` reports for it.
 
-`tests/chains.rs` is the chains plane of luxfi/conformance (`LUX_CONFORMANCE` =
-its `vectors/`, `LUX_STATE` = a luxfi/state checkout): every chain it names —
+`tests/chains.rs` is the chains plane of luxdao/conformance (`LUX_CONFORMANCE` =
+its `vectors/`, `LUX_STATE` = a luxdao/state checkout): every chain it names —
 lux-mainnet, lux-testnet, zoo-mainnet, zoo-testnet — imported onto its genesis
 and answering the Go node's sampled blocks, receipts and tip balances with the
 same strings. An export is `rlp.parts`, read end to end as one stream, hashed
@@ -529,7 +529,7 @@ state root 8%. The per-block fdatasync and full trie root that were 41% and
 
 - **A node id is not keccak of the key.** It is
   `SHAKE256(left_encode ‖ "NODE_ID_V1" ‖ left_encode ‖ chain ‖ left_encode ‖
-  0x42 ‖ left_encode ‖ key)[..20]` with an all-zero chain — `luxfi/ids`
+  0x42 ‖ left_encode ‖ key)[..20]` with an all-zero chain — `luxdao/ids`
   `NodeIDScheme.DeriveMLDSA`, the derivation luxd's `verifyPQIdentityBinding`
   re-runs on every peer. A node that names itself any other way is refused by
   every Go peer whatever it signs.
@@ -560,7 +560,7 @@ state root 8%. The per-block fdatasync and full trie root that were 41% and
 - **The shipped plugin dials TCP, whatever the address says.** luxd's
   `NewListener` opens a unix socket only under `LUXD_VM_UNIX_SOCKET=1` and
   otherwise binds TCP loopback, because a plugin built against the older
-  api/zap hardcodes `dial tcp`. Hand `ghcr.io/luxfi/node:v1.36.133`'s EVM
+  api/zap hardcodes `dial tcp`. Hand `ghcr.io/luxdao/node:v1.36.133`'s EVM
   plugin a socket path and it dies with `dial tcp: address …/vm.sock: missing
   port in address`. So the bootstrap listener is TCP; the socket transport is
   for the address the child names back, and for this node's own plugin.
@@ -594,9 +594,9 @@ state root 8%. The per-block fdatasync and full trie root that were 41% and
   concerned — same chain id, same height, a different block — and it refuses.
   Delete `<data>/votes` to start a new network; never the keys.
 
-- **The wire is `luxfi/api/zap`, not `luxfi/zap`.** Two protocols share the ZAP
+- **The wire is `luxdao/api/zap`, not `luxdao/zap`.** Two protocols share the ZAP
   name. The transport frame — big-endian length, type byte, payload — is what
-  Go's `luxfi/api/zap` writes and what C++'s `luxcpp/zap` reads, and it is what
+  Go's `luxdao/api/zap` writes and what C++'s `luxcpp/zap` reads, and it is what
   a vote travels under. `hanzo-zap` speaks the *other* one (the arena message
   format: `ZAP\0` magic, 16-byte header, little-endian framing, no type byte).
   Wiring `hanzo-zap` in here would produce frames no Go or C++ peer can read.
@@ -638,7 +638,7 @@ come from the registry's owner.
 
 v0.2.1 let every seat holding relayed txs propose at once; each signed its own
 block and, one signature a height, could sign nothing else — the height never
-certified. The engine now runs Go's current rule (luxfi/consensus engine/chain
+certified. The engine now runs Go's current rule (luxdao/consensus engine/chain
 B1; the Tendermint round layer was deleted in d13b4559 and must not come back):
 
 - Windower (vms/proposervm/proposer/windower.go) picks one proposer per
@@ -668,7 +668,7 @@ B1; the Tendermint round layer was deleted in d13b4559 and must not come back):
   the seat's own wall-clock slot. A restarted seat in a quiet height takes the
   proposer's block at once; nothing a peer sends puts a seat ahead of itself.
 - A block's header is held to Go's rule before a sender is recovered
-  (`Evm::rule` → `lux_evm::block::rule`, luxfi/evm v1.104.56): everything is
+  (`Evm::rule` → `lux_evm::block::rule`, luxdao/evm v1.104.56): everything is
   DERIVED from the parent and the genesis config — gas limit
   `feeConfig.gasLimit`; 86 bytes of extra (the rolled fee window, then six
   zero predicate-result bytes); base fee from the window; block gas cost
@@ -703,7 +703,7 @@ B1; the Tendermint round layer was deleted in d13b4559 and must not come back):
   `evmTimestamp`/`durangoTimestamp` (default 0), `feeSplitTimestamp`;
   Shanghai at Durango, Cancun at Quasar where scheduled else `cancunTime`,
   both 0 when unnamed; every config key luxd v1.37.9 registers
-  (`precompile::REGISTRY`, 63, read from luxfi/evm v1.104.56 with its
+  (`precompile::REGISTRY`, 63, read from luxdao/evm v1.104.56 with its
   registry linked) becomes an activation, plus the AlwaysOn DEX settlement
   precompile. Refused: pre-EVM, a non-zero block fork, Prague or later, and
   the precompiles whose `Configure` writes state or can refuse (fee and reward
