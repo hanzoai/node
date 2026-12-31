@@ -1,0 +1,15 @@
+name: Publish Crates
+on:
+  push:
+    tags: ['hanzo-kv-v*', 'hanzo-o11y-v*', 'hanzod-v*']
+  workflow_dispatch:
+
+jobs:
+  crates:
+    uses: hanzoai/ci/.github/workflows/build.yml@main
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      mode: delegate
+    secrets: inherit
