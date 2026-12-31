@@ -141,10 +141,11 @@ fn config() -> serde_json::Value {
 }
 
 const USAGE: &str = "\
-usage: hanzod [command]
+usage: hanzod [--stop-vms | command]
 
-With no command, runs the daemon.
+With no command, runs the daemon (keeping detached k3s-node VMs alive across restarts).
 
+  --stop-vms    run the daemon and stop supervised VMs on shutdown
   status        what the running daemon reports of itself
   version       this binary's version
   queue         submit, list, read and cancel queue jobs
@@ -165,6 +166,7 @@ With no command, runs the daemon.
 enum CliAction {
     ExecChain,
     RunDaemon,
+    RunDaemonStopVms,
     Help,
     Version,
     SubcommandHelp(&'static str),
@@ -219,6 +221,13 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
     };
     let rest = &args[1..];
     match cmd {
+        "--stop-vms" => match rest.first().map(String::as_str) {
+            None => CliAction::RunDaemonStopVms,
+            Some(a) => CliAction::UnknownSubcommandArg {
+                cmd: "--stop-vms",
+                arg: a.to_string(),
+            },
+        },
         "--help" | "-h" | "help" => CliAction::Help,
         "--version" | "-V" | "version" => CliAction::Version,
         "chain" => CliAction::Chain(rest.to_vec()),
@@ -286,7 +295,10 @@ fn main() -> ExitCode {
     // Self-exec validators and short-lived commands must remain usable.
     #[cfg(target_os = "linux")]
     let _instance = match action {
-        CliAction::RunDaemon | CliAction::HaServe | CliAction::Worker => {
+        CliAction::RunDaemon
+        | CliAction::RunDaemonStopVms
+        | CliAction::HaServe
+        | CliAction::Worker => {
             match socket::claim(active_brand) {
                 Ok(instance) => Some(instance),
                 Err(e) => {
@@ -302,7 +314,11 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if matches!(
         action,
-        CliAction::ExecChain | CliAction::RunDaemon | CliAction::Worker | CliAction::HaServe
+        CliAction::ExecChain
+            | CliAction::RunDaemon
+            | CliAction::RunDaemonStopVms
+            | CliAction::Worker
+            | CliAction::HaServe
     ) {
         proc::raise_open_files();
     }
@@ -496,8 +512,18 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(1);
         }
-        CliAction::RunDaemon => {}
+        CliAction::RunDaemon | CliAction::RunDaemonStopVms => {}
     }
+
+    let stop_vms = matches!(action, CliAction::RunDaemonStopVms)
+        || matches!(
+            std::env::var("HANZO_STOP_VMS_ON_SHUTDOWN")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "yes" | "on")
+        );
 
     proc::detach_standalone_console();
     tune_host_allocator();
@@ -510,7 +536,7 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("runtime");
-    let res = rt.block_on(run());
+    let res = rt.block_on(run(stop_vms));
     rt.shutdown_timeout(std::time::Duration::from_secs(3));
     if let Err(e) = res {
         eprintln!("hanzod: {e}");
@@ -659,7 +685,7 @@ async fn ha_serve_only() -> std::io::Result<()> {
     Ok(())
 }
 
-async fn run() -> std::io::Result<()> {
+async fn run(stop_vms: bool) -> std::io::Result<()> {
     let sock = socket::bind().await?;
     let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
@@ -711,6 +737,8 @@ async fn run() -> std::io::Result<()> {
     }
     engine.attach_ha(ha_sub.clone());
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
+    cluster_core.attach_ha(ha_sub.clone());
+    cluster_core.set_stop_vms_on_shutdown(stop_vms);
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
     let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(
         cluster_core.clone(),
@@ -1059,6 +1087,10 @@ mod cli_tests {
     #[test]
     fn bare_invocation_runs_daemon_and_chain_mode_overrides() {
         assert_eq!(parse_cli_args(&s(&[]), false), CliAction::RunDaemon);
+        assert_eq!(
+            parse_cli_args(&s(&["--stop-vms"]), false),
+            CliAction::RunDaemonStopVms
+        );
         assert_eq!(parse_cli_args(&s(&["--help"]), true), CliAction::ExecChain);
     }
 

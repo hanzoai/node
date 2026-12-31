@@ -5,6 +5,7 @@
 //! `hanzo-cloud`, and local `tasksd` orchestrator inside `hanzod`.
 
 use crate::cloud::Upstream;
+use crate::ha::Ha;
 use crate::ledger::Ledger;
 use crate::paths;
 use crate::proc;
@@ -18,6 +19,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::process::Child;
@@ -48,6 +50,8 @@ pub struct ClusterCore {
     ledger: Arc<Ledger>,
     upstream: Upstream,
     system_vm: Arc<SystemVm>,
+    ha: StdMutex<Option<Arc<Ha>>>,
+    stop_vms_on_shutdown: AtomicBool,
     vm_transition: Mutex<()>,
     k3s_child: Mutex<Option<Child>>,
     tasksd_child: Mutex<Option<Child>>,
@@ -87,6 +91,8 @@ impl ClusterCore {
             ledger,
             upstream,
             system_vm,
+            ha: StdMutex::new(None),
+            stop_vms_on_shutdown: AtomicBool::new(false),
             vm_transition: Mutex::new(()),
             k3s_child: Mutex::new(None),
             tasksd_child: Mutex::new(None),
@@ -94,6 +100,28 @@ impl ClusterCore {
             driver_label: StdMutex::new("none".into()),
             vm,
         })
+    }
+
+    /// Attach the local HA subsystem so rolling VM upgrades verify live Quasar quorum
+    /// and single-node lock admission before restarting a running `k3s-node` VM.
+    pub fn attach_ha(&self, ha: Arc<Ha>) {
+        *self.ha.lock().unwrap_or_else(|e| e.into_inner()) = Some(ha);
+    }
+
+    /// Configure whether daemon shutdown (`SIGTERM`/`SIGINT`) terminates running
+    /// `SystemVm` instances (`true` only for explicit `hanzod --stop-vms` / full node
+    /// shutdown; default `false` keeps `k3s-node` alive across `hanzod` live-reloads).
+    #[allow(dead_code)]
+    pub fn set_stop_vms_on_shutdown(&self, stop: bool) {
+        self.stop_vms_on_shutdown.store(stop, Ordering::Release);
+    }
+
+    async fn vm_upgrade_gate_state(&self) -> (bool, Option<String>, String) {
+        let ha = self.ha.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match ha {
+            Some(h) => h.vm_upgrade_gate_state().await,
+            None => (true, None, String::new()),
+        }
     }
 
     /// Start the daemon-owned `SystemVm` (`k3s-node`) automatically on boot only when
@@ -394,12 +422,26 @@ impl ClusterCore {
         match chosen {
             "vm-k3s" if self.system_vm.is_enabled() || self.system_vm.has_explicit_config() => {
                 self.system_vm.apply_overrides(req.cpus, req.memory_mb);
-                if let Err(e) = self.system_vm.start(who).await {
-                    return Response::error(400, &format!("system vm start: {e}"));
+                if req.restart.unwrap_or(false) {
+                    let (quorum_ok, lock_holder, local_id) = self.vm_upgrade_gate_state().await;
+                    if let Err((code, why)) = self
+                        .system_vm
+                        .rolling_upgrade(who, quorum_ok, lock_holder.as_deref(), &local_id)
+                        .await
+                    {
+                        return Response::error(code, &why);
+                    }
+                    *self.state_label.lock().unwrap() = "booting".into();
+                    *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+                    self.ledger.record(who, "cluster.upgrade", "system-vm-k3s");
+                } else {
+                    if let Err(e) = self.system_vm.start(who).await {
+                        return Response::error(400, &format!("system vm start: {e}"));
+                    }
+                    *self.state_label.lock().unwrap() = "booting".into();
+                    *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+                    self.ledger.record(who, "cluster.up", "system-vm-k3s");
                 }
-                *self.state_label.lock().unwrap() = "booting".into();
-                *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
-                self.ledger.record(who, "cluster.up", "system-vm-k3s");
             }
             "vm-k3s" => {
                 let Some(hanzo_bin) = Self::find_bin("hanzo") else {
@@ -549,6 +591,24 @@ impl ClusterCore {
         });
     }
 
+    /// Daemon shutdown handler: by default detaches from any running `k3s-node` VM so
+    /// routine `systemctl restart hanzo.service` and `hanzod` binary upgrades incur
+    /// zero downtime to k3s or pods. Only stops the VM when `hanzod --stop-vms` was set.
+    pub async fn shutdown_for_reload(&self, who: &str) {
+        if self.stop_vms_on_shutdown.load(Ordering::Acquire) {
+            let _ = self.down(who).await;
+            return;
+        }
+        let _ = self.system_vm.detach(who).await;
+        if let Some(mut c) = self.k3s_child.lock().await.take() {
+            proc::terminate(&mut c, Duration::from_secs(10)).await;
+        }
+        if let Some(mut t) = self.tasksd_child.lock().await.take() {
+            proc::terminate(&mut t, Duration::from_secs(5)).await;
+        }
+        *self.upstream.lock().unwrap() = None;
+    }
+
     pub async fn down(&self, who: &str) -> Response {
         let _ = self.system_vm.stop(who).await;
         if let Some(mut c) = self.k3s_child.lock().await.take() {
@@ -637,6 +697,22 @@ impl ClusterCore {
                 };
                 self.up(who, up_req).await
             }
+            ("POST", "upgrade") => {
+                let _transition = self.vm_transition.lock().await;
+                let (quorum_ok, lock_holder, local_id) = self.vm_upgrade_gate_state().await;
+                match self
+                    .system_vm
+                    .rolling_upgrade(who, quorum_ok, lock_holder.as_deref(), &local_id)
+                    .await
+                {
+                    Ok(_) => {
+                        *self.state_label.lock().unwrap() = "booting".into();
+                        *self.driver_label.lock().unwrap() = "system-vm-k3s".into();
+                        Response::json(202, &self.status().await)
+                    }
+                    Err((code, why)) => Response::error(code, &why),
+                }
+            }
             ("POST", "down") => {
                 let down_req: ClusterDownReq = if req.body.is_empty() {
                     ClusterDownReq::default()
@@ -656,7 +732,7 @@ impl ClusterCore {
             }
             _ => Response::error(
                 404,
-                "use GET /health, GET /workloads, GET /resources, POST /up, or POST /down",
+                "use GET /health, GET /workloads, GET /resources, POST /up, POST /upgrade, or POST /down",
             ),
         }
     }
@@ -696,7 +772,7 @@ impl Subsystem for ClusterSub {
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
-            let _ = self.core.down("hanzod").await;
+            self.core.shutdown_for_reload("hanzod").await;
         })
     }
 }

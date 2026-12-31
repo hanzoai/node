@@ -223,6 +223,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let ha_sub = ha::Ha::new(ledger.clone());
                 ha_sub.register_public_rpc_provider();
                 let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
+                cluster_core.attach_ha(ha_sub.clone());
                 let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
                 let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(
                     cluster_core.clone(),

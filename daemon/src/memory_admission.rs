@@ -947,12 +947,14 @@ impl JobLeaseHandle {
     }
 }
 
-/// A held share of memory for one queued job. Dropping it releases the share.
+/// A held share of memory for one queued job. Dropping it releases the share
+/// unless [`JobReservation::detach`] transferred ownership to a surviving VM.
 pub struct JobReservation {
     ledger_path: PathBuf,
     lease_id: String,
     asked: usize,
     model_id: String,
+    detached: bool,
 }
 
 impl JobReservation {
@@ -986,10 +988,19 @@ impl JobReservation {
     pub fn update_pid(&self, pid: u32) -> io::Result<()> {
         self.lease_handle().update_pid(pid)
     }
+
+    /// Leave this reservation active in `memory-admission.json` when `hanzod`
+    /// exits for a live-reload while a detached `SystemVm` continues running.
+    pub fn detach(mut self) {
+        self.detached = true;
+    }
 }
 
 impl Drop for JobReservation {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         if let Ok(_g) = FlockGuard::lock(&self.ledger_path) {
             let mut l = read_ledger(&self.ledger_path);
             l.leases.retain(|x| x.lease_id != self.lease_id);
@@ -1104,6 +1115,56 @@ pub fn reserve_job_at(
         lease_id,
         asked: bytes,
         model_id,
+        detached: false,
+    })
+}
+
+/// Re-attach a memory-admission lease to an already-running detached VM process
+/// adopted across a `hanzod` live-reload without double-counting its prior lease.
+pub fn adopt_job(
+    job_id: &str,
+    pid: u32,
+    start_ticks: Option<u64>,
+    bytes: usize,
+) -> io::Result<JobReservation> {
+    adopt_job_at(default_ledger_path(), job_id, pid, start_ticks, bytes)
+}
+
+pub fn adopt_job_at(
+    ledger_path: PathBuf,
+    job_id: &str,
+    pid: u32,
+    start_ticks: Option<u64>,
+    bytes: usize,
+) -> io::Result<JobReservation> {
+    let _g = FlockGuard::lock(&ledger_path)?;
+    let mut ledger = read_ledger(&ledger_path);
+    ledger
+        .leases
+        .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
+    let lease_id = format!("job-{job_id}-{}", std::process::id());
+    let model_id = format!("job:{job_id}");
+    ledger
+        .leases
+        .retain(|l| l.lease_id != lease_id && l.model_id != model_id);
+    ledger.leases.push(MemoryLeaseRecord {
+        lease_id: lease_id.clone(),
+        pid,
+        process_start_ticks: start_ticks.or_else(|| linux_process_start_ticks(pid)),
+        model_id: model_id.clone(),
+        weights_bytes: 0,
+        kv_bytes: 0,
+        overhead_bytes: bytes,
+        total_bytes: bytes,
+        updated_at_unix: 0,
+    });
+    write_ledger(&ledger_path, &ledger)?;
+    Ok(JobReservation {
+        ledger_path,
+        lease_id,
+        asked: bytes,
+        model_id,
+        detached: false,
     })
 }
 

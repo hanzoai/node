@@ -913,3 +913,223 @@ fn k3s_heap_bounds_and_leader_election_hardening_in_effective_boot_cmd() {
     off.k3s_gomemlimit = "off".into();
     assert!(off.validate().is_ok());
 }
+
+#[test]
+fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio() {
+    let cfg = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_VM", "1"),
+        ("HANZO_K3S_VM_NAME", "k3s-node"),
+        ("HANZO_K3S_VM_BOOT_CMD", "/opt/hanzo-stage3/boot-k3s-node.sh --node-name evo"),
+        ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9182"),
+        (
+            "HANZO_HA_PEERS",
+            "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380",
+        ),
+    ]));
+    assert!(cfg.detach, "from_lookup defaults detach=true for zero-downtime reloads");
+    assert!(cfg.validate().is_ok());
+    assert_eq!(
+        cfg.datastore_endpoints,
+        vec![
+            "zap+pq://10.0.0.19:9182",
+            "zap+pq://10.0.0.57:9182",
+            "zap+pq://10.0.0.235:9182",
+        ]
+    );
+    let boot = cfg.effective_boot_cmd().unwrap();
+    assert!(boot.contains(
+        "K3S_DATASTORE_ENDPOINT=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+    ));
+    assert!(boot.contains(
+        "HANZO_QUASAR_ENDPOINTS=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+    ));
+    assert!(!boot.contains("127.0.0.1"));
+
+    let detached = cfg.build_detached_args();
+    assert!(!detached.iter().any(|a| a == "--stdio"));
+    assert!(detached.iter().any(|a| a == "--persist=k3s-node"));
+    let dash_pos = detached.iter().position(|a| a == "--").expect("guest command delimiter");
+    assert_eq!(detached[dash_pos + 1], "/bin/sh");
+    assert_eq!(detached[dash_pos + 2], "-lc");
+    assert_eq!(detached[dash_pos + 3], boot);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_vm_survives_hanzod_reload_and_is_adopted_with_drift_and_quorum_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "detached-hanzo-vm",
+        r#"#!/bin/sh
+trap 'exit 0' TERM INT
+while :; do
+  sleep 1
+done
+"#,
+    );
+    let home = dir.path().join("system");
+    let mem_ledger = dir.path().join("memory-admission.json");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+
+    let make_svm = |bin: PathBuf, name: &str| {
+        let mut cfg = SystemVmConfig::default();
+        cfg.enabled = true;
+        cfg.detach = true;
+        cfg.name = name.to_string();
+        cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh".into());
+        cfg.ready_timeout = Duration::from_secs(5);
+        cfg.shutdown_grace = Duration::from_secs(3);
+        cfg.initial_backoff = Duration::from_millis(25);
+        cfg.max_backoff = Duration::from_millis(100);
+        let led = mem_ledger.clone();
+        let host = SystemVmHost {
+            vmm: Arc::new(move || Some(bin.clone())),
+            reserve: Arc::new(move |id, _| {
+                memory_admission::reserve_job_at(led.clone(), id, 1024 * 1024, 0, None)
+            }),
+            home: home.clone(),
+            check_ownership: true,
+        };
+        SystemVm::with_host(ledger.clone(), cfg, host)
+    };
+
+    let vm_name = format!("k3s-detach-test-{}", std::process::id());
+    let svm1 = make_svm(script.clone(), &vm_name);
+    svm1.start("hanzod").await.unwrap();
+    let ready = proc::until(Duration::from_secs(3), || async { svm1.is_ready() }).await;
+    assert!(ready, "detached vm must reach ready: {:?}", svm1.status());
+
+    let st1 = svm1.status();
+    let orig_pid = st1.pid.expect("detached vm pid");
+    assert!(st1.detached);
+    assert!(!st1.adopted);
+
+    let manifest_path = state::state_manifest_path(&home, &vm_name);
+    let m1 = state::read_manifest(&manifest_path)
+        .unwrap()
+        .expect("manifest persisted on spawn");
+    assert_eq!(m1.pid, orig_pid);
+    assert!(m1.start_ticks.is_some());
+    assert!(m1.detached);
+
+    // Simulate routine `hanzod` restart/upgrade: detach leaves VM running untouched!
+    let detached_status = svm1.detach("hanzod").await;
+    assert_eq!(detached_status.state, "detached");
+    assert!(proc::process_alive(orig_pid), "detached VM must survive hanzod detach");
+    assert!(manifest_path.is_file(), "manifest must remain on disk for incoming hanzod");
+
+    // Simulate incoming `hanzod` startup: adopts the live VM with ZERO downtime!
+    let svm2 = make_svm(script.clone(), &vm_name);
+    svm2.start("hanzod").await.unwrap();
+    let adopted = proc::until(Duration::from_secs(3), || async {
+        let s = svm2.status();
+        s.ready && s.adopted
+    })
+    .await;
+    assert!(adopted, "incoming hanzod must adopt running detached VM: {:?}", svm2.status());
+    let st2 = svm2.status();
+    assert_eq!(st2.pid, Some(orig_pid), "adopted VM must keep the exact same PID");
+    assert!(!st2.drift);
+    assert!(!st2.upgrade_pending);
+
+    // Rolling upgrade refused while HA quorum is degraded or another node holds lock.
+    let err_quorum = svm2
+        .rolling_upgrade("tester", false, None, "evo")
+        .await
+        .unwrap_err();
+    assert_eq!(err_quorum.0, 409);
+    let err_lock = svm2
+        .rolling_upgrade("tester", true, Some("dgx"), "evo")
+        .await
+        .unwrap_err();
+    assert_eq!(err_lock.0, 409);
+    assert!(proc::process_alive(orig_pid), "refused rolling upgrade must never kill VM");
+
+    // Admitted rolling upgrade replaces the VM cleanly with a new PID.
+    svm2.rolling_upgrade("tester", true, Some("evo"), "evo")
+        .await
+        .unwrap();
+    let upgraded = proc::until(Duration::from_secs(4), || async {
+        let s = svm2.status();
+        s.ready && s.pid.is_some_and(|p| p != orig_pid)
+    })
+    .await;
+    assert!(upgraded, "admitted rolling upgrade must start fresh VM: {:?}", svm2.status());
+    let new_pid = svm2.status().pid.unwrap();
+    assert_ne!(new_pid, orig_pid);
+
+    // Explicit stop tears down the VM and cleans up its manifest.
+    let stopped = svm2.stop("test").await;
+    assert_eq!(stopped.state, "stopped");
+    assert!(!manifest_path.exists());
+    assert!(!proc::process_alive(new_pid));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_manifest_with_mismatched_start_ticks_is_rejected_and_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "stale-replace-hanzo-vm",
+        r#"#!/bin/sh
+trap 'exit 0' TERM INT
+while :; do
+  sleep 1
+done
+"#,
+    );
+    let home = dir.path().join("system");
+    let vm_name = format!("k3s-stale-test-{}", std::process::id());
+    let manifest_path = state::state_manifest_path(&home, &vm_name);
+
+    // Plant a stale manifest pointing at our own live PID with bogus start_ticks=1
+    // (simulating kernel PID reuse after the real VM died).
+    let stale = state::SystemVmStateManifest {
+        version: state::STATE_SCHEMA_VERSION,
+        name: vm_name.clone(),
+        pid: std::process::id(),
+        start_ticks: Some(1),
+        vm_binary_path: script.clone(),
+        vm_binary_sha256: "0".repeat(64),
+        k3s_version: None,
+        args_hash: "0".repeat(64),
+        socket_path: home.join(&vm_name).join("vm.zap.sock"),
+        started_at_ms: 1,
+        detached: true,
+    };
+    state::write_manifest_atomic(&manifest_path, &stale).unwrap();
+
+    let mem_ledger = dir.path().join("memory-admission.json");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let mut cfg = SystemVmConfig::default();
+    cfg.enabled = true;
+    cfg.detach = true;
+    cfg.name = vm_name.clone();
+    cfg.boot_cmd = Some("/opt/hanzo-stage3/boot-k3s-node.sh".into());
+    cfg.ready_timeout = Duration::from_secs(5);
+    cfg.shutdown_grace = Duration::from_secs(3);
+    cfg.initial_backoff = Duration::from_millis(25);
+    cfg.max_backoff = Duration::from_millis(100);
+    let bin = script.clone();
+    let host = SystemVmHost {
+        vmm: Arc::new(move || Some(bin.clone())),
+        reserve: Arc::new(move |id, _| {
+            memory_admission::reserve_job_at(mem_ledger.clone(), id, 1024 * 1024, 0, None)
+        }),
+        home: home.clone(),
+        check_ownership: true,
+    };
+    let svm = SystemVm::with_host(ledger, cfg, host);
+    svm.start("hanzod").await.unwrap();
+
+    let ready = proc::until(Duration::from_secs(3), || async { svm.is_ready() }).await;
+    assert!(ready, "stale manifest must be rejected and fresh VM spawned: {:?}", svm.status());
+    let st = svm.status();
+    assert!(!st.adopted, "stale PID must never be adopted");
+    assert_ne!(st.pid, Some(std::process::id()));
+
+    let stopped = svm.stop("test").await;
+    assert_eq!(stopped.state, "stopped");
+}

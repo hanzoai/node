@@ -11,6 +11,105 @@ use std::path::Path;
 
 pub const DEFAULT_TAP_IFACE: &str = "hanzo-k3s0";
 pub const DEFAULT_DISK_SIZE_MB: u64 = 32_768;
+pub const DEFAULT_QUASAR_ZAP_PORT: u16 = 9182;
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h == "::1"
+        || h == "0.0.0.0"
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+fn endpoint_host(ep: &str) -> Option<&str> {
+    let rest = ep.split_once("://").map_or(ep, |(_, r)| r);
+    let authority = rest.split('/').next()?.split('?').next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()
+    } else {
+        Some(host_port.rsplit_once(':').map_or(host_port, |(h, _)| h))
+    }
+}
+
+pub(super) fn valid_datastore_endpoint(ep: &str) -> bool {
+    !ep.is_empty()
+        && ep.contains("://")
+        && !ep.starts_with('-')
+        && ep.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'-' | b'_' | b':' | b'/' | b'+' | b'@' | b'[' | b']')
+        })
+}
+
+/// Derive all non-loopback cluster Quasar ZAP endpoints (`zap+pq://<ip>:<zap_port>`)
+/// from `HANZO_HA_PEERS` (`id@ip:2380,...`), so a running `k3s-node` VM fails over
+/// seamlessly to peer Quasar consensus nodes while the local `hanzod` restarts.
+pub fn resolve_ha_quasar_endpoints(ha_peers: &str, zap_port: u16) -> Vec<String> {
+    let port = if zap_port == 0 {
+        DEFAULT_QUASAR_ZAP_PORT
+    } else {
+        zap_port
+    };
+    let mut out = Vec::new();
+    for entry in ha_peers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let host_port = entry.split_once('@').map_or(entry, |(_, hp)| hp).trim();
+        let host = if let Some(b) = host_port.strip_prefix('[') {
+            b.split(']').next().unwrap_or("")
+        } else {
+            host_port.rsplit_once(':').map_or(host_port, |(h, _)| h)
+        }
+        .trim();
+        if host.is_empty() || is_loopback_host(host) {
+            continue;
+        }
+        let formatted = if host.contains(':') {
+            format!("zap+pq://[{host}]:{port}")
+        } else {
+            format!("zap+pq://{host}:{port}")
+        };
+        if valid_datastore_endpoint(&formatted) && !out.contains(&formatted) {
+            out.push(formatted);
+        }
+    }
+    out
+}
+
+/// Merge explicit datastore endpoints with all cluster Quasar peers from `HANZO_HA_PEERS`,
+/// deduplicating and dropping loopback-only entries whenever non-loopback peers exist.
+pub fn parse_datastore_endpoints(
+    raw: Option<&str>,
+    ha_peers: Option<&str>,
+    zap_port: u16,
+) -> Vec<String> {
+    let mut explicit = Vec::new();
+    if let Some(r) = raw {
+        for item in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if valid_datastore_endpoint(item) && !explicit.contains(&item.to_string()) {
+                explicit.push(item.to_string());
+            }
+        }
+    }
+    let from_peers = ha_peers
+        .map(|p| resolve_ha_quasar_endpoints(p, zap_port))
+        .unwrap_or_default();
+    let has_non_loopback = explicit
+        .iter()
+        .any(|e| endpoint_host(e).is_some_and(|h| !is_loopback_host(h)))
+        || !from_peers.is_empty();
+
+    let mut merged = Vec::new();
+    for ep in explicit.into_iter().chain(from_peers) {
+        if has_non_loopback && endpoint_host(&ep).is_some_and(is_loopback_host) {
+            continue;
+        }
+        if !merged.contains(&ep) {
+            merged.push(ep);
+        }
+    }
+    merged
+}
 
 /// Auto-size guest vCPUs for the host (25% of cores, clamped to 4..=8).
 pub(super) fn auto_cpus() -> u32 {
@@ -117,13 +216,54 @@ fn accepts_k3s_leader_elect_flags(boot_cmd: &str) -> bool {
 
 /// Wrap `boot_cmd` with Go heap bounds (`GOGC`, `GOMEMLIMIT`) and, for direct k3s server
 /// commands, hardened Quasar-tolerant leader-election flags (`120s` / `90s` / `15s`).
+#[allow(dead_code)]
 pub fn wrap_boot_cmd(boot_cmd: &str, gogc: u32, gomemlimit: &str) -> String {
+    wrap_boot_cmd_with_endpoints(boot_cmd, gogc, gomemlimit, &[])
+}
+
+/// Wrap `boot_cmd` with Go heap bounds (`GOGC`, `GOMEMLIMIT`), multi-peer cluster
+/// Quasar datastore endpoints (`K3S_DATASTORE_ENDPOINT` & `HANZO_QUASAR_ENDPOINTS`),
+/// and hardened k3s leader-election flags (`120s` / `90s` / `15s`).
+pub fn wrap_boot_cmd_with_endpoints(
+    boot_cmd: &str,
+    gogc: u32,
+    gomemlimit: &str,
+    datastore_endpoints: &[String],
+) -> String {
     let trimmed = boot_cmd.trim();
-    if accepts_k3s_leader_elect_flags(trimmed) {
-        let flags = crate::vm_node::render::k3s_leader_elect_cli_args().join(" ");
-        format!("export GOGC={gogc} GOMEMLIMIT={gomemlimit}; {trimmed} {flags}")
+    let joined_eps = if datastore_endpoints.is_empty() {
+        None
     } else {
-        format!("export GOGC={gogc} GOMEMLIMIT={gomemlimit}; {trimmed}")
+        Some(datastore_endpoints.join(","))
+    };
+    let env_prefix = match &joined_eps {
+        Some(eps) => format!(
+            "export GOGC={gogc} GOMEMLIMIT={gomemlimit} K3S_DATASTORE_ENDPOINT={eps} HANZO_QUASAR_ENDPOINTS={eps};"
+        ),
+        None => format!("export GOGC={gogc} GOMEMLIMIT={gomemlimit};"),
+    };
+    let is_direct_k3s = {
+        let mut parts = trimmed.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        let bin = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first);
+        (bin == "k3s" || bin.starts_with("k3s-")) && parts.next() == Some("server")
+    };
+    let mut extra = Vec::new();
+    if let Some(ref eps) = joined_eps {
+        if is_direct_k3s && !trimmed.contains("--datastore-endpoint") {
+            extra.push(format!("--datastore-endpoint={eps}"));
+        }
+    }
+    if accepts_k3s_leader_elect_flags(trimmed) {
+        extra.extend(crate::vm_node::render::k3s_leader_elect_cli_args());
+    }
+    if extra.is_empty() {
+        format!("{env_prefix} {trimmed}")
+    } else {
+        format!("{env_prefix} {trimmed} {}", extra.join(" "))
     }
 }
 

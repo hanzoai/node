@@ -11,6 +11,7 @@ say() { echo "hanzo-node: $*"; }
 cfg=/etc/hanzo/node
 disk=/dev/vdb
 hanzo_data=/var/lib/hanzo/k3s
+ZAP_SOCK="${HANZO_VM_ZAP_SOCK:-/run/hanzo-vm/zap.sock}"
 
 [ -b "$disk" ] || die "data disk $disk is absent"
 mkdir -p "$hanzo_data"
@@ -33,7 +34,100 @@ mkdir -p /etc/hanzo/k3s
 cp "$cfg/registries.yaml" /etc/hanzo/k3s/registries.yaml || die "cannot place registries.yaml"
 echo -900 > /proc/self/oom_score_adj || say "oom_score_adj is not set"
 
+# Supervise the hanzo-vm CRI ZAP server (/run/hanzo-vm/zap.sock) with stale-socket
+# cleanup and bounded backoff (<1s initial respawn) so a crash (e.g. CriStopContainer EOF)
+# recovers automatically before kubelet PLEG marks the node NotReady.
+find_cri_bin() {
+	for cand in \
+		"${HANZO_VM_CRI_BIN:-}" \
+		/opt/host-bin/hanzo-container \
+		/opt/hanzo-stage3/hanzo-container \
+		/usr/local/bin/hanzo-container; do
+		if [ -n "$cand" ] && [ -x "$cand" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	return 1
+}
+
+supervise_cri() {
+	cri_bin="$1"
+	cri_dir="$(dirname "$ZAP_SOCK")"
+	cri_log="$cri_dir/hanzo-container.log"
+	cri_pid=""
+	cri_stopping=0
+	backoff_step=0
+
+	cri_stop() {
+		cri_stopping=1
+		if [ -n "$cri_pid" ]; then
+			kill -TERM "$cri_pid" 2> /dev/null || true
+			wait "$cri_pid" 2> /dev/null || true
+		fi
+		rm -f "$ZAP_SOCK"
+		exit 0
+	}
+	trap cri_stop TERM INT
+
+	while [ "$cri_stopping" -eq 0 ]; do
+		mkdir -p "$cri_dir"
+		rm -f "$ZAP_SOCK"
+		start_s="$(date +%s 2> /dev/null || echo 0)"
+		"$cri_bin" serve --socket "$ZAP_SOCK" >> "$cri_log" 2>&1 &
+		cri_pid=$!
+		crc=0
+		wait "$cri_pid" || crc=$?
+		cri_pid=""
+		if [ "$cri_stopping" -ne 0 ]; then
+			break
+		fi
+		rm -f "$ZAP_SOCK"
+		end_s="$(date +%s 2> /dev/null || echo 0)"
+		lived=$((end_s - start_s))
+		if [ "$lived" -ge 10 ]; then
+			backoff_step=0
+		else
+			backoff_step=$((backoff_step + 1))
+		fi
+		case "$backoff_step" in
+			0|1) delay="0.2" ;;
+			2)   delay="0.5" ;;
+			3)   delay="1" ;;
+			4)   delay="2" ;;
+			*)   delay="5" ;;
+		esac
+		say "CRI server exited (code=$crc, lived=${lived}s); respawning on $ZAP_SOCK in ${delay}s"
+		sleep "$delay" 2> /dev/null || sleep 1
+	done
+}
+
+cri_sup=""
+if cri_bin="$(find_cri_bin)"; then
+	say "supervising CRI runtime ($cri_bin) on $ZAP_SOCK"
+	supervise_cri "$cri_bin" &
+	cri_sup=$!
+	i=0
+	while [ "$i" -lt 50 ]; do
+		if [ -S "$ZAP_SOCK" ]; then
+			break
+		fi
+		if ! kill -0 "$cri_sup" 2> /dev/null; then
+			die "CRI supervisor exited before $ZAP_SOCK became ready"
+		fi
+		i=$((i + 1))
+		sleep 0.2 2> /dev/null || sleep 1
+	done
+	[ -S "$ZAP_SOCK" ] || die "CRI socket $ZAP_SOCK did not become ready"
+fi
+
 cleanup() {
+	if [ -n "$cri_sup" ]; then
+		kill -TERM "$cri_sup" 2> /dev/null || true
+		wait "$cri_sup" 2> /dev/null || true
+		cri_sup=""
+	fi
+	rm -f "$ZAP_SOCK" 2> /dev/null || true
 	sync
 	for m in /var/log/pods /var/lib/kubelet "$hanzo_data"; do
 		umount "$m" 2> /dev/null || umount -l "$m" 2> /dev/null || say "$m stays mounted"

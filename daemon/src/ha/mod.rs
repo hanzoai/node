@@ -1132,6 +1132,36 @@ impl Ha {
             .is_some_and(|u| u.holds_lock_locally())
     }
 
+    /// Evaluate cluster quorum health and any active `/hanzo/ha/upgrade/lock` holder
+    /// before admitting a controlled single-node `k3s-node` VM rolling upgrade.
+    ///
+    /// Returns `(quorum_healthy, active_lock_holder, local_node_id)`.
+    pub async fn vm_upgrade_gate_state(&self) -> (bool, Option<String>, String) {
+        let local_id = self.local_node_id();
+        if !self.is_rolling_upgrade_gated() {
+            return (true, None, local_id);
+        }
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let Some(backend) = backend else {
+            return (false, None, local_id);
+        };
+        let bstat = backend.status();
+        let total = bstat.members.len();
+        let required = bstat
+            .quorum
+            .max(crate::ha::promoter::majority_quorum(total.max(1)));
+        let alive_after_drain = bstat.alive_peers.len().saturating_sub(1);
+        let quorum_ok = bstat.has_quorum
+            && (total <= 1
+                || (bstat.alive_peers.len() >= total && alive_after_drain >= required));
+        let lock_holder = upgrade::ClusterUpgradeCoordinator::read_lock(&backend)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, lock)| lock.node_id);
+        (quorum_ok, lock_holder, local_id)
+    }
+
     /// Read the declarative [`crate::engine::NodeEngineSpec`] for `node` from Quasar
     /// (falling back to wildcard `"*"` if present).
     pub async fn node_engine_spec(&self, node: &str) -> Option<crate::engine::NodeEngineSpec> {

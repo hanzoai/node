@@ -18,7 +18,7 @@ mod config;
 mod disk;
 mod launcher;
 mod mirror;
-mod probe;
+pub(crate) mod probe;
 pub(crate) mod render;
 mod run;
 mod token;
@@ -415,7 +415,9 @@ impl VmNode {
             .and_then(|t| {
                 render::read_seed(&t).map_err(|e| (500u16, format!("k3s-seed.yaml: {e}")))
             })?;
-        let k3s = render::k3s_config(cfg, &seed, &copied, token).map_err(|e| (500u16, e))?;
+        let ha_peers = std::env::var("HANZO_HA_PEERS").ok();
+        let k3s = render::k3s_config_with_ha_peers(cfg, &seed, &copied, token, ha_peers.as_deref())
+            .map_err(|e| (500u16, e))?;
         let put = |name: &str, text: &str| {
             write_atomic(&st.config().join(name), text.as_bytes(), 0o644)
                 .map_err(|e| fail(name, &e))

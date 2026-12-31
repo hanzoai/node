@@ -120,6 +120,7 @@ Wants=network-online.target\n\
 [Service]\n\
 Type=simple\n\
 KillMode=process\n\
+SendSIGHUP=no\n\
 {sandbox_block}\
 Environment=\"PATH={path_env}\"\n\
 ExecStart={exe_str}\n\
@@ -788,6 +789,7 @@ mod tests {
         assert!(u.contains("ExecStart=/home/z/.local/bin/hanzod"));
         assert!(!u.contains("RuntimeDirectory"), "/run/hanzo is the system service's");
         assert!(u.contains("KillMode=process"));
+        assert!(u.contains("SendSIGHUP=no"));
         assert!(u.contains("WantedBy=default.target"));
         assert!(!u.contains("Alias="));
         assert!(u.contains("Restart=always"));
@@ -803,6 +805,7 @@ mod tests {
             true,
         );
         assert!(u.contains("KillMode=process"));
+        assert!(u.contains("SendSIGHUP=no"));
         assert!(u.contains("WantedBy=multi-user.target"));
         assert!(u.contains("ExecStart=/usr/local/bin/hanzod"));
         assert!(u.contains("User=hanzo"));

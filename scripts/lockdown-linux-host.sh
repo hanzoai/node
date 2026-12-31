@@ -174,6 +174,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 KillMode=process
+SendSIGHUP=no
 User=hanzo
 Group=hanzo
 SupplementaryGroups=kvm render video

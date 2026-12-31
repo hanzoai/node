@@ -438,7 +438,9 @@ fn owned(path: &Path, uid: u32) -> Result<std::fs::Metadata, String> {
 }
 
 /// `zap+pq://a.b.c.d:port` or `quasarzap://a.b.c.d:port` (optional `?query`):
-/// Pure-PQ Quasar ZAP datastore endpoint (`:2379` etcd/kine and plaintext HTTP/ZAP are refused).
+/// Pure-PQ Quasar ZAP datastore endpoint (`:2379` etcd/kine, loopback/unspecified
+/// addresses, and plaintext HTTP/ZAP are refused so `k3s-node` can always fail over
+/// across cluster Quasar peers during local `hanzod` restarts).
 pub fn endpoint(url: &str) -> Option<(Ipv4Addr, u16)> {
     let rest = url
         .strip_prefix("zap+pq://")
@@ -446,7 +448,11 @@ pub fn endpoint(url: &str) -> Option<(Ipv4Addr, u16)> {
     let host_port = rest.split('?').next()?;
     let (ip, port) = host_port.split_once(':')?;
     let port: u16 = port.parse().ok().filter(|p| *p != 0 && *p != 2379)?;
-    Some((ip.parse().ok()?, port))
+    let addr: Ipv4Addr = ip.parse().ok()?;
+    if addr.is_loopback() || addr.is_unspecified() {
+        return None;
+    }
+    Some((addr, port))
 }
 
 impl Config {
@@ -1028,6 +1034,16 @@ pub(crate) mod tests {
         refused(
             d,
             |v| v["datastore"] = json!(["zap+pq://192.0.2.19:2379"]),
+            "node.vm.datastore",
+        );
+        refused(
+            d,
+            |v| v["datastore"] = json!(["zap+pq://127.0.0.1:9182"]),
+            "node.vm.datastore",
+        );
+        refused(
+            d,
+            |v| v["datastore"] = json!(["zap+pq://0.0.0.0:9182"]),
             "node.vm.datastore",
         );
         refused(d, |v| v["token"] = json!("/lan/token"), "node.vm.token");

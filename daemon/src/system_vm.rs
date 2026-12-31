@@ -27,6 +27,7 @@ use crate::vm_zap::VmZapClient;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -326,6 +327,17 @@ pub struct SystemVmConfig {
     pub shutdown_grace: Duration,
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
+    /// When `true` (default in production `from_env`/`from_lookup`), spawns `hanzo-vm`
+    /// detached (`setsid` + `PR_SET_PDEATHSIG=0`) with a persisted PID/start_ticks
+    /// state manifest so `hanzod` restarts and upgrades keep `k3s-node` running.
+    pub detach: bool,
+    /// All cluster Quasar datastore endpoints (derived from `HANZO_K3S_DATASTORE_ENDPOINTS`
+    /// and `HANZO_HA_PEERS`) so `k3s-node` fails over to peer Quasar nodes while local
+    /// `hanzod` restarts.
+    pub datastore_endpoints: Vec<String>,
+    /// Optional guest k3s API address (e.g. `10.44.1.2:6443`) for `/readyz` probing of
+    /// adopted detached VMs.
+    pub k3s_api_addr: Option<SocketAddr>,
 }
 
 impl Default for SystemVmConfig {
@@ -352,6 +364,9 @@ impl Default for SystemVmConfig {
             shutdown_grace: Duration::from_secs(DEFAULT_SHUTDOWN_GRACE_SECS),
             initial_backoff: Duration::from_millis(DEFAULT_INITIAL_BACKOFF_MS),
             max_backoff: Duration::from_millis(DEFAULT_MAX_BACKOFF_MS),
+            detach: false,
+            datastore_endpoints: Vec::new(),
+            k3s_api_addr: None,
         }
     }
 }
@@ -442,6 +457,28 @@ impl SystemVmConfig {
                 .filter(|&s| s >= 1)
                 .unwrap_or(DEFAULT_SHUTDOWN_GRACE_SECS),
         );
+        let detach = get("HANZO_K3S_VM_DETACH")
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
+            .unwrap_or(true);
+        let zap_port = get("HANZO_HA_QUASAR_ZAP_PORT")
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(stdio::DEFAULT_QUASAR_ZAP_PORT);
+        let raw_datastore = get("HANZO_K3S_DATASTORE_ENDPOINTS")
+            .or_else(|| get("K3S_DATASTORE_ENDPOINT"));
+        let ha_peers = get("HANZO_HA_PEERS");
+        let datastore_endpoints = stdio::parse_datastore_endpoints(
+            raw_datastore.as_deref(),
+            ha_peers.as_deref(),
+            zap_port,
+        );
+        let k3s_api_addr = get("HANZO_K3S_VM_API_ADDR")
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok());
         Self {
             enabled,
             name,
@@ -464,6 +501,9 @@ impl SystemVmConfig {
             shutdown_grace,
             initial_backoff: Duration::from_millis(DEFAULT_INITIAL_BACKOFF_MS),
             max_backoff: Duration::from_millis(DEFAULT_MAX_BACKOFF_MS),
+            detach,
+            datastore_endpoints,
+            k3s_api_addr,
         }
     }
 
@@ -534,12 +574,21 @@ impl SystemVmConfig {
                 ));
             }
         }
+        for ep in &self.datastore_endpoints {
+            if !stdio::valid_datastore_endpoint(ep) {
+                return Err(format!(
+                    "invalid HANZO_K3S_DATASTORE_ENDPOINTS entry '{ep}'"
+                ));
+            }
+        }
         Ok(())
     }
 
-    /// Build exact `hanzo-vm` CLI arguments for a daemon-owned `SystemVm`.
-    pub fn build_args(&self) -> Vec<String> {
-        let mut args = vec!["run".to_string(), "--stdio".to_string()];
+    fn build_common_args(&self, stdio_mode: bool) -> Vec<String> {
+        let mut args = vec!["run".to_string()];
+        if stdio_mode {
+            args.push("--stdio".to_string());
+        }
         if self.name.is_empty() {
             args.push("--no-copy-rootfs".to_string());
         } else {
@@ -589,12 +638,36 @@ impl SystemVmConfig {
         args
     }
 
-    /// Render the guest shell command with Go heap bounds (`GOGC`, `GOMEMLIMIT`) and
-    /// hardened k3s leader-election flags (`120s` lease / `90s` renew / `15s` retry).
+    /// Build exact `hanzo-vm` CLI arguments for a daemon-owned `SystemVm` in `--stdio` mode.
+    pub fn build_args(&self) -> Vec<String> {
+        self.build_common_args(true)
+    }
+
+    /// Build detached `hanzo-vm` CLI arguments (no `--stdio` pipe dependency on `hanzod`)
+    /// so the running `k3s-node` VM survives `hanzod` restarts and binary upgrades cleanly.
+    pub fn build_detached_args(&self) -> Vec<String> {
+        let mut args = self.build_common_args(false);
+        if let Some(cmd) = self.effective_boot_cmd() {
+            args.push("--".to_string());
+            args.push("/bin/sh".to_string());
+            args.push("-lc".to_string());
+            args.push(cmd);
+        }
+        args
+    }
+
+    /// Render the guest shell command with Go heap bounds (`GOGC`, `GOMEMLIMIT`),
+    /// multi-peer cluster Quasar datastore endpoints, and hardened k3s leader-election
+    /// flags (`120s` lease / `90s` renew / `15s` retry).
     pub fn effective_boot_cmd(&self) -> Option<String> {
-        self.boot_cmd
-            .as_deref()
-            .map(|cmd| stdio::wrap_boot_cmd(cmd, self.k3s_gogc, &self.k3s_gomemlimit))
+        self.boot_cmd.as_deref().map(|cmd| {
+            stdio::wrap_boot_cmd_with_endpoints(
+                cmd,
+                self.k3s_gogc,
+                &self.k3s_gomemlimit,
+                &self.datastore_endpoints,
+            )
+        })
     }
 }
 
@@ -606,6 +679,7 @@ pub enum SystemVmPhase {
     Ready,
     Backoff,
     Stopping,
+    Detached,
 }
 
 impl SystemVmPhase {
@@ -616,8 +690,18 @@ impl SystemVmPhase {
             Self::Ready => "ready",
             Self::Backoff => "backoff",
             Self::Stopping => "stopping",
+            Self::Detached => "detached",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopAction {
+    Running,
+    /// Normal `hanzod` shutdown/reload: keep detached `k3s-node` VM running.
+    Detach,
+    /// Explicit VM stop (`POST /v1/cluster/down`, `--stop-vms`, or rolling upgrade).
+    Terminate,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -627,6 +711,14 @@ pub struct SystemVmStatus {
     pub state: &'static str,
     pub ready: bool,
     pub pid: Option<u32>,
+    pub adopted: bool,
+    pub detached: bool,
+    pub drift: bool,
+    pub upgrade_pending: bool,
+    pub vm_binary_sha256: Option<String>,
+    pub k3s_version: Option<String>,
+    pub state_manifest_path: Option<String>,
+    pub datastore_endpoints: Vec<String>,
     pub restarts: u64,
     pub consecutive_failures: u32,
     pub backoff_ms: u64,
@@ -682,6 +774,13 @@ struct RuntimeState {
     config: SystemVmConfig,
     phase: SystemVmPhase,
     pid: Option<u32>,
+    adopted: bool,
+    detached: bool,
+    drift: bool,
+    upgrade_pending: bool,
+    vm_binary_sha256: Option<String>,
+    k3s_version: Option<String>,
+    state_manifest_path: Option<String>,
     restarts: u64,
     consecutive_failures: u32,
     backoff_ms: u64,
@@ -701,7 +800,7 @@ pub struct SystemVm {
     ledger: Arc<Ledger>,
     host: Arc<SystemVmHost>,
     state: Arc<StdMutex<RuntimeState>>,
-    supervisor: Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
+    supervisor: Mutex<Option<(watch::Sender<StopAction>, JoinHandle<()>)>>,
 }
 
 impl SystemVm {
@@ -710,6 +809,7 @@ impl SystemVm {
     }
 
     pub fn with_host(ledger: Arc<Ledger>, config: SystemVmConfig, host: SystemVmHost) -> Arc<Self> {
+        let manifest_path = state::state_manifest_path(&host.home, &config.name);
         Arc::new(Self {
             ledger,
             host: Arc::new(host),
@@ -717,6 +817,13 @@ impl SystemVm {
                 config,
                 phase: SystemVmPhase::Stopped,
                 pid: None,
+                adopted: false,
+                detached: false,
+                drift: false,
+                upgrade_pending: false,
+                vm_binary_sha256: None,
+                k3s_version: None,
+                state_manifest_path: Some(manifest_path.display().to_string()),
                 restarts: 0,
                 consecutive_failures: 0,
                 backoff_ms: 0,
@@ -752,7 +859,7 @@ impl SystemVm {
     pub fn is_active(&self) -> bool {
         !matches!(
             self.state.lock().unwrap_or_else(|e| e.into_inner()).phase,
-            SystemVmPhase::Stopped
+            SystemVmPhase::Stopped | SystemVmPhase::Detached
         )
     }
 
@@ -774,6 +881,14 @@ impl SystemVm {
             state: st.phase.as_str(),
             ready: st.phase == SystemVmPhase::Ready,
             pid: st.pid,
+            adopted: st.adopted,
+            detached: st.detached,
+            drift: st.drift,
+            upgrade_pending: st.upgrade_pending,
+            vm_binary_sha256: st.vm_binary_sha256.clone(),
+            k3s_version: st.k3s_version.clone(),
+            state_manifest_path: st.state_manifest_path.clone(),
+            datastore_endpoints: st.config.datastore_endpoints.clone(),
             restarts: st.restarts,
             consecutive_failures: st.consecutive_failures,
             backoff_ms: st.backoff_ms,
@@ -795,6 +910,8 @@ impl SystemVm {
     }
 
     /// Start the background `SystemVm` supervisor (idempotent if already running).
+    /// If a live detached `k3s-node` VM is already recorded in the state manifest,
+    /// adopts it in-place with zero downtime.
     pub async fn start(&self, who: &str) -> Result<SystemVmStatus, String> {
         let cfg = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -816,7 +933,7 @@ impl SystemVm {
             st.backoff_ms = 0;
         }
 
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(StopAction::Running);
         let ledger = self.ledger.clone();
         let host = self.host.clone();
         let state = self.state.clone();
@@ -830,8 +947,27 @@ impl SystemVm {
         Ok(self.status())
     }
 
-    /// Gracefully stop the supervised `SystemVm`, draining guest state and releasing RAM.
+    /// Detach the supervisor during a routine `hanzod` restart or binary upgrade,
+    /// leaving the running `k3s-node` VM, its state manifest, and its memory-admission
+    /// lease intact for zero-downtime adoption by the incoming `hanzod` process.
+    pub async fn detach(&self, who: &str) -> SystemVmStatus {
+        let taken = self.supervisor.lock().await.take();
+        if let Some((stop_tx, handle)) = taken {
+            let _ = stop_tx.send(StopAction::Detach);
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+            let name = self.status().name;
+            self.ledger.record(who, "system_vm.detach", &name);
+        }
+        self.status()
+    }
+
+    /// Gracefully stop the supervised (or detached) `SystemVm`, draining guest state,
+    /// removing its state manifest, and releasing RAM.
     pub async fn stop(&self, who: &str) -> SystemVmStatus {
+        let (name, grace) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.config.name.clone(), st.config.shutdown_grace)
+        };
         let taken = self.supervisor.lock().await.take();
         if let Some((stop_tx, handle)) = taken {
             {
@@ -840,24 +976,62 @@ impl SystemVm {
                     st.phase = SystemVmPhase::Stopping;
                 }
             }
-            let _ = stop_tx.send(true);
-            let grace = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.config.shutdown_grace.saturating_add(Duration::from_secs(5))
-            };
-            if tokio::time::timeout(grace, handle).await.is_err() {
+            let _ = stop_tx.send(StopAction::Terminate);
+            let wait_limit = grace.saturating_add(Duration::from_secs(5));
+            if tokio::time::timeout(wait_limit, handle).await.is_err() {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.phase = SystemVmPhase::Stopped;
                 st.pid = None;
                 st.last_error = Some("system vm supervisor shutdown timed out".into());
             }
-            self.ledger.record(who, "system_vm.stop", &self.status().name);
+            self.ledger.record(who, "system_vm.stop", &name);
         } else {
+            let manifest_path = state::state_manifest_path(&self.host.home, &name);
+            if let Ok(Some(manifest)) = state::read_manifest(&manifest_path) {
+                if state::verify_live_manifest(&manifest) == state::AdoptionCheck::Alive {
+                    terminate_detached_pid(manifest.pid, &manifest.socket_path, grace).await;
+                }
+                state::remove_manifest(&manifest_path);
+                let _ = std::fs::remove_file(&manifest.socket_path);
+            }
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.phase = SystemVmPhase::Stopped;
             st.pid = None;
+            st.adopted = false;
+            st.detached = false;
+            st.drift = false;
+            st.upgrade_pending = false;
         }
         self.status()
+    }
+
+    /// Perform a quorum-gated, single-node-at-a-time rolling VM/k3s upgrade.
+    /// Never runs automatically on a routine `hanzod` restart; requires explicit
+    /// invocation, healthy HA quorum, and no competing node holding the upgrade lock.
+    pub async fn rolling_upgrade(
+        &self,
+        who: &str,
+        quorum_healthy: bool,
+        active_lock_holder: Option<&str>,
+        local_node_id: &str,
+    ) -> Result<SystemVmStatus, (u16, String)> {
+        match state::evaluate_vm_upgrade_gate(quorum_healthy, active_lock_holder, local_node_id) {
+            state::VmUpgradeGate::Admitted => {}
+            state::VmUpgradeGate::DeniedQuorumUnhealthy { reason } => return Err((409, reason)),
+            state::VmUpgradeGate::DeniedLockHeldByOther { holder } => {
+                return Err((
+                    409,
+                    format!(
+                        "rolling upgrade lock held by node {holder}; refusing concurrent VM upgrade"
+                    ),
+                ));
+            }
+        }
+        let name = self.status().name;
+        self.ledger
+            .record(who, "system_vm.rolling_upgrade", &name);
+        let _ = self.stop(who).await;
+        self.start(who).await.map_err(|e| (500, e))
     }
 }
 
@@ -1074,9 +1248,77 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn sleep_or_stop(dur: Duration, stop_rx: &mut watch::Receiver<bool>) -> bool {
-    if *stop_rx.borrow() {
-        return true;
+fn open_detached_log(path: &Path) -> io::Result<(std::fs::File, std::fs::File)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let out = opts.open(path)?;
+    let err = out.try_clone()?;
+    Ok((out, err))
+}
+
+async fn terminate_detached_pid(pid: u32, zap_sock: &Path, grace: Duration) {
+    #[cfg(unix)]
+    {
+        if pid == 0 {
+            return;
+        }
+        let started = Instant::now();
+        if zap_sock.exists() {
+            let _ = zap_control_shutdown(None, zap_sock, Duration::from_secs(3)).await;
+            let soft_grace = (grace / 2).min(Duration::from_secs(15));
+            let soft_end = Instant::now() + soft_grace;
+            while proc::process_alive(pid) && Instant::now() < soft_end {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !proc::process_alive(pid) {
+                return;
+            }
+        }
+        let target = pid as libc::pid_t;
+        let my_pgid = unsafe { libc::getpgrp() };
+        unsafe {
+            if target > 0 && target != my_pgid {
+                let _ = libc::kill(-target, libc::SIGTERM);
+            }
+            let _ = libc::kill(target, libc::SIGTERM);
+        }
+        let remaining = grace.saturating_sub(started.elapsed());
+        let deadline = Instant::now() + remaining;
+        while proc::process_alive(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if proc::process_alive(pid) {
+            unsafe {
+                if target > 0 && target != my_pgid {
+                    let _ = libc::kill(-target, libc::SIGKILL);
+                }
+                let _ = libc::kill(target, libc::SIGKILL);
+            }
+            let kill_wait = Instant::now() + Duration::from_millis(500);
+            while proc::process_alive(pid) && Instant::now() < kill_wait {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        // Best-effort non-blocking reap in case we are still the direct parent (e.g. unit tests).
+        unsafe {
+            let _ = libc::waitpid(target, std::ptr::null_mut(), libc::WNOHANG);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, zap_sock, grace);
+    }
+}
+
+async fn sleep_or_stop(dur: Duration, stop_rx: &mut watch::Receiver<StopAction>) -> StopAction {
+    let cur = *stop_rx.borrow();
+    if cur != StopAction::Running {
+        return cur;
     }
     tokio::select! {
         _ = tokio::time::sleep(dur) => *stop_rx.borrow(),
@@ -1088,7 +1330,7 @@ async fn wait_for_ready(
     reader: &mut BufReader<tokio::process::ChildStdout>,
     zap_sock: &Path,
     timeout: Duration,
-    stop_rx: &mut watch::Receiver<bool>,
+    stop_rx: &mut watch::Receiver<StopAction>,
 ) -> Result<Option<ReadyMode>, String> {
     let stdio_fut = async {
         let mut line = String::new();
@@ -1144,7 +1386,7 @@ async fn wait_for_ready(
             }
         }
         _ = stop_rx.changed() => {
-            if *stop_rx.borrow() {
+            if *stop_rx.borrow() != StopAction::Running {
                 Ok(None)
             } else {
                 Err("supervisor interrupted".into())
@@ -1157,18 +1399,228 @@ async fn supervise_loop(
     ledger: Arc<Ledger>,
     host: Arc<SystemVmHost>,
     state: Arc<StdMutex<RuntimeState>>,
-    mut stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<StopAction>,
 ) {
+    let mut detached_cleanly = false;
     loop {
-        if *stop_rx.borrow() {
-            break;
+        match *stop_rx.borrow() {
+            StopAction::Running => {}
+            StopAction::Detach => {
+                detached_cleanly = true;
+                break;
+            }
+            StopAction::Terminate => break,
         }
         let cfg = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.phase = SystemVmPhase::Starting;
             st.pid = None;
+            st.adopted = false;
+            st.drift = false;
+            st.upgrade_pending = false;
             st.config.clone()
         };
+
+        let vm_home = host.home.join(&cfg.name);
+        let manifest_path = state::state_manifest_path(&host.home, &cfg.name);
+
+        // --- Zero-downtime adoption check before spawning a new VM ---
+        match state::read_manifest(&manifest_path) {
+            Ok(Some(manifest)) => match state::verify_live_manifest(&manifest) {
+                state::AdoptionCheck::Alive => {
+                    if let Err(e) = ensure_private_dir(&vm_home) {
+                        let delay = record_failure(
+                            &state,
+                            &ledger,
+                            &cfg,
+                            format!("system vm home: {e}"),
+                            false,
+                        );
+                        match sleep_or_stop(delay, &mut stop_rx).await {
+                            StopAction::Running => continue,
+                            StopAction::Detach => {
+                                detached_cleanly = true;
+                                break;
+                            }
+                            StopAction::Terminate => break,
+                        }
+                    }
+                    let _vm_lock = match VmLock::acquire(&vm_home.join("vm.lock")) {
+                        Ok(lock) => lock,
+                        Err(e) => {
+                            let delay = record_failure(
+                                &state,
+                                &ledger,
+                                &cfg,
+                                format!("system vm lock busy for '{}': {e}", cfg.name),
+                                false,
+                            );
+                            match sleep_or_stop(delay, &mut stop_rx).await {
+                                StopAction::Running => continue,
+                                StopAction::Detach => {
+                                    detached_cleanly = true;
+                                    break;
+                                }
+                                StopAction::Terminate => break,
+                            }
+                        }
+                    };
+                    let lease_key = format!("system-vm:{}", cfg.name);
+                    let mut reservation = match (host.reserve)(&lease_key, cfg.reserved_bytes()) {
+                        Ok(r) => {
+                            let _ = r.update_pid(manifest.pid);
+                            Some(r)
+                        }
+                        Err(_) => memory_admission::adopt_job(
+                            &lease_key,
+                            manifest.pid,
+                            manifest.start_ticks,
+                            cfg.reserved_bytes(),
+                        )
+                        .ok(),
+                    };
+                    let cur_vm_sha = (host.vmm)()
+                        .as_deref()
+                        .map(state::sha256_file_hex)
+                        .unwrap_or_default();
+                    let cur_k3s_ver = state::detect_k3s_version(&cfg);
+                    let cur_args = if manifest.detached {
+                        cfg.build_detached_args()
+                    } else {
+                        cfg.build_args()
+                    };
+                    let cur_args_hash = state::compute_args_hash(
+                        &cur_args,
+                        cfg.effective_boot_cmd().as_deref(),
+                    );
+                    let drift = state::VmDrift::compute(
+                        &manifest,
+                        &cur_vm_sha,
+                        cur_k3s_ver.as_deref(),
+                        &cur_args_hash,
+                    );
+                    eprintln!(
+                        "hanzod system_vm: adopted running {} VM pid={} (start_ticks={:?}, drift={})",
+                        cfg.name,
+                        manifest.pid,
+                        manifest.start_ticks,
+                        drift.any()
+                    );
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.phase = SystemVmPhase::Ready;
+                        st.pid = Some(manifest.pid);
+                        st.adopted = true;
+                        st.detached = manifest.detached;
+                        st.drift = drift.any();
+                        st.upgrade_pending = drift.requires_upgrade();
+                        st.vm_binary_sha256 = Some(manifest.vm_binary_sha256.clone());
+                        st.k3s_version = manifest.k3s_version.clone();
+                        st.state_manifest_path = Some(manifest_path.display().to_string());
+                        st.zap_endpoint =
+                            Some(format!("zap+unix://{}", manifest.socket_path.display()));
+                        st.started_at_ms = Some(manifest.started_at_ms);
+                        st.ready_at_ms = Some(now_ms());
+                        st.consecutive_failures = 0;
+                        st.backoff_ms = 0;
+                        st.last_error = None;
+                    }
+                    ledger.record_with(
+                        "hanzod",
+                        "system_vm.adopted",
+                        &cfg.name,
+                        json!({
+                            "pid": manifest.pid,
+                            "start_ticks": manifest.start_ticks,
+                            "drift": drift.any(),
+                            "upgrade_pending": drift.requires_upgrade(),
+                        }),
+                    );
+
+                    let mut last_probe = Instant::now();
+                    let exit_loop = loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                match *stop_rx.borrow() {
+                                    StopAction::Detach => {
+                                        if let Some(r) = reservation.take() {
+                                            r.detach();
+                                        }
+                                        detached_cleanly = true;
+                                        break true;
+                                    }
+                                    StopAction::Terminate => {
+                                        {
+                                            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                            st.phase = SystemVmPhase::Stopping;
+                                        }
+                                        terminate_detached_pid(
+                                            manifest.pid,
+                                            &manifest.socket_path,
+                                            cfg.shutdown_grace,
+                                        )
+                                        .await;
+                                        state::remove_manifest(&manifest_path);
+                                        let _ = std::fs::remove_file(&manifest.socket_path);
+                                        drop(reservation.take());
+                                        break true;
+                                    }
+                                    StopAction::Running => {}
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                                let check = state::verify_live_manifest(&manifest);
+                                if check != state::AdoptionCheck::Alive {
+                                    state::remove_manifest(&manifest_path);
+                                    let _ = std::fs::remove_file(&manifest.socket_path);
+                                    drop(reservation.take());
+                                    let delay = record_failure(
+                                        &state,
+                                        &ledger,
+                                        &cfg,
+                                        format!("adopted hanzo-vm (pid={}) exited ({check:?})", manifest.pid),
+                                        true,
+                                    );
+                                    match sleep_or_stop(delay, &mut stop_rx).await {
+                                        StopAction::Running => break false,
+                                        StopAction::Detach => {
+                                            detached_cleanly = true;
+                                            break true;
+                                        }
+                                        StopAction::Terminate => break true,
+                                    }
+                                }
+                                if let Some(api_addr) = cfg.k3s_api_addr {
+                                    if last_probe.elapsed() >= Duration::from_secs(5) {
+                                        last_probe = Instant::now();
+                                        let _ = crate::vm_node::probe::ready(api_addr).await;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if exit_loop {
+                        break;
+                    }
+                    continue;
+                }
+                stale => {
+                    eprintln!(
+                        "hanzod system_vm: rejecting stale manifest for {} (pid={}): {:?}",
+                        cfg.name, manifest.pid, stale
+                    );
+                    state::remove_manifest(&manifest_path);
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "hanzod system_vm: removing unreadable manifest {}: {e}",
+                    manifest_path.display()
+                );
+                state::remove_manifest(&manifest_path);
+            }
+        }
 
         let vm_bin = match (host.vmm)() {
             Some(p) => p,
@@ -1180,19 +1632,27 @@ async fn supervise_loop(
                     "hanzo-vm binary not found on PATH or ~/.local/bin".into(),
                     false,
                 );
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         };
         if host.check_ownership {
             if let Err(e) = proc::owned_by_us_alone(&vm_bin) {
                 let delay = record_failure(&state, &ledger, &cfg, format!("hanzo-vm ownership: {e}"), false);
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
             if let Some(pid) = find_conflicting_persist_vm(&cfg.name) {
                 let delay = record_failure(
@@ -1205,20 +1665,27 @@ async fn supervise_loop(
                     ),
                     false,
                 );
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         }
 
-        let vm_home = host.home.join(&cfg.name);
         if let Err(e) = ensure_private_dir(&vm_home) {
             let delay = record_failure(&state, &ledger, &cfg, format!("system vm home: {e}"), false);
-            if sleep_or_stop(delay, &mut stop_rx).await {
-                break;
+            match sleep_or_stop(delay, &mut stop_rx).await {
+                StopAction::Running => continue,
+                StopAction::Detach => {
+                    detached_cleanly = true;
+                    break;
+                }
+                StopAction::Terminate => break,
             }
-            continue;
         }
         let _vm_lock = match VmLock::acquire(&vm_home.join("vm.lock")) {
             Ok(lock) => lock,
@@ -1230,10 +1697,14 @@ async fn supervise_loop(
                     format!("system vm lock busy for '{}': {e}", cfg.name),
                     false,
                 );
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         };
 
@@ -1248,60 +1719,311 @@ async fn supervise_loop(
                     format!("memory admission denied: {e}"),
                     false,
                 );
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         };
 
         let zap_sock = vm_home.join("vm.zap.sock");
         let _ = std::fs::remove_file(&zap_sock);
+        let vm_binary_sha256 = state::sha256_file_hex(&vm_bin);
+        let k3s_version = state::detect_k3s_version(&cfg);
+        let use_detached_exec = cfg.detach && cfg.boot_cmd.is_some();
+
+        if use_detached_exec {
+            let args = cfg.build_detached_args();
+            let args_hash =
+                state::compute_args_hash(&args, cfg.effective_boot_cmd().as_deref());
+            let log_path = vm_home.join("vm.log");
+            let (log_out, log_err) = match open_detached_log(&log_path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    drop(reservation);
+                    let delay = record_failure(
+                        &state,
+                        &ledger,
+                        &cfg,
+                        format!("open detached vm log: {e}"),
+                        true,
+                    );
+                    match sleep_or_stop(delay, &mut stop_rx).await {
+                        StopAction::Running => continue,
+                        StopAction::Detach => {
+                            detached_cleanly = true;
+                            break;
+                        }
+                        StopAction::Terminate => break,
+                    }
+                }
+            };
+
+            let mut cmd = proc::detached_tokio_cmd(&vm_bin);
+            cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err))
+                .kill_on_drop(false);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(reservation);
+                    let delay = record_failure(
+                        &state,
+                        &ledger,
+                        &cfg,
+                        format!("spawn detached hanzo-vm: {e}"),
+                        true,
+                    );
+                    match sleep_or_stop(delay, &mut stop_rx).await {
+                        StopAction::Running => continue,
+                        StopAction::Detach => {
+                            detached_cleanly = true;
+                            break;
+                        }
+                        StopAction::Terminate => break,
+                    }
+                }
+            };
+
+            let child_pid = child.id().unwrap_or(0);
+            if child_pid > 0 {
+                if let Err(e) = reservation.update_pid(child_pid) {
+                    eprintln!(
+                        "hanzod system_vm: failed to update admission lease pid to {child_pid}: {e}"
+                    );
+                }
+            }
+            let start_ticks = state::read_proc_stat_start_ticks(child_pid).map(|(_, t)| t);
+            let started_at_ms = now_ms();
+            let manifest = state::SystemVmStateManifest {
+                version: state::STATE_SCHEMA_VERSION,
+                name: cfg.name.clone(),
+                pid: child_pid,
+                start_ticks,
+                vm_binary_path: vm_bin.clone(),
+                vm_binary_sha256: vm_binary_sha256.clone(),
+                k3s_version: k3s_version.clone(),
+                args_hash,
+                socket_path: zap_sock.clone(),
+                started_at_ms,
+                detached: true,
+            };
+            if let Err(e) = state::write_manifest_atomic(&manifest_path, &manifest) {
+                eprintln!(
+                    "hanzod system_vm: failed to write state manifest {}: {e}",
+                    manifest_path.display()
+                );
+            }
+
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pid = child.id();
+                st.detached = true;
+                st.vm_binary_sha256 = Some(vm_binary_sha256.clone());
+                st.k3s_version = k3s_version.clone();
+                st.state_manifest_path = Some(manifest_path.display().to_string());
+                st.started_at_ms = Some(started_at_ms);
+                st.zap_endpoint = Some(format!("zap+unix://{}", zap_sock.display()));
+            }
+
+            // Verify the detached VM did not immediately crash during launch.
+            let settle = sleep_or_stop(Duration::from_millis(150), &mut stop_rx).await;
+            match settle {
+                StopAction::Detach => {
+                    reservation.detach();
+                    detached_cleanly = true;
+                    break;
+                }
+                StopAction::Terminate => {
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.phase = SystemVmPhase::Stopping;
+                    }
+                    graceful_shutdown_child(&mut child, None, None, &zap_sock, cfg.shutdown_grace)
+                        .await;
+                    state::remove_manifest(&manifest_path);
+                    let _ = std::fs::remove_file(&zap_sock);
+                    drop(reservation);
+                    break;
+                }
+                StopAction::Running => {}
+            }
+            if let Ok(Some(early_status)) = child.try_wait() {
+                state::remove_manifest(&manifest_path);
+                let _ = std::fs::remove_file(&zap_sock);
+                drop(reservation);
+                let delay = record_failure(
+                    &state,
+                    &ledger,
+                    &cfg,
+                    format!("detached hanzo-vm exited immediately ({early_status})"),
+                    true,
+                );
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
+                }
+            }
+
+            {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.phase = SystemVmPhase::Ready;
+                st.ready_at_ms = Some(now_ms());
+                st.consecutive_failures = 0;
+                st.backoff_ms = 0;
+                st.last_error = None;
+            }
+            ledger.record("hanzod", "system_vm.ready", &cfg.name);
+
+            let mut reservation = Some(reservation);
+            let exit_loop = loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        match *stop_rx.borrow() {
+                            StopAction::Detach => {
+                                // Drop Child with kill_on_drop(false): detached VM stays alive!
+                                if let Some(r) = reservation.take() {
+                                    r.detach();
+                                }
+                                detached_cleanly = true;
+                                break true;
+                            }
+                            StopAction::Terminate => {
+                                {
+                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.phase = SystemVmPhase::Stopping;
+                                }
+                                graceful_shutdown_child(
+                                    &mut child,
+                                    None,
+                                    None,
+                                    &zap_sock,
+                                    cfg.shutdown_grace,
+                                )
+                                .await;
+                                state::remove_manifest(&manifest_path);
+                                let _ = std::fs::remove_file(&zap_sock);
+                                drop(reservation.take());
+                                break true;
+                            }
+                            StopAction::Running => {}
+                        }
+                    }
+                    status = child.wait() => {
+                        state::remove_manifest(&manifest_path);
+                        let _ = std::fs::remove_file(&zap_sock);
+                        let reason = match status {
+                            Ok(s) => format!("detached hanzo-vm exited unexpectedly ({s})"),
+                            Err(e) => format!("wait detached hanzo-vm failed: {e}"),
+                        };
+                        drop(reservation.take());
+                        let delay = record_failure(&state, &ledger, &cfg, reason, true);
+                        match sleep_or_stop(delay, &mut stop_rx).await {
+                            StopAction::Running => break false,
+                            StopAction::Detach => {
+                                detached_cleanly = true;
+                                break true;
+                            }
+                            StopAction::Terminate => break true,
+                        }
+                    }
+                }
+            };
+            if exit_loop {
+                break;
+            }
+            continue;
+        }
 
         let args = cfg.build_args();
-        let mut cmd = proc::bg_tokio_cmd(&vm_bin);
+        let args_hash = state::compute_args_hash(&args, cfg.effective_boot_cmd().as_deref());
+        let mut cmd = if cfg.detach {
+            proc::detached_tokio_cmd(&vm_bin)
+        } else {
+            proc::bg_tokio_cmd(&vm_bin)
+        };
         cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true);
+            .kill_on_drop(!cfg.detach);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 drop(reservation);
                 let delay = record_failure(&state, &ledger, &cfg, format!("spawn hanzo-vm: {e}"), true);
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         };
         // Record the live `hanzo-vm` child PID on the `job:system-vm:*` lease so
         // `hanzo-engine` credits the VM's resident RSS instead of `hanzod`'s PID.
-        if let Some(child_pid) = child.id() {
+        let child_pid = child.id().unwrap_or(0);
+        if child_pid > 0 {
             if let Err(e) = reservation.update_pid(child_pid) {
                 eprintln!("hanzod system_vm: failed to update admission lease pid to {child_pid}: {e}");
             }
+            let manifest = state::SystemVmStateManifest {
+                version: state::STATE_SCHEMA_VERSION,
+                name: cfg.name.clone(),
+                pid: child_pid,
+                start_ticks: state::read_proc_stat_start_ticks(child_pid).map(|(_, t)| t),
+                vm_binary_path: vm_bin.clone(),
+                vm_binary_sha256: vm_binary_sha256.clone(),
+                k3s_version: k3s_version.clone(),
+                args_hash,
+                socket_path: zap_sock.clone(),
+                started_at_ms: now_ms(),
+                detached: cfg.detach,
+            };
+            let _ = state::write_manifest_atomic(&manifest_path, &manifest);
         }
 
         let (mut stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
             (Some(i), Some(o)) => (i, o),
             _ => {
                 graceful_shutdown_child(&mut child, None, None, &zap_sock, cfg.shutdown_grace).await;
+                state::remove_manifest(&manifest_path);
                 drop(reservation);
                 let delay = record_failure(&state, &ledger, &cfg, "hanzo-vm stdio unavailable".into(), true);
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         };
 
         {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             st.pid = child.id();
+            st.detached = cfg.detach;
+            st.vm_binary_sha256 = Some(vm_binary_sha256.clone());
+            st.k3s_version = k3s_version.clone();
+            st.state_manifest_path = Some(manifest_path.display().to_string());
             st.started_at_ms = Some(now_ms());
             st.zap_endpoint = Some(format!("zap+unix://{}", zap_sock.display()));
         }
@@ -1329,24 +2051,35 @@ async fn supervise_loop(
                 ledger.record("hanzod", "system_vm.ready", &cfg.name);
             }
             Ok(None) => {
+                if *stop_rx.borrow() == StopAction::Detach {
+                    reservation.detach();
+                    detached_cleanly = true;
+                    break;
+                }
                 {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.phase = SystemVmPhase::Stopping;
                 }
                 graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                state::remove_manifest(&manifest_path);
                 let _ = std::fs::remove_file(&zap_sock);
                 drop(reservation);
                 break;
             }
             Err(err) => {
                 graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                state::remove_manifest(&manifest_path);
                 let _ = std::fs::remove_file(&zap_sock);
                 drop(reservation);
                 let delay = record_failure(&state, &ledger, &cfg, err, true);
-                if sleep_or_stop(delay, &mut stop_rx).await {
-                    break;
+                match sleep_or_stop(delay, &mut stop_rx).await {
+                    StopAction::Running => continue,
+                    StopAction::Detach => {
+                        detached_cleanly = true;
+                        break;
+                    }
+                    StopAction::Terminate => break,
                 }
-                continue;
             }
         }
 
@@ -1365,13 +2098,18 @@ async fn supervise_loop(
                     }
                     Err(e) => {
                         graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                        state::remove_manifest(&manifest_path);
                         let _ = std::fs::remove_file(&zap_sock);
                         drop(reservation);
                         let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd over ZAP failed: {e}"), true);
-                        if sleep_or_stop(delay, &mut stop_rx).await {
-                            break;
+                        match sleep_or_stop(delay, &mut stop_rx).await {
+                            StopAction::Running => continue,
+                            StopAction::Detach => {
+                                detached_cleanly = true;
+                                break;
+                            }
+                            StopAction::Terminate => break,
                         }
-                        continue;
                     }
                 }
             } else {
@@ -1383,13 +2121,18 @@ async fn supervise_loop(
                 .await
                 {
                     graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                    state::remove_manifest(&manifest_path);
                     let _ = std::fs::remove_file(&zap_sock);
                     drop(reservation);
                     let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd failed: {e}"), true);
-                    if sleep_or_stop(delay, &mut stop_rx).await {
-                        break;
+                    match sleep_or_stop(delay, &mut stop_rx).await {
+                        StopAction::Running => continue,
+                        StopAction::Detach => {
+                            detached_cleanly = true;
+                            break;
+                        }
+                        StopAction::Terminate => break,
                     }
-                    continue;
                 }
                 stdio_boot_pid = Some("p1".to_string());
                 ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
@@ -1405,13 +2148,18 @@ async fn supervise_loop(
                 .await
                 {
                     graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                    state::remove_manifest(&manifest_path);
                     let _ = std::fs::remove_file(&zap_sock);
                     drop(reservation);
                     let delay = record_failure(&state, &ledger, &cfg, format!("spawn boot_cmd failed: {e}"), true);
-                    if sleep_or_stop(delay, &mut stop_rx).await {
-                        break;
+                    match sleep_or_stop(delay, &mut stop_rx).await {
+                        StopAction::Running => continue,
+                        StopAction::Detach => {
+                            detached_cleanly = true;
+                            break;
+                        }
+                        StopAction::Terminate => break,
                     }
-                    continue;
                 }
                 stdio_boot_pid = Some("p1".to_string());
                 ledger.record("hanzod", "system_vm.boot_spawned", &cfg.name);
@@ -1419,6 +2167,7 @@ async fn supervise_loop(
         }
 
         // Watchdog: monitor child exit, guest boot_cmd exit, or stop signal.
+        let mut reservation = Some(reservation);
         let mut drained = String::new();
         let stopped_cleanly = loop {
             #[cfg(unix)]
@@ -1432,41 +2181,61 @@ async fn supervise_loop(
                     let pid = zap_boot_pid.expect("checked above");
                     tokio::select! {
                         _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
-                                {
-                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                    st.phase = SystemVmPhase::Stopping;
+                            match *stop_rx.borrow() {
+                                StopAction::Detach => {
+                                    if let Some(r) = reservation.take() {
+                                        r.detach();
+                                    }
+                                    detached_cleanly = true;
+                                    break true;
                                 }
-                                let stop_started = Instant::now();
-                                if let Some(ref mut zc) = zap_client {
-                                    let _ = zc.kill_pid(pid, Duration::from_secs(2)).await;
-                                    let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
-                                    let _ = zc
-                                        .wait_pid(
-                                            pid,
-                                            false,
-                                            kill_wait.as_millis().min(10_000) as u32,
-                                            kill_wait.saturating_add(Duration::from_secs(1)),
-                                        )
-                                        .await;
+                                StopAction::Terminate => {
+                                    {
+                                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                        st.phase = SystemVmPhase::Stopping;
+                                    }
+                                    let stop_started = Instant::now();
+                                    if let Some(ref mut zc) = zap_client {
+                                        let _ = zc.kill_pid(pid, Duration::from_secs(2)).await;
+                                        let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
+                                        let _ = zc
+                                            .wait_pid(
+                                                pid,
+                                                false,
+                                                kill_wait.as_millis().min(10_000) as u32,
+                                                kill_wait.saturating_add(Duration::from_secs(1)),
+                                            )
+                                            .await;
+                                    }
+                                    let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
+                                    graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, remaining).await;
+                                    state::remove_manifest(&manifest_path);
+                                    let _ = std::fs::remove_file(&zap_sock);
+                                    drop(reservation.take());
+                                    break true;
                                 }
-                                let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
-                                graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, remaining).await;
-                                let _ = std::fs::remove_file(&zap_sock);
-                                break true;
+                                StopAction::Running => {}
                             }
                         }
                         status = child.wait() => {
                             drop(stdin);
                             drop(zap_client);
+                            state::remove_manifest(&manifest_path);
                             let _ = std::fs::remove_file(&zap_sock);
                             let reason = match status {
                                 Ok(s) => format!("hanzo-vm exited unexpectedly ({s})"),
                                 Err(e) => format!("wait hanzo-vm failed: {e}"),
                             };
-                            drop(reservation);
+                            drop(reservation.take());
                             let delay = record_failure(&state, &ledger, &cfg, reason, true);
-                            break sleep_or_stop(delay, &mut stop_rx).await;
+                            match sleep_or_stop(delay, &mut stop_rx).await {
+                                StopAction::Running => break false,
+                                StopAction::Detach => {
+                                    detached_cleanly = true;
+                                    break true;
+                                }
+                                StopAction::Terminate => break true,
+                            }
                         }
                         wait_res = async {
                             let zc = zap_client.as_mut().expect("checked above");
@@ -1477,18 +2246,34 @@ async fn supervise_loop(
                                 Ok(Some(code)) => {
                                     let err = format!("guest boot_cmd exited with code {code}");
                                     graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                                    state::remove_manifest(&manifest_path);
                                     let _ = std::fs::remove_file(&zap_sock);
-                                    drop(reservation);
+                                    drop(reservation.take());
                                     let delay = record_failure(&state, &ledger, &cfg, err, true);
-                                    break sleep_or_stop(delay, &mut stop_rx).await;
+                                    match sleep_or_stop(delay, &mut stop_rx).await {
+                                        StopAction::Running => break false,
+                                        StopAction::Detach => {
+                                            detached_cleanly = true;
+                                            break true;
+                                        }
+                                        StopAction::Terminate => break true,
+                                    }
                                 }
                                 Err(e) => {
                                     let err = format!("native ZAP boot_cmd wait failed: {e}");
                                     graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                                    state::remove_manifest(&manifest_path);
                                     let _ = std::fs::remove_file(&zap_sock);
-                                    drop(reservation);
+                                    drop(reservation.take());
                                     let delay = record_failure(&state, &ledger, &cfg, err, true);
-                                    break sleep_or_stop(delay, &mut stop_rx).await;
+                                    match sleep_or_stop(delay, &mut stop_rx).await {
+                                        StopAction::Running => break false,
+                                        StopAction::Detach => {
+                                            detached_cleanly = true;
+                                            break true;
+                                        }
+                                        StopAction::Terminate => break true,
+                                    }
                                 }
                             }
                         }
@@ -1497,59 +2282,92 @@ async fn supervise_loop(
             } else {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            {
-                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.phase = SystemVmPhase::Stopping;
+                        match *stop_rx.borrow() {
+                            StopAction::Detach => {
+                                if let Some(r) = reservation.take() {
+                                    r.detach();
+                                }
+                                detached_cleanly = true;
+                                break true;
                             }
-                            let stop_started = Instant::now();
-                            if let Some(pid) = stdio_boot_pid.clone() {
-                                let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
-                                let _ = stdin.write_all(kill_req.as_bytes()).await;
-                                let _ = stdin.flush().await;
-                                let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
-                                wait_for_boot_exit(&mut reader, &cfg.name, &mut stdio_boot_pid, kill_wait).await;
+                            StopAction::Terminate => {
+                                {
+                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.phase = SystemVmPhase::Stopping;
+                                }
+                                let stop_started = Instant::now();
+                                if let Some(pid) = stdio_boot_pid.clone() {
+                                    let kill_req = format!("{}\n", json!({"jsonrpc":"2.0","id":2,"method":"kill","params":{"pid":pid}}));
+                                    let _ = stdin.write_all(kill_req.as_bytes()).await;
+                                    let _ = stdin.flush().await;
+                                    let kill_wait = (cfg.shutdown_grace / 4).min(Duration::from_secs(10));
+                                    wait_for_boot_exit(&mut reader, &cfg.name, &mut stdio_boot_pid, kill_wait).await;
+                                }
+                                let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
+                                graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, remaining).await;
+                                state::remove_manifest(&manifest_path);
+                                let _ = std::fs::remove_file(&zap_sock);
+                                drop(reservation.take());
+                                break true;
                             }
-                            let remaining = cfg.shutdown_grace.saturating_sub(stop_started.elapsed());
-                            graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, remaining).await;
-                            let _ = std::fs::remove_file(&zap_sock);
-                            break true;
+                            StopAction::Running => {}
                         }
                     }
                     status = child.wait() => {
                         drop(stdin);
+                        state::remove_manifest(&manifest_path);
                         let _ = std::fs::remove_file(&zap_sock);
                         let reason = match status {
                             Ok(s) => format!("hanzo-vm exited unexpectedly ({s})"),
                             Err(e) => format!("wait hanzo-vm failed: {e}"),
                         };
-                        drop(reservation);
+                        drop(reservation.take());
                         let delay = record_failure(&state, &ledger, &cfg, reason, true);
-                        break sleep_or_stop(delay, &mut stop_rx).await;
+                        match sleep_or_stop(delay, &mut stop_rx).await {
+                            StopAction::Running => break false,
+                            StopAction::Detach => {
+                                detached_cleanly = true;
+                                break true;
+                            }
+                            StopAction::Terminate => break true,
+                        }
                     }
                     read_res = reader.read_line(&mut drained) => {
                         let msg = std::mem::take(&mut drained);
                         if matches!(read_res, Ok(0) | Err(_)) {
                             let status = child.wait().await;
                             drop(stdin);
+                            state::remove_manifest(&manifest_path);
                             let _ = std::fs::remove_file(&zap_sock);
                             let reason = match status {
                                 Ok(s) => format!("hanzo-vm stdio closed ({s})"),
                                 Err(e) => format!("hanzo-vm stdio error: {e}"),
                             };
-                            drop(reservation);
+                            drop(reservation.take());
                             let delay = record_failure(&state, &ledger, &cfg, reason, true);
-                            if sleep_or_stop(delay, &mut stop_rx).await {
-                                break true;
+                            match sleep_or_stop(delay, &mut stop_rx).await {
+                                StopAction::Running => break false,
+                                StopAction::Detach => {
+                                    detached_cleanly = true;
+                                    break true;
+                                }
+                                StopAction::Terminate => break true,
                             }
-                            break false;
                         }
                         if let Some(err) = handle_stdio_event(&cfg.name, msg.trim(), &mut stdio_boot_pid) {
                             graceful_shutdown_child(&mut child, Some(stdin), zap_client, &zap_sock, cfg.shutdown_grace).await;
+                            state::remove_manifest(&manifest_path);
                             let _ = std::fs::remove_file(&zap_sock);
-                            drop(reservation);
+                            drop(reservation.take());
                             let delay = record_failure(&state, &ledger, &cfg, err, true);
-                            break sleep_or_stop(delay, &mut stop_rx).await;
+                            match sleep_or_stop(delay, &mut stop_rx).await {
+                                StopAction::Running => break false,
+                                StopAction::Detach => {
+                                    detached_cleanly = true;
+                                    break true;
+                                }
+                                StopAction::Terminate => break true,
+                            }
                         }
                     }
                 }
@@ -1562,9 +2380,19 @@ async fn supervise_loop(
     }
 
     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-    st.phase = SystemVmPhase::Stopped;
-    st.pid = None;
-    st.backoff_ms = 0;
+    if detached_cleanly {
+        st.phase = SystemVmPhase::Detached;
+        st.detached = true;
+        st.backoff_ms = 0;
+    } else {
+        st.phase = SystemVmPhase::Stopped;
+        st.pid = None;
+        st.adopted = false;
+        st.detached = false;
+        st.drift = false;
+        st.upgrade_pending = false;
+        st.backoff_ms = 0;
+    }
 }
 
 fn record_failure(
@@ -1598,7 +2426,7 @@ fn record_failure(
     delay
 }
 
-
+pub mod state;
 mod stdio;
 pub use stdio::build_spawn_request;
 use stdio::handle_stdio_event;

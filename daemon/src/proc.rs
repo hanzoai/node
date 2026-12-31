@@ -210,6 +210,10 @@ pub(crate) fn run_guarded_cmd_sync(
 #[allow(dead_code)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Win32 `DETACHED_PROCESS` creation flag (`0x0000_0008`).
+#[allow(dead_code)]
+pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+
 /// Build a background `std::process::Command` that never pops up a console window on Windows,
 /// isolates children into their own Unix process group, and sets Linux `PR_SET_PDEATHSIG`
 /// so orphaned workers are reaped if `hanzod` dies unexpectedly.
@@ -271,6 +275,35 @@ pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
                     if libc::getppid() != parent_pid {
                         libc::_exit(1);
                     }
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd
+}
+
+/// Build a detached `tokio::process::Command` that outlives `hanzod` restarts and
+/// binary upgrades: starts its own Unix session/process group (`setsid`) and
+/// explicitly clears Linux `PR_SET_PDEATHSIG` to `0` so parent exit never sends
+/// `SIGTERM` or `SIGHUP` to a running `k3s-node` VM.
+pub fn detached_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    #[cfg(unix)]
+    {
+        // Safety: async-signal-safe syscalls only (`setsid`, `getrlimit`, `setrlimit`, `prctl`).
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::setsid();
+                nofile::restore_in_child();
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, 0);
                 }
                 Ok(())
             });

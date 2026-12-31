@@ -148,12 +148,64 @@ fn from_seed<'a>(seed: &'a Seed, key: &str) -> &'a [String] {
         .map_or(&[][..], |(_, v)| v.as_slice())
 }
 
+/// Merge configured `datastore` endpoints with all non-loopback cluster Quasar peer
+/// endpoints from `HANZO_HA_PEERS` (when present) so `k3s-node` always receives every
+/// Quasar peer and transparently fails over while local `hanzod` restarts or upgrades.
+pub fn cluster_datastore_endpoints(
+    configured: &[String],
+    ha_peers_env: Option<&str>,
+    quasar_zap_port: u16,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ep in configured {
+        if !out.contains(ep) {
+            out.push(ep.clone());
+        }
+    }
+    if let Some(peers) = ha_peers_env {
+        let port = if quasar_zap_port == 0 {
+            9182
+        } else {
+            quasar_zap_port
+        };
+        for item in peers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let host_port = item.split_once('@').map_or(item, |(_, hp)| hp).trim();
+            let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h).trim();
+            let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+                continue;
+            };
+            if ip.is_loopback() || ip.is_unspecified() {
+                continue;
+            }
+            let cand = format!("zap+pq://{ip}:{port}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
 /// The k3s config of the VM's server. `token` says whether the join token file is placed.
+#[allow(dead_code)]
 pub fn k3s_config(
     cfg: &Config,
     seed: &Seed,
     copied: &Copied,
     token: bool,
+) -> Result<String, String> {
+    k3s_config_with_ha_peers(cfg, seed, copied, token, None)
+}
+
+/// Pure k3s config renderer that merges `HANZO_HA_PEERS` cluster Quasar endpoints into
+/// `datastore-endpoint` so the guest k3s server fails over across all Quasar consensus
+/// peers while local `hanzod` reloads.
+pub fn k3s_config_with_ha_peers(
+    cfg: &Config,
+    seed: &Seed,
+    copied: &Copied,
+    token: bool,
+    ha_peers: Option<&str>,
 ) -> Result<String, String> {
     let ip = cfg.ip().to_string();
     let mut m = Mapping::new();
@@ -168,7 +220,8 @@ pub fn k3s_config(
         .chain(cfg.tls_san.iter().cloned())
         .chain(from_seed(seed, "tls-san").iter().cloned());
     put("tls-san", seq(unique(san)));
-    put("datastore-endpoint", cfg.datastore.join(",").into());
+    let endpoints = cluster_datastore_endpoints(&cfg.datastore, ha_peers, 9182);
+    put("datastore-endpoint", endpoints.join(",").into());
     if token {
         put("token-file", format!("{GUEST_CONFIG}/token").into());
     }
@@ -747,6 +800,37 @@ pub(crate) mod tests {
         assert!(BOOT.contains("kill -TERM \"$k3s\""));
         assert!(BOOT.contains("umount \"$m\""));
         assert!(BOOT.contains("echo -900 > /proc/self/oom_score_adj"));
+        // CRI /run/hanzo-vm/zap.sock auto-respawn supervisor loop with stale-socket cleanup and <1s initial backoff.
+        assert!(BOOT.contains("ZAP_SOCK=\"${HANZO_VM_ZAP_SOCK:-/run/hanzo-vm/zap.sock}\""));
+        assert!(BOOT.contains("supervise_cri()"));
+        assert!(BOOT.contains("rm -f \"$ZAP_SOCK\""));
+        assert!(BOOT.contains("delay=\"0.2\""));
+        let cri = BOOT
+            .find("supervise_cri \"$cri_bin\"")
+            .expect("CRI supervisor started before k3s");
+        assert!(nft < cri && cri < k3s);
+    }
+
+    #[test]
+    fn cluster_datastore_endpoints_merges_all_quasar_peers_for_zero_downtime_failover() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = config(d.path());
+        // Simulate a single-node configured datastore; HA peers supply all 3 consensus nodes.
+        cfg.datastore = vec!["zap+pq://192.0.2.19:9182".into()];
+        let ha_peers = "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380,bad@127.0.0.1:2380";
+        let merged = cluster_datastore_endpoints(&cfg.datastore, Some(ha_peers), 9182);
+        assert_eq!(
+            merged,
+            vec![
+                "zap+pq://192.0.2.19:9182",
+                "zap+pq://192.0.2.57:9182",
+                "zap+pq://192.0.2.235:9182",
+            ]
+        );
+        let rendered = k3s_config_with_ha_peers(&cfg, &Seed::new(), &Copied::default(), false, Some(ha_peers)).unwrap();
+        assert!(rendered.contains(
+            "datastore-endpoint: zap+pq://192.0.2.19:9182,zap+pq://192.0.2.57:9182,zap+pq://192.0.2.235:9182\n"
+        ));
     }
 
     #[test]
