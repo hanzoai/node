@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 
+pub mod held;
+pub use held::{Held, Name, Tail};
 #[cfg(unix)]
 mod live;
 #[cfg(unix)]

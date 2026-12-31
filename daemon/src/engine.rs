@@ -443,7 +443,7 @@ fn names(ecfg: &Value, m: &LocalModel) -> bool {
 
 pub struct Engine {
     pins: Arc<Pins>,
-    child: Mutex<Option<resident::Held>>,
+    child: Mutex<Option<proc::Held>>,
     #[cfg(feature = "embedded-engine")]
     embedded: Mutex<Option<hanzo_cli::EmbeddedServerHandle>>,
     running_embedded: AtomicBool,
@@ -726,7 +726,7 @@ impl Engine {
         }
         let exited = {
             let mut slot = self.child.lock().await;
-            let exited = slot.as_mut().and_then(resident::Held::exited);
+            let exited = slot.as_mut().and_then(proc::Held::exited);
             if exited.is_some() {
                 *slot = None;
             }
@@ -1218,7 +1218,7 @@ impl Engine {
             cmd.env("HANZO_OPT_PROFILE", &active_profile);
         }
         let (out, err) = resident::output(port)?;
-        let held = resident::Held::from(cmd.stdin(Stdio::null()).stdout(out).stderr(err).spawn()?);
+        let held = proc::Held::from(cmd.stdin(Stdio::null()).stdout(out).stderr(err).spawn()?);
         let pid = held.pid();
         let resident = (!skip_pin_check)
             .then(|| resident::Resident::of(&held, port, &spec, model_hint))

@@ -232,6 +232,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     dev_sub.clone(),
                     ledger.clone(),
                 ));
+                let services = lifecycle_sub.clone();
                 let supervisor = lifecycle_sub.spawn_supervisor(std::time::Duration::from_secs(1));
                 let shared_zap = zap_client::ZapClient::spawn_default();
                 let tasks_worker = tasks_worker::TasksWorker::new(
@@ -447,6 +448,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 network_worker.shutdown();
                 table.stop_all().await;
                 engine.unload().await;
+                services.close(false).await;
                 let _ = std::fs::remove_file(paths::socket());
                 #[cfg(unix)]
                 if let Some(p) = local_zap_sock_path {

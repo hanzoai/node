@@ -517,7 +517,8 @@ parent-death signal, and writes to `<data>/engine/engine-<port>.log` (0600, empt
 `<data>/engine/resident.json` names it by boot id, pid and start time, and all three must match, so a pid used again
 is neither taken nor signalled. A recorded engine that never served, or does not answer in 30 s, is stopped and
 started again. `POST /v1/ai/unload` and `swap` treat an engine taken back as any other.
-Declared `engines[]` and queue jobs still end with hanzod.
+Host services (`hanzo-kv`, `hanzo-sql` and the rest of `lifecycle/host_service.rs`) and applications with a command are
+kept the same way (`proc/held.rs`); their names are in `<logs>/services` and `<logs>/apps`.
 
 ### The store does not stop with one hanzod
 

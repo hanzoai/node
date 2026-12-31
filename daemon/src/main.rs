@@ -747,6 +747,7 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
         dev_sub.clone(),
         ledger.clone(),
     ));
+    let services = lifecycle_sub.clone();
     let supervisor = lifecycle_sub.spawn_supervisor(std::time::Duration::from_secs(1));
     let shared_zap = zap_client::ZapClient::spawn_default();
     let tasks_worker = tasks_worker::TasksWorker::new(
@@ -1064,6 +1065,7 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
         } else {
             engine.leave().await;
         }
+        services.close(!interrupted).await;
         for h in ha_hooks {
             h.shutdown().await;
         }

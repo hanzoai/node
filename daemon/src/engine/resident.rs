@@ -1,130 +1,27 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! The engine outlives hanzod. It dies with nothing of hanzod's: it has no parent-death signal,
-//! it writes to a file and not to a pipe, and its unit kills only hanzod (`KillMode=process`).
-//! hanzod writes down which process it started, and the next hanzod takes that process back:
-//! the same binary, the same model, the same requests under way on the engine's own port.
-//!
-//! A process is the recorded one only if boot, pid and start time all match, so a pid that has
-//! been used again is never taken, and never signalled.
+//! The engine outlives hanzod ([`crate::proc::held`]). hanzod writes down which one it started,
+//! and the next hanzod takes it back: the same binary, the same model, the same requests under
+//! way on the engine's own port.
 
 use super::*;
+use proc::held;
+use proc::{Held, Name, Tail};
 use serde::{Deserialize, Serialize};
-use std::io::Write as _;
-use tokio::io::AsyncSeekExt;
-use tokio::process::Child;
 
 /// How long a recorded engine has to answer before it is stopped and started again.
 const ANSWER: Duration = Duration::from_secs(30);
 /// How often what the engine wrote is read.
 const READ: Duration = Duration::from_millis(250);
-/// The engine's file is emptied once this much of it has been read.
-const LOG_MAX: u64 = 64 << 20;
 /// How much of an engine's earlier output a new hanzod shows.
 const LOG_TAIL: u64 = 64 << 10;
-
-/// This boot of the machine. Empty where a process's start time already tells boots apart.
-fn boot() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|id| id.trim().to_string())
-        .unwrap_or_default()
-}
-
-/// Whether `pid` still runs and is the process that started at `start`.
-fn same(pid: u32, start: Option<u64>) -> bool {
-    proc::process_alive(pid) && proc::process_start(pid) == start
-}
-
-/// The managed engine's process: one this hanzod started, or one an earlier hanzod did.
-/// Dropped without [`Held::leave`], it is killed.
-pub(super) struct Held {
-    pid: u32,
-    start: Option<u64>,
-    child: Option<Child>,
-    left: bool,
-    /// Set once it is known to have ended.
-    over: Arc<AtomicBool>,
-}
-
-impl From<Child> for Held {
-    fn from(child: Child) -> Self {
-        let pid = child.id().unwrap_or(0);
-        Held {
-            pid,
-            start: proc::process_start(pid),
-            child: Some(child),
-            left: false,
-            over: Arc::default(),
-        }
-    }
-}
-
-impl Held {
-    pub(super) fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    fn same(&self) -> bool {
-        same(self.pid, self.start)
-    }
-
-    /// Reads as true once it is known to have ended.
-    pub(super) fn over(&self) -> Arc<AtomicBool> {
-        self.over.clone()
-    }
-
-    /// `None` while it runs, else its exit code. One that is not our child has no code to read.
-    pub(super) fn exited(&mut self) -> Option<Option<i32>> {
-        let code = match self.child.as_mut().map(Child::try_wait) {
-            Some(Ok(None)) => None,
-            Some(Ok(Some(status))) => Some(status.code()),
-            Some(Err(_)) => Some(None),
-            None => (!self.same()).then_some(None),
-        };
-        self.over.fetch_or(code.is_some(), Ordering::AcqRel);
-        code
-    }
-
-    /// Asks it and its process group to end, kills them after `grace`, and reaps our own.
-    pub(super) async fn end(mut self, grace: Duration) {
-        self.left = true;
-        match self.child.as_mut() {
-            Some(child) => proc::terminate(child, grace).await,
-            None if self.same() => proc::end_group(self.pid, grace).await,
-            None => {}
-        }
-        self.over.store(true, Ordering::Release);
-    }
-
-    /// Lets it run on without us.
-    fn leave(mut self) {
-        self.left = true;
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        if self.left {
-            return;
-        }
-        match self.child.as_mut() {
-            Some(child) => {
-                let _ = child.start_kill();
-            }
-            None if self.same() => proc::kill_group(self.pid),
-            None => {}
-        }
-        self.over.store(true, Ordering::Release);
-    }
-}
 
 /// `<data>/engine/resident.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Resident {
-    boot: String,
-    pid: u32,
-    start: u64,
+    #[serde(flatten)]
+    name: Name,
     port: u16,
     model: String,
     llm: bool,
@@ -148,9 +45,7 @@ impl Resident {
         hint: Option<&str>,
     ) -> Option<Self> {
         Some(Resident {
-            boot: boot(),
-            pid: held.pid,
-            start: held.start?,
+            name: held.name()?,
             port,
             model: spec.id().to_string(),
             llm: spec.is_llm(),
@@ -160,10 +55,7 @@ impl Resident {
     }
 
     pub(super) fn save(&self) -> io::Result<()> {
-        let path = Self::path();
-        let next = path.with_extension("tmp");
-        private(&next)?.write_all(&serde_json::to_vec(self).map_err(io::Error::other)?)?;
-        std::fs::rename(next, path)
+        held::save(&Self::path(), self)
     }
 
     pub(super) fn serving(mut self) -> io::Result<()> {
@@ -178,30 +70,6 @@ impl Resident {
     pub(super) fn forget() {
         let _ = std::fs::remove_file(Self::path());
     }
-
-    /// The process this names, if it still runs.
-    fn held(&self) -> Option<Held> {
-        (self.boot == boot() && same(self.pid, Some(self.start))).then(|| Held {
-            pid: self.pid,
-            start: Some(self.start),
-            child: None,
-            left: false,
-            over: Arc::default(),
-        })
-    }
-}
-
-/// Makes `path` anew, readable by its owner alone. What still holds the old file keeps it.
-fn private(path: &Path) -> io::Result<std::fs::File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let _ = std::fs::remove_file(path);
-    let mut open = std::fs::OpenOptions::new();
-    open.append(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-    open.open(path)
 }
 
 /// Where the engine on `port` writes.
@@ -213,7 +81,7 @@ fn log_path(port: u16) -> PathBuf {
 
 /// The two ends a new engine writes to, one file. It appends, so the file can be emptied under it.
 pub(super) fn output(port: u16) -> io::Result<(Stdio, Stdio)> {
-    let file = private(&log_path(port))?;
+    let file = held::private(&log_path(port))?;
     Ok((file.try_clone()?.into(), file.into()))
 }
 
@@ -225,26 +93,15 @@ pub(super) async fn follow(
     tail: bool,
     logs: Arc<LogBuffer>,
 ) -> Option<String> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(log_path(port))
+    let mut file = Tail::open(&log_path(port), tail.then_some(LOG_TAIL))
         .await
         .ok()?;
-    let mut at = 0;
-    if tail {
-        let len = file.metadata().await.ok()?.len();
-        at = file
-            .seek(io::SeekFrom::Start(len.saturating_sub(LOG_TAIL)))
-            .await
-            .ok()?;
-    }
     let (mut refusal, mut error) = (None, None);
     let mut rest = Vec::new();
     loop {
         // Asked before the read, so what it wrote last is read too.
         let ended = over.load(Ordering::Acquire);
-        at += file.read_to_end(&mut rest).await.ok()? as u64;
+        file.more(&mut rest).await.ok()?;
         let whole = if ended {
             rest.len()
         } else {
@@ -263,10 +120,6 @@ pub(super) async fn follow(
         if ended {
             return refusal.or(error);
         }
-        if at > LOG_MAX {
-            file.set_len(0).await.ok()?;
-            at = file.seek(io::SeekFrom::Start(0)).await.ok()?;
-        }
         tokio::time::sleep(READ).await;
     }
 }
@@ -275,12 +128,12 @@ impl Engine {
     /// Takes the engine an earlier hanzod left running, before anything can start another.
     pub(super) fn claim(&self) -> Option<Resident> {
         let found = Resident::read()?;
-        let Some(held) = found.held() else {
+        let Some(held) = found.name.held() else {
             Resident::forget();
             return None;
         };
         *self.child.try_lock().ok()? = Some(held);
-        *self.child_pid.lock().unwrap() = Some(found.pid);
+        *self.child_pid.lock().unwrap() = Some(found.name.pid);
         Some(found)
     }
 
@@ -295,7 +148,7 @@ impl Engine {
             {
                 let mut child = self.child.lock().await;
                 let Some(held) = child.as_mut() else { break };
-                if held.pid() != found.pid {
+                if held.pid() != found.name.pid {
                     // Whoever held the lease first replaced it.
                     return;
                 }
@@ -317,7 +170,7 @@ impl Engine {
                 "WARN",
                 format!(
                     "hanzo-engine (pid {}) was left running and does not serve; stopping it",
-                    found.pid
+                    found.name.pid
                 ),
             );
             self.unload_locked(false).await;
@@ -350,7 +203,7 @@ impl Engine {
             "INFO",
             format!(
                 "took back hanzo-engine (pid {}) on port {} serving `{}` (generation={generation})",
-                found.pid, found.port, found.model
+                found.name.pid, found.port, found.model
             ),
         );
     }
@@ -364,7 +217,7 @@ impl Engine {
         let mut child = self.child.lock().await;
         let serves = self.port().is_some()
             && Resident::read()
-                .is_some_and(|r| r.ready && child.as_ref().is_some_and(|h| h.pid() == r.pid));
+                .is_some_and(|r| r.ready && child.as_ref().is_some_and(|h| h.pid() == r.name.pid));
         if serves {
             if let Some(held) = child.take() {
                 held.leave();

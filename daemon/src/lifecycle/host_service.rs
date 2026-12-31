@@ -441,7 +441,16 @@ mod tests {
         let engine = Arc::new(Engine::new(pins));
         let cluster = ClusterCore::new(ledger.clone(), upstream.clone());
         let dev = Arc::new(Dev::new(ledger, Some(engine.clone())));
-        let exec = SystemExecutor::new(cluster, engine, upstream, dev, paths.clone());
+        let again = || {
+            SystemExecutor::new(
+                cluster.clone(),
+                engine.clone(),
+                upstream.clone(),
+                dev.clone(),
+                paths.clone(),
+            )
+        };
+        let exec = again();
 
         let env_dump = tmp.path().join("edge-env.txt");
         let env_tmp = tmp.path().join("edge-env.tmp");
@@ -537,5 +546,22 @@ mod tests {
         assert_eq!(stopped_actual, "stopped");
         assert_eq!(stopped_ep, None);
         assert_eq!(exec.service_child_pid("edge").await, None);
+
+        // hanzod restarts: the service runs on, and the next executor has it.
+        exec.reconcile_host_service(&spec, &mock_bin, false)
+            .await
+            .unwrap();
+        let was = exec.service_child_pid("edge").await;
+        exec.close(true).await;
+        let next = again();
+        assert!(was.is_some());
+        assert_eq!(next.service_child_pid("edge").await, was);
+        next.reconcile_host_service(&spec, &mock_bin, false)
+            .await
+            .unwrap();
+        assert_eq!(next.service_child_pid("edge").await, was, "it was started twice");
+        next.close(false).await;
+        assert!(!crate::proc::process_alive(was.unwrap()));
+        assert_eq!(again().service_child_pid("edge").await, None);
     }
 }
