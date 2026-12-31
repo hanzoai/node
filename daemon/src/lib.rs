@@ -275,6 +275,15 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let apps_sub = Arc::new(app_services::AppServices::new());
                 let si_at_home =
                     Arc::new(si_at_home_api::SiAtHomeService::open_default(data.clone()));
+                let origin = config()
+                    .get("signin_origin")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| SIGNIN_ORIGIN.into());
+                let verifier =
+                    Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json")));
+                let sandbox_sub = sandbox_vm::SandboxManager::new(ledger.clone());
+                ha_sub.attach_sandbox_rpc(sandbox_sub.zap_dispatch(verifier.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
                         table: table_cell.clone(),
@@ -334,7 +343,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         prefix: "/v1/k3s",
                         name: "k3s",
                     }),
-                    sandbox_vm::SandboxManager::new(ledger.clone()),
+                    sandbox_sub,
                     engine.clone(),
                     Arc::new(catalog::Catalog::new(engine.clone(), ledger.clone())),
                     Arc::new(profiles::Profiles::new(paths::data().join("profiles"))),
@@ -364,11 +373,6 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 cluster_core.spawn_vm_node();
                 let target_runner = gen_runner::maybe_spawn_target_runner();
 
-                let origin = config()
-                    .get("signin_origin")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| SIGNIN_ORIGIN.into());
                 let events_bus = events::StateBus::start(
                     addr.clone(),
                     engine.clone(),
@@ -377,7 +381,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 tokio::spawn(events_bus.clone().follow(agents));
                 let d = Arc::new(daemon::Daemon {
                     table: table.clone(),
-                    verifier: Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json"))),
+                    verifier,
                     engine: engine.clone(),
                     apps: apps_sub,
                     events: events_bus.clone(),

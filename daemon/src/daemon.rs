@@ -471,9 +471,9 @@ impl Daemon {
     }
 }
 
-/// Constant-time comparison against `HANZO_HA_LEASE_TOKEN_FILE` (read on each
+/// Constant-time comparison against a token file env var (read on each
 /// request so rotated tokens take effect without restarting `hanzod`).
-fn file_token_matches(env_key: &str, bearer: &str) -> bool {
+pub(crate) fn file_token_matches(env_key: &str, bearer: &str) -> bool {
     let Ok(path) = std::env::var(env_key) else {
         return false;
     };
