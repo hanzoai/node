@@ -88,6 +88,11 @@ pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
 /// Default Hanzo Network chain ID (`hanzo.network`).
 pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
 
+/// Default local Unix Domain Socket path for co-located Quasar ZAP clients
+/// (`HANZO_QUASAR_UDS_PATH`). Bound automatically when its parent directory
+/// (`/run/hanzo`) already exists and is writable by the current effective user.
+pub const DEFAULT_QUASAR_ZAP_UDS_PATH: &str = "/run/hanzo/quasar.zap.sock";
+
 /// Canonical Pure-PQ internal crypto suite identifier (`ML-KEM-1024 + ML-DSA-65`).
 pub const CANONICAL_PQ_CRYPTO_SUITE: &str = "mlkem1024-mldsa65";
 /// Canonical Pure-PQ key encapsulation mechanism.
@@ -2068,6 +2073,10 @@ pub struct QuasarZapServerConfig {
     /// Optional shared 1x per-node Unified ZapDB Storage Plane (`304..=308`). When `None`,
     /// `QuasarZapServer::serve` creates one over `adapter.backend()` automatically.
     pub unified_storage: Option<Arc<crate::ha::unified_storage::UnifiedStorageService>>,
+    /// Optional local Unix Domain Socket listener path (e.g. `/run/hanzo/quasar.zap.sock`)
+    /// dispatching same-UID co-located ZAP clients straight into `serve_connection`
+    /// while keeping `:9182` Pure-PQ mTLS intact for cross-node `.zt` traffic.
+    pub uds_path: Option<PathBuf>,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -2090,12 +2099,158 @@ impl Default for QuasarZapServerConfig {
             embedded_kv_password: None,
             embedded_kv: None,
             unified_storage: None,
+            uds_path: None,
         }
     }
 }
 
+/// Resolves `HANZO_QUASAR_UDS_PATH` / `ha.quasar_zap_uds_path`:
+/// - `"0" | "false" | "off" | "no" | "none"` -> `None` (disabled)
+/// - `"1" | "true" | "on" | "yes" | "default"` -> `Some(DEFAULT_QUASAR_ZAP_UDS_PATH)`
+/// - Any other non-empty string -> `Some(PathBuf::from(value))`
+/// - `None` (unset) -> `Some(DEFAULT_QUASAR_ZAP_UDS_PATH)` when its parent dir
+///   (`/run/hanzo`) already exists and is writable by the current user on Unix;
+///   otherwise `None`.
+pub fn resolve_quasar_zap_uds_path(raw: Option<&str>) -> Option<PathBuf> {
+    if let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        return match v.to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" | "none" => None,
+            "1" | "true" | "on" | "yes" | "default" => {
+                Some(PathBuf::from(DEFAULT_QUASAR_ZAP_UDS_PATH))
+            }
+            _ => Some(PathBuf::from(v)),
+        };
+    }
+    #[cfg(unix)]
+    {
+        let default_path = PathBuf::from(DEFAULT_QUASAR_ZAP_UDS_PATH);
+        if default_path
+            .parent()
+            .is_some_and(uds_parent_dir_writable)
+        {
+            return Some(default_path);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn uds_parent_dir_writable(dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+#[cfg(unix)]
+pub(crate) fn peer_cred_matches_uid(
+    stream: &tokio::net::UnixStream,
+    expected_uid: libc::uid_t,
+) -> bool {
+    stream
+        .peer_cred()
+        .is_ok_and(|cred| cred.uid() == expected_uid)
+}
+
+#[cfg(unix)]
+struct UdsSocketGuard {
+    path: PathBuf,
+    inode: u64,
+}
+
+#[cfg(unix)]
+impl Drop for UdsSocketGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.ino() == self.inode && m.file_type().is_socket())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn bind_quasar_uds_listener(
+    path: &std::path::Path,
+) -> Result<(tokio::net::UnixListener, u64, libc::uid_t), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    if !path.is_absolute() {
+        return Err(format!(
+            "quasar-zap UDS: path must be absolute, got {}",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("quasar-zap UDS: invalid path {}", path.display()))?;
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("quasar-zap UDS: create parent {}: {e}", parent.display()))?;
+    }
+    let parent_meta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("quasar-zap UDS: stat parent {}: {e}", parent.display()))?;
+    if !parent_meta.is_dir() {
+        return Err(format!(
+            "quasar-zap UDS: parent {} is not a directory",
+            parent.display()
+        ));
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let owner_uid = unsafe { libc::geteuid() };
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() || meta.uid() != owner_uid {
+            return Err(format!(
+                "quasar-zap UDS: refusing to replace non-socket or foreign-owned {}",
+                path.display()
+            ));
+        }
+        match tokio::net::UnixStream::connect(path).await {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(path).map_err(|rm_err| {
+                    format!(
+                        "quasar-zap UDS: remove stale socket {}: {rm_err}",
+                        path.display()
+                    )
+                })?;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "quasar-zap UDS: {} is already active",
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("quasar-zap UDS: probe {}: {e}", path.display()));
+            }
+        }
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .map_err(|e| format!("quasar-zap UDS: bind {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("quasar-zap UDS: chmod 0600 {}: {e}", path.display()))?;
+    let inode = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("quasar-zap UDS: stat {}: {e}", path.display()))?
+        .ino();
+    Ok((listener, inode, owner_uid))
+}
+
 pub struct QuasarZapServerHandle {
     pub listen_addr: SocketAddr,
+    pub uds_path: Option<PathBuf>,
     pub tls_enabled: bool,
     pub chain_id: u32,
     pub validator_mldsa_pub_key_hex: String,
@@ -2110,6 +2265,10 @@ pub struct QuasarZapServerHandle {
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     accept_task: JoinHandle<()>,
+    #[cfg(unix)]
+    uds_accept_task: Option<JoinHandle<()>>,
+    #[cfg(unix)]
+    _uds_guard: Option<UdsSocketGuard>,
     reaper_task: JoinHandle<()>,
     watch_bridge_task: JoinHandle<()>,
     kv_sweeper_task: JoinHandle<()>,
@@ -2166,10 +2325,18 @@ impl QuasarZapServerHandle {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         self.accept_task.abort();
+        #[cfg(unix)]
+        if let Some(ref h) = self.uds_accept_task {
+            h.abort();
+        }
         self.reaper_task.abort();
         self.watch_bridge_task.abort();
         self.kv_sweeper_task.abort();
         let _ = self.accept_task.await;
+        #[cfg(unix)]
+        if let Some(h) = self.uds_accept_task {
+            let _ = h.await;
+        }
         let _ = self.reaper_task.await;
         let _ = self.watch_bridge_task.await;
         let _ = self.kv_sweeper_task.await;
@@ -2237,6 +2404,28 @@ impl QuasarZapServer {
         let bound_addr = listener
             .local_addr()
             .map_err(|e| format!("quasar-zap: local_addr: {e}"))?;
+
+        #[cfg(not(unix))]
+        if cfg.uds_path.is_some() {
+            return Err(
+                "quasar-zap UDS: Unix domain sockets are only supported on Unix platforms".into(),
+            );
+        }
+        #[cfg(unix)]
+        let bound_uds = match cfg.uds_path.as_ref() {
+            Some(path) => {
+                let (uds_listener, inode, owner_uid) = bind_quasar_uds_listener(path).await?;
+                Some((
+                    uds_listener,
+                    owner_uid,
+                    UdsSocketGuard {
+                        path: path.clone(),
+                        inode,
+                    },
+                ))
+            }
+            None => None,
+        };
 
         let rns_router = cfg.rns_router.clone();
         if !rns_router.is_attached() {
@@ -2444,6 +2633,55 @@ impl QuasarZapServer {
             max_outbound_frames: cfg.max_outbound_frames.max(4),
         };
 
+        #[cfg(unix)]
+        let (uds_accept_task, uds_guard) = match bound_uds {
+            Some((uds_listener, owner_uid, guard)) => {
+                let uds_node_id = server_node_id.clone();
+                let uds_adapter = Arc::clone(&adapter);
+                let uds_chain = Arc::clone(&chain);
+                let uds_subs = Arc::clone(&watch_subs);
+                let uds_emitted = Arc::clone(&local_emitted_zxids);
+                let uds_gate = Arc::clone(&apply_gate);
+                let uds_chain_rpc = chain_rpc.clone();
+                let uds_sandbox_rpc = sandbox_rpc.clone();
+                let uds_rns = rns_router.clone();
+                let uds_kv = Arc::clone(&kv_engine);
+                let uds_embedded_kv = Arc::clone(&embedded_kv);
+                let uds_unified_storage = Arc::clone(&unified_storage);
+                let uds_conns = Arc::clone(&active_connections);
+                let uds_next_id = Arc::clone(&next_conn_id);
+                let uds_shutdown = Arc::clone(&shutdown);
+                let uds_notify = Arc::clone(&shutdown_notify);
+                let handle = tokio::spawn(async move {
+                    uds_accept_loop(
+                        uds_listener,
+                        owner_uid,
+                        uds_node_id,
+                        uds_adapter,
+                        uds_chain,
+                        uds_subs,
+                        uds_emitted,
+                        uds_gate,
+                        uds_chain_rpc,
+                        uds_sandbox_rpc,
+                        uds_rns,
+                        uds_kv,
+                        uds_embedded_kv,
+                        uds_unified_storage,
+                        uds_conns,
+                        uds_next_id,
+                        max_conns,
+                        conn_limits,
+                        uds_shutdown,
+                        uds_notify,
+                    )
+                    .await;
+                });
+                (Some(handle), Some(guard))
+            }
+            None => (None, None),
+        };
+
         let accept_task = tokio::spawn(async move {
             accept_loop(
                 listener,
@@ -2473,6 +2711,7 @@ impl QuasarZapServer {
 
         Ok(QuasarZapServerHandle {
             listen_addr: bound_addr,
+            uds_path: cfg.uds_path,
             tls_enabled,
             chain_id: cfg.chain_id,
             validator_mldsa_pub_key_hex,
@@ -2487,6 +2726,10 @@ impl QuasarZapServer {
             shutdown,
             shutdown_notify,
             accept_task,
+            #[cfg(unix)]
+            uds_accept_task,
+            #[cfg(unix)]
+            _uds_guard: uds_guard,
             reaper_task,
             watch_bridge_task,
             kv_sweeper_task,
@@ -2805,6 +3048,114 @@ struct ConnGuard {
     conn_id: u64,
     conns: Arc<AtomicUsize>,
     subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn uds_accept_loop(
+    listener: tokio::net::UnixListener,
+    owner_uid: libc::uid_t,
+    server_node_id: String,
+    adapter: Arc<QuasarTree>,
+    chain: Arc<QuasarChainTracker>,
+    watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
+    local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
+    apply_gate: Arc<AsyncMutex<()>>,
+    chain_rpc: ChainRpcSlot,
+    sandbox_rpc: SandboxRpcSlot,
+    rns_router: RnsRouterSlot,
+    kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
+    embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
+    unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
+    active_connections: Arc<AtomicUsize>,
+    next_conn_id: Arc<AtomicU64>,
+    max_conns: usize,
+    conn_limits: ConnIoLimits,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) {
+    let mut err_backoff = Duration::from_millis(50);
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let accepted = tokio::select! {
+            _ = shutdown_notify.notified() => return,
+            res = listener.accept() => res,
+        };
+        let (stream, _peer) = match accepted {
+            Ok(v) => {
+                err_backoff = Duration::from_millis(50);
+                v
+            }
+            Err(_) => {
+                tokio::select! {
+                    _ = shutdown_notify.notified() => return,
+                    _ = tokio::time::sleep(err_backoff) => {}
+                }
+                err_backoff = (err_backoff * 2).min(Duration::from_millis(500));
+                continue;
+            }
+        };
+        if !peer_cred_matches_uid(&stream, owner_uid) {
+            drop(stream);
+            continue;
+        }
+        if active_connections.load(Ordering::Acquire) >= max_conns {
+            drop(stream);
+            continue;
+        }
+
+        let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+        let node_id = server_node_id.clone();
+        let adapter = Arc::clone(&adapter);
+        let chain = Arc::clone(&chain);
+        let subs = Arc::clone(&watch_subs);
+        let emitted = Arc::clone(&local_emitted_zxids);
+        let gate = Arc::clone(&apply_gate);
+        let chain_rpc_conn = chain_rpc.clone();
+        let sandbox_rpc_conn = sandbox_rpc.clone();
+        let rns_router_conn = rns_router.clone();
+        let kv_engine_conn = Arc::clone(&kv_engine);
+        let embedded_kv_conn = Arc::clone(&embedded_kv);
+        let unified_storage_conn = Arc::clone(&unified_storage);
+        let conns = Arc::clone(&active_connections);
+        let shut = Arc::clone(&shutdown);
+        let shut_notify = Arc::clone(&shutdown_notify);
+
+        conns.fetch_add(1, Ordering::AcqRel);
+        tokio::spawn(async move {
+            let _guard = ConnGuard {
+                conn_id,
+                conns,
+                subs: Arc::clone(&subs),
+            };
+            let peer_identity = crate::ha::zapdb_kv::PeerTenantIdentity::unauthenticated();
+            let (raw_reader, writer) = stream.into_split();
+            serve_connection(
+                conn_id,
+                raw_reader,
+                writer,
+                &node_id,
+                peer_identity,
+                adapter,
+                chain,
+                subs,
+                emitted,
+                gate,
+                chain_rpc_conn,
+                sandbox_rpc_conn,
+                rns_router_conn,
+                kv_engine_conn,
+                embedded_kv_conn,
+                unified_storage_conn,
+                conn_limits,
+                shut,
+                shut_notify,
+            )
+            .await;
+        });
+    }
 }
 
 impl Drop for ConnGuard {
@@ -8201,6 +8552,82 @@ pub(crate) mod tests {
         assert_eq!(resp.status, 503);
 
         handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[test]
+    fn quasar_zap_uds_path_resolution_respects_overrides() {
+        assert_eq!(resolve_quasar_zap_uds_path(Some("0")), None);
+        assert_eq!(resolve_quasar_zap_uds_path(Some("false")), None);
+        assert_eq!(resolve_quasar_zap_uds_path(Some("off")), None);
+        assert_eq!(resolve_quasar_zap_uds_path(Some("none")), None);
+        assert_eq!(
+            resolve_quasar_zap_uds_path(Some("default")),
+            Some(PathBuf::from(DEFAULT_QUASAR_ZAP_UDS_PATH))
+        );
+        assert_eq!(
+            resolve_quasar_zap_uds_path(Some("true")),
+            Some(PathBuf::from(DEFAULT_QUASAR_ZAP_UDS_PATH))
+        );
+        assert_eq!(
+            resolve_quasar_zap_uds_path(Some("/tmp/custom-quasar.zap.sock")),
+            Some(PathBuf::from("/tmp/custom-quasar.zap.sock"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quasar_zap_uds_listener_serves_zap_with_0600_perms_and_peer_cred_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let uds_dir = tempfile::tempdir().unwrap();
+        assert!(uds_parent_dir_writable(uds_dir.path()));
+        let uds_path = uds_dir.path().join("quasar.zap.sock");
+
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-uds-0".into(),
+            uds_path: Some(uds_path.clone()),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        assert_eq!(handle.uds_path.as_deref(), Some(uds_path.as_path()));
+
+        // Verify 0600 socket permissions on disk.
+        let mode = std::fs::symlink_metadata(&uds_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "quasar UDS socket must be chmod 0600");
+
+        // Verify peer_cred_matches_uid accepts our euid and rejects a mismatched UID.
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let my_uid = unsafe { libc::geteuid() };
+        assert!(peer_cred_matches_uid(&a, my_uid));
+        assert!(!peer_cred_matches_uid(&a, my_uid.wrapping_add(1)));
+
+        // Connect over local UDS and complete a live ZAP v2 NodeID handshake + linearizable read.
+        let uds = tokio::net::UnixStream::connect(&uds_path).await.unwrap();
+        let mut client = TestQuasarClient::handshake(uds, "local-uds-client").await;
+        assert_eq!(client.peer_id, "hanzod-uds-0");
+        let (_, ff) = client
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/keeper/feature_flags"}))
+            .await;
+        assert_eq!(ff.Err, ZOK);
+        assert_eq!(B64.decode(ff.Data.unwrap()).unwrap(), vec![0xFF, 0xE0]);
+
+        // TCP listener remains simultaneously active alongside UDS.
+        let tcp = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let tcp_client = TestQuasarClient::handshake(tcp, "tcp-client").await;
+        assert_eq!(tcp_client.peer_id, "hanzod-uds-0");
+
+        drop(client);
+        drop(tcp_client);
+        handle.stop().await;
+        assert!(
+            !uds_path.exists(),
+            "stopping QuasarZapServerHandle must unlink its owned UDS socket"
+        );
         backend.stop().await;
     }
 }

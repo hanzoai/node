@@ -106,16 +106,15 @@ const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // Opt-in so older requesters still receive a single ordinary response.
 const SYNC_WANT_ACK: u16 = 0x4000;
 const SYNC_ACCEPTED: u16 = 0x8000;
-const MAX_POOL_IDLE: Duration = Duration::from_secs(20);
-// Bound idle pooled `:2380` peer sockets to 4 per peer (down from 32) so
-// follower write bursts cannot retain dozens of ESTAB Pure-PQ mTLS sockets.
-// `MSG_HEARTBEAT_REQ` and `MSG_READ_INDEX_REQ` already share 1 `MuxPeerConn`
-// per peer, `MSG_APPEND_REQ` is 1-in-flight via `PeerLimits::append`, and
-// `MSG_SYNC_REQ`/`MSG_SNAPSHOT` serialize via `pull_mu`. Keeping pooled
-// connections for disk/quorum RPCs preserves 100% rolling-upgrade wire
-// compatibility with sequential `0.6.23` peers; once all fleet nodes run
-// concurrent `serve_frame_loop`, `MSG_FORWARD_WRITE_REQ` can share a second
-// `MuxPeerConn` over the same `req_id`-correlated framing with zero wire break.
+const MAX_POOL_IDLE: Duration = Duration::from_secs(300);
+// Bound idle pooled `:2380` peer sockets to 4 per peer for multi-MB snapshot /
+// sync transfers (`MSG_SYNC_REQ`, `MSG_BFT_SYNC_REQ`, `MSG_SNAPSHOT`).
+// Memory-answered control/read RPCs (`MSG_HEARTBEAT_REQ`, `MSG_READ_INDEX_REQ`)
+// share one persistent `MuxPeerConn` per peer (`MuxLane::Control`), and write /
+// BFT consensus RPCs (`MSG_APPEND_REQ`, `MSG_FORWARD_WRITE_REQ`,
+// `MSG_BFT_VOTE_REQ`, `MSG_BFT_COMMIT_REQ`) share a second persistent
+// `MuxPeerConn` per peer (`MuxLane::Write`) so write bursts never thrash the
+// socket pool or head-of-line block heartbeats.
 const PEER_POOL_SIZE: usize = 4;
 const POOL_EVICT_INTERVAL: Duration = Duration::from_secs(5);
 // Idle pooling does not constrain concurrent RPCs. A slow minority must not
@@ -636,7 +635,21 @@ impl MuxPeerConn {
         let handle = tokio::spawn(async move {
             let mut br = BufReader::with_capacity(32 * 1024, rh);
             while let Ok(Some((resp, _))) = read_frame_async(&mut br).await {
-                let tx = reader_conn.pending.lock().unwrap().remove(&resp.req_id);
+                let (tx, empty_after) = {
+                    let mut pending = reader_conn.pending.lock().unwrap();
+                    let tx = pending.remove(&resp.req_id);
+                    (tx, pending.is_empty())
+                };
+                if empty_after && !br.buffer().is_empty() {
+                    // Unsolicited trailing bytes with no other in-flight requests
+                    // spoil the stream framing; mark dead before waking the caller
+                    // so subsequent calls never write into a doomed socket.
+                    reader_conn.dead.store(true, Ordering::Release);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(resp);
+                    }
+                    break;
+                }
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
@@ -720,10 +733,31 @@ fn pooled_conn_is_live(pc: &PooledConn) -> bool {
 
 type MuxPeerSlot = Arc<AsyncMutex<Option<Arc<MuxPeerConn>>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MuxLane {
+    /// Memory-answered control/read RPCs (`MSG_HEARTBEAT_REQ`, `MSG_READ_INDEX_REQ`).
+    Control,
+    /// Write and BFT consensus RPCs (`MSG_APPEND_REQ`, `MSG_FORWARD_WRITE_REQ`,
+    /// `MSG_BFT_VOTE_REQ`, `MSG_BFT_COMMIT_REQ`), isolated from `Control` so
+    /// large appends never head-of-line block heartbeats.
+    Write,
+}
+
+fn mux_lane_for(msg_type: u8) -> Option<MuxLane> {
+    match msg_type {
+        MSG_HEARTBEAT_REQ | MSG_READ_INDEX_REQ => Some(MuxLane::Control),
+        MSG_APPEND_REQ | MSG_FORWARD_WRITE_REQ | MSG_BFT_VOTE_REQ | MSG_BFT_COMMIT_REQ => {
+            Some(MuxLane::Write)
+        }
+        _ => None,
+    }
+}
+
 struct ZapTransport {
     rpc_timeout: Duration,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
     mux_peers: StdMutex<HashMap<String, MuxPeerSlot>>,
+    write_mux_peers: StdMutex<HashMap<String, MuxPeerSlot>>,
     req_seq: AtomicU32,
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,
@@ -835,6 +869,7 @@ impl ZapTransport {
             rpc_timeout,
             pools: StdMutex::new(HashMap::new()),
             mux_peers: StdMutex::new(HashMap::new()),
+            write_mux_peers: StdMutex::new(HashMap::new()),
             req_seq: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             bound_addr: StdMutex::new(None),
@@ -1032,8 +1067,12 @@ impl ZapTransport {
         }
     }
 
-    fn mux_slot(&self, addr: &str) -> MuxPeerSlot {
-        let mut map = self.mux_peers.lock().unwrap();
+    fn mux_slot(&self, lane: MuxLane, addr: &str) -> MuxPeerSlot {
+        let map_lock = match lane {
+            MuxLane::Control => &self.mux_peers,
+            MuxLane::Write => &self.write_mux_peers,
+        };
+        let mut map = map_lock.lock().unwrap();
         Arc::clone(
             map.entry(addr.to_string())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
@@ -1042,11 +1081,12 @@ impl ZapTransport {
 
     async fn get_or_dial_mux(
         &self,
+        lane: MuxLane,
         addr: &str,
         timeout: Duration,
         force_fresh: bool,
     ) -> io::Result<Arc<MuxPeerConn>> {
-        let slot = self.mux_slot(addr);
+        let slot = self.mux_slot(lane, addr);
         let mut guard = tokio::time::timeout(timeout, slot.lock())
             .await
             .map_err(|_| {
@@ -1245,17 +1285,21 @@ impl ZapTransport {
             MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => timeout.min(self.rpc_timeout),
             _ => timeout,
         };
-        // What a peer answers from memory shares one connection. What waits for
-        // its disk, a quorum or a transfer has a connection of its own, so that
-        // nothing waits behind it, a member that answers in order included.
-        if matches!(msg_type, MSG_HEARTBEAT_REQ | MSG_READ_INDEX_REQ) {
+        // Control/read RPCs share `MuxLane::Control` and write/BFT RPCs share a
+        // separate `MuxLane::Write` so write bursts never thrash the `:2380`
+        // pool or head-of-line block heartbeats. Multi-MB snapshot/sync RPCs
+        // stay on dedicated pooled connections below.
+        if let Some(lane) = mux_lane_for(msg_type) {
             for attempt in 0..attempts {
                 let earlier = fate;
                 let started = tokio::time::Instant::now();
                 let deadline = started + timeout;
                 let start_deadline = started + start_budget;
 
-                let mux = match self.get_or_dial_mux(addr, start_budget, attempt > 0).await {
+                let mux = match self
+                    .get_or_dial_mux(lane, addr, start_budget, attempt > 0)
+                    .await
+                {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 };
@@ -1288,7 +1332,9 @@ impl ZapTransport {
                         // we haven't redialed yet, redial once even for `attempts == 1`
                         // (`Fate` is still `NotSent`).
                         if fate == Fate::NotSent && attempt + 1 == attempts {
-                            if let Ok(fresh) = self.get_or_dial_mux(addr, start_budget, true).await
+                            if let Ok(fresh) = self
+                                .get_or_dial_mux(lane, addr, start_budget, true)
+                                .await
                             {
                                 let (tx2, rx2) = oneshot::channel();
                                 fresh.pending.lock().unwrap().insert(req_id, tx2);
@@ -1505,13 +1551,20 @@ impl ZapTransport {
             let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
         }
         self.pools.lock().unwrap().clear();
-        let slots: Vec<MuxPeerSlot> = self
+        let mut slots: Vec<MuxPeerSlot> = self
             .mux_peers
             .lock()
             .unwrap()
             .drain()
             .map(|(_, s)| s)
             .collect();
+        slots.extend(
+            self.write_mux_peers
+                .lock()
+                .unwrap()
+                .drain()
+                .map(|(_, s)| s),
+        );
         for slot in slots {
             if let Some(conn) = slot.lock().await.take() {
                 conn.mark_dead();

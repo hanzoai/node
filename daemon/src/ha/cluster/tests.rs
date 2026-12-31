@@ -3771,7 +3771,7 @@ async fn peer_pool_caps_idle_sockets_and_evicts_closed_peers() {
                             // Brief delay so all 16 burst callers overlap concurrently.
                             tokio::time::sleep(Duration::from_millis(25)).await;
                             let out = ZapFrame {
-                                msg_type: MSG_APPEND_RESP,
+                                msg_type: MSG_SYNC_RESP,
                                 flags: 0,
                                 req_id: req.req_id,
                                 payload: Vec::new(),
@@ -3793,10 +3793,10 @@ async fn peer_pool_caps_idle_sockets_and_evicts_closed_peers() {
         let addr = addr.clone();
         handles.push(tokio::spawn(async move {
             let resp = t
-                .call(&addr, MSG_APPEND_REQ, vec![1], Duration::from_secs(2))
+                .call(&addr, MSG_SYNC_REQ, vec![1], Duration::from_secs(2))
                 .await
-                .expect("append call");
-            assert_eq!(resp.msg_type, MSG_APPEND_RESP);
+                .expect("sync call");
+            assert_eq!(resp.msg_type, MSG_SYNC_RESP);
         }));
     }
     for h in handles {
@@ -3822,6 +3822,121 @@ async fn peer_pool_caps_idle_sockets_and_evicts_closed_peers() {
     assert!(
         t.pools.lock().unwrap().is_empty(),
         "evict_idle_pools must reap all peer-closed sockets"
+    );
+
+    srv.abort();
+    t.close().await;
+}
+
+#[test]
+fn quasar_mux_lane_routing_and_pool_constants() {
+    assert_eq!(PEER_POOL_SIZE, 4);
+    assert!(MAX_POOL_IDLE >= Duration::from_secs(300));
+    assert_eq!(mux_lane_for(MSG_HEARTBEAT_REQ), Some(MuxLane::Control));
+    assert_eq!(mux_lane_for(MSG_READ_INDEX_REQ), Some(MuxLane::Control));
+    assert_eq!(mux_lane_for(MSG_APPEND_REQ), Some(MuxLane::Write));
+    assert_eq!(mux_lane_for(MSG_FORWARD_WRITE_REQ), Some(MuxLane::Write));
+    assert_eq!(mux_lane_for(MSG_BFT_VOTE_REQ), Some(MuxLane::Write));
+    assert_eq!(mux_lane_for(MSG_BFT_COMMIT_REQ), Some(MuxLane::Write));
+    assert_eq!(mux_lane_for(MSG_SYNC_REQ), None);
+    assert_eq!(mux_lane_for(MSG_BFT_SYNC_REQ), None);
+    assert_eq!(mux_lane_for(MSG_SNAPSHOT), None);
+}
+
+#[tokio::test]
+async fn write_and_bft_rpcs_multiplex_on_dedicated_lane_without_blocking_heartbeats() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let srv = tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (rh, wh) = s.into_split();
+            let writer = Arc::new(AsyncMutex::new(wh));
+            tokio::spawn(async move {
+                let mut br = BufReader::new(rh);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let writer = Arc::clone(&writer);
+                    tokio::spawn(async move {
+                        let resp_type = match req.msg_type {
+                            MSG_HEARTBEAT_REQ => MSG_HEARTBEAT_RESP,
+                            MSG_READ_INDEX_REQ => MSG_READ_INDEX_RESP,
+                            MSG_APPEND_REQ => MSG_APPEND_RESP,
+                            MSG_FORWARD_WRITE_REQ => MSG_FORWARD_WRITE_RESP,
+                            MSG_BFT_VOTE_REQ => MSG_BFT_VOTE_RESP,
+                            MSG_BFT_COMMIT_REQ => MSG_BFT_COMMIT_RESP,
+                            other => other,
+                        };
+                        let out = ZapFrame {
+                            msg_type: resp_type,
+                            flags: 0,
+                            req_id: req.req_id,
+                            payload: req.payload,
+                        };
+                        let mut wg = writer.lock().await;
+                        let _ = write_frame_async(&mut *wg, &out).await;
+                    });
+                }
+            });
+        }
+    });
+
+    let t = ZapTransport::new(Duration::from_secs(2));
+    let write_types = [
+        (MSG_APPEND_REQ, MSG_APPEND_RESP),
+        (MSG_FORWARD_WRITE_REQ, MSG_FORWARD_WRITE_RESP),
+        (MSG_BFT_VOTE_REQ, MSG_BFT_VOTE_RESP),
+        (MSG_BFT_COMMIT_REQ, MSG_BFT_COMMIT_RESP),
+    ];
+    let mut handles = Vec::with_capacity(48);
+    for i in 0..32u32 {
+        let t = Arc::clone(&t);
+        let addr = addr.clone();
+        let (req_type, want_resp) = write_types[(i as usize) % write_types.len()];
+        handles.push(tokio::spawn(async move {
+            let payload = i.to_le_bytes().to_vec();
+            let resp = t
+                .call(&addr, req_type, payload.clone(), Duration::from_secs(2))
+                .await
+                .expect("write/bft mux call");
+            assert_eq!(resp.msg_type, want_resp);
+            assert_eq!(resp.payload, payload);
+        }));
+    }
+    for i in 0..16u32 {
+        let t = Arc::clone(&t);
+        let addr = addr.clone();
+        let (req_type, want_resp) = if i % 2 == 0 {
+            (MSG_HEARTBEAT_REQ, MSG_HEARTBEAT_RESP)
+        } else {
+            (MSG_READ_INDEX_REQ, MSG_READ_INDEX_RESP)
+        };
+        handles.push(tokio::spawn(async move {
+            let payload = i.to_be_bytes().to_vec();
+            let resp = t
+                .call(&addr, req_type, payload.clone(), Duration::from_secs(2))
+                .await
+                .expect("control mux call");
+            assert_eq!(resp.msg_type, want_resp);
+            assert_eq!(resp.payload, payload);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "control and write/BFT RPCs must share exactly 2 persistent multiplexed TCP connections"
+    );
+    assert!(
+        t.pools.lock().unwrap().is_empty(),
+        "multiplexed write/BFT RPCs must not touch the dedicated sync socket pool"
     );
 
     srv.abort();

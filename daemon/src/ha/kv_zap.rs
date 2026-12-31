@@ -12,12 +12,16 @@ use crate::ha::quasar_zap::{
     build_pure_pq_client_connector, verify_negotiated_client_tls, QuasarZapTlsConfig,
 };
 use rustls_pki_types::ServerName;
+use sha2::{Digest, Sha256};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
 
 pub const ZAP_KV_MAGIC: &[u8; 4] = b"ZAP\0";
 pub const ZAP_KV_VERSION: u16 = 1;
@@ -769,6 +773,195 @@ impl std::fmt::Display for KvZapError {
     }
 }
 
+const MAX_CACHED_CONNECTORS: usize = 16;
+const MAX_CACHED_PROBE_SESSIONS: usize = 16;
+const MAX_CACHED_PASSWORDS: usize = 16;
+const MAX_PROBE_SESSION_IDLE: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn sample_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TlsFileStamp {
+    cert: Option<FileStamp>,
+    key: Option<FileStamp>,
+    ca: Option<FileStamp>,
+    federated_dir: Option<FileStamp>,
+}
+
+impl TlsFileStamp {
+    fn sample(tls: &QuasarZapTlsConfig) -> Self {
+        Self {
+            cert: tls.cert_path.as_deref().and_then(sample_file_stamp),
+            key: tls.key_path.as_deref().and_then(sample_file_stamp),
+            ca: tls.ca_path.as_deref().and_then(sample_file_stamp),
+            federated_dir: tls.federated_ca_dir.as_deref().and_then(sample_file_stamp),
+        }
+    }
+}
+
+struct CachedConnector {
+    tls: QuasarZapTlsConfig,
+    stamp: TlsFileStamp,
+    connector: TlsConnector,
+    #[allow(dead_code)]
+    builds: u64,
+}
+
+static CONNECTOR_CACHE: OnceLock<StdMutex<Vec<CachedConnector>>> = OnceLock::new();
+
+fn connector_cache() -> &'static StdMutex<Vec<CachedConnector>> {
+    CONNECTOR_CACHE.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+fn cached_connector_builds(tls: &QuasarZapTlsConfig) -> u64 {
+    connector_cache()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.tls == *tls)
+        .map_or(0, |entry| entry.builds)
+}
+
+fn invalidate_cached_connector(tls: &QuasarZapTlsConfig) {
+    if let Ok(mut cache) = connector_cache().lock() {
+        cache.retain(|entry| entry.tls != *tls);
+    }
+}
+
+async fn cached_pure_pq_client_connector(
+    tls: &QuasarZapTlsConfig,
+) -> Result<(TlsConnector, TlsFileStamp), KvZapError> {
+    let stamp = TlsFileStamp::sample(tls);
+    {
+        let cache = connector_cache().lock().unwrap();
+        if let Some(entry) = cache
+            .iter()
+            .find(|entry| entry.tls == *tls && entry.stamp == stamp)
+        {
+            return Ok((entry.connector.clone(), stamp));
+        }
+    }
+
+    let tls_cfg = tls.clone();
+    let connector = tokio::task::spawn_blocking(move || build_pure_pq_client_connector(&tls_cfg))
+        .await
+        .map_err(|e| KvZapError::Misconfigured(format!("kv zap tls builder join: {e}")))?
+        .map_err(KvZapError::Misconfigured)?;
+
+    let mut cache = connector_cache().lock().unwrap();
+    if let Some(existing) = cache.iter_mut().find(|entry| entry.tls == *tls) {
+        existing.stamp = stamp.clone();
+        existing.connector = connector.clone();
+        existing.builds += 1;
+    } else {
+        if cache.len() >= MAX_CACHED_CONNECTORS {
+            cache.remove(0);
+        }
+        cache.push(CachedConnector {
+            tls: tls.clone(),
+            stamp: stamp.clone(),
+            connector: connector.clone(),
+            builds: 1,
+        });
+    }
+    Ok((connector, stamp))
+}
+
+struct CachedPassword {
+    path: PathBuf,
+    stamp: FileStamp,
+    value: String,
+}
+
+static PASSWORD_CACHE: OnceLock<StdMutex<Vec<CachedPassword>>> = OnceLock::new();
+
+fn password_cache() -> &'static StdMutex<Vec<CachedPassword>> {
+    PASSWORD_CACHE.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+async fn read_cached_password_file(path: &Path) -> Option<String> {
+    let stamp = sample_file_stamp(path)?;
+    {
+        let cache = password_cache().lock().unwrap();
+        if let Some(entry) = cache
+            .iter()
+            .find(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            return Some(entry.value.clone());
+        }
+    }
+    let pw_path = path.to_path_buf();
+    let pw = tokio::task::spawn_blocking(move || std::fs::read_to_string(&pw_path))
+        .await
+        .ok()?
+        .ok()?;
+    let trimmed = pw.trim().to_string();
+    let mut cache = password_cache().lock().unwrap();
+    if let Some(existing) = cache.iter_mut().find(|entry| entry.path == path) {
+        existing.stamp = stamp;
+        existing.value = trimmed.clone();
+    } else {
+        if cache.len() >= MAX_CACHED_PASSWORDS {
+            cache.remove(0);
+        }
+        cache.push(CachedPassword {
+            path: path.to_path_buf(),
+            stamp,
+            value: trimmed.clone(),
+        });
+    }
+    Some(trimmed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeSessionKey {
+    cfg: KvZapClientConfig,
+    user: Option<String>,
+    password_digest: Option<[u8; 32]>,
+}
+
+struct CachedProbeSession {
+    session: KvZapSession,
+    tls_stamp: TlsFileStamp,
+    last_used: Instant,
+}
+
+type ProbeSessionSlot = Arc<AsyncMutex<Option<CachedProbeSession>>>;
+
+static PROBE_SESSIONS: OnceLock<StdMutex<Vec<(ProbeSessionKey, ProbeSessionSlot)>>> =
+    OnceLock::new();
+
+fn probe_session_slot(key: ProbeSessionKey) -> ProbeSessionSlot {
+    let store = PROBE_SESSIONS.get_or_init(|| StdMutex::new(Vec::new()));
+    let mut map = store.lock().unwrap();
+    if let Some((_, slot)) = map.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(slot);
+    }
+    if map.len() >= MAX_CACHED_PROBE_SESSIONS {
+        map.remove(0);
+    }
+    let slot = Arc::new(AsyncMutex::new(None));
+    map.push((key, Arc::clone(&slot)));
+    slot
+}
+
+fn sha256_bytes(input: &str) -> [u8; 32] {
+    Sha256::digest(input.as_bytes()).into()
+}
+
 /// Active Pure-PQ mTLS 1.3 binary ZAP KV connection (TLS 1.3 + MLKEM1024 + ML-DSA).
 pub struct KvZapSession {
     stream: TlsStream<TcpStream>,
@@ -776,14 +969,12 @@ pub struct KvZapSession {
 }
 
 impl KvZapSession {
-    /// Establish a verified Pure-PQ mTLS 1.3 connection to a Hanzo KV ZAP listener.
+    /// Establish a verified Pure-PQ mTLS 1.3 connection to a Hanzo KV ZAP listener,
+    /// reusing a cached `TlsConnector` unless certificate files changed on disk or
+    /// a previous handshake failed.
     pub async fn connect(cfg: &KvZapClientConfig, timeout: Duration) -> Result<Self, KvZapError> {
         cfg.validate().map_err(KvZapError::Misconfigured)?;
-        let tls_cfg = cfg.tls.clone();
-        let connector = tokio::task::spawn_blocking(move || build_pure_pq_client_connector(&tls_cfg))
-            .await
-            .map_err(|e| KvZapError::Misconfigured(format!("kv zap tls builder join: {e}")))?
-            .map_err(KvZapError::Misconfigured)?;
+        let (connector, _stamp) = cached_pure_pq_client_connector(&cfg.tls).await?;
         let server_name = ServerName::try_from(cfg.server_name.clone())
             .map_err(|e| KvZapError::Misconfigured(format!("kv zap server_name: {e}")))?;
 
@@ -792,14 +983,20 @@ impl KvZapSession {
                 .await
                 .map_err(|e| KvZapError::Transport(format!("kv zap connect {}: {e}", cfg.addr)))?;
             let _ = tcp.set_nodelay(true);
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| {
-                    KvZapError::Transport(format!("kv zap pure-pq handshake {}: {e}", cfg.addr))
-                })?;
-            verify_negotiated_client_tls(tls.get_ref().1)
-                .map_err(KvZapError::Transport)?;
+            let tls = match connector.connect(server_name, tcp).await {
+                Ok(tls) => tls,
+                Err(e) => {
+                    invalidate_cached_connector(&cfg.tls);
+                    return Err(KvZapError::Transport(format!(
+                        "kv zap pure-pq handshake {}: {e}",
+                        cfg.addr
+                    )));
+                }
+            };
+            if let Err(e) = verify_negotiated_client_tls(tls.get_ref().1) {
+                invalidate_cached_connector(&cfg.tls);
+                return Err(KvZapError::Transport(e));
+            }
             Ok::<_, KvZapError>(tls)
         };
 
@@ -879,7 +1076,9 @@ pub fn parse_role_response(status: u32, val: &ZapKvValue) -> crate::ha::lease_co
     }
 }
 
-/// Verify local KV role over Pure-PQ mTLS 1.3 binary ZAP (`AUTH` + `ROLE`).
+/// Verify local KV role over Pure-PQ mTLS 1.3 binary ZAP (`AUTH` + `ROLE`),
+/// reusing a persistent authenticated [`KvZapSession`] with automatic
+/// reconnect-on-error and mtime-validated `TlsConnector` caching.
 pub async fn verify_kv_zap(
     cfg: &KvZapClientConfig,
     password_file: Option<&Path>,
@@ -891,13 +1090,9 @@ pub async fn verify_kv_zap(
         return Verdict::Unreachable;
     }
     let password = if let Some(path) = password_file {
-        let pw_path = path.to_path_buf();
-        let Ok(Ok(pw)) =
-            tokio::task::spawn_blocking(move || std::fs::read_to_string(&pw_path)).await
-        else {
+        let Some(pw) = read_cached_password_file(path).await else {
             return Verdict::Unreachable;
         };
-        let pw = pw.trim().to_string();
         if user.is_some() && pw.is_empty() {
             return Verdict::Unreachable;
         }
@@ -906,7 +1101,59 @@ pub async fn verify_kv_zap(
         None
     };
 
-    let mut session = match KvZapSession::connect(cfg, timeout).await {
+    if let Err(why) = cfg.validate() {
+        crate::proc::rate_limited_eprintln(
+            "ha.kv.zap.probe",
+            &format!("hanzod ha kv zap probe misconfigured: {why}"),
+        );
+        return Verdict::Misconfigured;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let tls_stamp = TlsFileStamp::sample(&cfg.tls);
+    let key = ProbeSessionKey {
+        cfg: cfg.clone(),
+        user: user.map(ToOwned::to_owned),
+        password_digest: password.as_deref().map(sha256_bytes),
+    };
+    let slot = probe_session_slot(key);
+    let mut guard = match tokio::time::timeout_at(deadline, slot.lock()).await {
+        Ok(g) => g,
+        Err(_) => return Verdict::Unreachable,
+    };
+
+    // Fast path: reuse persistent authenticated session if cert mtime and idle TTL match.
+    if let Some(mut cached) = guard.take() {
+        let fresh_enough = cached.tls_stamp == tls_stamp
+            && cached.last_used.elapsed() <= MAX_PROBE_SESSION_IDLE;
+        if fresh_enough {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let reuse_budget = (timeout / 2)
+                .max(Duration::from_millis(250))
+                .min(remaining);
+            if !reuse_budget.is_zero() {
+                match tokio::time::timeout(reuse_budget, cached.session.command("ROLE", &[])).await
+                {
+                    Ok(Ok((status, val))) => {
+                        if status == 200 {
+                            cached.last_used = Instant::now();
+                            *guard = Some(cached);
+                        }
+                        return parse_role_response(status, &val);
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // Peer dropped or stalled the cached session; reconnect once below.
+                    }
+                }
+            }
+        }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Verdict::Unreachable;
+    }
+    let mut session = match KvZapSession::connect(cfg, remaining).await {
         Ok(s) => s,
         Err(KvZapError::Misconfigured(why)) => {
             crate::proc::rate_limited_eprintln(
@@ -919,14 +1166,32 @@ pub async fn verify_kv_zap(
     };
 
     if let Some(pw) = password.as_deref() {
-        if session.auth(user, pw).await.is_err() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
             return Verdict::Unreachable;
+        }
+        match tokio::time::timeout(remaining, session.auth(user, pw)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return Verdict::Unreachable,
         }
     }
 
-    match session.command("ROLE", &[]).await {
-        Ok((status, val)) => parse_role_response(status, &val),
-        Err(_) => Verdict::Unreachable,
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Verdict::Unreachable;
+    }
+    match tokio::time::timeout(remaining, session.command("ROLE", &[])).await {
+        Ok(Ok((status, val))) => {
+            if status == 200 {
+                *guard = Some(CachedProbeSession {
+                    session,
+                    tls_stamp,
+                    last_used: Instant::now(),
+                });
+            }
+            parse_role_response(status, &val)
+        }
+        Ok(Err(_)) | Err(_) => Verdict::Unreachable,
     }
 }
 
@@ -1079,6 +1344,7 @@ pub(crate) mod tests {
         pub following: Option<String>,
         pub seen_ops: Vec<(String, Vec<String>)>,
         pub force_role_error: Option<String>,
+        pub accepts: u64,
     }
 
     /// Spawn an in-process Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65`) mock Hanzo KV ZAP server
@@ -1096,6 +1362,7 @@ pub(crate) mod tests {
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else { return };
+                st_clone.lock().unwrap().accepts += 1;
                 let acc = acceptor.clone();
                 let st = Arc::clone(&st_clone);
                 let tls_cfg = server_tls.clone();
@@ -1548,5 +1815,192 @@ pub(crate) mod tests {
             password_file: None,
         };
         assert_eq!(plain_probe.verify().await, Verdict::Unreachable);
+    }
+
+    #[tokio::test]
+    async fn kv_zap_caches_connector_and_reuses_persistent_probe_session() {
+        let pki = generate_ephemeral_pure_pq_pki("kv-zap-cache");
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cert_path = dir.path().join("tls.crt");
+        let key_path = dir.path().join("tls.key");
+        let pw_path = dir.path().join("kv.pass");
+        std::fs::write(&ca_path, &pki.ca_cert_pem).unwrap();
+        std::fs::write(&cert_path, &pki.client_cert_pem).unwrap();
+        std::fs::write(&key_path, &pki.client_key_pem).unwrap();
+        std::fs::write(&pw_path, "cache-secret\n").unwrap();
+
+        let server_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem),
+            key_pem: Some(pki.server_key_pem),
+            ca_pem: Some(pki.ca_cert_pem),
+            ..Default::default()
+        };
+        let (addr, st) = spawn_mock_pq_zap_kv(
+            server_tls.clone(),
+            MockZapKvState {
+                master: true,
+                offset: 11,
+                require_auth: Some((Some("probe".into()), "cache-secret".into())),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let cfg = KvZapClientConfig {
+            addr,
+            server_name: "localhost".into(),
+            tls: QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: true,
+                cert_path: Some(cert_path.clone()),
+                key_path: Some(key_path),
+                ca_path: Some(ca_path),
+                ..Default::default()
+            },
+            db: 0,
+        };
+
+        // 3 back-to-back probes must reuse the single cached TlsConnector and persistent session.
+        for _ in 0..3 {
+            assert_eq!(
+                verify_kv_zap(&cfg, Some(&pw_path), Some("probe"), Duration::from_secs(3)).await,
+                Verdict::Primary
+            );
+        }
+        assert_eq!(
+            cached_connector_builds(&cfg.tls),
+            1,
+            "TlsConnector must be built once and cached across probes"
+        );
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(
+                s.accepts, 1,
+                "verify_kv_zap must reuse one persistent Pure-PQ mTLS session"
+            );
+            let auth_count = s.seen_ops.iter().filter(|(op, _)| op == "AUTH").count();
+            let role_count = s.seen_ops.iter().filter(|(op, _)| op == "ROLE").count();
+            assert_eq!(auth_count, 1, "AUTH must run only once on persistent session");
+            assert_eq!(role_count, 3, "all 3 ROLE probes must execute");
+        }
+
+        // Updating cert file size/content invalidates cached TlsConnector + probe session.
+        let mut padded_cert = pki.client_cert_pem.clone();
+        padded_cert.push_str("\n# rotated-marker\n");
+        std::fs::write(&cert_path, &padded_cert).unwrap();
+
+        assert_eq!(
+            verify_kv_zap(&cfg, Some(&pw_path), Some("probe"), Duration::from_secs(3)).await,
+            Verdict::Primary
+        );
+        assert_eq!(
+            cached_connector_builds(&cfg.tls),
+            2,
+            "cert file change must trigger TlsConnector reload"
+        );
+        assert_eq!(
+            st.lock().unwrap().accepts,
+            2,
+            "cert file change must establish a fresh KvZapSession"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_kv_zap_reconnects_automatically_after_peer_disconnect() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let pki = generate_ephemeral_pure_pq_pki("kv-zap-reconnect");
+        let server_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem),
+            key_pem: Some(pki.server_key_pem),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let acceptor = build_pure_pq_server_acceptor(&server_tls).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepts = Arc::new(AtomicU64::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let conn_num = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let acc = acceptor.clone();
+                let tls_cfg = server_tls.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    if verify_negotiated_server_tls(tls.get_ref().1, &tls_cfg).is_err() {
+                        return;
+                    }
+                    // Connection 1 answers one ROLE then closes; connection 2 stays open.
+                    let mut handled = 0u32;
+                    while let Ok(frame) = read_kv_frame(&mut tls).await {
+                        let Ok((_db, op, _args)) = decode_kv_request(&frame) else {
+                            return;
+                        };
+                        if op.eq_ignore_ascii_case("ROLE") {
+                            let resp = encode_kv_response(
+                                200,
+                                &ZapKvValue::Array(vec![
+                                    ZapKvValue::String(b"master".to_vec()),
+                                    ZapKvValue::Int64(1),
+                                    ZapKvValue::Array(vec![]),
+                                ]),
+                            )
+                            .unwrap();
+                            if tls.write_all(&resp).await.is_err() {
+                                return;
+                            }
+                            handled += 1;
+                            if conn_num == 1 && handled == 1 {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = KvZapClientConfig {
+            addr,
+            server_name: "localhost".into(),
+            tls: QuasarZapTlsConfig {
+                enabled: true,
+                require_client_cert: true,
+                cert_pem: Some(pki.client_cert_pem),
+                key_pem: Some(pki.client_key_pem),
+                ca_pem: Some(pki.ca_cert_pem),
+                ..Default::default()
+            },
+            db: 0,
+        };
+
+        assert_eq!(
+            verify_kv_zap(&cfg, None, None, Duration::from_secs(3)).await,
+            Verdict::Primary
+        );
+        // Brief pause so the server's FIN from connection 1 reaches the client socket.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        // Second probe hits dead connection 1 and transparently reconnects on connection 2.
+        assert_eq!(
+            verify_kv_zap(&cfg, None, None, Duration::from_secs(3)).await,
+            Verdict::Primary
+        );
+        // Third probe reuses live connection 2 without opening a third socket.
+        assert_eq!(
+            verify_kv_zap(&cfg, None, None, Duration::from_secs(3)).await,
+            Verdict::Primary
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 }

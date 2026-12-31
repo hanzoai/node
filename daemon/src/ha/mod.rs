@@ -47,9 +47,9 @@ use crate::ha::lease_coordinator::{
 };
 use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle};
 use crate::ha::quasar_zap::{
-    ChainRpcSlot, QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle,
-    QuasarZapTlsConfig, RnsRouterSlot, SandboxRpcSlot, CANONICAL_PQ_CRYPTO_SUITE,
-    CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
+    resolve_quasar_zap_uds_path, ChainRpcSlot, QuasarZapServer, QuasarZapServerConfig,
+    QuasarZapServerHandle, QuasarZapTlsConfig, RnsRouterSlot, SandboxRpcSlot,
+    CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
 use crate::ha::unified_storage::{
@@ -92,6 +92,10 @@ pub struct HaConfig {
     /// directly serving Hanzo Datastore `Coordination::QuasarClient` over `hanzod`'s shared Quasar
     /// consensus backend.
     pub quasar_zap_listen: Option<String>,
+    /// Optional local Unix Domain Socket path (`HANZO_QUASAR_UDS_PATH`, default
+    /// `/run/hanzo/quasar.zap.sock` when parent dir is writable) serving co-located
+    /// same-UID ZAP clients alongside `:9182` Pure-PQ mTLS.
+    pub quasar_zap_uds_path: Option<PathBuf>,
     /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`) config for Quasar ZAP.
     pub quasar_zap_tls: QuasarZapTlsConfig,
     /// Optional deterministic cluster seed for QuasarCert FIPS 204 ML-DSA-65 validator signing.
@@ -255,6 +259,7 @@ impl HaConfig {
                 "adapter": cfg.adapter,
                 "bootstrap_zap_socket": cfg.bootstrap_zap_socket,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
+                "quasar_zap_uds_path": cfg.quasar_zap_uds_path,
                 "embedded_kv_addr": cfg.embedded_kv_addr,
                 "zapdb_endpoint": cfg.zapdb_endpoint,
                 "zapdb_sock": cfg.zapdb_sock,
@@ -452,6 +457,26 @@ impl HaConfig {
                 ha_config_errors.push(
                     "quasar_zap_listen must not bind legacy port :9181; use Pure-PQ Quasar ZAP port :9182"
                         .into(),
+                );
+            }
+        }
+        let quasar_zap_uds_raw = str_opt(
+            &[
+                "HANZO_QUASAR_UDS_PATH",
+                "HANZO_HA_QUASAR_UDS_PATH",
+                "HANZO_HA_QUASAR_ZAP_UDS_PATH",
+            ],
+            "quasar_zap_uds_path",
+        );
+        let quasar_zap_uds_path = if quasar_zap_listen.is_some() {
+            resolve_quasar_zap_uds_path(quasar_zap_uds_raw.as_deref())
+        } else {
+            None
+        };
+        if let Some(ref uds) = quasar_zap_uds_path {
+            if !cfg!(unix) || !uds.is_absolute() {
+                ha_config_errors.push(
+                    "HANZO_QUASAR_UDS_PATH requires an absolute Unix domain socket path".into(),
                 );
             }
         }
@@ -819,6 +844,7 @@ impl HaConfig {
             listen_addr,
             metrics_addr,
             quasar_zap_listen,
+            quasar_zap_uds_path,
             quasar_zap_tls,
             quasar_zap_cluster_seed,
             quasar_zap_chain_id,
@@ -934,6 +960,7 @@ struct RunningHa {
 
 struct QuasarZapRef {
     listen_addr: SocketAddr,
+    uds_path: Option<PathBuf>,
     tls_enabled: bool,
     chain_id: u32,
     validator_mldsa_pub_key_hex: String,
@@ -1273,6 +1300,7 @@ impl Ha {
             sandbox_rpc: self.sandbox_rpc_slot.clone(),
             rns_router: self.rns_router_slot.clone(),
             embedded_kv_password: embedded_kv_password.clone(),
+            uds_path: self.cfg.quasar_zap_uds_path.clone(),
             ..Default::default()
         };
 
@@ -1552,6 +1580,7 @@ impl Ha {
             let m = qz.metrics_fn();
             QuasarZapRef {
                 listen_addr: qz.listen_addr,
+                uds_path: qz.uds_path.clone(),
                 tls_enabled: qz.tls_enabled,
                 chain_id: qz.chain_id,
                 validator_mldsa_pub_key_hex: qz.validator_mldsa_pub_key_hex.clone(),
@@ -1811,6 +1840,7 @@ impl Ha {
                     json!({
                         "running": true,
                         "listen": qz.listen_addr.to_string(),
+                        "uds_path": qz.uds_path.as_ref().map(|p| p.display().to_string()),
                         "protocol": "zap",
                         "pure_pq": true,
                         "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
@@ -3393,6 +3423,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
+            quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
@@ -4512,6 +4543,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
+            quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
@@ -4707,6 +4739,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{gp}"),
             metrics_addr: format!("127.0.0.1:{mp}"),
             quasar_zap_listen: None,
+            quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
             quasar_zap_chain_id: HANZO_NETWORK_CHAIN_ID,
