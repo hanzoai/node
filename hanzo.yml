@@ -1,5 +1,4 @@
-# Hanzo CI/CD — hanzo-chain and hanzod images. Test gate and per-arch release binaries are
-# .hanzo/workflows/cicd.yml, which runs natively on git.hanzo.ai runners; there is no GitHub CI.
+# Hanzo Factory runs the same checks before packaging each native release.
 
 crates:
   - kv
@@ -9,60 +8,14 @@ crates:
   - chain/steward
 
 test:
-  # All locked git dependencies are public. Do not inherit workstation
-  # HTTPS -> SSH rewrites or depend on an interactive SSH agent on CI runners.
-  # Keep the test environment scoped to this gate and leave runner config alone.
-  - name: build
-    run: |
-      set -e
-      bash .hanzo/scripts/check-vm-tools.sh
-      export RUST_TEST_THREADS=2
-      cfg=$(mktemp "${RUNNER_TEMP:-/tmp}/hanzo-node-git.XXXXXX")
-      trap 'rm -f "$cfg"' EXIT
-      export GIT_CONFIG_GLOBAL="$cfg" GIT_CONFIG_NOSYSTEM=1
-      export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0
-      git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/
-      git config --global --add url.https://github.com/.insteadOf git@github.com:
-      cargo build --release --locked
-      test -s target/release/hanzod
-      test -s target/release/hanzo-chain
-      test -s target/release/hanzo-kv
-      # Compilation alone is not a test of the research security boundary or HA proxy invariants.
-      cargo test --release --locked -p hanzod --bin hanzod -- research::tests research::fence
-      cargo test --release --locked -p hanzod --test usage
-      cargo test --release --locked -p hanzod --test p0_failure_matrix -- --test-threads 1
-      cargo test --release --locked -p hanzod --test engine_lifecycle
-      cargo test --release --locked -p hanzod --lib -- ha:: socket::tests vm_node:: cluster:: sync::tests
-      cargo test --manifest-path kv/Cargo.toml
-
-  # A validator that cannot state its own identity cannot join a committee, so
-  # the smoke is: publish a line, then answer for the chain it was issued.
-  - name: smoke
-    run: |
-      set -e
-      d=$(mktemp -d)
-      ./target/release/hanzo-chain --data "$d" --publish > "$d/committee"
-      test -s "$d/committee"
-      ./target/release/hanzo-chain --network mainnet --data "$d" \
-        --committee "$d/committee" --peers 127.0.0.1:9631 \
-        --rpc 127.0.0.1:9630 --mesh 127.0.0.1:9631 &
-      pid=$!
-      trap 'kill $pid 2>/dev/null || true' EXIT
-      for i in $(seq 1 30); do
-        got=$(curl -fsS --max-time 2 -X POST http://127.0.0.1:9630/v1/chain/hanzo/rpc \
-              -H 'content-type: application/json' \
-              -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' 2>/dev/null || true)
-        case "$got" in *0x9063*) echo "hanzo-chain answers for chain 36963"; exit 0;; esac
-        sleep 1
-      done
-      echo "hanzo-chain never answered for its chain" >&2
-      exit 1
+  - name: check
+    run: make check
 
 images:
   - name: hanzo-chain
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/node
+    repo: oci.hanzo.ai/hanzoai/node
     # Both, because the fleet runs both and a single-arch image deploys on half
     # of it. Each is built on a runner of its own architecture.
     platforms: [linux/amd64, linux/arm64]

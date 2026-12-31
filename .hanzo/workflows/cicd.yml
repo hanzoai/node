@@ -29,35 +29,23 @@ permissions:
 env:
   RUSTC_WRAPPER: ""
   CARGO_BUILD_RUSTC_WRAPPER: ""
+  CARGO_BUILD_JOBS: "2"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  GIT_TERMINAL_PROMPT: "0"
 
 jobs:
   gate:
     runs-on: [linux-amd64]
-    # Cold release LTO for the daemon, library and usage test alone took 56m.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
-      - name: Tests
-        run: |
-          set -euo pipefail
-          bash .hanzo/scripts/check-vm-tools.sh
-          bash .hanzo/scripts/test-rust-toolchain.sh
-          . .hanzo/scripts/cargo-env.sh ""
-          # Bound simultaneous 1 GiB VM disk fixtures on a standard runner.
-          export RUST_TEST_THREADS=2
-          # Compilation alone proves neither the research security boundary nor the HA proxy invariants.
-          # libtest ORs the filters. Keep usage unfiltered and link one target at a time.
-          cargo test --release --locked -p hanzod --bin hanzod -- research::tests vm_manager::tests auth::tests engine::tests cluster::read
-          cargo test --release --locked -p hanzod --test usage
-          cargo test --release --locked -p hanzod --test p0_failure_matrix -- --test-threads 1
-          cargo test --release --locked -p hanzod --test engine_lifecycle
-          cargo test --release --locked -p hanzod --lib -- ha:: socket::tests vm_node:: cluster:: sync::tests network_worker:: chain_native_zap:: hardening:: mesh_rns::
-          # Settlement outbox, PoAI receipts, protocol, fault-evidence, and chain genesis gates.
-          cargo test --release --locked -p hanzo-poai
-          cargo test --release --locked -p hanzo-chain
-          cargo test --release --locked -p hanzo-steward
-          cargo test --manifest-path kv/Cargo.toml
+      - run: git init -q .
+      - run: git remote add origin https://factory.hanzo.ai/hanzoai/node.git
+      - name: Fetch the Hanzo Factory commit
+        env:
+          FACTORY_AUTH: 'Authorization: Bearer ${{ github.token }}'
+        run: git -c http.followRedirects=false --config-env=http.https://factory.hanzo.ai/hanzoai/node.git.extraHeader=FACTORY_AUTH fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
+      - run: make check
       - name: Prepare draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -74,8 +62,13 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+      - run: git init -q .
+      - run: git remote add origin https://factory.hanzo.ai/hanzoai/node.git
+      - name: Fetch the Hanzo Factory commit
+        env:
+          FACTORY_AUTH: 'Authorization: Bearer ${{ github.token }}'
+        run: git -c http.followRedirects=false --config-env=http.https://factory.hanzo.ai/hanzoai/node.git.extraHeader=FACTORY_AUTH fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
       - name: Tag matches the daemon crate
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -85,7 +78,7 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: bash .hanzo/scripts/build.sh ${{ matrix.arch }}
+        run: make release-linux ARCH=${{ matrix.arch }}
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -113,8 +106,13 @@ jobs:
       MACOS_SDK_URL: 'https://github.com/phracker/MacOSX-SDKs/releases/download/11.3/MacOSX11.3.sdk.tar.xz'
       MACOS_SDK_SHA256: 'cd4f08a75577145b8f05245a2975f7c81401d75e9535dcffbb879ee1deefcbf4'
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+      - run: git init -q .
+      - run: git remote add origin https://factory.hanzo.ai/hanzoai/node.git
+      - name: Fetch the Hanzo Factory commit
+        env:
+          FACTORY_AUTH: 'Authorization: Bearer ${{ github.token }}'
+        run: git -c http.followRedirects=false --config-env=http.https://factory.hanzo.ai/hanzoai/node.git.extraHeader=FACTORY_AUTH fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
       - name: Tag matches the daemon crate
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -140,7 +138,7 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: bash .hanzo/scripts/build-darwin.sh ${{ matrix.arch }}
+        run: make release-darwin ARCH=${{ matrix.arch }}
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -163,8 +161,13 @@ jobs:
       ZIGBUILD_VERSION: '0.23.0'
       ZIGBUILD_SHA256: 'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+      - run: git init -q .
+      - run: git remote add origin https://factory.hanzo.ai/hanzoai/node.git
+      - name: Fetch the Hanzo Factory commit
+        env:
+          FACTORY_AUTH: 'Authorization: Bearer ${{ github.token }}'
+        run: git -c http.followRedirects=false --config-env=http.https://factory.hanzo.ai/hanzoai/node.git.extraHeader=FACTORY_AUTH fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
       - name: Tag matches the daemon crate
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -186,7 +189,7 @@ jobs:
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: bash .hanzo/scripts/build-windows.sh
+        run: make release-windows
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -198,8 +201,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: [linux-amd64]
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 1 }
+      - run: git init -q .
+      - run: git remote add origin https://factory.hanzo.ai/hanzoai/node.git
+      - name: Fetch the Hanzo Factory commit
+        env:
+          FACTORY_AUTH: 'Authorization: Bearer ${{ github.token }}'
+        run: git -c http.followRedirects=false --config-env=http.https://factory.hanzo.ai/hanzoai/node.git.extraHeader=FACTORY_AUTH fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+      - run: git checkout -q --detach "$GITHUB_SHA"
       - name: Verify required assets and publish the draft
         env:
           GH_PAT: ${{ secrets.GH_PAT }}

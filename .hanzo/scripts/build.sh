@@ -22,9 +22,6 @@ sha=${GITHUB_SHA:?}
 out=$root/dist/$want
 rm -rf "$out"; mkdir -p "$out"
 
-# shellcheck source=cargo-env.sh
-. "$here/cargo-env.sh" ""
-
 # Reproducibility inputs, recorded in the provenance below.
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src"
@@ -38,7 +35,7 @@ case "$ver" in *hanzod*) ;; *) echo "::error::hanzod --version lacks 'hanzod': $
 case "$ver" in *chain=embedded*) ;; *) echo "::error::hanzod --version lacks 'chain=embedded': $ver"; exit 1 ;; esac
 case "$ver" in *--committee*|*"no validators"*) echo "::error::hanzod is the legacy validator: $ver"; exit 1 ;; esac
 
-bash "$here/smoke.sh" ./target/release/hanzo-chain
+cargo test --release --locked -p hanzo-chain --test rpc
 
 for bin in hanzod hanzo-chain; do
   asset=$bin-linux-$want.tar.gz

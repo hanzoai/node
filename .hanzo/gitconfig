@@ -1,0 +1,6 @@
+[url "https://factory.hanzo.ai/hanzoai/"]
+    insteadOf = https://github.com/hanzoai/
+    insteadOf = ssh://git@github.com/hanzoai/
+    insteadOf = git@github.com:hanzoai/
+[http]
+    followRedirects = false

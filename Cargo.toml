@@ -14,6 +14,14 @@ lto = true
 codegen-units = 1
 strip = true
 
+# Keep release assertions and overflow semantics. Link the test binaries
+# independently instead of running whole-program LTO for each harness.
+[profile.ci]
+inherits = "release"
+lto = "off"
+opt-level = 1
+codegen-units = 8
+
 # Match hanzoai/engine's pinned hanzo-ml workspace crates when `--features embedded-engine*` is enabled.
 [patch.crates-io]
 hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }

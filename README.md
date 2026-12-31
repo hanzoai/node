@@ -211,7 +211,7 @@ The lifecycle supervisor (`POST /v1/lifecycle/reconcile` and the background 1s t
 
 The Linux VM gate requires the runner's packaged `mke2fs` (e2fsprogs),
 `systemctl` (systemd), `nft` (nftables) and `unshare` (util-linux). The
-native runner exposes them in `/bin`. Run `bash .hanzo/scripts/check-vm-tools.sh`
+native runner exposes them in `/bin`. Run `make tools`
 before the release build. A missing provider requires an updated runner image.
 
 The tests format temporary regular files, inspect the ext4 superblock and

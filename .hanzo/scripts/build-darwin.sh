@@ -36,9 +36,6 @@ sha=${GITHUB_SHA:?}
 out=$root/dist/darwin-$arch
 rm -rf "$out"; mkdir -p "$out"
 
-# shellcheck source=cargo-env.sh
-. "$here/cargo-env.sh" "$target"
-
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct); export SOURCE_DATE_EPOCH
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src"
 export CARGO_INCREMENTAL=0
