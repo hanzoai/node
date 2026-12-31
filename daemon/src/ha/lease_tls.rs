@@ -14,14 +14,13 @@
 //!   - Zero access to `/registry/*`, `/v1/lifecycle/*`, `/v1/tasks/*`, `/v1/ha/config/*`,
 //!     `/v1/ha/grant`, or raw Kine `:2379`.
 
-use crate::ha::backend::{BackendError, StorageBackend};
-use crate::ha::lease_coordinator::HaWriterLease;
+use crate::ha::backend::StorageBackend;
+use crate::ha::lease;
 use crate::ha::quasar_zap::{
     build_pure_pq_server_acceptor, QuasarZapTlsConfig, CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM,
     CANONICAL_PQ_SIG,
 };
 use crate::ha::zap::configure_low_latency_tcp;
-use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerEntry};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -350,23 +349,6 @@ fn token_matches(token_file: Option<&Path>, bearer: Option<&str>) -> bool {
     bool::from(expected.ct_eq(got))
 }
 
-fn validate_lease_key(key: &str) -> Result<(), (u16, Value)> {
-    if !key.starts_with("/hanzo/ha/")
-        || key.len() <= "/hanzo/ha/".len()
-        || key.len() > 256
-        || key.contains("..")
-        || key
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err((
-            400,
-            json!({"error": "lease key must be a valid path under /hanzo/ha/"}),
-        ));
-    }
-    Ok(())
-}
-
 fn parse_query_str(target: &str, name: &str) -> Option<String> {
     let query = target.split_once('?')?.1;
     for pair in query.split('&') {
@@ -396,62 +378,6 @@ fn percent_decode(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn normalize_service_name(service_hint: Option<&str>, key: &str) -> String {
-    if let Some(s) = service_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let stripped = s
-            .strip_prefix("data.")
-            .or_else(|| s.strip_prefix("service."))
-            .unwrap_or(s);
-        return stripped.to_ascii_lowercase();
-    }
-    key.strip_prefix("/hanzo/ha/")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or("unknown")
-        .to_ascii_lowercase()
-}
-
-async fn maybe_record_transition(
-    state: &ServerState,
-    key: &str,
-    service_hint: Option<&str>,
-    prev: Option<&HaWriterLease>,
-    next: &HaWriterLease,
-    committed_rev: i64,
-) {
-    if key.ends_with("/state") || next.node.trim().is_empty() || next.epoch == 0 {
-        return;
-    }
-    let action = match prev {
-        None => "grant",
-        Some(p) if next.epoch > p.epoch && next.node == p.node => "reacquire",
-        Some(p) if next.epoch > p.epoch || next.node != p.node => "takeover",
-        Some(_) => return,
-    };
-    let bstat = state.backend.role_status();
-    let entry = StateLedgerEntry {
-        timestamp_ms: now_timestamp_ms(),
-        node_id: if bstat.node_id.is_empty() {
-            state.node_id.clone()
-        } else {
-            bstat.node_id
-        },
-        service: normalize_service_name(service_hint, key),
-        key: key.to_string(),
-        action: action.to_string(),
-        epoch: next.epoch,
-        owner: next.node.clone(),
-        addr: next.addr.clone(),
-        quorum_term: bstat.term,
-        quorum_revision: if committed_rev > 0 {
-            committed_rev
-        } else {
-            bstat.current_revision
-        },
-        detail: "via ha/lease-tls".to_string(),
-    };
-    let _ = StateLedger::append(&state.backend, entry).await;
 }
 
 async fn dispatch(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
@@ -485,13 +411,13 @@ async fn dispatch(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
             if !token_matches(state.token_file.as_deref(), req.bearer.as_deref()) {
                 return (401, json!({"error": "invalid or missing lease bearer token"}));
             }
-            handle_create(state, &req.body).await
+            handle_write(state, lease::Write::Create, &req.body).await
         }
         ("POST", "/v1/ha/leases/cas") => {
             if !token_matches(state.token_file.as_deref(), req.bearer.as_deref()) {
                 return (401, json!({"error": "invalid or missing lease bearer token"}));
             }
-            handle_cas(state, &req.body).await
+            handle_write(state, lease::Write::Compare, &req.body).await
         }
         _ => (404, json!({"error": "not found"})),
     }
@@ -501,7 +427,7 @@ async fn handle_get(state: &ServerState, target: &str) -> (u16, Value) {
     let Some(key) = parse_query_str(target, "key") else {
         return (400, json!({"error": "missing required query parameter 'key'"}));
     };
-    if let Err(err) = validate_lease_key(&key) {
+    if let Err(err) = lease::validate_key(&key) {
         return err;
     }
     match state.backend.get(&key, 0, false).await {
@@ -522,154 +448,10 @@ async fn handle_get(state: &ServerState, target: &str) -> (u16, Value) {
     }
 }
 
-async fn handle_create(state: &ServerState, body: &[u8]) -> (u16, Value) {
-    let Ok(req_json) = serde_json::from_slice::<Value>(body) else {
-        return (400, json!({"error": "invalid JSON body"}));
-    };
-    let Some(key) = req_json.get("key").and_then(|v| v.as_str()) else {
-        return (400, json!({"error": "body must include string 'key'"}));
-    };
-    if let Err(err) = validate_lease_key(key) {
-        return err;
-    }
-    let Some(val) = req_json.get("value") else {
-        return (400, json!({"error": "body must include 'value'"}));
-    };
-    let service_hint = req_json.get("service").and_then(|v| v.as_str());
-    let Ok(encoded) = serde_json::to_vec(val) else {
-        return (400, json!({"error": "failed to encode 'value'"}));
-    };
-    match state.backend.create(key, encoded, 0).await {
-        Ok(new_rev) => {
-            if let Ok(lease) = serde_json::from_value::<HaWriterLease>(val.clone()) {
-                maybe_record_transition(state, key, service_hint, None, &lease, new_rev).await;
-            }
-            (
-                200,
-                json!({
-                    "ok": true,
-                    "exists": true,
-                    "mod_rev": new_rev,
-                    "key": key,
-                    "value": val,
-                }),
-            )
-        }
-        Err(BackendError::KeyExists) => {
-            let (exists, mod_rev, cur_val) = match state.backend.get(key, 0, false).await {
-                Ok((_, Some(kv))) => (
-                    true,
-                    kv.mod_revision,
-                    serde_json::from_slice::<Value>(&kv.value).unwrap_or(Value::Null),
-                ),
-                _ => (false, 0, Value::Null),
-            };
-            (
-                409,
-                json!({
-                    "ok": false,
-                    "exists": exists,
-                    "mod_rev": mod_rev,
-                    "key": key,
-                    "value": cur_val,
-                }),
-            )
-        }
-        Err(e) => (503, json!({"error": e.to_string()})),
-    }
-}
-
-async fn handle_cas(state: &ServerState, body: &[u8]) -> (u16, Value) {
-    let Ok(req_json) = serde_json::from_slice::<Value>(body) else {
-        return (400, json!({"error": "invalid JSON body"}));
-    };
-    let Some(key) = req_json.get("key").and_then(|v| v.as_str()) else {
-        return (400, json!({"error": "body must include string 'key'"}));
-    };
-    if let Err(err) = validate_lease_key(key) {
-        return err;
-    }
-    let Some(expected_mod_rev) = req_json.get("expected_mod_rev").and_then(|v| v.as_i64()) else {
-        return (400, json!({"error": "body must include integer 'expected_mod_rev'"}));
-    };
-    let Some(val) = req_json.get("value") else {
-        return (400, json!({"error": "body must include 'value'"}));
-    };
-    let service_hint = req_json.get("service").and_then(|v| v.as_str());
-    let Ok(encoded) = serde_json::to_vec(val) else {
-        return (400, json!({"error": "failed to encode 'value'"}));
-    };
-
-    let next_lease = serde_json::from_value::<HaWriterLease>(val.clone()).ok();
-    let prev_lease = match state.backend.get(key, 0, false).await {
-        Ok((_, Some(kv))) => {
-            let parsed = serde_json::from_slice::<HaWriterLease>(&kv.value).ok();
-            if let (Some(prev), Some(next)) = (&parsed, &next_lease) {
-                if !key.ends_with("/state") && next.epoch < prev.epoch {
-                    return (
-                        409,
-                        json!({
-                            "ok": false,
-                            "exists": true,
-                            "mod_rev": kv.mod_revision,
-                            "key": key,
-                            "error": "stale or regressive epoch",
-                            "value": serde_json::from_slice::<Value>(&kv.value).unwrap_or(Value::Null),
-                        }),
-                    );
-                }
-            }
-            parsed
-        }
-        Ok((_, None)) => None,
-        Err(e) => return (503, json!({"error": e.to_string()})),
-    };
-
-    match state.backend.update(key, encoded, expected_mod_rev, 0).await {
-        Ok((new_rev, _, true)) => {
-            if let Some(next) = &next_lease {
-                maybe_record_transition(
-                    state,
-                    key,
-                    service_hint,
-                    prev_lease.as_ref(),
-                    next,
-                    new_rev,
-                )
-                .await;
-            }
-            (
-                200,
-                json!({
-                    "ok": true,
-                    "exists": true,
-                    "mod_rev": new_rev,
-                    "key": key,
-                    "value": val,
-                }),
-            )
-        }
-        Ok((_, cur_opt, false)) => {
-            let (exists, mod_rev, cur_val) = match cur_opt {
-                Some(kv) => (
-                    true,
-                    kv.mod_revision,
-                    serde_json::from_slice::<Value>(&kv.value).unwrap_or(Value::Null),
-                ),
-                None => (false, 0, Value::Null),
-            };
-            (
-                409,
-                json!({
-                    "ok": false,
-                    "exists": exists,
-                    "mod_rev": mod_rev,
-                    "key": key,
-                    "value": cur_val,
-                }),
-            )
-        }
-        Err(e) => (503, json!({"error": e.to_string()})),
+async fn handle_write(state: &ServerState, op: lease::Write, body: &[u8]) -> (u16, Value) {
+    match lease::write(&state.backend, &state.node_id, "ha/lease-tls", op, body).await {
+        Ok(change) => (200, change.body),
+        Err(response) => response,
     }
 }
 
@@ -833,6 +615,10 @@ mod tests {
         assert_eq!(st, 400);
 
         // 5. Write without Bearer token MUST fail 401.
+        let now = std::time::SystemTime::now();
+        let stamp = |offset: u64| super::super::lease_coordinator::system_time_to_rfc3339(
+            now - Duration::from_secs(2) + Duration::from_secs(offset),
+        );
         let create_body = json!({
             "key": "/hanzo/ha/git/writer",
             "service": "git",
@@ -842,8 +628,8 @@ mod tests {
                 "addr": "10.42.2.50:3030",
                 "epoch": 1,
                 "ttl_seconds": 30,
-                "expires_at": "2099-01-01T00:00:00Z",
-                "updated_at": "2026-12-23T00:00:00Z"
+                "expires_at": stamp(30),
+                "updated_at": stamp(0)
             }
         })
         .to_string();
@@ -888,7 +674,41 @@ mod tests {
         assert_eq!(got["exists"], json!(true));
         assert_eq!(got["value"]["addr"], json!("10.42.2.50:3030"));
 
-        // 8. CAS succeeds on matching mod_rev and rejects stale mod_rev with 409.
+        // A higher epoch cannot evict a live holder. A release belongs
+        // to the exact node, address and epoch that won the grant.
+        let mut release = created["value"].clone();
+        release["updated_at"] = json!(stamp(2));
+        release["expires_at"] = json!(stamp(1));
+        let mut early = release.clone();
+        early["node"] = json!("evo");
+        early["epoch"] = json!(2);
+        early["expires_at"] = json!(stamp(32));
+        let mut mod_rev = mod_rev;
+        for (value, status) in [(early, 409), (release, 200)] {
+            let body = json!({
+                "key": "/hanzo/ha/git/writer",
+                "expected_mod_rev": mod_rev,
+                "value": value,
+            }).to_string();
+            let (st, reply) = http_roundtrip(
+                &mut s,
+                "POST",
+                "/v1/ha/leases/cas",
+                Some("test-pure-pq-lease-secret"),
+                Some(&body),
+            ).await;
+            assert_eq!(st, status);
+            let revision = reply["mod_rev"].as_i64().unwrap();
+            if status == 409 {
+                assert_eq!(revision, mod_rev);
+                assert_eq!(reply["value"], created["value"]);
+            } else {
+                assert!(revision > mod_rev);
+                mod_rev = revision;
+            }
+        }
+
+        // Take over after release and reject stale mod_rev with 409.
         let cas_body = json!({
             "key": "/hanzo/ha/git/writer",
             "service": "git",
@@ -899,8 +719,8 @@ mod tests {
                 "addr": "10.42.1.60:3030",
                 "epoch": 2,
                 "ttl_seconds": 30,
-                "expires_at": "2099-01-01T00:01:00Z",
-                "updated_at": "2026-12-23T00:00:30Z"
+                "expires_at": stamp(32),
+                "updated_at": stamp(2)
             }
         })
         .to_string();

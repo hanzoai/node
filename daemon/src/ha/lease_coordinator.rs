@@ -178,7 +178,7 @@ impl ServiceHaPolicy {
 /// Long enough for a healthy server on a busy disk to answer.
 pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
 /// Lease time kept back from a probe so the renewal can still commit.
-const COMMIT_MARGIN: Duration = Duration::from_secs(2);
+pub(super) const COMMIT_MARGIN: Duration = Duration::from_secs(2);
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// How long a holder whose probe is misconfigured keeps its lease on that alone. Past it the
 /// lease is withheld and lapses: a server that cannot be verified for this long is not a
@@ -2267,7 +2267,7 @@ impl HaWriterLease {
     }
 }
 
-fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
+pub(super) fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
     let s = s.trim().strip_suffix('Z')?;
     let base = s.get(..19)?.as_bytes();
     for (i, &b) in base.iter().enumerate() {
@@ -3537,6 +3537,50 @@ mod tests {
         assert_eq!(votes, ["a"]);
         let members = ["a".into(), "b".into(), "c".into()];
         assert!(eligible("a", "b", 5, &members, &positions).is_err());
+    }
+
+    #[tokio::test]
+    async fn current_revision_does_not_revive_an_expired_sql_epoch() {
+        use crate::ha::lease::{self, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 588, at(-32)).await;
+        let (rev, mut expired) = stored(&store).await.unwrap();
+        expired.updated_at = at(-332);
+        expired.ttl_seconds = 300;
+        let (_, _, written) = store.update(
+            CANONICAL_PG_WRITER_KEY, serde_json::to_vec(&expired).unwrap(), rev, 0,
+        ).await.unwrap();
+        assert!(written);
+        let before = stored(&store).await.unwrap();
+        let submit = |candidate: &HaWriterLease| {
+            let body = serde_json::json!({
+                "key": CANONICAL_PG_WRITER_KEY,
+                "expected_mod_rev": before.0,
+                "value": candidate,
+            });
+            serde_json::to_vec(&body).unwrap()
+        };
+        let mut late = expired.clone();
+        late.updated_at = at(0);
+        late.expires_at = at(300);
+        let body = submit(&late);
+        let failed = lease::write(&store, "a", "test", Write::Compare, &body).await;
+        assert!(matches!(failed, Err((409, _))));
+        assert_eq!(stored(&store).await.unwrap(), before);
+        assert!(StateLedger::read_head(&store).await.unwrap().1.is_none());
+
+        late.epoch += 1;
+        let body = submit(&late);
+        let result = lease::write(&store, "a", "test", Write::Compare, &body).await.unwrap();
+        assert!(result.recorded);
+        let (new_rev, current) = stored(&store).await.unwrap();
+        assert!(new_rev > before.0);
+        assert_eq!(current, late);
+        let (_, head) = StateLedger::read_head(&store).await.unwrap().1.unwrap();
+        assert_eq!(head.height, 1);
+        assert_eq!(head.services[CANONICAL_PG_WRITER_KEY].epoch, 589);
     }
 
     #[tokio::test]
