@@ -350,7 +350,7 @@ async fn append(
         writer_id: writer.to_string(),
         term,
         prev_rev: b.store.current_revision(),
-        prev_term: 0,
+        prev_term: b.store.meta().2,
         records,
     };
     let frame = b.handle_append(&encode_append_req(&req)).await;
@@ -3517,6 +3517,56 @@ async fn failed_snapshot_read_refuses_pull_and_peer_repair() {
     b.stop().await;
 }
 
+#[tokio::test]
+async fn lag_repair_verifies_the_previous_entry_before_extending_the_log() {
+    let a = tempfile::tempdir().unwrap();
+    let writer = open_node(a.path(), "n0").await;
+    let first = tail(3, 1, "/first", "agreed");
+    let second = tail(6, 2, "/second", "two");
+    writer.store.commit_records(&[first.clone(), second]).unwrap();
+    let req = AppendReq {
+        writer_id: "n0".into(),
+        term: 9,
+        prev_rev: 2,
+        prev_term: 6,
+        records: vec![tail(9, 3, "/third", "three")],
+    };
+    let repair = writer.prepare_peer_repair(1, req.clone()).await.unwrap();
+    assert!(repair.snapshot.is_none());
+    let retry = decode_append_req(&repair.append).unwrap();
+    assert_eq!((retry.prev_rev, retry.prev_term), (1, 3));
+    assert_eq!(retry.records.len(), 3);
+
+    for (prefix, accepted) in [
+        (first, true),
+        (tail(4, 1, "/first", "different term"), false),
+        (tail(3, 1, "/first", "different value"), false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let peer = open_node(d.path(), "n1").await;
+        peer.store.commit_records(&[prefix.clone()]).unwrap();
+        let reply = send(&peer, repair.append.clone()).await;
+        assert_eq!(reply.ok, accepted);
+        assert_eq!(value_of(&peer, "/first"), prefix.value);
+        assert_eq!(value_of(&peer, "/second").is_some(), accepted);
+        assert_eq!(value_of(&peer, "/third").is_some(), accepted);
+        assert_eq!(peer.store.current_revision(), if accepted { 3 } else { 1 });
+        StorageBackend::stop(&peer).await;
+    }
+
+    assert!(writer.prepare_peer_repair(-1, req.clone()).await.is_none());
+    assert!(writer.prepare_peer_repair(3, req.clone()).await.is_none());
+    let mut wrong = req.clone();
+    wrong.prev_term = 0;
+    assert!(writer.prepare_peer_repair(1, wrong).await.is_none());
+    writer
+        .store
+        .commit_records(&[tail(9, 3, "/other", "moved")])
+        .unwrap();
+    assert!(writer.prepare_peer_repair(1, req).await.is_none());
+    StorageBackend::stop(&writer).await;
+}
+
 /// A busy disk worker must yield the async worker, and repair must preserve
 /// the original append exactly on snapshot and incremental paths.
 #[test]
@@ -3570,8 +3620,8 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
             } else {
                 assert!(repair.snapshot.is_none());
                 req.prev_rev = 2;
-                req.prev_term = 0;
-                req.records.insert(0, log[2].clone());
+                req.prev_term = log[1].term;
+                req.records.splice(..0, log[1..].iter().cloned());
             }
             assert_eq!(repair.append, encode_append_req(&req));
         }

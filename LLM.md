@@ -4,7 +4,7 @@ Quasar readiness requires quorum, a writer and a successful local writer sync. A
 
 Hanzo Factory uses `make check` with the Hanzo OS compiler. The CI profile inherits release assertions and skips whole-program LTO per test. Native releases keep full LTO. The RPC integration test waits for the child's bound address, issues one chain ID request, and checks shutdown.
 
-At equal revision, heartbeat and election repair use the last entry term held by a live majority. The election term was already learned on heartbeat receipt. A replacement snapshot must still match the majority when applied, and the local log must not have moved.
+At equal revision, heartbeat and election repair use the last entry term held by a live majority. The election term was already learned on heartbeat receipt. A replacement snapshot must still match the majority when applied, and the local log must not have moved. An incremental repair overlaps the follower's last retained entry and checks the previous term before appending.
 
 Native ZAP, the daemon API and the mTLS lease listener share one conditional writer update. A renewal requires the current revision, holder, address and a live epoch with time left to commit. Releasing a grant cannot move it. After expiry only a higher epoch may win. A committed grant with an unconfirmed ledger append returns 503 and reports its revision.
 

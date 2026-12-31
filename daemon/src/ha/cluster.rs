@@ -4257,15 +4257,36 @@ impl QuasarBackend {
     async fn prepare_peer_repair(&self, revision: i64, mut req: AppendReq) -> Option<PeerRepair> {
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
-            let sync = store.sync_payload(revision, false).ok()?;
+            // Include the follower's last entry in the repair. It may be at
+            // the requested height on a different log. Never join a suffix
+            // to an unchecked predecessor just because the heights match.
+            if revision < 0 || revision > req.prev_rev {
+                return None;
+            }
+            let from = (revision - 1).max(0);
+            let sync = store.sync_payload(from, false).ok()?;
+            if sync.current_revision != req.prev_rev {
+                return None;
+            }
             let snapshot = if sync.is_snapshot {
-                Some(encode_snapshot_payload(&sync.snapshot?))
+                let snap = sync.snapshot?;
+                if snap.last_entry_term != req.prev_term {
+                    return None;
+                }
+                Some(encode_snapshot_payload(&snap))
             } else {
                 let mut batch = sync.entries;
+                if batch.last().map_or(0, |entry| entry.term) != req.prev_term {
+                    return None;
+                }
+                req.prev_rev = revision;
+                req.prev_term = if revision == 0 {
+                    0
+                } else {
+                    batch.first().filter(|r| r.revision == revision)?.term
+                };
                 batch.append(&mut req.records);
                 req.records = batch;
-                req.prev_rev = revision;
-                req.prev_term = 0;
                 None
             };
             Some(PeerRepair {
@@ -5671,11 +5692,7 @@ impl QuasarBackend {
                 }),
             };
         }
-        if req.prev_rev == local_rev
-            && local_rev > 0
-            && req.prev_term != 0
-            && req.prev_term != local_last_term
-        {
+        if req.prev_rev == local_rev && local_rev > 0 && req.prev_term != local_last_term {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
                 flags: 0,
