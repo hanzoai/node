@@ -3,7 +3,7 @@
 
 //! Pluggable 1x per-node Unified ZapDB Storage Plane (HIP-1516).
 //!
-//! Unifies all four vertical data workloads on each node behind ONE shared
+//! Unifies all five vertical data workloads on each node behind ONE shared
 //! [`StorageEngine`] (embedded Quasar-replicated ZapDB OR external pluggable
 //! ZapDB daemon via `HANZOD_ZAPDB_ENDPOINT`), ONE bounded [`GroupCommitQueue`]
 //! write coalescer, and ONE Quasar Pure-PQ ZAP replication stream:
@@ -12,10 +12,12 @@
 //! - `0x02` Hanzo SQL MVCC tuples & indexes (`contrib/zap_tam`)
 //! - `0x03` Hanzo Datastore OLAP columnar stripes & S3 tier manifests
 //! - `0x04` Quasar consensus & chain ledger state
+//! - `0x05` PubSub durable ordered streams & consumer groups
 //!
-//! Wire surface (opcodes `304..=308`, pure little-endian binary ZAP, zero JSON):
+//! Wire surface (opcodes `304..=308` KV/batch/scan and `310..=315` PubSub
+//! streams, pure little-endian binary ZAP, zero JSON):
 //! - Local Unix Domain Socket listener (`HANZOD_ZAPDB_SOCK`, default `/run/hanzo/zapdb.sock`
-//!   when enabled) for zero-TLS-overhead co-located SQL and Datastore processes.
+//!   when enabled) for zero-TLS-overhead co-located SQL, Datastore, and PubSub processes.
 //! - Existing Pure-PQ mTLS 1.3 ZAP multiplexer on `:9182` (`quasar_zap.rs`) for
 //!   remote/cross-node Pure-PQ ZAP access (direct `ZAP\0`, `[be32 len][ZAP\0]`,
 //!   and correlated ZAP v2 multiplexed streams).
@@ -31,11 +33,11 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 
 #[cfg(unix)]
@@ -59,6 +61,29 @@ pub const ZAP_MSG_STORE_PUT: u16 = 305;
 pub const ZAP_MSG_STORE_DEL: u16 = 306;
 pub const ZAP_MSG_STORE_BATCH: u16 = 307;
 pub const ZAP_MSG_STORE_SCAN: u16 = 308;
+
+pub const ZAP_MSG_STREAM_APPEND: u16 = 310;
+pub const ZAP_MSG_STREAM_READ: u16 = 311;
+pub const ZAP_MSG_STREAM_ACK: u16 = 312;
+pub const ZAP_MSG_STREAM_TRIM: u16 = 313;
+pub const ZAP_MSG_STREAM_INFO: u16 = 314;
+pub const ZAP_MSG_STREAM_WAIT: u16 = 315;
+#[allow(dead_code)]
+pub const ZAP_MSG_STREAM_SUBSCRIBE: u16 = ZAP_MSG_STREAM_WAIT;
+
+pub const PUBSUB_SUBTAG_META: u8 = 0x00;
+pub const PUBSUB_SUBTAG_MSG: u8 = 0x01;
+pub const PUBSUB_SUBTAG_CONSUMER_ACK: u8 = 0x02;
+
+/// Maximum byte length of a single PubSub stream message payload (`4 MiB`).
+pub const MAX_STREAM_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum messages returned by a single `STREAM_READ` or `STREAM_WAIT` request.
+pub const MAX_STREAM_READ: u32 = 1_024;
+/// Maximum bounded long-poll wait timeout in milliseconds (`30s`).
+pub const MAX_STREAM_WAIT_TIMEOUT_MS: u32 = 30_000;
+
+const MIN_STREAM_MSG_WIRE_LEN: usize = 8 + 8 + 4; // seq + timestamp_ns + payload_len
+const STREAM_NOTIFY_BROADCAST_CAP: usize = 4_096;
 
 pub const STORE_STATUS_OK: u32 = 0;
 pub const STORE_STATUS_NOT_FOUND: u32 = 1;
@@ -96,7 +121,7 @@ const MIN_BATCH_ITEM_WIRE_LEN: usize = 1 + 1 + 4 + 4; // kind + ns + klen + vlen
 const MIN_SCAN_ENTRY_WIRE_LEN: usize = 4 + 4; // klen + vlen
 const MAX_BATCH_DELETE_RETRIES: usize = 3;
 
-// ── Vertical Namespaces (0x01..=0x04) & ACLs ─────────────────────────────────
+// ── Vertical Namespaces (0x01..=0x05) & ACLs ─────────────────────────────────
 
 /// Canonical 1-byte vertical storage namespace prefixes (HIP-1516 §2.1).
 #[repr(u8)]
@@ -110,6 +135,8 @@ pub enum StorageNamespace {
     Datastore = 0x03,
     /// Quasar consensus & chain ledger state.
     Ledger = 0x04,
+    /// PubSub durable ordered streams & consumer groups (`0x05`).
+    PubSub = 0x05,
 }
 
 impl StorageNamespace {
@@ -125,6 +152,7 @@ impl StorageNamespace {
             0x02 => Some(Self::Sql),
             0x03 => Some(Self::Datastore),
             0x04 => Some(Self::Ledger),
+            0x05 => Some(Self::PubSub),
             _ => None,
         }
     }
@@ -136,12 +164,19 @@ impl StorageNamespace {
             Self::Sql => "sql",
             Self::Datastore => "datastore",
             Self::Ledger => "ledger",
+            Self::PubSub => "pubsub",
         }
     }
 
     #[allow(dead_code)]
-    pub const fn all() -> [Self; 4] {
-        [Self::Kv, Self::Sql, Self::Datastore, Self::Ledger]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Kv,
+            Self::Sql,
+            Self::Datastore,
+            Self::Ledger,
+            Self::PubSub,
+        ]
     }
 
     #[inline]
@@ -156,7 +191,7 @@ pub struct NamespaceAcl(u8);
 
 impl NamespaceAcl {
     pub const fn allow_all() -> Self {
-        Self(0x0F)
+        Self(0x1F)
     }
 
     #[allow(dead_code)]
@@ -289,6 +324,262 @@ impl WriteOp {
 pub struct StoreEntry {
     pub key: Vec<u8>,
     pub value: Vec<u8>,
+}
+
+// ── Workload 0x05 PubSub Key/Value Codecs & Live Broadcast Hub ───────────────
+
+/// Ordered stream message returned by `STREAM_READ` (`311`) and `STREAM_WAIT` (`315`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamMessage {
+    pub seq: u64,
+    pub timestamp_ns: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Result of `STREAM_APPEND` (`310`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamAppendResult {
+    pub lsn: u64,
+    pub seq: u64,
+    pub timestamp_ns: u64,
+}
+
+/// Result of `STREAM_ACK` (`312`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamAckResult {
+    pub lsn: u64,
+    pub ack_seq: u64,
+}
+
+/// Result of `STREAM_TRIM` (`313`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamTrimResult {
+    pub lsn: u64,
+    pub deleted_count: u64,
+    pub min_seq: u64,
+}
+
+/// Stream bounds & consumer checkpoint returned by `STREAM_INFO` (`314`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamInfo {
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub msg_count: u64,
+    pub ack_seq: u64,
+}
+
+/// Portable 16-byte LE metadata value stored under `StreamMetaKey`
+/// (`latest_seq_le64 || min_seq_le64`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamMeta {
+    pub latest_seq: u64,
+    pub min_seq: u64,
+}
+
+impl StreamMeta {
+    #[inline]
+    pub const fn msg_count(self) -> u64 {
+        if self.latest_seq == 0 {
+            return 0;
+        }
+        let first = if self.min_seq == 0 { 1 } else { self.min_seq };
+        if first > self.latest_seq {
+            0
+        } else {
+            self.latest_seq - first + 1
+        }
+    }
+
+    #[inline]
+    pub fn encode_le(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&self.latest_seq.to_le_bytes());
+        out[8..16].copy_from_slice(&self.min_seq.to_le_bytes());
+        out
+    }
+
+    pub fn decode_le(raw: &[u8]) -> Result<Self, StorageError> {
+        if raw.len() != 16 {
+            return Err(StorageError::Internal(format!(
+                "corrupt StreamMeta length {}, expected 16",
+                raw.len()
+            )));
+        }
+        Ok(Self {
+            latest_seq: u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]),
+            min_seq: u64::from_le_bytes([
+                raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+            ]),
+        })
+    }
+}
+
+/// Canonical 18-byte `StreamMetaKey`: `0x05 || 0x00 || stream_id(16B)`.
+#[inline]
+pub fn encode_stream_meta_key(stream_id: [u8; 16]) -> [u8; 18] {
+    let mut out = [0u8; 18];
+    out[0] = StorageNamespace::PubSub.as_byte();
+    out[1] = PUBSUB_SUBTAG_META;
+    out[2..18].copy_from_slice(&stream_id);
+    out
+}
+
+/// Canonical 26-byte BE-sortable `StreamMsgKey`:
+/// `0x05 || 0x01 || stream_id(16B) || seq_be64(8B)`.
+#[inline]
+pub fn encode_stream_msg_key(stream_id: [u8; 16], seq: u64) -> [u8; 26] {
+    let mut out = [0u8; 26];
+    out[0] = StorageNamespace::PubSub.as_byte();
+    out[1] = PUBSUB_SUBTAG_MSG;
+    out[2..18].copy_from_slice(&stream_id);
+    out[18..26].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Exclusive 18-byte upper bound immediately after all messages for `stream_id`.
+#[inline]
+pub fn encode_stream_msg_upper_bound(stream_id: [u8; 16]) -> [u8; 18] {
+    let mut upper = [0u8; 18];
+    upper[0] = StorageNamespace::PubSub.as_byte();
+    upper[1] = PUBSUB_SUBTAG_MSG;
+    upper[2..18].copy_from_slice(&stream_id);
+    for b in upper.iter_mut().rev() {
+        if *b < 0xFF {
+            *b += 1;
+            break;
+        }
+        *b = 0;
+    }
+    upper
+}
+
+/// Decodes a 26-byte `StreamMsgKey` into `(stream_id, seq)`.
+pub fn decode_stream_msg_key(raw: &[u8]) -> Result<([u8; 16], u64), StorageError> {
+    if raw.len() != 26
+        || raw[0] != StorageNamespace::PubSub.as_byte()
+        || raw[1] != PUBSUB_SUBTAG_MSG
+    {
+        return Err(StorageError::Internal(format!(
+            "corrupt StreamMsgKey (len={})",
+            raw.len()
+        )));
+    }
+    let mut sid = [0u8; 16];
+    sid.copy_from_slice(&raw[2..18]);
+    let seq = u64::from_be_bytes([
+        raw[18], raw[19], raw[20], raw[21], raw[22], raw[23], raw[24], raw[25],
+    ]);
+    Ok((sid, seq))
+}
+
+/// Canonical 34-byte `ConsumerAckKey`: `0x05 || 0x02 || stream_id(16B) || consumer_id(16B)`.
+#[inline]
+pub fn encode_consumer_ack_key(stream_id: [u8; 16], consumer_id: [u8; 16]) -> [u8; 34] {
+    let mut out = [0u8; 34];
+    out[0] = StorageNamespace::PubSub.as_byte();
+    out[1] = PUBSUB_SUBTAG_CONSUMER_ACK;
+    out[2..18].copy_from_slice(&stream_id);
+    out[18..34].copy_from_slice(&consumer_id);
+    out
+}
+
+#[inline]
+fn encode_stream_msg_value(timestamp_ns: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&timestamp_ns.to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_stream_msg_value(raw: &[u8]) -> Result<(u64, Vec<u8>), StorageError> {
+    if raw.len() < 8 {
+        return Err(StorageError::Internal(format!(
+            "corrupt stream message value length {}",
+            raw.len()
+        )));
+    }
+    let ts = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    Ok((ts, raw[8..].to_vec()))
+}
+
+fn decode_consumer_ack_value(raw: &[u8]) -> Result<u64, StorageError> {
+    if raw.len() != 8 {
+        return Err(StorageError::Internal(format!(
+            "corrupt consumer ack length {}, expected 8",
+            raw.len()
+        )));
+    }
+    Ok(u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]))
+}
+
+#[inline]
+fn now_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[inline]
+fn normalize_stream_read_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        MAX_STREAM_READ
+    } else {
+        limit.min(MAX_STREAM_READ)
+    }
+}
+
+fn validate_stream_payload(payload: &[u8]) -> Result<(), StorageError> {
+    if payload.len() > MAX_STREAM_PAYLOAD_BYTES {
+        return Err(StorageError::InvalidArgument(format!(
+            "stream payload length {} exceeds maximum {MAX_STREAM_PAYLOAD_BYTES}",
+            payload.len()
+        )));
+    }
+    Ok(())
+}
+
+/// In-process real-time broadcast hub woken by both local `STREAM_APPEND` commits
+/// and Quasar `HZQ2` follower apply events so `STREAM_WAIT` subscribers on ANY node
+/// wake in `<1ms` with zero polling.
+pub struct StreamNotifyHub {
+    tx: broadcast::Sender<([u8; 16], u64)>,
+}
+
+impl StreamNotifyHub {
+    pub fn new() -> Self {
+        let (tx, _rx) = broadcast::channel(STREAM_NOTIFY_BROADCAST_CAP);
+        Self { tx }
+    }
+
+    #[inline]
+    pub fn notify(&self, stream_id: [u8; 16], seq: u64) {
+        let _ = self.tx.send((stream_id, seq));
+    }
+
+    #[inline]
+    pub fn subscribe(&self) -> broadcast::Receiver<([u8; 16], u64)> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for StreamNotifyHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for StreamNotifyHub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamNotifyHub")
+            .field("receivers", &self.tx.receiver_count())
+            .finish()
+    }
 }
 
 // ── Order-Preserving Namespace Key Codec ─────────────────────────────────────
@@ -458,6 +749,11 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<Vec<StoreEntry>, StorageError>;
 
     async fn flush(&self) -> Result<u64, StorageError>;
+
+    /// Optionally attaches a background watcher that forwards replicated Quasar `HZQ2`
+    /// `0x05 PubSub` message commits into `hub` so follower `STREAM_WAIT` subscribers
+    /// wake in `<1ms`.
+    fn spawn_pubsub_watcher(&self, _hub: Weak<StreamNotifyHub>) {}
 }
 
 // ── EmbeddedZapDbEngine (wraps hanzod's shared Quasar ZapDB StorageBackend) ──
@@ -669,6 +965,47 @@ impl StorageEngine for EmbeddedZapDbEngine {
         let rev = self.backend.current_revision().await?;
         Ok(rev.max(0) as u64)
     }
+
+    fn spawn_pubsub_watcher(&self, hub: Weak<StreamNotifyHub>) {
+        let backend = Arc::clone(&self.backend);
+        tokio::spawn(async move {
+            let start = namespace_prefix_str(StorageNamespace::PubSub);
+            let end = namespace_end_str(StorageNamespace::PubSub);
+            loop {
+                if hub.upgrade().is_none() {
+                    return;
+                }
+                let watch = backend.watch_with_range(0, &start, &end).await;
+                if watch.error.is_some() {
+                    return;
+                }
+                let mut rx = watch.events;
+                let mut saw_any = false;
+                while let Some(batch) = rx.recv().await {
+                    saw_any = true;
+                    let Some(live_hub) = hub.upgrade() else {
+                        return;
+                    };
+                    for ev in batch.events {
+                        if ev.delete {
+                            continue;
+                        }
+                        if let Ok(raw_key) =
+                            decode_namespaced_key(StorageNamespace::PubSub, &ev.kv.key)
+                        {
+                            if let Ok((stream_id, seq)) = decode_stream_msg_key(&raw_key) {
+                                live_hub.notify(stream_id, seq);
+                            }
+                        }
+                    }
+                }
+                if !saw_any || hub.upgrade().is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
 }
 
 // ── Bounded Group-Commit Write Coalescer (GroupCommitQueue) ──────────────────
@@ -725,16 +1062,80 @@ struct PendingCommit {
 
 enum CommitMsg {
     Write(PendingCommit),
+    StreamAppend {
+        stream_id: [u8; 16],
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<StreamAppendResult, StorageError>>,
+    },
+    StreamAck {
+        stream_id: [u8; 16],
+        consumer_id: [u8; 16],
+        seq: u64,
+        reply: oneshot::Sender<Result<StreamAckResult, StorageError>>,
+    },
+    StreamTrim {
+        stream_id: [u8; 16],
+        min_seq: u64,
+        reply: oneshot::Sender<Result<StreamTrimResult, StorageError>>,
+    },
     Flush(oneshot::Sender<Result<u64, StorageError>>),
 }
 
-/// Bounded group-commit write coalescer unifying concurrent writes across all four
-/// namespaces (`0x01` KV, `0x02` SQL, `0x03` Datastore, `0x04` Ledger) into single
-/// atomic batch commits with one durability barrier per batch window.
+enum BatchItem {
+    Write(PendingCommit),
+    StreamAppend {
+        stream_id: [u8; 16],
+        payload: Vec<u8>,
+        reply: oneshot::Sender<Result<StreamAppendResult, StorageError>>,
+    },
+    StreamAck {
+        stream_id: [u8; 16],
+        consumer_id: [u8; 16],
+        seq: u64,
+        reply: oneshot::Sender<Result<StreamAckResult, StorageError>>,
+    },
+}
+
+impl BatchItem {
+    fn op_count(&self) -> usize {
+        match self {
+            Self::Write(w) => w.ops.len(),
+            Self::StreamAppend { .. } => 2,
+            Self::StreamAck { .. } => 1,
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Write(w) => w.approx_bytes,
+            Self::StreamAppend { payload, .. } => payload.len().saturating_add(64),
+            Self::StreamAck { .. } => 64,
+        }
+    }
+}
+
+enum BatchWaiter {
+    Write(oneshot::Sender<Result<u64, StorageError>>),
+    StreamAppend {
+        seq: u64,
+        timestamp_ns: u64,
+        reply: oneshot::Sender<Result<StreamAppendResult, StorageError>>,
+    },
+    StreamAck {
+        ack_seq: u64,
+        reply: oneshot::Sender<Result<StreamAckResult, StorageError>>,
+    },
+}
+
+/// Bounded group-commit write coalescer unifying concurrent writes across all five
+/// namespaces (`0x01` KV, `0x02` SQL, `0x03` Datastore, `0x04` Ledger, `0x05` PubSub)
+/// into single atomic batch commits with one durability & Quasar `HZQ2` replication
+/// barrier per batch window.
 pub struct GroupCommitQueue {
     engine: Arc<dyn StorageEngine>,
     tx: mpsc::Sender<CommitMsg>,
     stats: Arc<GroupCommitStats>,
+    hub: Arc<StreamNotifyHub>,
 }
 
 impl GroupCommitQueue {
@@ -746,14 +1147,18 @@ impl GroupCommitQueue {
         let linger = cfg.linger;
         let (tx, rx) = mpsc::channel::<CommitMsg>(depth);
         let stats = Arc::new(GroupCommitStats::default());
+        let hub = Arc::new(StreamNotifyHub::new());
+        engine.spawn_pubsub_watcher(Arc::downgrade(&hub));
 
         let worker_engine = Arc::clone(&engine);
         let worker_stats = Arc::clone(&stats);
+        let worker_hub = Arc::clone(&hub);
         tokio::spawn(async move {
             run_group_commit_worker(
                 worker_engine,
                 rx,
                 worker_stats,
+                worker_hub,
                 max_batch_ops,
                 max_batch_bytes,
                 linger,
@@ -761,7 +1166,12 @@ impl GroupCommitQueue {
             .await;
         });
 
-        Self { engine, tx, stats }
+        Self {
+            engine,
+            tx,
+            stats,
+            hub,
+        }
     }
 
     pub fn stats(&self) -> GroupCommitStatsSnapshot {
@@ -779,6 +1189,190 @@ impl GroupCommitQueue {
     pub fn inner(&self) -> &Arc<dyn StorageEngine> {
         &self.engine
     }
+
+    #[allow(dead_code)]
+    pub fn stream_hub(&self) -> &Arc<StreamNotifyHub> {
+        &self.hub
+    }
+
+    /// Atomically appends `payload` to durable ordered stream `stream_id` through the
+    /// bounded group-commit & Quasar `HZQ2` replication pipeline.
+    pub async fn stream_append(
+        &self,
+        stream_id: [u8; 16],
+        payload: Vec<u8>,
+    ) -> Result<StreamAppendResult, StorageError> {
+        validate_stream_payload(&payload)?;
+        self.stats
+            .submitted_requests
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats.submitted_ops.fetch_add(2, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(CommitMsg::StreamAppend {
+                stream_id,
+                payload,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| StorageError::Unavailable("group-commit queue closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| StorageError::Unavailable("group-commit worker stopped".into()))?
+    }
+
+    /// Reads ordered messages with `seq > after_seq`, bounded by `MAX_STREAM_READ = 1024`.
+    pub async fn stream_read(
+        &self,
+        stream_id: [u8; 16],
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<StreamMessage>, StorageError> {
+        let Some(start_seq) = after_seq.checked_add(1) else {
+            return Ok(Vec::new());
+        };
+        let eff_limit = normalize_stream_read_limit(limit);
+        let start = encode_stream_msg_key(stream_id, start_seq);
+        let end = encode_stream_msg_upper_bound(stream_id);
+        let entries = self
+            .engine
+            .scan_range(StorageNamespace::PubSub, &start, &end, eff_limit)
+            .await?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (_, seq) = decode_stream_msg_key(&entry.key)?;
+            let (timestamp_ns, payload) = decode_stream_msg_value(&entry.value)?;
+            out.push(StreamMessage {
+                seq,
+                timestamp_ns,
+                payload,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Monotonically advances consumer ACK checkpoint to `max(existing, seq)`.
+    pub async fn stream_ack(
+        &self,
+        stream_id: [u8; 16],
+        consumer_id: [u8; 16],
+        seq: u64,
+    ) -> Result<StreamAckResult, StorageError> {
+        self.stats
+            .submitted_requests
+            .fetch_add(1, Ordering::Relaxed);
+        self.stats.submitted_ops.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(CommitMsg::StreamAck {
+                stream_id,
+                consumer_id,
+                seq,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| StorageError::Unavailable("group-commit queue closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| StorageError::Unavailable("group-commit worker stopped".into()))?
+    }
+
+    /// Deletes all messages `< min_seq` and updates `StreamMetaKey` monotonically.
+    pub async fn stream_trim(
+        &self,
+        stream_id: [u8; 16],
+        min_seq: u64,
+    ) -> Result<StreamTrimResult, StorageError> {
+        self.stats
+            .submitted_requests
+            .fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(CommitMsg::StreamTrim {
+                stream_id,
+                min_seq,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| StorageError::Unavailable("group-commit queue closed".into()))?;
+        reply_rx
+            .await
+            .map_err(|_| StorageError::Unavailable("group-commit worker stopped".into()))?
+    }
+
+    /// Returns stream bounds (`min_seq`, `max_seq`, `msg_count`) and optional consumer `ack_seq`.
+    pub async fn stream_info(
+        &self,
+        stream_id: [u8; 16],
+        consumer_id: Option<[u8; 16]>,
+    ) -> Result<StreamInfo, StorageError> {
+        let mk = encode_stream_meta_key(stream_id);
+        let meta = match self.engine.get(StorageNamespace::PubSub, &mk).await? {
+            Some(raw) => StreamMeta::decode_le(&raw)?,
+            None => StreamMeta::default(),
+        };
+        let ack_seq = match consumer_id {
+            Some(cid) => {
+                let ak = encode_consumer_ack_key(stream_id, cid);
+                match self.engine.get(StorageNamespace::PubSub, &ak).await? {
+                    Some(raw) => decode_consumer_ack_value(&raw)?,
+                    None => 0,
+                }
+            }
+            None => 0,
+        };
+        Ok(StreamInfo {
+            min_seq: meta.min_seq,
+            max_seq: meta.latest_seq,
+            msg_count: meta.msg_count(),
+            ack_seq,
+        })
+    }
+
+    /// Bounded long-poll subscribe/wait (up to `MAX_STREAM_WAIT_TIMEOUT_MS = 30_000`)
+    /// waking in `<1ms` on local `STREAM_APPEND` OR Quasar `HZQ2` follower apply.
+    pub async fn stream_wait(
+        &self,
+        stream_id: [u8; 16],
+        after_seq: u64,
+        limit: u32,
+        timeout_ms: u32,
+    ) -> Result<Vec<StreamMessage>, StorageError> {
+        if after_seq == u64::MAX {
+            return Ok(Vec::new());
+        }
+        let clamped_ms = timeout_ms.min(MAX_STREAM_WAIT_TIMEOUT_MS);
+        // Subscribe BEFORE initial read so no append can slip between check and sleep.
+        let mut rx = self.hub.subscribe();
+        let initial = self.stream_read(stream_id, after_seq, limit).await?;
+        if !initial.is_empty() || clamped_ms == 0 {
+            return Ok(initial);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(u64::from(clamped_ms));
+        loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Ok((sid, seq))) => {
+                    if sid != stream_id || seq <= after_seq {
+                        continue;
+                    }
+                    let msgs = self.stream_read(stream_id, after_seq, limit).await?;
+                    if !msgs.is_empty() {
+                        return Ok(msgs);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    let msgs = self.stream_read(stream_id, after_seq, limit).await?;
+                    if !msgs.is_empty() {
+                        return Ok(msgs);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
+                    return self.stream_read(stream_id, after_seq, limit).await;
+                }
+            }
+        }
+    }
 }
 
 impl fmt::Debug for GroupCommitQueue {
@@ -789,10 +1383,110 @@ impl fmt::Debug for GroupCommitQueue {
     }
 }
 
+async fn execute_stream_trim(
+    engine: &Arc<dyn StorageEngine>,
+    stream_id: [u8; 16],
+    min_seq: u64,
+) -> Result<StreamTrimResult, StorageError> {
+    let mk = encode_stream_meta_key(stream_id);
+    let Some(raw_meta) = engine.get(StorageNamespace::PubSub, &mk).await? else {
+        return Ok(StreamTrimResult {
+            lsn: engine.flush().await?,
+            deleted_count: 0,
+            min_seq: 0,
+        });
+    };
+    let mut meta = StreamMeta::decode_le(&raw_meta)?;
+    if meta.latest_seq == 0 {
+        return Ok(StreamTrimResult {
+            lsn: engine.flush().await?,
+            deleted_count: 0,
+            min_seq: 0,
+        });
+    }
+
+    let effective_min = meta
+        .min_seq
+        .max(min_seq.min(meta.latest_seq.saturating_add(1)));
+
+    let mut total_deleted = 0u64;
+    let mut last_lsn = 0u64;
+    if min_seq > 0 {
+        let mut cursor_start = encode_stream_msg_key(stream_id, 0);
+        let range_end = encode_stream_msg_key(stream_id, min_seq);
+        let chunk_limit =
+            (MAX_STORE_BATCH_OPS.saturating_sub(1)).min(MAX_STORE_SCAN_LIMIT as usize) as u32;
+        loop {
+            let entries = engine
+                .scan_range(
+                    StorageNamespace::PubSub,
+                    &cursor_start,
+                    &range_end,
+                    chunk_limit,
+                )
+                .await?;
+            if entries.is_empty() {
+                break;
+            }
+            let fetched = entries.len();
+            let last_seq = decode_stream_msg_key(&entries[fetched - 1].key)?.1;
+            let mut del_ops = Vec::with_capacity(fetched + 1);
+            for entry in entries {
+                del_ops.push(WriteOp::Delete {
+                    ns: StorageNamespace::PubSub,
+                    key: entry.key,
+                });
+            }
+            let is_final = fetched < chunk_limit as usize;
+            if is_final {
+                meta.min_seq = effective_min;
+                del_ops.push(WriteOp::Put {
+                    ns: StorageNamespace::PubSub,
+                    key: mk.to_vec(),
+                    value: meta.encode_le().to_vec(),
+                });
+            }
+            last_lsn = engine.write_batch(del_ops).await?;
+            total_deleted = total_deleted.saturating_add(fetched as u64);
+            if is_final {
+                return Ok(StreamTrimResult {
+                    lsn: last_lsn,
+                    deleted_count: total_deleted,
+                    min_seq: effective_min,
+                });
+            }
+            let Some(next_seq) = last_seq.checked_add(1) else {
+                break;
+            };
+            cursor_start = encode_stream_msg_key(stream_id, next_seq);
+        }
+    }
+
+    if effective_min != meta.min_seq {
+        meta.min_seq = effective_min;
+        last_lsn = engine
+            .write_batch(vec![WriteOp::Put {
+                ns: StorageNamespace::PubSub,
+                key: mk.to_vec(),
+                value: meta.encode_le().to_vec(),
+            }])
+            .await?;
+    } else if last_lsn == 0 {
+        last_lsn = engine.flush().await?;
+    }
+
+    Ok(StreamTrimResult {
+        lsn: last_lsn,
+        deleted_count: total_deleted,
+        min_seq: effective_min,
+    })
+}
+
 async fn run_group_commit_worker(
     engine: Arc<dyn StorageEngine>,
     mut rx: mpsc::Receiver<CommitMsg>,
     stats: Arc<GroupCommitStats>,
+    hub: Arc<StreamNotifyHub>,
     max_batch_ops: usize,
     max_batch_bytes: usize,
     linger: Duration,
@@ -808,78 +1502,344 @@ async fn run_group_commit_worker(
             },
         };
 
-        let first_commit = match first {
+        let first_item = match first {
             CommitMsg::Flush(reply) => {
                 let res = engine.flush().await;
                 let _ = reply.send(res);
                 continue;
             }
-            CommitMsg::Write(w) => w,
+            CommitMsg::StreamTrim {
+                stream_id,
+                min_seq,
+                reply,
+            } => {
+                let res = execute_stream_trim(&engine, stream_id, min_seq).await;
+                stats.committed_batches.fetch_add(1, Ordering::AcqRel);
+                if let Ok(r) = &res {
+                    stats
+                        .committed_ops
+                        .fetch_add(r.deleted_count.saturating_add(1), Ordering::AcqRel);
+                } else {
+                    stats.failed_batches.fetch_add(1, Ordering::AcqRel);
+                }
+                let _ = reply.send(res);
+                continue;
+            }
+            CommitMsg::Write(w) => BatchItem::Write(w),
+            CommitMsg::StreamAppend {
+                stream_id,
+                payload,
+                reply,
+            } => BatchItem::StreamAppend {
+                stream_id,
+                payload,
+                reply,
+            },
+            CommitMsg::StreamAck {
+                stream_id,
+                consumer_id,
+                seq,
+                reply,
+            } => BatchItem::StreamAck {
+                stream_id,
+                consumer_id,
+                seq,
+                reply,
+            },
         };
 
-        let mut ops = first_commit.ops;
-        let mut total_bytes = first_commit.approx_bytes;
-        let mut waiters = vec![first_commit.reply];
+        let mut total_ops = first_item.op_count();
+        let mut total_bytes = first_item.approx_bytes();
+        let mut items = vec![first_item];
         let mut trailing_flushes: Vec<oneshot::Sender<Result<u64, StorageError>>> = Vec::new();
 
         // 1. Synchronously drain any already-queued concurrent writes up to batch limits.
-        while ops.len() < max_batch_ops && total_bytes < max_batch_bytes {
+        while total_ops < max_batch_ops && total_bytes < max_batch_bytes {
             match rx.try_recv() {
-                Ok(CommitMsg::Write(next)) => {
-                    if !ops.is_empty()
-                        && (ops.len().saturating_add(next.ops.len()) > max_batch_ops
-                            || total_bytes.saturating_add(next.approx_bytes) > max_batch_bytes)
-                    {
-                        carry = Some(CommitMsg::Write(next));
-                        break;
-                    }
-                    total_bytes = total_bytes.saturating_add(next.approx_bytes);
-                    ops.extend(next.ops);
-                    waiters.push(next.reply);
-                }
                 Ok(CommitMsg::Flush(reply)) => {
                     trailing_flushes.push(reply);
                     break;
+                }
+                Ok(trim @ CommitMsg::StreamTrim { .. }) => {
+                    carry = Some(trim);
+                    break;
+                }
+                Ok(msg) => {
+                    let next = match msg {
+                        CommitMsg::Write(w) => BatchItem::Write(w),
+                        CommitMsg::StreamAppend {
+                            stream_id,
+                            payload,
+                            reply,
+                        } => BatchItem::StreamAppend {
+                            stream_id,
+                            payload,
+                            reply,
+                        },
+                        CommitMsg::StreamAck {
+                            stream_id,
+                            consumer_id,
+                            seq,
+                            reply,
+                        } => BatchItem::StreamAck {
+                            stream_id,
+                            consumer_id,
+                            seq,
+                            reply,
+                        },
+                        CommitMsg::Flush(_) | CommitMsg::StreamTrim { .. } => unreachable!(),
+                    };
+                    if !items.is_empty()
+                        && (total_ops.saturating_add(next.op_count()) > max_batch_ops
+                            || total_bytes.saturating_add(next.approx_bytes()) > max_batch_bytes)
+                    {
+                        carry = Some(match next {
+                            BatchItem::Write(w) => CommitMsg::Write(w),
+                            BatchItem::StreamAppend {
+                                stream_id,
+                                payload,
+                                reply,
+                            } => CommitMsg::StreamAppend {
+                                stream_id,
+                                payload,
+                                reply,
+                            },
+                            BatchItem::StreamAck {
+                                stream_id,
+                                consumer_id,
+                                seq,
+                                reply,
+                            } => CommitMsg::StreamAck {
+                                stream_id,
+                                consumer_id,
+                                seq,
+                                reply,
+                            },
+                        });
+                        break;
+                    }
+                    total_ops = total_ops.saturating_add(next.op_count());
+                    total_bytes = total_bytes.saturating_add(next.approx_bytes());
+                    items.push(next);
                 }
                 Err(_) => break,
             }
         }
 
-        // 2. If the batch has room and no explicit flush barrier arrived, linger briefly
-        //    so concurrent writers from other namespaces coalesce into one atomic commit.
+        // 2. If the batch has room and no barrier arrived, linger briefly so concurrent
+        //    writers across KV/SQL/Datastore/Ledger/PubSub coalesce into one atomic commit.
         if carry.is_none()
             && trailing_flushes.is_empty()
             && !linger.is_zero()
-            && ops.len() < max_batch_ops
+            && total_ops < max_batch_ops
             && total_bytes < max_batch_bytes
         {
             let deadline = Instant::now() + linger;
-            while ops.len() < max_batch_ops && total_bytes < max_batch_bytes {
+            while total_ops < max_batch_ops && total_bytes < max_batch_bytes {
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
-                    Ok(Some(CommitMsg::Write(next))) => {
-                        if !ops.is_empty()
-                            && (ops.len().saturating_add(next.ops.len()) > max_batch_ops
-                                || total_bytes.saturating_add(next.approx_bytes) > max_batch_bytes)
-                        {
-                            carry = Some(CommitMsg::Write(next));
-                            break;
-                        }
-                        total_bytes = total_bytes.saturating_add(next.approx_bytes);
-                        ops.extend(next.ops);
-                        waiters.push(next.reply);
-                    }
                     Ok(Some(CommitMsg::Flush(reply))) => {
                         trailing_flushes.push(reply);
                         break;
+                    }
+                    Ok(Some(trim @ CommitMsg::StreamTrim { .. })) => {
+                        carry = Some(trim);
+                        break;
+                    }
+                    Ok(Some(msg)) => {
+                        let next = match msg {
+                            CommitMsg::Write(w) => BatchItem::Write(w),
+                            CommitMsg::StreamAppend {
+                                stream_id,
+                                payload,
+                                reply,
+                            } => BatchItem::StreamAppend {
+                                stream_id,
+                                payload,
+                                reply,
+                            },
+                            CommitMsg::StreamAck {
+                                stream_id,
+                                consumer_id,
+                                seq,
+                                reply,
+                            } => BatchItem::StreamAck {
+                                stream_id,
+                                consumer_id,
+                                seq,
+                                reply,
+                            },
+                            CommitMsg::Flush(_) | CommitMsg::StreamTrim { .. } => unreachable!(),
+                        };
+                        if !items.is_empty()
+                            && (total_ops.saturating_add(next.op_count()) > max_batch_ops
+                                || total_bytes.saturating_add(next.approx_bytes())
+                                    > max_batch_bytes)
+                        {
+                            carry = Some(match next {
+                                BatchItem::Write(w) => CommitMsg::Write(w),
+                                BatchItem::StreamAppend {
+                                    stream_id,
+                                    payload,
+                                    reply,
+                                } => CommitMsg::StreamAppend {
+                                    stream_id,
+                                    payload,
+                                    reply,
+                                },
+                                BatchItem::StreamAck {
+                                    stream_id,
+                                    consumer_id,
+                                    seq,
+                                    reply,
+                                } => CommitMsg::StreamAck {
+                                    stream_id,
+                                    consumer_id,
+                                    seq,
+                                    reply,
+                                },
+                            });
+                            break;
+                        }
+                        total_ops = total_ops.saturating_add(next.op_count());
+                        total_bytes = total_bytes.saturating_add(next.approx_bytes());
+                        items.push(next);
                     }
                     Ok(None) | Err(_) => break,
                 }
             }
         }
 
+        // Materialize all coalesced items (including atomic per-stream seq assignment)
+        // into one `Vec<WriteOp>` committed as a single Quasar `HZQ2` batch.
+        let mut ops: Vec<WriteOp> = Vec::with_capacity(total_ops);
+        let mut waiters: Vec<BatchWaiter> = Vec::with_capacity(items.len());
+        let mut dirty_metas: HashMap<[u8; 16], StreamMeta> = HashMap::new();
+        let mut dirty_acks: HashMap<([u8; 16], [u8; 16]), u64> = HashMap::new();
+        let mut wakeups: HashMap<[u8; 16], u64> = HashMap::new();
+
+        for item in items {
+            match item {
+                BatchItem::Write(w) => {
+                    ops.extend(w.ops);
+                    waiters.push(BatchWaiter::Write(w.reply));
+                }
+                BatchItem::StreamAppend {
+                    stream_id,
+                    payload,
+                    reply,
+                } => {
+                    let loaded_meta = if let Some(&m) = dirty_metas.get(&stream_id) {
+                        Ok(m)
+                    } else {
+                        let mk = encode_stream_meta_key(stream_id);
+                        match engine.get(StorageNamespace::PubSub, &mk).await {
+                            Ok(Some(raw)) => StreamMeta::decode_le(&raw),
+                            Ok(None) => Ok(StreamMeta::default()),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    let mut meta = match loaded_meta {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    };
+                    let Some(next_seq) = meta.latest_seq.checked_add(1) else {
+                        let _ = reply.send(Err(StorageError::Internal(
+                            "stream sequence overflow".into(),
+                        )));
+                        continue;
+                    };
+                    meta.latest_seq = next_seq;
+                    if meta.min_seq == 0 {
+                        meta.min_seq = 1;
+                    }
+                    dirty_metas.insert(stream_id, meta);
+                    let timestamp_ns = now_unix_ns();
+                    ops.push(WriteOp::Put {
+                        ns: StorageNamespace::PubSub,
+                        key: encode_stream_msg_key(stream_id, next_seq).to_vec(),
+                        value: encode_stream_msg_value(timestamp_ns, &payload),
+                    });
+                    let entry = wakeups.entry(stream_id).or_insert(0);
+                    if next_seq > *entry {
+                        *entry = next_seq;
+                    }
+                    waiters.push(BatchWaiter::StreamAppend {
+                        seq: next_seq,
+                        timestamp_ns,
+                        reply,
+                    });
+                }
+                BatchItem::StreamAck {
+                    stream_id,
+                    consumer_id,
+                    seq,
+                    reply,
+                } => {
+                    let pair = (stream_id, consumer_id);
+                    let loaded_ack = if let Some(&cur) = dirty_acks.get(&pair) {
+                        Ok(cur)
+                    } else {
+                        let ak = encode_consumer_ack_key(stream_id, consumer_id);
+                        match engine.get(StorageNamespace::PubSub, &ak).await {
+                            Ok(Some(raw)) => decode_consumer_ack_value(&raw),
+                            Ok(None) => Ok(0),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    let cur = match loaded_ack {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    };
+                    let effective = cur.max(seq);
+                    if effective > cur {
+                        dirty_acks.insert(pair, effective);
+                    }
+                    waiters.push(BatchWaiter::StreamAck {
+                        ack_seq: effective,
+                        reply,
+                    });
+                }
+            }
+        }
+
+        for (stream_id, meta) in dirty_metas {
+            ops.push(WriteOp::Put {
+                ns: StorageNamespace::PubSub,
+                key: encode_stream_meta_key(stream_id).to_vec(),
+                value: meta.encode_le().to_vec(),
+            });
+        }
+        for ((stream_id, consumer_id), ack_seq) in dirty_acks {
+            ops.push(WriteOp::Put {
+                ns: StorageNamespace::PubSub,
+                key: encode_consumer_ack_key(stream_id, consumer_id).to_vec(),
+                value: ack_seq.to_le_bytes().to_vec(),
+            });
+        }
+
+        if waiters.is_empty() {
+            if !trailing_flushes.is_empty() {
+                let flush_res = engine.flush().await;
+                for reply in trailing_flushes {
+                    let _ = reply.send(flush_res.clone());
+                }
+            }
+            continue;
+        }
+
         let op_count = ops.len() as u64;
         let waiter_count = waiters.len() as u64;
-        let res = engine.write_batch(ops).await;
+        let res = if ops.is_empty() {
+            engine.flush().await
+        } else {
+            engine.write_batch(ops).await
+        };
 
         stats.committed_batches.fetch_add(1, Ordering::AcqRel);
         if res.is_ok() {
@@ -889,12 +1849,52 @@ async fn run_group_commit_worker(
                     .coalesced_requests
                     .fetch_add(waiter_count, Ordering::AcqRel);
             }
+            for (stream_id, seq) in wakeups {
+                hub.notify(stream_id, seq);
+            }
         } else {
             stats.failed_batches.fetch_add(1, Ordering::AcqRel);
         }
 
-        for reply in waiters {
-            let _ = reply.send(res.clone());
+        match &res {
+            Ok(lsn) => {
+                for waiter in waiters {
+                    match waiter {
+                        BatchWaiter::Write(reply) => {
+                            let _ = reply.send(Ok(*lsn));
+                        }
+                        BatchWaiter::StreamAppend {
+                            seq,
+                            timestamp_ns,
+                            reply,
+                        } => {
+                            let _ = reply.send(Ok(StreamAppendResult {
+                                lsn: *lsn,
+                                seq,
+                                timestamp_ns,
+                            }));
+                        }
+                        BatchWaiter::StreamAck { ack_seq, reply } => {
+                            let _ = reply.send(Ok(StreamAckResult { lsn: *lsn, ack_seq }));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                for waiter in waiters {
+                    match waiter {
+                        BatchWaiter::Write(reply) => {
+                            let _ = reply.send(Err(err.clone()));
+                        }
+                        BatchWaiter::StreamAppend { reply, .. } => {
+                            let _ = reply.send(Err(err.clone()));
+                        }
+                        BatchWaiter::StreamAck { reply, .. } => {
+                            let _ = reply.send(Err(err.clone()));
+                        }
+                    }
+                }
+            }
         }
 
         if !trailing_flushes.is_empty() {
@@ -1105,9 +2105,12 @@ impl ExternalZapDbClient {
         server_name: String,
         tls: QuasarZapTlsConfig,
     ) -> Result<Self, StorageError> {
-        if !tls.is_enabled() {
+        let has_client_cert = (tls.cert_pem.is_some() || tls.cert_path.is_some())
+            && (tls.key_pem.is_some() || tls.key_path.is_some());
+        let has_ca = tls.ca_pem.is_some() || tls.ca_path.is_some() || tls.has_federated_cas();
+        if !tls.is_enabled() || !has_client_cert || !has_ca {
             return Err(StorageError::InvalidArgument(
-                "zap+pq:// external ZapDB client requires Pure-PQ mTLS 1.3 credentials".into(),
+                "zap+pq:// external ZapDB client requires full Pure-PQ mTLS 1.3 credentials (client cert/key + CA)".into(),
             ));
         }
         ServerName::try_from(server_name.clone()).map_err(|e| {
@@ -1211,13 +2214,22 @@ impl ExternalZapDbClient {
     }
 
     async fn round_trip(&self, req_frame: &[u8]) -> Result<StoreResponse, StorageError> {
+        self.round_trip_with_timeout(req_frame, self.io_timeout)
+            .await
+    }
+
+    async fn round_trip_with_timeout(
+        &self,
+        req_frame: &[u8],
+        timeout: Duration,
+    ) -> Result<StoreResponse, StorageError> {
         let mut guard = self.conn.lock().await;
         for attempt in 0..2 {
             if guard.is_none() {
                 *guard = Some(self.connect().await?);
             }
             let conn = guard.as_mut().expect("connection established");
-            let io_res = tokio::time::timeout(self.io_timeout, async {
+            let io_res = tokio::time::timeout(timeout, async {
                 match conn {
                     #[cfg(unix)]
                     ClientConn::Unix(s) => exchange_direct_frame(s, req_frame).await,
@@ -1244,6 +2256,136 @@ impl ExternalZapDbClient {
         Err(StorageError::Unavailable(
             "zapdb rpc failed after reconnect".into(),
         ))
+    }
+
+    #[allow(dead_code)]
+    pub async fn stream_append(
+        &self,
+        stream_id: [u8; 16],
+        payload: &[u8],
+    ) -> Result<StreamAppendResult, StorageError> {
+        let frame = encode_stream_append_req(stream_id, payload)?;
+        let resp = self.round_trip(&frame).await?;
+        if resp.status == STORE_STATUS_OK {
+            let (seq, timestamp_ns) = decode_stream_append_body(&resp.body)?;
+            Ok(StreamAppendResult {
+                lsn: resp.lsn,
+                seq,
+                timestamp_ns,
+            })
+        } else {
+            Err(StorageError::from_status_code(
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn stream_read(
+        &self,
+        stream_id: [u8; 16],
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<StreamMessage>, StorageError> {
+        let frame = encode_stream_read_req(stream_id, after_seq, limit)?;
+        let resp = self.round_trip(&frame).await?;
+        if resp.status == STORE_STATUS_OK {
+            decode_stream_messages(&resp.body)
+        } else {
+            Err(StorageError::from_status_code(
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn stream_ack(
+        &self,
+        stream_id: [u8; 16],
+        consumer_id: [u8; 16],
+        seq: u64,
+    ) -> Result<StreamAckResult, StorageError> {
+        let frame = encode_stream_ack_req(stream_id, consumer_id, seq)?;
+        let resp = self.round_trip(&frame).await?;
+        if resp.status == STORE_STATUS_OK {
+            let ack_seq = decode_stream_ack_body(&resp.body)?;
+            Ok(StreamAckResult {
+                lsn: resp.lsn,
+                ack_seq,
+            })
+        } else {
+            Err(StorageError::from_status_code(
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn stream_trim(
+        &self,
+        stream_id: [u8; 16],
+        min_seq: u64,
+    ) -> Result<StreamTrimResult, StorageError> {
+        let frame = encode_stream_trim_req(stream_id, min_seq)?;
+        let resp = self.round_trip(&frame).await?;
+        if resp.status == STORE_STATUS_OK {
+            let (deleted_count, eff_min) = decode_stream_trim_body(&resp.body)?;
+            Ok(StreamTrimResult {
+                lsn: resp.lsn,
+                deleted_count,
+                min_seq: eff_min,
+            })
+        } else {
+            Err(StorageError::from_status_code(
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn stream_info(
+        &self,
+        stream_id: [u8; 16],
+        consumer_id: Option<[u8; 16]>,
+    ) -> Result<StreamInfo, StorageError> {
+        let frame = encode_stream_info_req(stream_id, consumer_id)?;
+        let resp = self.round_trip(&frame).await?;
+        if resp.status == STORE_STATUS_OK {
+            decode_stream_info_body(&resp.body)
+        } else {
+            Err(StorageError::from_status_code(
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn stream_wait(
+        &self,
+        stream_id: [u8; 16],
+        after_seq: u64,
+        limit: u32,
+        timeout_ms: u32,
+    ) -> Result<Vec<StreamMessage>, StorageError> {
+        let clamped_ms = timeout_ms.min(MAX_STREAM_WAIT_TIMEOUT_MS);
+        let frame = encode_stream_wait_req(stream_id, after_seq, limit, clamped_ms)?;
+        let wait_timeout = self
+            .io_timeout
+            .max(Duration::from_millis(u64::from(clamped_ms)) + Duration::from_secs(5));
+        let resp = self.round_trip_with_timeout(&frame, wait_timeout).await?;
+        if resp.status == STORE_STATUS_OK {
+            decode_stream_messages(&resp.body)
+        } else {
+            Err(StorageError::from_status_code(
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            ))
+        }
     }
 }
 
@@ -1366,14 +2508,17 @@ impl StorageEngine for ExternalZapDbClient {
     }
 }
 
-// ── Binary ZAP 304..=308 Codec (Zero JSON, Strict Bounds/DoS Checks) ─────────
+// ── Binary ZAP 304..=308 & 310..=315 Codec (Zero JSON, Strict Bounds/DoS Checks)
 
 #[inline]
 pub const fn is_unified_store_op(op: u16) -> bool {
-    matches!(op, ZAP_MSG_STORE_GET..=ZAP_MSG_STORE_SCAN)
+    matches!(
+        op,
+        ZAP_MSG_STORE_GET..=ZAP_MSG_STORE_SCAN | ZAP_MSG_STREAM_APPEND..=ZAP_MSG_STREAM_WAIT
+    )
 }
 
-/// Returns `true` when `raw` begins with a valid binary ZAP storage frame (`304..=308`).
+/// Returns `true` when `raw` begins with a valid binary ZAP storage frame (`304..=308`, `310..=315`).
 #[inline]
 pub fn is_unified_store_frame(raw: &[u8]) -> bool {
     if raw.len() < ZAP_STORE_HEADER_SIZE || &raw[0..4] != ZAP_STORE_MAGIC {
@@ -1413,6 +2558,34 @@ pub enum StoreRequest {
         start: Vec<u8>,
         end: Vec<u8>,
         limit: u32,
+    },
+    StreamAppend {
+        stream_id: [u8; 16],
+        payload: Vec<u8>,
+    },
+    StreamRead {
+        stream_id: [u8; 16],
+        after_seq: u64,
+        limit: u32,
+    },
+    StreamAck {
+        stream_id: [u8; 16],
+        consumer_id: [u8; 16],
+        seq: u64,
+    },
+    StreamTrim {
+        stream_id: [u8; 16],
+        min_seq: u64,
+    },
+    StreamInfo {
+        stream_id: [u8; 16],
+        consumer_id: Option<[u8; 16]>,
+    },
+    StreamWait {
+        stream_id: [u8; 16],
+        after_seq: u64,
+        limit: u32,
+        timeout_ms: u32,
     },
 }
 
@@ -1677,6 +2850,99 @@ pub fn encode_store_scan_range_req(
     Ok(out)
 }
 
+pub fn encode_stream_append_req(
+    stream_id: [u8; 16],
+    payload: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    validate_stream_payload(payload)?;
+    let total = ZAP_STORE_HEADER_SIZE
+        .checked_add(20)
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or_else(|| StorageError::Protocol("stream_append frame overflow".into()))?;
+    let mut out = Vec::with_capacity(total);
+    write_store_header(&mut out, ZAP_MSG_STREAM_APPEND, total)?;
+    out.extend_from_slice(&stream_id);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub fn encode_stream_read_req(
+    stream_id: [u8; 16],
+    after_seq: u64,
+    limit: u32,
+) -> Result<Vec<u8>, StorageError> {
+    let total = ZAP_STORE_HEADER_SIZE + 28;
+    let mut out = Vec::with_capacity(total);
+    write_store_header(&mut out, ZAP_MSG_STREAM_READ, total)?;
+    out.extend_from_slice(&stream_id);
+    out.extend_from_slice(&after_seq.to_le_bytes());
+    out.extend_from_slice(&limit.to_le_bytes());
+    Ok(out)
+}
+
+pub fn encode_stream_ack_req(
+    stream_id: [u8; 16],
+    consumer_id: [u8; 16],
+    seq: u64,
+) -> Result<Vec<u8>, StorageError> {
+    let total = ZAP_STORE_HEADER_SIZE + 40;
+    let mut out = Vec::with_capacity(total);
+    write_store_header(&mut out, ZAP_MSG_STREAM_ACK, total)?;
+    out.extend_from_slice(&stream_id);
+    out.extend_from_slice(&consumer_id);
+    out.extend_from_slice(&seq.to_le_bytes());
+    Ok(out)
+}
+
+pub fn encode_stream_trim_req(stream_id: [u8; 16], min_seq: u64) -> Result<Vec<u8>, StorageError> {
+    let total = ZAP_STORE_HEADER_SIZE + 24;
+    let mut out = Vec::with_capacity(total);
+    write_store_header(&mut out, ZAP_MSG_STREAM_TRIM, total)?;
+    out.extend_from_slice(&stream_id);
+    out.extend_from_slice(&min_seq.to_le_bytes());
+    Ok(out)
+}
+
+pub fn encode_stream_info_req(
+    stream_id: [u8; 16],
+    consumer_id: Option<[u8; 16]>,
+) -> Result<Vec<u8>, StorageError> {
+    let total = ZAP_STORE_HEADER_SIZE + 36;
+    let mut out = Vec::with_capacity(total);
+    write_store_header(&mut out, ZAP_MSG_STREAM_INFO, total)?;
+    out.extend_from_slice(&stream_id);
+    match consumer_id {
+        Some(cid) => {
+            out.push(1u8);
+            out.extend_from_slice(&[0u8; 3]);
+            out.extend_from_slice(&cid);
+        }
+        None => {
+            out.push(0u8);
+            out.extend_from_slice(&[0u8; 3]);
+            out.extend_from_slice(&[0u8; 16]);
+        }
+    }
+    Ok(out)
+}
+
+pub fn encode_stream_wait_req(
+    stream_id: [u8; 16],
+    after_seq: u64,
+    limit: u32,
+    timeout_ms: u32,
+) -> Result<Vec<u8>, StorageError> {
+    let total = ZAP_STORE_HEADER_SIZE + 32;
+    let mut out = Vec::with_capacity(total);
+    write_store_header(&mut out, ZAP_MSG_STREAM_WAIT, total)?;
+    out.extend_from_slice(&stream_id);
+    out.extend_from_slice(&after_seq.to_le_bytes());
+    out.extend_from_slice(&limit.to_le_bytes());
+    out.extend_from_slice(&timeout_ms.min(MAX_STREAM_WAIT_TIMEOUT_MS).to_le_bytes());
+    Ok(out)
+}
+
 pub fn decode_store_request(frame: &[u8]) -> Result<StoreRequest, StorageError> {
     let (msg_type, total) = parse_store_header(frame)?;
     if frame.len() != total {
@@ -1898,6 +3164,134 @@ pub fn decode_store_request(frame: &[u8]) -> Result<StoreRequest, StorageError> 
                 ))),
             }
         }
+        ZAP_MSG_STREAM_APPEND => {
+            if body.len() < 20 {
+                return Err(StorageError::Protocol(
+                    "truncated stream_append body".into(),
+                ));
+            }
+            let mut stream_id = [0u8; 16];
+            stream_id.copy_from_slice(&body[0..16]);
+            let plen = u32::from_le_bytes([body[16], body[17], body[18], body[19]]) as usize;
+            if 20usize.checked_add(plen) != Some(body.len()) {
+                return Err(StorageError::Protocol(
+                    "stream_append payload length does not match frame body".into(),
+                ));
+            }
+            let payload = &body[20..20 + plen];
+            validate_stream_payload(payload)?;
+            Ok(StoreRequest::StreamAppend {
+                stream_id,
+                payload: payload.to_vec(),
+            })
+        }
+        ZAP_MSG_STREAM_READ => {
+            if body.len() != 28 {
+                return Err(StorageError::Protocol(format!(
+                    "invalid stream_read body length {}, expected 28",
+                    body.len()
+                )));
+            }
+            let mut stream_id = [0u8; 16];
+            stream_id.copy_from_slice(&body[0..16]);
+            let after_seq = u64::from_le_bytes([
+                body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23],
+            ]);
+            let limit = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
+            Ok(StoreRequest::StreamRead {
+                stream_id,
+                after_seq,
+                limit,
+            })
+        }
+        ZAP_MSG_STREAM_ACK => {
+            if body.len() != 40 {
+                return Err(StorageError::Protocol(format!(
+                    "invalid stream_ack body length {}, expected 40",
+                    body.len()
+                )));
+            }
+            let mut stream_id = [0u8; 16];
+            stream_id.copy_from_slice(&body[0..16]);
+            let mut consumer_id = [0u8; 16];
+            consumer_id.copy_from_slice(&body[16..32]);
+            let seq = u64::from_le_bytes([
+                body[32], body[33], body[34], body[35], body[36], body[37], body[38], body[39],
+            ]);
+            Ok(StoreRequest::StreamAck {
+                stream_id,
+                consumer_id,
+                seq,
+            })
+        }
+        ZAP_MSG_STREAM_TRIM => {
+            if body.len() != 24 {
+                return Err(StorageError::Protocol(format!(
+                    "invalid stream_trim body length {}, expected 24",
+                    body.len()
+                )));
+            }
+            let mut stream_id = [0u8; 16];
+            stream_id.copy_from_slice(&body[0..16]);
+            let min_seq = u64::from_le_bytes([
+                body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23],
+            ]);
+            Ok(StoreRequest::StreamTrim { stream_id, min_seq })
+        }
+        ZAP_MSG_STREAM_INFO => {
+            if body.len() != 36 {
+                return Err(StorageError::Protocol(format!(
+                    "invalid stream_info body length {}, expected 36",
+                    body.len()
+                )));
+            }
+            let mut stream_id = [0u8; 16];
+            stream_id.copy_from_slice(&body[0..16]);
+            let has_consumer = body[16];
+            if body[17..20] != [0, 0, 0] {
+                return Err(StorageError::Protocol(
+                    "non-zero reserved bytes in stream_info request".into(),
+                ));
+            }
+            let consumer_id = match has_consumer {
+                0 => None,
+                1 => {
+                    let mut cid = [0u8; 16];
+                    cid.copy_from_slice(&body[20..36]);
+                    Some(cid)
+                }
+                other => {
+                    return Err(StorageError::Protocol(format!(
+                        "invalid stream_info has_consumer flag {other}"
+                    )));
+                }
+            };
+            Ok(StoreRequest::StreamInfo {
+                stream_id,
+                consumer_id,
+            })
+        }
+        ZAP_MSG_STREAM_WAIT => {
+            if body.len() != 32 {
+                return Err(StorageError::Protocol(format!(
+                    "invalid stream_wait body length {}, expected 32",
+                    body.len()
+                )));
+            }
+            let mut stream_id = [0u8; 16];
+            stream_id.copy_from_slice(&body[0..16]);
+            let after_seq = u64::from_le_bytes([
+                body[16], body[17], body[18], body[19], body[20], body[21], body[22], body[23],
+            ]);
+            let limit = u32::from_le_bytes([body[24], body[25], body[26], body[27]]);
+            let timeout_ms = u32::from_le_bytes([body[28], body[29], body[30], body[31]]);
+            Ok(StoreRequest::StreamWait {
+                stream_id,
+                after_seq,
+                limit,
+                timeout_ms: timeout_ms.min(MAX_STREAM_WAIT_TIMEOUT_MS),
+            })
+        }
         other => Err(StorageError::Protocol(format!(
             "unsupported storage opcode {other}"
         ))),
@@ -2037,6 +3431,196 @@ pub fn decode_scan_entries(buf: &[u8]) -> Result<Vec<StoreEntry>, StorageError> 
     if off != buf.len() {
         return Err(StorageError::Protocol(format!(
             "trailing {} bytes in scan response",
+            buf.len() - off
+        )));
+    }
+    Ok(out)
+}
+
+pub fn encode_stream_append_body(seq: u64, timestamp_ns: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&seq.to_le_bytes());
+    out[8..16].copy_from_slice(&timestamp_ns.to_le_bytes());
+    out
+}
+
+pub fn decode_stream_append_body(buf: &[u8]) -> Result<(u64, u64), StorageError> {
+    if buf.len() != 16 {
+        return Err(StorageError::Protocol(format!(
+            "invalid stream_append response length {}, expected 16",
+            buf.len()
+        )));
+    }
+    let seq = u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]);
+    let ts = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    Ok((seq, ts))
+}
+
+pub fn decode_stream_ack_body(buf: &[u8]) -> Result<u64, StorageError> {
+    if buf.len() != 8 {
+        return Err(StorageError::Protocol(format!(
+            "invalid stream_ack response length {}, expected 8",
+            buf.len()
+        )));
+    }
+    Ok(u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]))
+}
+
+pub fn encode_stream_trim_body(deleted_count: u64, min_seq: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&deleted_count.to_le_bytes());
+    out[8..16].copy_from_slice(&min_seq.to_le_bytes());
+    out
+}
+
+pub fn decode_stream_trim_body(buf: &[u8]) -> Result<(u64, u64), StorageError> {
+    if buf.len() != 16 {
+        return Err(StorageError::Protocol(format!(
+            "invalid stream_trim response length {}, expected 16",
+            buf.len()
+        )));
+    }
+    let deleted = u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]);
+    let min_seq = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    Ok((deleted, min_seq))
+}
+
+pub fn encode_stream_info_body(info: StreamInfo) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&info.min_seq.to_le_bytes());
+    out[8..16].copy_from_slice(&info.max_seq.to_le_bytes());
+    out[16..24].copy_from_slice(&info.msg_count.to_le_bytes());
+    out[24..32].copy_from_slice(&info.ack_seq.to_le_bytes());
+    out
+}
+
+pub fn decode_stream_info_body(buf: &[u8]) -> Result<StreamInfo, StorageError> {
+    if buf.len() != 32 {
+        return Err(StorageError::Protocol(format!(
+            "invalid stream_info response length {}, expected 32",
+            buf.len()
+        )));
+    }
+    Ok(StreamInfo {
+        min_seq: u64::from_le_bytes([
+            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        ]),
+        max_seq: u64::from_le_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]),
+        msg_count: u64::from_le_bytes([
+            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+        ]),
+        ack_seq: u64::from_le_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]),
+    })
+}
+
+pub fn encode_stream_messages(messages: &[StreamMessage]) -> Result<Vec<u8>, StorageError> {
+    if messages.len() > MAX_STREAM_READ as usize {
+        return Err(StorageError::Protocol(format!(
+            "stream message count {} exceeds {MAX_STREAM_READ}",
+            messages.len()
+        )));
+    }
+    let mut size: usize = 4;
+    for msg in messages {
+        size = size
+            .checked_add(MIN_STREAM_MSG_WIRE_LEN)
+            .and_then(|n| n.checked_add(msg.payload.len()))
+            .ok_or_else(|| StorageError::Protocol("stream messages response overflow".into()))?;
+    }
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(&(messages.len() as u32).to_le_bytes());
+    for msg in messages {
+        out.extend_from_slice(&msg.seq.to_le_bytes());
+        out.extend_from_slice(&msg.timestamp_ns.to_le_bytes());
+        out.extend_from_slice(&(msg.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&msg.payload);
+    }
+    Ok(out)
+}
+
+pub fn decode_stream_messages(buf: &[u8]) -> Result<Vec<StreamMessage>, StorageError> {
+    if buf.len() < 4 {
+        return Err(StorageError::Protocol(
+            "truncated stream messages response".into(),
+        ));
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if count > MAX_STREAM_READ as usize {
+        return Err(StorageError::Protocol(format!(
+            "stream message count {count} exceeds {MAX_STREAM_READ}"
+        )));
+    }
+    let rem = buf.len() - 4;
+    if count > rem / MIN_STREAM_MSG_WIRE_LEN {
+        return Err(StorageError::Protocol(
+            "stream message count exceeds remaining bytes".into(),
+        ));
+    }
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + MIN_STREAM_MSG_WIRE_LEN > buf.len() {
+            return Err(StorageError::Protocol(
+                "truncated stream message header".into(),
+            ));
+        }
+        let seq = u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ]);
+        let timestamp_ns = u64::from_le_bytes([
+            buf[off + 8],
+            buf[off + 9],
+            buf[off + 10],
+            buf[off + 11],
+            buf[off + 12],
+            buf[off + 13],
+            buf[off + 14],
+            buf[off + 15],
+        ]);
+        let plen = u32::from_le_bytes([buf[off + 16], buf[off + 17], buf[off + 18], buf[off + 19]])
+            as usize;
+        off += MIN_STREAM_MSG_WIRE_LEN;
+        if plen > MAX_STREAM_PAYLOAD_BYTES {
+            return Err(StorageError::InvalidArgument(format!(
+                "stream payload length {plen} exceeds {MAX_STREAM_PAYLOAD_BYTES}"
+            )));
+        }
+        let pend = off
+            .checked_add(plen)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| StorageError::Protocol("truncated stream payload".into()))?;
+        let payload = buf[off..pend].to_vec();
+        off = pend;
+        out.push(StreamMessage {
+            seq,
+            timestamp_ns,
+            payload,
+        });
+    }
+    if off != buf.len() {
+        return Err(StorageError::Protocol(format!(
+            "trailing {} bytes in stream messages response",
             buf.len() - off
         )));
     }
@@ -2254,6 +3838,133 @@ impl UnifiedStorageService {
                     Err(e) => encode_error_frame(ZAP_MSG_STORE_SCAN, &e),
                 }
             }
+            StoreRequest::StreamAppend { stream_id, payload } => {
+                if !acl.allows(StorageNamespace::PubSub) {
+                    return encode_error_frame(
+                        ZAP_MSG_STREAM_APPEND,
+                        &StorageError::Forbidden("namespace 0x05 not permitted".into()),
+                    );
+                }
+                match self.queue.stream_append(stream_id, payload).await {
+                    Ok(res) => {
+                        let body = encode_stream_append_body(res.seq, res.timestamp_ns);
+                        encode_store_response(
+                            ZAP_MSG_STREAM_APPEND,
+                            STORE_STATUS_OK,
+                            res.lsn,
+                            &body,
+                        )
+                        .unwrap_or_else(|e| encode_error_frame(ZAP_MSG_STREAM_APPEND, &e))
+                    }
+                    Err(e) => encode_error_frame(ZAP_MSG_STREAM_APPEND, &e),
+                }
+            }
+            StoreRequest::StreamRead {
+                stream_id,
+                after_seq,
+                limit,
+            } => {
+                if !acl.allows(StorageNamespace::PubSub) {
+                    return encode_error_frame(
+                        ZAP_MSG_STREAM_READ,
+                        &StorageError::Forbidden("namespace 0x05 not permitted".into()),
+                    );
+                }
+                match self.queue.stream_read(stream_id, after_seq, limit).await {
+                    Ok(msgs) => match encode_stream_messages(&msgs) {
+                        Ok(body) => {
+                            encode_store_response(ZAP_MSG_STREAM_READ, STORE_STATUS_OK, 0, &body)
+                                .unwrap_or_else(|e| encode_error_frame(ZAP_MSG_STREAM_READ, &e))
+                        }
+                        Err(e) => encode_error_frame(ZAP_MSG_STREAM_READ, &e),
+                    },
+                    Err(e) => encode_error_frame(ZAP_MSG_STREAM_READ, &e),
+                }
+            }
+            StoreRequest::StreamAck {
+                stream_id,
+                consumer_id,
+                seq,
+            } => {
+                if !acl.allows(StorageNamespace::PubSub) {
+                    return encode_error_frame(
+                        ZAP_MSG_STREAM_ACK,
+                        &StorageError::Forbidden("namespace 0x05 not permitted".into()),
+                    );
+                }
+                match self.queue.stream_ack(stream_id, consumer_id, seq).await {
+                    Ok(res) => encode_store_response(
+                        ZAP_MSG_STREAM_ACK,
+                        STORE_STATUS_OK,
+                        res.lsn,
+                        &res.ack_seq.to_le_bytes(),
+                    )
+                    .unwrap_or_else(|e| encode_error_frame(ZAP_MSG_STREAM_ACK, &e)),
+                    Err(e) => encode_error_frame(ZAP_MSG_STREAM_ACK, &e),
+                }
+            }
+            StoreRequest::StreamTrim { stream_id, min_seq } => {
+                if !acl.allows(StorageNamespace::PubSub) {
+                    return encode_error_frame(
+                        ZAP_MSG_STREAM_TRIM,
+                        &StorageError::Forbidden("namespace 0x05 not permitted".into()),
+                    );
+                }
+                match self.queue.stream_trim(stream_id, min_seq).await {
+                    Ok(res) => {
+                        let body = encode_stream_trim_body(res.deleted_count, res.min_seq);
+                        encode_store_response(ZAP_MSG_STREAM_TRIM, STORE_STATUS_OK, res.lsn, &body)
+                            .unwrap_or_else(|e| encode_error_frame(ZAP_MSG_STREAM_TRIM, &e))
+                    }
+                    Err(e) => encode_error_frame(ZAP_MSG_STREAM_TRIM, &e),
+                }
+            }
+            StoreRequest::StreamInfo {
+                stream_id,
+                consumer_id,
+            } => {
+                if !acl.allows(StorageNamespace::PubSub) {
+                    return encode_error_frame(
+                        ZAP_MSG_STREAM_INFO,
+                        &StorageError::Forbidden("namespace 0x05 not permitted".into()),
+                    );
+                }
+                match self.queue.stream_info(stream_id, consumer_id).await {
+                    Ok(info) => {
+                        let body = encode_stream_info_body(info);
+                        encode_store_response(ZAP_MSG_STREAM_INFO, STORE_STATUS_OK, 0, &body)
+                            .unwrap_or_else(|e| encode_error_frame(ZAP_MSG_STREAM_INFO, &e))
+                    }
+                    Err(e) => encode_error_frame(ZAP_MSG_STREAM_INFO, &e),
+                }
+            }
+            StoreRequest::StreamWait {
+                stream_id,
+                after_seq,
+                limit,
+                timeout_ms,
+            } => {
+                if !acl.allows(StorageNamespace::PubSub) {
+                    return encode_error_frame(
+                        ZAP_MSG_STREAM_WAIT,
+                        &StorageError::Forbidden("namespace 0x05 not permitted".into()),
+                    );
+                }
+                match self
+                    .queue
+                    .stream_wait(stream_id, after_seq, limit, timeout_ms)
+                    .await
+                {
+                    Ok(msgs) => match encode_stream_messages(&msgs) {
+                        Ok(body) => {
+                            encode_store_response(ZAP_MSG_STREAM_WAIT, STORE_STATUS_OK, 0, &body)
+                                .unwrap_or_else(|e| encode_error_frame(ZAP_MSG_STREAM_WAIT, &e))
+                        }
+                        Err(e) => encode_error_frame(ZAP_MSG_STREAM_WAIT, &e),
+                    },
+                    Err(e) => encode_error_frame(ZAP_MSG_STREAM_WAIT, &e),
+                }
+            }
         }
     }
 }
@@ -2316,7 +4027,7 @@ async fn write_be_frame_with_timeout<W: AsyncWrite + Unpin>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "zapdb write timed out"))?
 }
 
-/// Dispatches a correlated Quasar ZAP v2 multiplexed storage frame (`304..=308`)
+/// Dispatches a correlated Quasar ZAP v2 multiplexed storage/PubSub frame (`304..=308`, `310..=315`)
 /// on `:9182` without blocking the connection read loop.
 pub(crate) fn dispatch_correlated_store_frame(
     corr_id: u32,
@@ -2333,7 +4044,7 @@ pub(crate) fn dispatch_correlated_store_frame(
     });
 }
 
-/// Serves a direct `ZAP\0` storage stream (`304..=308`) on `:9182` (or UDS) after
+/// Serves a direct `ZAP\0` storage/PubSub stream (`304..=308`, `310..=315`) on `:9182` (or UDS) after
 /// the 16-byte header of the first frame has already been read during auto-detection.
 pub(crate) async fn serve_direct_store_from_header<R, W>(
     first_hdr: [u8; ZAP_STORE_HEADER_SIZE],
@@ -2366,7 +4077,13 @@ pub(crate) async fn serve_direct_store_from_header<R, W>(
         return;
     }
 
-    let first_resp = service.execute_frame(&first_frame, acl).await;
+    let first_resp = tokio::select! {
+        _ = shutdown_notify.notified() => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
+            return;
+        }
+        r = service.execute_frame(&first_frame, acl) => r,
+    };
     if write_frame_with_timeout(&mut writer, &first_resp, write_timeout)
         .await
         .is_err()
@@ -2386,7 +4103,10 @@ pub(crate) async fn serve_direct_store_from_header<R, W>(
                 Err(_) => break,
             }
         };
-        let resp = service.execute_frame(&frame, acl).await;
+        let resp = tokio::select! {
+            _ = shutdown_notify.notified() => break,
+            r = service.execute_frame(&frame, acl) => r,
+        };
         if write_frame_with_timeout(&mut writer, &resp, write_timeout)
             .await
             .is_err()
@@ -2397,7 +4117,7 @@ pub(crate) async fn serve_direct_store_from_header<R, W>(
     let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
 }
 
-/// Serves a `[be32 len][ZAP\0 304..=308]` stream on `:9182` (or UDS) after the first
+/// Serves a `[be32 len][ZAP\0 304..=308 | 310..=315]` stream on `:9182` (or UDS) after the first
 /// frame has already been read during framing auto-detection.
 pub(crate) async fn serve_direct_be_store<R, W>(
     mut reader: BufReader<R>,
@@ -2412,7 +4132,13 @@ pub(crate) async fn serve_direct_be_store<R, W>(
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let first_resp = service.execute_frame(&first_frame, acl).await;
+    let first_resp = tokio::select! {
+        _ = shutdown_notify.notified() => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
+            return;
+        }
+        r = service.execute_frame(&first_frame, acl) => r,
+    };
     if write_be_frame_with_timeout(&mut writer, &first_resp, write_timeout)
         .await
         .is_err()
@@ -2432,7 +4158,10 @@ pub(crate) async fn serve_direct_be_store<R, W>(
                 Err(_) => break,
             }
         };
-        let resp = service.execute_frame(&frame, acl).await;
+        let resp = tokio::select! {
+            _ = shutdown_notify.notified() => break,
+            r = service.execute_frame(&frame, acl) => r,
+        };
         if write_be_frame_with_timeout(&mut writer, &resp, write_timeout)
             .await
             .is_err()
@@ -2568,11 +4297,11 @@ impl UnifiedStorageUnixHandle {
         })
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         self.accept_task.abort();
-        let _ = self.accept_task.await;
+        let _ = (&mut self.accept_task).await;
         cleanup_socket_if_owned(&self.socket_path, self.inode);
     }
 }
@@ -2685,7 +4414,7 @@ pub fn parse_zapdb_sock_setting(raw: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ha::backend::{BackendStatus, EventBatch, KeyValue, WatchResult};
+    use crate::ha::backend::{BackendStatus, Event, EventBatch, KeyValue, WatchResult};
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
     use tokio::sync::mpsc as tokio_mpsc;
@@ -2694,12 +4423,14 @@ mod tests {
     struct MemState {
         rev: i64,
         data: BTreeMap<String, KeyValue>,
+        watchers: Vec<tokio_mpsc::Sender<EventBatch>>,
     }
 
     struct CountingMemBackend {
         state: StdMutex<MemState>,
         commit_batch_calls: AtomicU64,
         batch_delay: Duration,
+        watch_enabled: bool,
     }
 
     impl CountingMemBackend {
@@ -2708,6 +4439,16 @@ mod tests {
                 state: StdMutex::new(MemState::default()),
                 commit_batch_calls: AtomicU64::new(0),
                 batch_delay,
+                watch_enabled: false,
+            }
+        }
+
+        fn with_watch() -> Self {
+            Self {
+                state: StdMutex::new(MemState::default()),
+                commit_batch_calls: AtomicU64::new(0),
+                batch_delay: Duration::ZERO,
+                watch_enabled: true,
             }
         }
 
@@ -2865,6 +4606,7 @@ mod tests {
             let mut st = self.state.lock().unwrap();
             let mut staged = st.data.clone();
             let mut next_rev = st.rev;
+            let mut events: Vec<Event> = Vec::new();
             for op in ops {
                 match op {
                     BatchOp::CheckRev { key, expected_rev } => {
@@ -2878,17 +4620,21 @@ mod tests {
                             return Err(BackendError::KeyExists);
                         }
                         next_rev += 1;
-                        staged.insert(
-                            key.clone(),
-                            KeyValue {
-                                key,
-                                value,
-                                create_revision: next_rev,
-                                mod_revision: next_rev,
-                                version: 1,
-                                lease,
-                            },
-                        );
+                        let kv = KeyValue {
+                            key: key.clone(),
+                            value,
+                            create_revision: next_rev,
+                            mod_revision: next_rev,
+                            version: 1,
+                            lease,
+                        };
+                        staged.insert(key, kv.clone());
+                        events.push(Event {
+                            create: true,
+                            delete: false,
+                            kv,
+                            prev_kv: None,
+                        });
                     }
                     BatchOp::PutOrUpdate {
                         key,
@@ -2904,21 +4650,26 @@ mod tests {
                             }
                         }
                         next_rev += 1;
-                        let (create_rev, version) = match cur {
+                        let is_create = cur.is_none();
+                        let (create_rev, version) = match &cur {
                             Some(prev) => (prev.create_revision, prev.version + 1),
                             None => (next_rev, 1),
                         };
-                        staged.insert(
-                            key.clone(),
-                            KeyValue {
-                                key,
-                                value,
-                                create_revision: create_rev,
-                                mod_revision: next_rev,
-                                version,
-                                lease,
-                            },
-                        );
+                        let kv = KeyValue {
+                            key: key.clone(),
+                            value,
+                            create_revision: create_rev,
+                            mod_revision: next_rev,
+                            version,
+                            lease,
+                        };
+                        staged.insert(key, kv.clone());
+                        events.push(Event {
+                            create: is_create,
+                            delete: false,
+                            kv,
+                            prev_kv: cur,
+                        });
                     }
                     BatchOp::Delete { key, expected_rev } => {
                         let Some(cur) = staged.get(&key).cloned() else {
@@ -2931,18 +4682,35 @@ mod tests {
                         }
                         next_rev += 1;
                         staged.remove(&key);
+                        events.push(Event {
+                            create: false,
+                            delete: true,
+                            kv: cur.clone(),
+                            prev_kv: Some(cur),
+                        });
                     }
                 }
             }
             st.data = staged;
             st.rev = next_rev;
+            if self.watch_enabled && !events.is_empty() {
+                let batch = EventBatch {
+                    events,
+                    current_rev: st.rev,
+                };
+                st.watchers.retain(|tx| tx.try_send(batch.clone()).is_ok());
+            }
             Ok((st.rev, true))
         }
 
         async fn watch(&self, _revision: i64) -> WatchResult {
-            let (_tx, rx) = tokio_mpsc::channel::<EventBatch>(1);
+            let mut st = self.state.lock().unwrap();
+            let (tx, rx) = tokio_mpsc::channel::<EventBatch>(64);
+            if self.watch_enabled {
+                st.watchers.push(tx);
+            }
             WatchResult {
-                current_revision: self.state.lock().unwrap().rev,
+                current_revision: st.rev,
                 compact_revision: 0,
                 events: rx,
                 error: None,
@@ -3285,18 +5053,27 @@ mod tests {
         assert!(!is_unified_store_frame(&bad_magic));
         assert!(decode_store_request(&bad_magic).is_err());
 
-        // Invalid namespace 0x00 and 0x05
+        // Invalid namespace 0x00 and 0x06 (0x05 is valid Workload::PubSub)
         let mut bad_ns0 = get_f.clone();
         bad_ns0[ZAP_STORE_HEADER_SIZE] = 0x00;
         assert!(matches!(
             decode_store_request(&bad_ns0),
             Err(StorageError::InvalidNamespace(0x00))
         ));
-        let mut bad_ns5 = get_f.clone();
-        bad_ns5[ZAP_STORE_HEADER_SIZE] = 0x05;
+        let mut valid_ns5 = get_f.clone();
+        valid_ns5[ZAP_STORE_HEADER_SIZE] = 0x05;
+        assert_eq!(
+            decode_store_request(&valid_ns5).unwrap(),
+            StoreRequest::Get {
+                ns: StorageNamespace::PubSub,
+                key: b"alpha".to_vec(),
+            }
+        );
+        let mut bad_ns6 = get_f.clone();
+        bad_ns6[ZAP_STORE_HEADER_SIZE] = 0x06;
         assert!(matches!(
-            decode_store_request(&bad_ns5),
-            Err(StorageError::InvalidNamespace(0x05))
+            decode_store_request(&bad_ns6),
+            Err(StorageError::InvalidNamespace(0x06))
         ));
 
         // Non-zero reserved bits rejected fail-closed
@@ -3514,5 +5291,342 @@ mod tests {
         sql_handle.stop().await;
         handle.stop().await;
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn pubsub_opcodes_310_315_codec_and_bounds() {
+        let sid = [0x12u8; 16];
+        let cid = [0x34u8; 16];
+
+        // 310 STREAM_APPEND
+        let f_append = encode_stream_append_req(sid, b"event-payload").unwrap();
+        assert!(is_unified_store_frame(&f_append));
+        assert_eq!(
+            decode_store_request(&f_append).unwrap(),
+            StoreRequest::StreamAppend {
+                stream_id: sid,
+                payload: b"event-payload".to_vec(),
+            }
+        );
+
+        // 311 STREAM_READ
+        let f_read = encode_stream_read_req(sid, 42, 100).unwrap();
+        assert!(is_unified_store_frame(&f_read));
+        assert_eq!(
+            decode_store_request(&f_read).unwrap(),
+            StoreRequest::StreamRead {
+                stream_id: sid,
+                after_seq: 42,
+                limit: 100,
+            }
+        );
+
+        // 312 STREAM_ACK
+        let f_ack = encode_stream_ack_req(sid, cid, 99).unwrap();
+        assert!(is_unified_store_frame(&f_ack));
+        assert_eq!(
+            decode_store_request(&f_ack).unwrap(),
+            StoreRequest::StreamAck {
+                stream_id: sid,
+                consumer_id: cid,
+                seq: 99,
+            }
+        );
+
+        // 313 STREAM_TRIM
+        let f_trim = encode_stream_trim_req(sid, 50).unwrap();
+        assert!(is_unified_store_frame(&f_trim));
+        assert_eq!(
+            decode_store_request(&f_trim).unwrap(),
+            StoreRequest::StreamTrim {
+                stream_id: sid,
+                min_seq: 50,
+            }
+        );
+
+        // 314 STREAM_INFO (with & without consumer_id)
+        let f_info_none = encode_stream_info_req(sid, None).unwrap();
+        assert_eq!(
+            decode_store_request(&f_info_none).unwrap(),
+            StoreRequest::StreamInfo {
+                stream_id: sid,
+                consumer_id: None,
+            }
+        );
+        let f_info_some = encode_stream_info_req(sid, Some(cid)).unwrap();
+        assert_eq!(
+            decode_store_request(&f_info_some).unwrap(),
+            StoreRequest::StreamInfo {
+                stream_id: sid,
+                consumer_id: Some(cid),
+            }
+        );
+
+        // 315 STREAM_WAIT clamps timeout_ms at MAX_STREAM_WAIT_TIMEOUT_MS (30_000)
+        let f_wait = encode_stream_wait_req(sid, 7, 16, 999_999).unwrap();
+        assert!(is_unified_store_frame(&f_wait));
+        assert_eq!(
+            decode_store_request(&f_wait).unwrap(),
+            StoreRequest::StreamWait {
+                stream_id: sid,
+                after_seq: 7,
+                limit: 16,
+                timeout_ms: MAX_STREAM_WAIT_TIMEOUT_MS,
+            }
+        );
+
+        // Oversized payload rejected fail-closed
+        let oversized = vec![0u8; MAX_STREAM_PAYLOAD_BYTES + 1];
+        assert!(matches!(
+            encode_stream_append_req(sid, &oversized),
+            Err(StorageError::InvalidArgument(_))
+        ));
+
+        // Bad reserved bytes & bad has_consumer flag in STREAM_INFO rejected
+        let mut bad_res = f_info_none.clone();
+        bad_res[ZAP_STORE_HEADER_SIZE + 17] = 1;
+        assert!(decode_store_request(&bad_res).is_err());
+
+        let mut bad_flag = f_info_none.clone();
+        bad_flag[ZAP_STORE_HEADER_SIZE + 16] = 2;
+        assert!(decode_store_request(&bad_flag).is_err());
+
+        // OOM guard on stream messages response
+        let mut oom = vec![0u8; 8];
+        oom[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_stream_messages(&oom).is_err());
+    }
+
+    #[tokio::test]
+    async fn pubsub_group_commit_monotonic_seq_ack_trim_info_and_wait() {
+        let mem = Arc::new(CountingMemBackend::new(Duration::from_millis(1)));
+        let backend: Arc<dyn StorageBackend> = Arc::clone(&mem) as Arc<dyn StorageBackend>;
+        let svc = Arc::new(UnifiedStorageService::new(
+            Arc::new(EmbeddedZapDbEngine::new(backend)),
+            GroupCommitConfig {
+                max_queue_depth: 128,
+                max_batch_ops: 64,
+                max_batch_bytes: 1024 * 1024,
+                linger: Duration::from_millis(10),
+            },
+            "embedded-test".into(),
+        ));
+
+        let sid = [0xAAu8; 16];
+        let cid = [0xBBu8; 16];
+
+        // Concurrent STREAM_APPENDs coalesce through GroupCommitQueue with strictly unique monotonic seqs
+        let mut tasks = Vec::new();
+        for i in 0..16u32 {
+            let s = Arc::clone(&svc);
+            tasks.push(tokio::spawn(async move {
+                s.queue()
+                    .stream_append(sid, format!("msg-{i:02}").into_bytes())
+                    .await
+            }));
+        }
+        let mut seqs = Vec::new();
+        for t in tasks {
+            let res = t.await.unwrap().expect("stream_append succeeded");
+            assert!(res.lsn > 0);
+            assert!(res.timestamp_ns > 0);
+            seqs.push(res.seq);
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1u64..=16).collect::<Vec<_>>());
+
+        // Bounded STREAM_READ
+        let page = svc.queue().stream_read(sid, 0, 5).await.unwrap();
+        assert_eq!(page.len(), 5);
+        assert_eq!(
+            page.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        // Monotonic STREAM_ACK (stale ACKs never regress)
+        let a1 = svc.queue().stream_ack(sid, cid, 10).await.unwrap();
+        assert_eq!(a1.ack_seq, 10);
+        let a2 = svc.queue().stream_ack(sid, cid, 4).await.unwrap();
+        assert_eq!(a2.ack_seq, 10);
+        let a3 = svc.queue().stream_ack(sid, cid, 14).await.unwrap();
+        assert_eq!(a3.ack_seq, 14);
+
+        // STREAM_INFO
+        let info = svc.queue().stream_info(sid, Some(cid)).await.unwrap();
+        assert_eq!(
+            info,
+            StreamInfo {
+                min_seq: 1,
+                max_seq: 16,
+                msg_count: 16,
+                ack_seq: 14,
+            }
+        );
+
+        // STREAM_TRIM deletes `< 12` and updates StreamMetaKey
+        let trim = svc.queue().stream_trim(sid, 12).await.unwrap();
+        assert_eq!(trim.deleted_count, 11);
+        assert_eq!(trim.min_seq, 12);
+
+        let info_after = svc.queue().stream_info(sid, Some(cid)).await.unwrap();
+        assert_eq!(info_after.min_seq, 12);
+        assert_eq!(info_after.max_seq, 16);
+        assert_eq!(info_after.msg_count, 5);
+        assert_eq!(info_after.ack_seq, 14);
+
+        let remaining = svc.queue().stream_read(sid, 0, 100).await.unwrap();
+        assert_eq!(
+            remaining.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![12, 13, 14, 15, 16]
+        );
+
+        // STREAM_WAIT wakes immediately when a concurrent STREAM_APPEND commits
+        let writer_svc = Arc::clone(&svc);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            writer_svc
+                .queue()
+                .stream_append(sid, b"live-wake".to_vec())
+                .await
+                .unwrap()
+        });
+        let waited = svc.queue().stream_wait(sid, 16, 10, 2_000).await.unwrap();
+        assert_eq!(waited.len(), 1);
+        assert_eq!(waited[0].seq, 17);
+        assert_eq!(waited[0].payload, b"live-wake");
+        assert_eq!(writer.await.unwrap().seq, 17);
+
+        // Bounded timeout returns empty when no new message arrives
+        let empty = svc.queue().stream_wait(sid, 17, 10, 20).await.unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pubsub_follower_hzq2_watch_wakes_stream_wait() {
+        let mem = Arc::new(CountingMemBackend::with_watch());
+        let backend: Arc<dyn StorageBackend> = Arc::clone(&mem) as Arc<dyn StorageBackend>;
+        let follower_svc = Arc::new(UnifiedStorageService::from_backend(Arc::clone(&backend)));
+
+        // Give the spawned pubsub watcher task a tick to register on `backend.watch_with_range`.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let sid = [0x55u8; 16];
+        let wait_svc = Arc::clone(&follower_svc);
+        let waiter =
+            tokio::spawn(async move { wait_svc.queue().stream_wait(sid, 0, 10, 2_000).await });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Simulate Quasar HZQ2 follower apply writing a replicated 0x05 StreamMsgKey
+        // directly to the StorageBackend (bypassing follower's local GroupCommitQueue).
+        let msg_key =
+            encode_namespaced_key(StorageNamespace::PubSub, &encode_stream_msg_key(sid, 1))
+                .unwrap();
+        let meta_key =
+            encode_namespaced_key(StorageNamespace::PubSub, &encode_stream_meta_key(sid)).unwrap();
+        let (_, committed) = backend
+            .commit_batch(vec![
+                BatchOp::PutOrUpdate {
+                    key: msg_key,
+                    value: encode_stream_msg_value(now_unix_ns(), b"replicated-hzq2"),
+                    expected_rev: None,
+                    lease: 0,
+                },
+                BatchOp::PutOrUpdate {
+                    key: meta_key,
+                    value: StreamMeta {
+                        latest_seq: 1,
+                        min_seq: 1,
+                    }
+                    .encode_le()
+                    .to_vec(),
+                    expected_rev: None,
+                    lease: 0,
+                },
+            ])
+            .await
+            .unwrap();
+        assert!(committed);
+
+        let msgs = waiter.await.unwrap().expect("follower stream_wait woke");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].seq, 1);
+        assert_eq!(msgs[0].payload, b"replicated-hzq2");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pubsub_unix_socket_opcodes_310_315_and_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("pubsub.sock");
+
+        let backend: Arc<dyn StorageBackend> = Arc::new(CountingMemBackend::new(Duration::ZERO));
+        let service = Arc::new(UnifiedStorageService::from_backend(backend));
+        let handle = UnifiedStorageUnixHandle::serve(
+            Arc::clone(&service),
+            sock_path.clone(),
+            NamespaceAcl::allow_all(),
+        )
+        .await
+        .expect("bind pubsub unix socket");
+
+        let client = ExternalZapDbClient::unix(sock_path.clone());
+        let sid = [0x99u8; 16];
+        let cid = [0x77u8; 16];
+
+        let r1 = client.stream_append(sid, b"alpha").await.unwrap();
+        let r2 = client.stream_append(sid, b"beta").await.unwrap();
+        assert_eq!((r1.seq, r2.seq), (1, 2));
+
+        let msgs = client.stream_read(sid, 0, 10).await.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].payload, b"alpha");
+        assert_eq!(msgs[1].payload, b"beta");
+
+        let ack = client.stream_ack(sid, cid, 2).await.unwrap();
+        assert_eq!(ack.ack_seq, 2);
+        let stale_ack = client.stream_ack(sid, cid, 1).await.unwrap();
+        assert_eq!(stale_ack.ack_seq, 2);
+
+        let info = client.stream_info(sid, Some(cid)).await.unwrap();
+        assert_eq!(info.min_seq, 1);
+        assert_eq!(info.max_seq, 2);
+        assert_eq!(info.msg_count, 2);
+        assert_eq!(info.ack_seq, 2);
+
+        let trim = client.stream_trim(sid, 2).await.unwrap();
+        assert_eq!(trim.deleted_count, 1);
+        assert_eq!(trim.min_seq, 2);
+
+        let waited = client.stream_wait(sid, 1, 10, 100).await.unwrap();
+        assert_eq!(waited.len(), 1);
+        assert_eq!(waited[0].seq, 2);
+
+        // Restricted ACL without PubSub fails closed on 310..=315
+        let kv_only_sock = dir.path().join("kv-only.sock");
+        let kv_handle = UnifiedStorageUnixHandle::serve(
+            Arc::clone(&service),
+            kv_only_sock.clone(),
+            NamespaceAcl::only(StorageNamespace::Kv),
+        )
+        .await
+        .unwrap();
+        let kv_client = ExternalZapDbClient::unix(kv_only_sock);
+        assert!(matches!(
+            kv_client.stream_append(sid, b"blocked").await,
+            Err(StorageError::Forbidden(_))
+        ));
+        assert!(matches!(
+            kv_client.stream_read(sid, 0, 10).await,
+            Err(StorageError::Forbidden(_))
+        ));
+        assert!(matches!(
+            kv_client.stream_info(sid, None).await,
+            Err(StorageError::Forbidden(_))
+        ));
+
+        kv_handle.stop().await;
+        handle.stop().await;
     }
 }

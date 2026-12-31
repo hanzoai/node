@@ -3052,8 +3052,17 @@ impl EmbeddedKvZapHandle {
         listen_addr: &str,
         tls: Option<QuasarZapTlsConfig>,
     ) -> Result<Self, String> {
+        let sock_addr: SocketAddr = listen_addr
+            .parse()
+            .map_err(|e| format!("embedded-kv-zap: invalid listen addr {listen_addr:?}: {e}"))?;
         let tls_cfg = tls.unwrap_or_default();
         let tls_enabled = tls_cfg.is_enabled();
+        if !sock_addr.ip().is_loopback() && (!tls_enabled || !tls_cfg.require_client_cert) {
+            return Err(format!(
+                "embedded-kv-zap: refusing plaintext or unauthenticated listener on non-loopback {sock_addr}; \
+                 Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
+            ));
+        }
         let acceptor: Option<TlsAcceptor> = if tls_enabled {
             Some(build_pure_pq_server_acceptor(&tls_cfg)?)
         } else {
@@ -3517,6 +3526,15 @@ pub struct EmbeddedKvRespHandle {
 
 impl EmbeddedKvRespHandle {
     pub async fn serve(engine: Arc<EmbeddedKvEngine>, listen_addr: &str) -> Result<Self, String> {
+        let sock_addr: SocketAddr = listen_addr
+            .parse()
+            .map_err(|e| format!("embedded-kv-resp: invalid listen addr {listen_addr:?}: {e}"))?;
+        if !sock_addr.ip().is_loopback() {
+            return Err(format!(
+                "embedded-kv-resp: refusing plaintext RESP listener on non-loopback {sock_addr}; \
+                 use Pure-PQ mTLS 1.3 ZAP :9182 for network access"
+            ));
+        }
         let listener = bind_reuse_tcp(listen_addr, "embedded-kv-resp")?;
         let bound_addr = listener
             .local_addr()
