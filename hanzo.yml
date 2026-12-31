@@ -22,6 +22,8 @@ test:
       # Compilation alone is not a test of the research security boundary or HA proxy invariants.
       cargo test --release --locked -p hanzod --bin hanzod research::tests
       cargo test --release --locked -p hanzod --test usage
+      cargo test --release --locked -p hanzod --test p0_failure_matrix -- --test-threads 1
+      cargo test --release --locked -p hanzod --test engine_lifecycle
       cargo test --release --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests
 
   # A validator that cannot state its own identity cannot join a committee, so

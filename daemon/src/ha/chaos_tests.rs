@@ -682,6 +682,76 @@ async fn process_death_restart_and_rejoin_keep_acknowledged_writes() {
     cluster.stop().await;
 }
 
+/// Real Quasar replicas, private journals, and controlled engine verdicts.
+/// Keep the consensus leader on the majority side while the SQL holder
+/// loses every link. Advance the SQL lease clock, never the host clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitioned_sql_holder_rejoins_the_same_lease_and_ledger_after_restart() {
+    use super::lease_coordinator::{
+        promotion_tests::primary_elector, HaWriterLease, Outcome, CANONICAL_PG_WRITER_KEY,
+    };
+    use super::state_ledger::StateLedger;
+
+    let mut c = Cluster::new(3).await;
+    seed(&c).await;
+    let writer = c.backend(0).role_status().writer_id;
+    let leader = c.ids.iter().position(|id| id == &writer).expect("no elected writer");
+    let isolated = (leader + 1) % 3;
+    let majority = c.backend(leader);
+    let old = primary_elector("a");
+    let next = primary_elector("b");
+    let at = std::time::SystemTime::now();
+    let grant = old.grant(&majority, at).await;
+    assert_eq!((grant.outcome, grant.authorized), (Outcome::Granted, true), "{grant:?}");
+    let first = grant.lease.unwrap();
+    let expiry = first.expiry().unwrap();
+    let before = old.reconcile(&c.backend(isolated), at + Duration::from_secs(1)).await;
+    assert_eq!((before.outcome, before.authorized), (Outcome::Held, true), "{before:?}");
+    assert_eq!(before.lease.as_ref(), Some(&first));
+
+    c.isolate(isolated, BLACKHOLE);
+    let lost = tokio::time::timeout(
+        Duration::from_secs(6),
+        old.reconcile(&c.backend(isolated), at + Duration::from_secs(6)),
+    ).await.expect("a blackholed peer stranded the elector");
+    assert_eq!((lost.outcome, lost.authorized), (Outcome::QuorumLost, false), "{lost:?}");
+    let early = next.reconcile(&majority, at + Duration::from_secs(7)).await;
+    assert_eq!((early.outcome, early.authorized), (Outcome::Follower, false), "{early:?}");
+    assert_eq!(early.lease.as_ref(), Some(&first));
+
+    let won = next.reconcile(&majority, expiry + Duration::from_secs(1)).await;
+    assert_eq!((won.outcome, won.authorized), (Outcome::TookOver, true), "{won:?}");
+    let current = won.lease.unwrap();
+    assert_eq!((current.node.as_str(), current.epoch), ("b", first.epoch + 1));
+    let tip = StateLedger::verify(&majority).await.unwrap();
+    assert!(tip.valid && tip.stale_expirations.is_none());
+    assert_eq!(tip.verified_blocks, 2);
+
+    c.stop_node(isolated).await;
+    c.heal();
+    c.restart(isolated).await;
+    let rejoined = c.backend(isolated);
+    let stale = old.reconcile(&rejoined, expiry + Duration::from_secs(2)).await;
+    assert_eq!((stale.outcome, stale.authorized), (Outcome::Follower, false), "{stale:?}");
+    assert_eq!(stale.lease.as_ref(), Some(&current));
+    for i in 0..3 {
+        let store = c.backend(i);
+        let (_, kv) = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap();
+        let kv = kv.unwrap();
+        assert_eq!(serde_json::from_slice::<HaWriterLease>(&kv.value).unwrap(), current);
+        assert_eq!(StateLedger::verify(&store).await.unwrap(), tip, "replica {i}");
+        let blocks = StateLedger::list(&store, 1, 3).await.unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0].action.as_str(), blocks[0].owner.as_str()), ("grant", "a"));
+        assert_eq!((blocks[1].action.as_str(), blocks[1].owner.as_str()), ("takeover", "b"));
+        assert_eq!(blocks[1].quorum_revision, kv.mod_revision);
+        let state = StateLedger::current_state(&store).await.unwrap();
+        let owner = &state.services[CANONICAL_PG_WRITER_KEY];
+        assert_eq!((&owner.owner, owner.epoch), (&current.node, current.epoch));
+    }
+    c.stop().await;
+}
+
 /// With a majority lost, no write may be acknowledged at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_a_majority_nothing_is_acknowledged() {
