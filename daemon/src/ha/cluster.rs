@@ -2579,22 +2579,39 @@ impl QuasarBackend {
         Ok(term)
     }
 
-    /// True when a majority of members report the same last entry as `ps`.
-    /// At one revision with differing tails, the tail a majority holds is the
-    /// committed one. A higher term alone proves nothing: a rival writer's
-    /// entry that no majority accepted carries a higher term too, and adopting
-    /// it would erase an entry that was acknowledged.
+    /// Replacing our tail requires a live majority outside this member. Our
+    /// heartbeat predates any in-flight append and cannot prove a replacement.
     fn tail_supported(&self, st: &ClusterState, ps: &PeerState, now: Instant) -> bool {
+        let needed = self.quorum();
         st.alive
             .values()
             .filter(|q| {
-                q.revision == ps.revision
+                q.id != self.cfg.node_id
+                    && q.revision == ps.revision
                     && q.last_entry_term == ps.last_entry_term
-                    && (q.id == self.cfg.node_id
-                        || now.duration_since(q.last_seen) <= self.cfg.lease_timeout)
+                    && q.last_entry_term != 0
+                    && q.last_entry_term <= q.term
+                    && now.duration_since(q.last_seen) <= self.cfg.lease_timeout
             })
+            .take(needed)
             .count()
-            >= self.quorum()
+            >= needed
+    }
+
+    /// Heartbeat ingestion already learned the election term. At equal
+    /// height only agreement on the last entry can decide which log to keep.
+    fn needs_pull(
+        &self,
+        st: &ClusterState,
+        ps: &PeerState,
+        local: (i64, u64),
+        now: Instant,
+    ) -> bool {
+        ps.revision > local.0
+            || (self.bft.is_none()
+                && ps.revision == local.0
+                && ps.last_entry_term != local.1
+                && self.tail_supported(st, ps, now))
     }
 
     /// The members the group will elect writer from. A member is passed over
@@ -2820,6 +2837,15 @@ impl QuasarBackend {
                     compact_revision: msg.compact_revision,
                 },
             );
+            // A committed fork invalidates the cached writer claim even when
+            // it belongs to an older election. A lone report cannot revoke it.
+            if st.writer_synced_term != 0 {
+                let ps = &st.alive[&msg.node_id];
+                let (_, rev, term, _) = self.store.meta();
+                if ps.revision == rev && self.needs_pull(&st, ps, (rev, term), ps.last_seen) {
+                    st.writer_synced_term = 0;
+                }
+            }
             st.peer_fail.remove(&msg.node_id);
             st.peer_fail_streak.remove(&msg.node_id);
             st.peer_next_probe.remove(&msg.node_id);
@@ -3012,11 +3038,7 @@ impl QuasarBackend {
                     max_term = ps.term;
                 }
                 if id != &self.cfg.node_id {
-                    let ahead = ps.revision > cur_rev
-                        || (ps.revision == cur_rev
-                            && ps.term > st.term
-                            && ps.last_entry_term != cur_last_term
-                            && self.tail_supported(&st, ps, now));
+                    let ahead = self.needs_pull(&st, ps, (cur_rev, cur_last_term), now);
                     if ahead
                         && best.as_ref().is_none_or(|b| {
                             ps.revision > b.revision
@@ -3455,11 +3477,17 @@ impl QuasarBackend {
         }
 
         if resp.is_snapshot {
-            if let Some(snap) = resp.snapshot {
-                self.install_pulled_snapshot(snap, decided, peer_addr, peer)
-                    .await?;
-                return Ok(());
-            }
+            let snap = resp.snapshot.ok_or_else(|| {
+                BackendError::Internal("quasar: missing snapshot in the peer reply".into())
+            })?;
+            self.install_pulled_snapshot(snap, decided, peer_addr, peer, force_snapshot)
+                .await?;
+            return Ok(());
+        }
+        if force_snapshot {
+            return Err(BackendError::Internal(
+                "quasar: the peer did not return the requested snapshot".into(),
+            ));
         }
 
         if !resp.entries.is_empty() {
@@ -3486,7 +3514,7 @@ impl QuasarBackend {
             if let Err(commit_err) = committed {
                 // Replacing the whole state with a peer's is only safe when a
                 // majority holds that peer's tail.
-                if !self.tail_backed(peer_addr) {
+                if !self.tail_backed(peer_addr, None) {
                     return Err(commit_err);
                 }
                 let snap_timeout = match sync_deadline {
@@ -3511,7 +3539,7 @@ impl QuasarBackend {
                         if snapshot_within(&snap) && snapshot_fits(&snap) && snap.term <= reach =>
                     {
                         match self
-                            .install_pulled_snapshot(snap, decided, peer_addr, peer)
+                            .install_pulled_snapshot(snap, decided, peer_addr, peer, true)
                             .await
                         {
                             Ok(true) => Ok(()),
@@ -3540,14 +3568,20 @@ impl QuasarBackend {
         Ok(())
     }
 
-    /// True when a majority of members hold the same tail as the member at
-    /// `peer_addr`.
-    fn tail_backed(&self, peer_addr: &str) -> bool {
+    /// Recheck the exact snapshot after the network round trip. The sender
+    /// may have moved since its last heartbeat, or lost its majority.
+    fn tail_backed(&self, peer_addr: &str, snapshot: Option<&SnapshotData>) -> bool {
         let st = self.state.read().unwrap();
-        st.alive
-            .values()
-            .find(|q| q.addr == peer_addr)
-            .is_some_and(|q| self.tail_supported(&st, q, Instant::now()))
+        let now = Instant::now();
+        st.alive.values().any(|q| {
+            q.addr == peer_addr
+                && q.id != self.cfg.node_id
+                && now.duration_since(q.last_seen) <= self.cfg.lease_timeout
+                && snapshot.is_none_or(|s| {
+                    (s.current_revision, s.last_entry_term) == (q.revision, q.last_entry_term)
+                })
+                && self.tail_supported(&st, q, now)
+        })
     }
 
     /// Installs a snapshot pulled from a peer. A snapshot below this node's
@@ -3562,21 +3596,20 @@ impl QuasarBackend {
         decided: (i64, u64),
         peer_addr: &str,
         peer: Option<&PeerState>,
+        conflict: bool,
     ) -> Result<bool, BackendError> {
         let _apply = self.peer_wait(peer, self.sync_mu.lock()).await?;
         let (_, held_rev, held_term, _) = self.store.meta();
-        if snap.current_revision == held_rev {
-            // One term has one writer, so the same last entry at the same
-            // revision is the same state: nothing to replace.
-            if snap.last_entry_term == held_term {
-                return Ok(false);
-            }
+        if (snap.current_revision, snap.last_entry_term) == (held_rev, held_term) {
+            return Ok(false);
+        }
+        if conflict || snap.current_revision == held_rev {
             if (held_rev, held_term) != decided {
                 return Err(BackendError::Internal(
                     "quasar: the log moved while its replacement was pulled".into(),
                 ));
             }
-            if !self.tail_backed(peer_addr) {
+            if !self.tail_backed(peer_addr, Some(&snap)) {
                 return Err(BackendError::Internal(
                     "quasar: no majority holds the tail of the peer's snapshot".into(),
                 ));
@@ -3593,11 +3626,11 @@ impl QuasarBackend {
         }
         let now = Instant::now();
         let ids = self.live_ids(st, now);
-        let rev = self.store.current_revision();
+        let (_, rev, term, _) = self.store.meta();
         ids.len() >= self.quorum()
-            && ids
-                .iter()
-                .all(|id| *id == self.cfg.node_id || st.alive[id].revision <= rev)
+            && ids.iter().all(|id| {
+                *id == self.cfg.node_id || !self.needs_pull(st, &st.alive[id], (rev, term), now)
+            })
             && self.electable(st, &ids, now)[0] == self.cfg.node_id
     }
 
@@ -3643,11 +3676,7 @@ impl QuasarBackend {
                     max_term = ps.term;
                 }
                 if id != &self.cfg.node_id {
-                    let ahead = ps.revision > local_rev
-                        || (ps.revision == local_rev
-                            && ps.term > st.term
-                            && ps.last_entry_term != local_last_term
-                            && self.tail_supported(&st, ps, now));
+                    let ahead = self.needs_pull(&st, ps, (local_rev, local_last_term), now);
                     if ahead
                         && best.as_ref().is_none_or(|(b, _)| {
                             ps.revision > b.revision

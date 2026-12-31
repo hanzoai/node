@@ -16,7 +16,7 @@ use super::{is_cross_arch, local_arch, normalize_arch, Backend, BackupLabel, Box
 use crate::ha::pg_tls::{conninfo_of, pairs};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -176,6 +176,8 @@ pub struct PgBackend<S: Sql> {
     pub replication_mode: Arc<RwLock<ReplicationMode>>,
     /// Latest aggregate logical replication lag in bytes (observed from `pg_stat_subscription`).
     logical_lag: Arc<AtomicU64>,
+    /// True only after this hook installed and observed both server settings.
+    fence_installed: AtomicBool,
     pub settle: Duration,
 }
 
@@ -220,6 +222,7 @@ impl<S: Sql> PgBackend<S> {
             arch: local_arch(),
             replication_mode: Arc::new(RwLock::new(ReplicationMode::Physical)),
             logical_lag: Arc::new(AtomicU64::new(UNKNOWN_LAG)),
+            fence_installed: AtomicBool::new(false),
             settle: Duration::from_secs(10),
         }
     }
@@ -299,6 +302,9 @@ impl<S: Sql> PgBackend<S> {
             return Err(HookError::Unsupported(
                 "a demoted primary stays fenced until its volume is re-seeded from the new writer".into(),
             ));
+        }
+        if self.setting("primary_conninfo").await? == ci {
+            return Ok(());
         }
         self.sql.exec(&format!("ALTER SYSTEM SET primary_conninfo = {}", quote_lit(&ci))).await?;
         self.sql.exec("SELECT pg_reload_conf()").await?;
@@ -507,7 +513,8 @@ impl<S: Sql> Backend for PgBackend<S> {
     /// that did not fence on a lapsed lease would leave the old writer writing beside the new one.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
         Box::pin(async move {
-            let (standby, superuser, _) = self.state().await?;
+            let installed = self.fence_installed.swap(false, Ordering::AcqRel);
+            let (standby, superuser, read_only) = self.state().await?;
             if unprivileged(superuser.as_deref()).is_err() {
                 crate::proc::rate_limited_eprintln(
                     "ha.hook.pg.superuser",
@@ -520,11 +527,18 @@ impl<S: Sql> Backend for PgBackend<S> {
             if standby {
                 return Ok(()); // a standby refuses writes by being one
             }
-            self.sql.exec_any("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-            self.sql.exec_any(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
-            self.sql.exec_any("SELECT pg_reload_conf()").await?;
-            self.settled("default_transaction_read_only", |v| v == "on").await?;
-            self.settled("synchronous_standby_names", |v| v.contains("hanzo_fenced")).await?;
+            // Repeated demotion still checks both settings and drops old writers.
+            // Reapply on startup, interrupted transitions, drift or a failed read.
+            let intact = installed
+                && read_only
+                && self.setting("synchronous_standby_names").await.is_ok_and(|v| v == FENCED_SYNC);
+            if !intact {
+                self.sql.exec_any("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
+                self.sql.exec_any(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
+                self.sql.exec_any("SELECT pg_reload_conf()").await?;
+                self.settled("default_transaction_read_only", |v| v == "on").await?;
+                self.settled("synchronous_standby_names", |v| v == FENCED_SYNC).await?;
+            }
             // Drop the writers already connected: the sessions of roles that are not superusers. A role that holds
             // no right to the function (`provision.sql` not run, or an older one) fences without it, and says so;
             // any other error is the fence failing.
@@ -537,12 +551,14 @@ impl<S: Sql> Backend for PgBackend<S> {
                     &format!("hanzod ha hook: the fence stands but the writers already connected are not dropped: {}", e.message()),
                 );
             }
+            self.fence_installed.store(true, Ordering::Release);
             Ok(())
         })
     }
 
     fn make_writable<'a>(&'a self, _call: &'a Call) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
+            self.fence_installed.store(false, Ordering::Release);
             let logical = self.current_replication_mode() == ReplicationMode::Logical;
             if logical {
                 // A receipt LSN is not proof of applied transactions. A stopped
@@ -1045,6 +1061,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_repeated_fence_checks_the_live_settings_without_reloading() {
+        let f = fake(false, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", None);
+        b.fence_writes().await.unwrap();
+        f.0.lock().unwrap().log.clear();
+        b.fence_writes().await.unwrap();
+        assert_eq!(f.0.lock().unwrap().log, [DROP_WRITERS]);
+
+        for (name, value) in [
+            ("synchronous_standby_names", "ANY 1 (hanzo_fenced, sql_0)"),
+            ("default_transaction_read_only", "off"),
+        ] {
+            f.0.lock().unwrap().live.insert(name.into(), value.into());
+            f.0.lock().unwrap().log.clear();
+            b.fence_writes().await.unwrap();
+            let p = f.0.lock().unwrap();
+            assert_eq!(p.live["default_transaction_read_only"], "on");
+            assert_eq!(p.live["synchronous_standby_names"], FENCED_SYNC);
+            assert_eq!(p.log.iter().filter(|s| *s == "SELECT pg_reload_conf()").count(), 1);
+            assert_eq!(p.log.last().map(String::as_str), Some(DROP_WRITERS));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_and_failed_fencing_require_a_full_recheck() {
+        let f = fake(false, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", None);
+        b.fence_writes().await.unwrap();
+        f.0.lock().unwrap().drop_error = Some("connection closed".into());
+        assert!(b.fence_writes().await.is_err());
+        f.0.lock().unwrap().drop_error = None;
+        b.fence_writes().await.unwrap();
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", None).fence_writes().await.unwrap();
+        let p = f.0.lock().unwrap();
+        assert_eq!(p.log.iter().filter(|s| *s == "SELECT pg_reload_conf()").count(), 3);
+    }
+
+    #[tokio::test]
     async fn a_hook_whose_role_is_a_superuser_still_fences() {
         let f = fake(false, 100);
         f.0.lock().unwrap().superuser = true;
@@ -1421,7 +1475,9 @@ pub(crate) mod tests {
         let f = fake(true, 500);
         let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
         b.follow("10.0.0.57:5432").await.unwrap();
+        b.follow("10.0.0.57:5432").await.unwrap();
         let log = f.0.lock().unwrap().log.clone();
+        assert_eq!(log.iter().filter(|s| *s == "SELECT pg_reload_conf()").count(), 1);
         assert_eq!(log[0], format!("ALTER SYSTEM SET primary_conninfo = '{}'", FOLLOWING.replace('\'', "''")), "{log:?}");
     }
 

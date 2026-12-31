@@ -1816,6 +1816,86 @@ async fn a_forced_snapshot_at_the_same_revision_replaces_a_tail_that_has_not_mov
 }
 
 #[tokio::test]
+async fn a_majority_decides_an_equal_height_fork_after_the_election_term_was_learned() {
+    // The election may advance independently of the last committed entry.
+    // Exercise both the stale local suffix and a newer, uncommitted local suffix.
+    for (local, remote) in [(3, 6), (6, 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = sync_peer(SyncResp {
+            term: 9,
+            current_revision: 1,
+            is_snapshot: true,
+            snapshot: Some(snapshot_of(9, vec![tail(remote, 1, "/k", "committed")])),
+            ..Default::default()
+        })
+        .await;
+        let b = open_beside(dir.path(), "n2", &addr).await;
+        let x = entry(&b, local, "/k", "local");
+        assert!(send(&b, frame_req("n0", local, 0, 0, vec![x])).await.ok);
+        // Claim a later term without appending anything to the log.
+        let term = b.claim_term(9).await.unwrap();
+        b.state.write().unwrap().writer_synced_term = term;
+        for id in ["n1", "n0"] {
+            let mut report = beat(id, 1);
+            report.term = term;
+            report.last_entry_term = remote;
+            b.ingest_heartbeat(report).await;
+            let st = b.state.read().unwrap();
+            let majority = id == "n0";
+            assert_eq!(st.term, term);
+            assert_eq!(st.writer_synced_term == 0, majority);
+            assert_eq!(
+                b.needs_pull(&st, &st.alive["n1"], (1, local), Instant::now()),
+                majority
+            );
+        }
+        let peer = b.state.read().unwrap().alive["n1"].clone();
+        b.catch_up_peer(&peer, true).await.unwrap();
+        assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"committed"[..]));
+        let (_, rev, last, _) = b.store.meta();
+        assert_eq!((rev, last), (1, remote));
+        assert!(!b.needs_pull(&b.state.read().unwrap(), &peer, (rev, last), Instant::now()));
+        StorageBackend::stop(&b).await;
+    }
+}
+
+#[tokio::test]
+async fn only_the_exact_snapshot_still_held_by_a_majority_can_replace_a_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = "127.0.0.1:2";
+    let b = open_beside(dir.path(), "n2", addr).await;
+    let x = entry(&b, 3, "/k", "X");
+    assert!(send(&b, frame_req("n0", 3, 0, 0, vec![x])).await.ok);
+    majority_holds(&b, addr, 1, 6).await;
+    // The sender returned a different entry, or moved beyond the agreed revision.
+    for wrong in [
+        snapshot_of(7, vec![tail(7, 1, "/k", "Y")]),
+        snapshot_of(7, vec![tail(6, 1, "/k", "Y"), tail(7, 2, "/z", "Z")]),
+    ] {
+        assert!(b
+            .install_pulled_snapshot(wrong, (1, 3), addr, None, true)
+            .await
+            .is_err());
+    }
+    // The response was valid when requested. Its second witness has since expired.
+    b.state
+        .write()
+        .unwrap()
+        .alive
+        .get_mut("n0")
+        .unwrap()
+        .last_seen = Instant::now() - b.cfg.lease_timeout - Duration::from_secs(1);
+    let stale = snapshot_of(6, vec![tail(6, 1, "/k", "Y")]);
+    assert!(b
+        .install_pulled_snapshot(stale, (1, 3), addr, None, true)
+        .await
+        .is_err());
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]));
+    assert_eq!(value_of(&b, "/z"), None);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
 async fn a_tail_that_no_majority_holds_never_replaces_this_members() {
     let dir = tempfile::tempdir().unwrap();
     let theirs = snapshot_of(6, vec![tail(6, 1, "/k", "Y")]);
@@ -2381,6 +2461,7 @@ async fn a_tail_is_supported_only_when_a_majority_holds_it() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;
     let mut lone = beat("n1", 4);
+    lone.term = 9;
     lone.last_entry_term = 9;
     b.ingest_heartbeat(lone).await;
     {
@@ -2392,6 +2473,7 @@ async fn a_tail_is_supported_only_when_a_majority_holds_it() {
         );
     }
     let mut also = beat("n0", 4);
+    also.term = 9;
     also.last_entry_term = 9;
     b.ingest_heartbeat(also).await;
     let st = b.state.read().unwrap();
