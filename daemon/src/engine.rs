@@ -249,6 +249,80 @@ fn not_started(why: String) -> io::Error {
     }
 }
 
+/// Check whether an `engine.config_file` TOML declares `model_hint` via any `alias = "..."` or
+/// `model_id = "..."` entry (matching exact, case-insensitive, basename, or model-file stem).
+fn config_file_declares_model(cfg_path: &Path, model_hint: &str) -> bool {
+    let hint = model_hint.trim();
+    if hint.is_empty() {
+        return true;
+    }
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let mut declared = Vec::new();
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if key == "alias" || key == "model_id" || key == "default_model_id" {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                declared.push(val.to_string());
+            }
+        }
+    }
+    served_model_matches_hint(&declared, hint).is_some()
+}
+
+/// Resolve `engine.config_file` only when `model_hint` is omitted, points to an unmanaged
+/// path (e.g. a temporary fixture file), or matches an entry declared inside that TOML.
+/// Explicit requests for another installed/catalog model OR an unknown model name bypass
+/// `config_file` so alternate models launch with per-model flags and unknown models fail `NotFound`.
+fn config_file_for_launch(ecfg: &Value, model_hint: Option<&str>) -> Option<PathBuf> {
+    let cfg = ecfg
+        .get("config_file")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())?;
+    let Some(hint) = model_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(cfg);
+    };
+    if config_file_declares_model(&cfg, hint) {
+        return Some(cfg);
+    }
+    let known_model = local_models::find(hint).is_some()
+        || catalog::find(hint).is_some_and(|e| catalog::installed(&catalog::hub(), e).is_some());
+    if !known_model && Path::new(hint).exists() {
+        Some(cfg)
+    } else {
+        None
+    }
+}
+
+/// True when `cfg_path` declares one or more local filesystem `model_id` paths and none of them
+/// exist on disk (for instance after deleting an old local checkpoint referenced by a TOML).
+fn config_file_local_weights_missing(cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let mut local_paths = Vec::new();
+    for line in raw.lines() {
+        let t = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "model_id" {
+            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+            if val.starts_with('/') || val.starts_with("./") || val.starts_with("../") {
+                local_paths.push(PathBuf::from(val));
+            }
+        }
+    }
+    !local_paths.is_empty() && local_paths.iter().all(|p| !p.exists())
+}
+
 /// A start that worked, kept so it can be done again.
 #[derive(Clone)]
 struct Ran {
@@ -272,24 +346,32 @@ impl ModelLaunchSpec {
         }
     }
 
-    /// Whether the model generates text and so must answer a one-token completion to be ready.
+    /// Whether the model generates text/chat and so must answer a one-token completion to be ready.
     fn is_llm(&self) -> bool {
         match self {
-            ModelLaunchSpec::Catalog(e) => {
-                local_models::infer_model_type(e.id, None, false) == "llm"
-            }
-            ModelLaunchSpec::Local(m) => m.model_type == "llm" && !m.is_drafter,
+            ModelLaunchSpec::Catalog(e) => matches!(
+                local_models::infer_model_type(e.id, None, false),
+                "llm" | "vlm"
+            ),
+            ModelLaunchSpec::Local(m) => matches!(m.model_type, "llm" | "vlm") && !m.is_drafter,
         }
     }
 
     fn args(&self, bind_host: &str, port: u16, ecfg: &Value) -> Vec<String> {
+        self.args_with_hint(bind_host, port, ecfg, None)
+    }
+
+    fn args_with_hint(
+        &self,
+        bind_host: &str,
+        port: u16,
+        ecfg: &Value,
+        model_hint: Option<&str>,
+    ) -> Vec<String> {
         // `engine.config_file`: a full engine TOML (several models, adapters, shared PLE) that
-        // hanzod supervises as-is; it must bind `engine.port`.
-        if let Some(cfg) = ecfg
-            .get("config_file")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
+        // hanzod supervises as-is when its weights are present and not switching to another model.
+        if let Some(cfg) = config_file_for_launch(ecfg, model_hint)
+            .filter(|p| !config_file_local_weights_missing(p))
         {
             return vec![
                 "from-config".into(),
@@ -297,6 +379,10 @@ impl ModelLaunchSpec {
                 cfg.to_string_lossy().to_string(),
             ];
         }
+        self.per_model_args(bind_host, port, ecfg)
+    }
+
+    fn per_model_args(&self, bind_host: &str, port: u16, ecfg: &Value) -> Vec<String> {
         let max_seqs = ecfg.get("max_seqs").and_then(|v| v.as_u64()).unwrap_or(4);
         let prefix_cache_n = ecfg
             .get("prefix_cache_n")
@@ -377,7 +463,7 @@ impl ModelLaunchSpec {
                 }
             }
             ModelLaunchSpec::Local(m) => {
-                a.push("text".into());
+                a.push(if m.model_type == "vlm" { "auto" } else { "text" }.into());
                 let files = ecfg
                     .get("gguf_files")
                     .and_then(|v| v.as_str())
@@ -1140,7 +1226,7 @@ impl Engine {
                 None => proc::free_port()?,
             }
         };
-        let launch_args = spec.args(bind_host, port, &ecfg);
+        let launch_args = spec.args_with_hint(bind_host, port, &ecfg, model_hint);
         let probe_generation = ecfg
             .get("generation_probe")
             .and_then(|v| v.as_bool())
@@ -1381,11 +1467,8 @@ impl Engine {
         my_epoch: u64,
         startup_timeout: Duration,
     ) -> io::Result<u16> {
-        let config_file = ecfg
-            .get("config_file")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file());
+        let config_file = config_file_for_launch(ecfg, model_hint)
+            .filter(|p| !config_file_local_weights_missing(p));
 
         let spec = match spec_override {
             Some(s) => Some(s),
@@ -1439,7 +1522,11 @@ impl Engine {
                     cfg.to_string_lossy().to_string(),
                 ],
             ),
-            (Some(s), None) => (s.id().to_string(), s.is_llm(), s.args(bind_host, port, ecfg)),
+            (Some(s), None) => (
+                s.id().to_string(),
+                s.is_llm(),
+                s.per_model_args(bind_host, port, ecfg),
+            ),
             (None, None) => unreachable!(),
         };
 
@@ -6070,5 +6157,57 @@ http.server.HTTPServer((host, port), H).serve_forever()
         assert!(loaded_entries(&two, &[lease("/w/a", 9)])[0]
             .get("bytes")
             .is_none());
+    }
+
+    #[test]
+    fn local_vlm_spec_uses_auto_subcommand_is_llm_and_bypasses_from_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join("stale.toml");
+        let missing_dir = tmp.path().join("missing-zen7-4bit");
+        std::fs::write(
+            &toml_path,
+            format!(
+                "[[models]]\nalias = \"Zen7-35B-A3B-v2g-mlx-4bit-clean\"\nmodel_id = \"{}\"\n",
+                missing_dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(config_file_local_weights_missing(&toml_path));
+
+        let vlm = ModelLaunchSpec::Local(LocalModel {
+            id: "zen6-nano-mlx".into(),
+            object: "model",
+            created: 1,
+            owned_by: "local".into(),
+            title: "Zen 6 Nano".into(),
+            path: tmp.path().join("zen6-nano-mlx"),
+            gguf_file: None,
+            repo: None,
+            format: "mlx",
+            model_type: "vlm",
+            architecture: None,
+            quantization: Some("8bit".into()),
+            size_bytes: 1_280_000_000,
+            source: "hanzo",
+            runtime: "hanzo-engine",
+            is_drafter: false,
+            loaded: false,
+        });
+        assert!(vlm.is_llm());
+
+        let cfg_ecfg = json!({ "config_file": toml_path.display().to_string() });
+        let args = vlm.per_model_args("127.0.0.1", 36900, &cfg_ecfg);
+        assert_eq!(args[0], "serve");
+        assert!(args.iter().any(|a| a == "auto"));
+        assert!(!args.iter().any(|a| a == "text"));
+        assert!(!args.iter().any(|a| a == "from-config"));
+
+        let hinted = vlm.args_with_hint("127.0.0.1", 36900, &cfg_ecfg, Some("zen6-nano-mlx"));
+        assert_eq!(hinted, args);
+
+        assert_eq!(
+            config_file_for_launch(&cfg_ecfg, Some("does-not-exist-model")),
+            None
+        );
     }
 }
