@@ -1,13 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap", "vendor/lux-node"]
-
-# CI runners have no credential for the private lux-rs repos. Public mirrors
-# under luxdao hold the exact same tags and commits; resolve them there.
-[patch."ssh://git@github.com/lux-rs/evm.git"]
-lux-evm = { path = "vendor/lux-evm" }
-[patch."https://github.com/lux-rs/evm.git"]
-lux-evm = { path = "vendor/lux-evm" }
+members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap"]
 
 [workspace.package]
 edition = "2021"
@@ -21,12 +14,8 @@ lto = true
 codegen-units = 1
 strip = true
 
-[patch."https://github.com/luxfi/hanzod-node.git"]
-lux-node = { path = "vendor/lux-node" }
-
 # Match hanzoai/engine's pinned hanzo-ml workspace crates when `--features embedded-engine*` is enabled.
 [patch.crates-io]
-lux-consensus = { path = "vendor/lux-consensus" }
 hanzo-kernel = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
 hanzo-kernel-macros = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }
 hanzo-metal-kernels = { git = "https://github.com/hanzoai/ml.git", rev = "6101bdb5d85bc5009aa4378df34bc52728fd257e" }

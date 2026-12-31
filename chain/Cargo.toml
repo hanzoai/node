@@ -1,6 +1,6 @@
 [package]
 name = "hanzo-chain"
-version = "0.2.6"
+version = "0.2.7"
 edition.workspace = true
 description = "The Hanzo network validator"
 authors.workspace = true
@@ -20,8 +20,8 @@ path = "src/main.rs"
 # The node this one is: keys, the validator mesh, the EVM, the chain on disk,
 # catch-up and JSON-RPC, at a tag. Two validators on one network resolve the same
 # tag or they do not agree about what a block means.
-lux-node = { git = "https://github.com/luxfi/hanzod-node.git", tag = "v0.2.2" }
-lux-consensus = "1.23.1"
+lux-node = "0.2.13"
+lux-consensus = "1.24.0"
 blst = "0.3"
 alloy-primitives = "1.6"
 
