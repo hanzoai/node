@@ -2029,31 +2029,69 @@ impl ZapDbEndpoint {
             }
             return Ok(Self::Unix(PathBuf::from(path)));
         }
-        if let Some(rest) = trimmed.strip_prefix("zap+pq://") {
-            let addr = rest.trim().trim_end_matches('/');
-            if addr.is_empty() || !addr.contains(':') {
+        if let Some(rest) = crate::zap_ws::strip_zap_scheme(trimmed) {
+            let authority = rest.trim().trim_end_matches('/');
+            if authority.is_empty()
+                || authority
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
                 return Err(StorageError::InvalidArgument(format!(
-                    "zap+pq endpoint must be host:port, got {raw:?}"
+                    "zap endpoint must be host[:port], got {raw:?}"
                 )));
             }
-            let host = addr
-                .strip_prefix('[')
-                .and_then(|s| s.split_once(']').map(|(h, _)| h))
-                .or_else(|| addr.rsplit_once(':').map(|(h, _)| h))
-                .unwrap_or("")
-                .trim();
-            let server_name = if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+            let (host, addr) = if let Some(after_open) = authority.strip_prefix('[') {
+                let Some((h, tail)) = after_open.split_once(']') else {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "zap endpoint has unterminated IPv6 host: {raw:?}"
+                    )));
+                };
+                if h.is_empty() {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "zap endpoint has empty host: {raw:?}"
+                    )));
+                }
+                if tail.is_empty() {
+                    (h, format!("[{h}]:{}", crate::zap_ws::ZAP_DEFAULT_PORT))
+                } else if let Some(port_s) = tail.strip_prefix(':') {
+                    let port: u16 = port_s.parse().ok().filter(|&p| p > 0).ok_or_else(|| {
+                        StorageError::InvalidArgument(format!(
+                            "zap endpoint has invalid port: {raw:?}"
+                        ))
+                    })?;
+                    (h, format!("[{h}]:{port}"))
+                } else {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "zap endpoint must be host[:port], got {raw:?}"
+                    )));
+                }
+            } else if let Some((h, port_s)) = authority.rsplit_once(':') {
+                if h.is_empty() || h.contains(':') {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "zap endpoint must be host[:port], got {raw:?}"
+                    )));
+                }
+                let port: u16 = port_s.parse().ok().filter(|&p| p > 0).ok_or_else(|| {
+                    StorageError::InvalidArgument(format!(
+                        "zap endpoint has invalid port: {raw:?}"
+                    ))
+                })?;
+                (h, format!("{h}:{port}"))
+            } else {
+                (
+                    authority,
+                    format!("{authority}:{}", crate::zap_ws::ZAP_DEFAULT_PORT),
+                )
+            };
+            let server_name = if host.parse::<std::net::IpAddr>().is_ok() {
                 DEFAULT_ZAPDB_SERVER_NAME.to_string()
             } else {
                 host.to_string()
             };
-            return Ok(Self::PurePqZap {
-                addr: addr.to_string(),
-                server_name,
-            });
+            return Ok(Self::PurePqZap { addr, server_name });
         }
         Err(StorageError::InvalidArgument(format!(
-            "unsupported HANZOD_ZAPDB_ENDPOINT scheme: {raw:?} (expected embedded, inproc://, unix://, zap+unix://, or zap+pq://)"
+            "unsupported HANZOD_ZAPDB_ENDPOINT scheme: {raw:?} (expected embedded, inproc://, unix://, zap+unix://, or zap://)"
         )))
     }
 }
@@ -5144,9 +5182,39 @@ mod tests {
                 server_name: DEFAULT_ZAPDB_SERVER_NAME.into(),
             }
         );
+        assert_eq!(
+            ZapDbEndpoint::parse("zap://dgx.zt").unwrap(),
+            ZapDbEndpoint::PurePqZap {
+                addr: "dgx.zt:9999".into(),
+                server_name: "dgx.zt".into(),
+            }
+        );
+        assert_eq!(
+            ZapDbEndpoint::parse("zap+pq://10.0.0.5").unwrap(),
+            ZapDbEndpoint::PurePqZap {
+                addr: "10.0.0.5:9999".into(),
+                server_name: DEFAULT_ZAPDB_SERVER_NAME.into(),
+            }
+        );
+        assert_eq!(
+            ZapDbEndpoint::parse("zap://[::1]").unwrap(),
+            ZapDbEndpoint::PurePqZap {
+                addr: "[::1]:9999".into(),
+                server_name: DEFAULT_ZAPDB_SERVER_NAME.into(),
+            }
+        );
+        assert_eq!(
+            ZapDbEndpoint::parse("zap://dgx.zt:9182").unwrap(),
+            ZapDbEndpoint::PurePqZap {
+                addr: "dgx.zt:9182".into(),
+                server_name: "dgx.zt".into(),
+            }
+        );
         assert!(ZapDbEndpoint::parse("http://127.0.0.1:9182").is_err());
         assert!(ZapDbEndpoint::parse("unix://").is_err());
-        assert!(ZapDbEndpoint::parse("zap+pq://missing-port").is_err());
+        assert!(ZapDbEndpoint::parse("zap://").is_err());
+        assert!(ZapDbEndpoint::parse("zap+pq://10.0.0.5:notaport").is_err());
+        assert!(ZapDbEndpoint::parse("zap+pq://:9182").is_err());
     }
 
     #[cfg(unix)]

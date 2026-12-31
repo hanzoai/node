@@ -88,6 +88,30 @@ pub fn host_service_spec(name: &str) -> Option<HostServiceSpec> {
     }
 }
 
+fn strip_zap_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(tail) = crate::zap_ws::strip_zap_scheme(trimmed) else {
+        return trimmed.to_string();
+    };
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return String::new();
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some((host, rest)) = after_open.split_once(']') {
+            if rest.is_empty() {
+                return format!("[{host}]:{}", crate::zap_ws::ZAP_DEFAULT_PORT);
+            }
+        }
+        return authority.to_string();
+    }
+    if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{}", crate::zap_ws::ZAP_DEFAULT_PORT)
+    }
+}
+
 /// Build the uniform environment wiring a host-managed infra service to `hanzod`'s shared
 /// Quasar HA binary ZAP plane and its dedicated ZapDB data directory.
 pub fn host_service_env(
@@ -96,12 +120,11 @@ pub fn host_service_env(
     quasar_zap_addr: &str,
     pq_tls_dir: &Path,
 ) -> Vec<(String, String)> {
-    let trimmed = quasar_zap_addr.trim();
-    let bare = trimmed.strip_prefix("zap+pq://").unwrap_or(trimmed);
+    let bare = strip_zap_addr(quasar_zap_addr);
     let addr = if bare.is_empty() {
         DEFAULT_QUASAR_ZAP_ADDR
     } else {
-        bare
+        bare.as_str()
     };
     let tls_dir = pq_tls_dir.display().to_string();
     let service_data_dir = data_root.join(spec.name).display().to_string();
@@ -137,7 +160,10 @@ pub fn resolve_quasar_zap_addr() -> String {
             if trimmed.is_empty() {
                 continue;
             }
-            let bare = trimmed.strip_prefix("zap+pq://").unwrap_or(trimmed);
+            let bare = strip_zap_addr(trimmed);
+            if bare.is_empty() {
+                continue;
+            }
             if let Some(port) = bare.strip_prefix("0.0.0.0:") {
                 return format!("127.0.0.1:{port}");
             }
@@ -147,7 +173,7 @@ pub fn resolve_quasar_zap_addr() -> String {
             if let Some(port) = bare.strip_prefix(':') {
                 return format!("127.0.0.1:{port}");
             }
-            return bare.to_string();
+            return bare;
         }
     }
     DEFAULT_QUASAR_ZAP_ADDR.to_string()
@@ -337,6 +363,28 @@ mod tests {
         assert_eq!(
             prefixed.get("HANZO_ZAP_ADDR").map(String::as_str),
             Some("127.0.0.1:9182")
+        );
+
+        // Port-less `zap://<host>` defaults to canonical `:9999`, while explicit `:port` is honored.
+        let portless: BTreeMap<String, String> =
+            host_service_env(&edge, data_root, "zap://dgx.zt", pq_tls_dir)
+                .into_iter()
+                .collect();
+        assert_eq!(
+            portless.get("HA_ENDPOINTS").map(String::as_str),
+            Some("zap+pq://dgx.zt:9999")
+        );
+        assert_eq!(
+            portless.get("HANZO_ZAP_ADDR").map(String::as_str),
+            Some("dgx.zt:9999")
+        );
+        let explicit: BTreeMap<String, String> =
+            host_service_env(&edge, data_root, "zap://dgx.zt:9182", pq_tls_dir)
+                .into_iter()
+                .collect();
+        assert_eq!(
+            explicit.get("HANZO_ZAP_ADDR").map(String::as_str),
+            Some("dgx.zt:9182")
         );
     }
 

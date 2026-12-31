@@ -35,6 +35,9 @@ pub use codec::*;
 
 // ---- Transport Layer: QUIC WebTransport (ML-KEM-1024) Primary -> Binary ZAP WS Fallback ----
 
+/// Canonical default TCP port for port-less `zap://<host>` endpoints (mirroring `:443` for `https://`).
+pub const ZAP_DEFAULT_PORT: u16 = 9999;
+
 /// Strips any canonical Pure-PQ ZAP URL scheme (`zap://`, or backward-compatible aliases
 /// `zap+pq://` and `zap+purepq://`) case-insensitively and returns the host/authority tail.
 /// Plaintext downgrade schemes (`zap+plain://`, `zap+insecure://`) return `None`.
