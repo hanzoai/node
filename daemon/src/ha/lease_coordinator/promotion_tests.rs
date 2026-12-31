@@ -1372,7 +1372,11 @@ async fn expiry_deadline_does_not_cancel_a_committed_block_awaiting_its_reply() 
     tokio::time::advance(s(20)).await;
     assert!(futures_util::poll!(&mut step).is_pending());
     assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(StateLedger::current_state(&store).await.unwrap().height, 1);
+    // The new block is durable, but no head CAS has published it yet.
+    let (head, blocks, _) = StateLedger::page(&store, 1, 10).await.unwrap();
+    assert_eq!(head.height, 1);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].block_hash, head.head_hash);
     gate.release.notify_one();
     let d = step.await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false));

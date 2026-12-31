@@ -1056,7 +1056,7 @@ impl Ha {
     /// Logical node identifier for this daemon's HA/Quasar identity.
     pub fn local_node_id(&self) -> String {
         if let Some(backend) = self.backend_ref.lock().unwrap().clone() {
-            let id = backend.status().node_id;
+            let id = backend.role_status().node_id;
             if !id.is_empty() {
                 return id;
             }
@@ -1739,15 +1739,10 @@ impl Ha {
         let limit = Self::parse_query_u64(target, "limit")
             .map(|l| (l as usize).min(1000))
             .unwrap_or(100);
-        let snap = match StateLedger::current_state(&backend).await {
-            Ok(s) => s,
+        let (snap, blocks, latest_anchor) = match StateLedger::page(&backend, from, limit).await {
+            Ok(page) => page,
             Err(e) => return Response::error(500, &e),
         };
-        let blocks = match StateLedger::list(&backend, from, limit).await {
-            Ok(b) => b,
-            Err(e) => return Response::error(500, &e),
-        };
-        let latest_anchor = StateLedger::latest_anchor(&backend).await.ok().flatten();
         Response::json(
             200,
             &json!({
@@ -1802,7 +1797,7 @@ impl Ha {
             .unwrap()
             .clone()
             .ok_or_else(|| "HA storage backend is not running".to_string())?;
-        let bstat = backend.status();
+        let bstat = backend.role_status();
         let pub_snap = StateLedger::public_snapshot(
             &backend,
             bstat.term,
@@ -1933,7 +1928,7 @@ impl Ha {
             Some(p) if next.epoch > p.epoch || next.node != p.node => "takeover",
             Some(_) => return, // same-epoch renewal by current owner; no ledger churn
         };
-        let bstat = backend.status();
+        let bstat = backend.role_status();
         let entry = StateLedgerEntry {
             timestamp_ms: now_timestamp_ms(),
             node_id: if bstat.node_id.is_empty() {
@@ -2198,7 +2193,7 @@ impl Ha {
         let Some(backend) = backend else {
             return Response::error(503, "HA storage backend is not running");
         };
-        let bstat = backend.status();
+        let bstat = backend.role_status();
         let members = if bstat.members.is_empty() {
             bstat.alive_peers.clone()
         } else {

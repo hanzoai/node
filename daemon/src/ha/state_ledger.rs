@@ -12,7 +12,7 @@
 //! missing block, mutated field, broken parent link, or mismatched state root
 //! fails verification closed.
 
-use crate::ha::backend::{BackendError, StorageBackend};
+use crate::ha::backend::{BackendError, KeyValue, StorageBackend};
 use alloy_primitives::{Bytes, U256};
 use lux_evm::poai::ADDRESS as POAI_ADDRESS;
 use lux_evm::pq_tx::{PqSigScheme, TxPq, PQ_TX_TYPE};
@@ -594,10 +594,17 @@ impl StateLedger {
 
             // Check every proposed append, including retries after another
             // writer won this height. Leave immutable replay and repair alone.
-            if entry.action == "expired"
+            if matches!(entry.action.as_str(), "expired" | "fence")
                 && conflicts_with_owner(&services, &entry.key, &entry.owner, entry.epoch)
             {
-                return Err("expiry no longer matches ledger owner".into());
+                return Err("removal no longer matches ledger owner".into());
+            }
+            if matches!(entry.action.as_str(), "grant" | "renew" | "reacquire" | "takeover")
+                && services.get(&entry.key).is_some_and(|s| {
+                    entry.epoch < s.epoch || (entry.epoch == s.epoch && entry.owner != s.owner)
+                })
+            {
+                return Err("grant would regress the ledger owner".into());
             }
 
             let next_height = prev_height
@@ -738,11 +745,38 @@ impl StateLedger {
     /// `prev_hash`, `state_root`, and `block_hash`. Fails closed if any block is
     /// missing, extra, altered, or unlinked.
     pub async fn verify(backend: &Arc<dyn StorageBackend>) -> Result<LedgerVerifyReport, String> {
-        let (_, head_opt) = Self::read_head(backend).await?;
-        let (_, raw_blocks) = backend
-            .list(LEDGER_BLOCKS_PREFIX, LEDGER_BLOCKS_END, 0, 0, false)
+        Self::verify_at(backend, Self::read_head(backend).await?).await
+    }
+
+    // The read revision includes any extra block already present at the
+    // time of the head read. A subsequent append belongs to the next view.
+    async fn verify_at(
+        backend: &Arc<dyn StorageBackend>,
+        (revision, head): LedgerHeadRead,
+    ) -> Result<LedgerVerifyReport, String> {
+        let raw = if revision == 0 && head.is_none() {
+            // Revision zero is an empty store. A second "latest" read would
+            // race the very first block.
+            Vec::new()
+        } else {
+            backend
+                .list(LEDGER_BLOCKS_PREFIX, LEDGER_BLOCKS_END, 0, revision, false)
+                .await
+                .map_err(|e| format!("list ledger blocks at revision {revision}: {e}"))?
+                .1
+        };
+
+        // Decoding and replaying the entire history must not occupy an
+        // asynchronous worker that serves quorum reads or heartbeats.
+        tokio::task::spawn_blocking(move || Self::replay(head, raw))
             .await
-            .map_err(|e| format!("list ledger blocks: {e}"))?;
+            .map_err(|e| format!("ledger replay task failed: {e}"))?
+    }
+
+    fn replay(
+        head_opt: Option<(i64, StateLedgerHead)>,
+        raw_blocks: Vec<KeyValue>,
+    ) -> Result<LedgerVerifyReport, String> {
 
         let Some((_, head)) = head_opt else {
             if !raw_blocks.is_empty() {
@@ -878,9 +912,18 @@ impl StateLedger {
         from_height: u64,
         limit: usize,
     ) -> Result<Vec<StateLedgerBlock>, String> {
+        Self::list_at(backend, from_height, limit, 0).await
+    }
+
+    async fn list_at(
+        backend: &Arc<dyn StorageBackend>,
+        from_height: u64,
+        limit: usize,
+        revision: i64,
+    ) -> Result<Vec<StateLedgerBlock>, String> {
         let start_key = block_key(from_height.max(1));
         let (_, kvs) = backend
-            .list(&start_key, LEDGER_BLOCKS_END, limit as i64, 0, false)
+            .list(&start_key, LEDGER_BLOCKS_END, limit as i64, revision, false)
             .await
             .map_err(|e| format!("list ledger blocks: {e}"))?;
         let mut out = Vec::with_capacity(kvs.len());
@@ -892,24 +935,51 @@ impl StateLedger {
         Ok(out)
     }
 
+    // Serve the page and anchor at the head's read revision. A block
+    // created before its head CAS is complete is not a committed page.
+    pub(super) async fn page(
+        backend: &Arc<dyn StorageBackend>,
+        from: u64,
+        limit: usize,
+    ) -> Result<(LedgerStateSnapshot, Vec<StateLedgerBlock>, Option<StateLedgerAnchor>), String> {
+        let head = Self::read_head(backend).await?;
+        let revision = head.0;
+        let snapshot = Self::snapshot(head);
+        if snapshot.height == 0 {
+            return Ok((snapshot, Vec::new(), None));
+        }
+        let remaining = snapshot.height.saturating_sub(from.saturating_sub(1));
+        let count = remaining.min(if limit == 0 { i64::MAX as u64 } else { limit as u64 });
+        let blocks = if count == 0 {
+            Vec::new()
+        } else {
+            Self::list_at(backend, from, count as usize, revision).await?
+        };
+        let anchor = Self::latest_anchor_at(backend, revision).await?;
+        Ok((snapshot, blocks, anchor))
+    }
+
     /// Return the current committed HA network state snapshot across all services.
     pub async fn current_state(
         backend: &Arc<dyn StorageBackend>,
     ) -> Result<LedgerStateSnapshot, String> {
-        let (_, head_opt) = Self::read_head(backend).await?;
-        match head_opt {
-            None => Ok(LedgerStateSnapshot {
+        Ok(Self::snapshot(Self::read_head(backend).await?))
+    }
+
+    fn snapshot((_, head): LedgerHeadRead) -> LedgerStateSnapshot {
+        match head {
+            None => LedgerStateSnapshot {
                 height: 0,
                 head_hash: GENESIS_PREV_HASH.to_string(),
                 state_root: compute_state_root(&BTreeMap::new()),
                 services: BTreeMap::new(),
-            }),
-            Some((_, head)) => Ok(LedgerStateSnapshot {
+            },
+            Some((_, head)) => LedgerStateSnapshot {
                 height: head.height,
                 head_hash: head.head_hash,
                 state_root: head.state_root,
                 services: head.services,
-            }),
+            },
         }
     }
 
@@ -961,8 +1031,15 @@ impl StateLedger {
     pub async fn latest_anchor(
         backend: &Arc<dyn StorageBackend>,
     ) -> Result<Option<StateLedgerAnchor>, String> {
+        Self::latest_anchor_at(backend, 0).await
+    }
+
+    async fn latest_anchor_at(
+        backend: &Arc<dyn StorageBackend>,
+        revision: i64,
+    ) -> Result<Option<StateLedgerAnchor>, String> {
         let (_, kv) = backend
-            .get(LEDGER_LATEST_ANCHOR_KEY, 0, false)
+            .get(LEDGER_LATEST_ANCHOR_KEY, revision, false)
             .await
             .map_err(|e| format!("read latest ledger anchor: {e}"))?;
         match kv {
@@ -1970,6 +2047,52 @@ mod tests {
         assert!(StateLedger::verify(&backend).await.is_err());
 
         backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn verification_and_pages_use_one_revision_even_when_an_append_intervenes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_quasar(dir.path()).await;
+        let key = "/hanzo/ha/pg/writer";
+        let grant = mk_entry("pg", key, "grant", 1, "a", "192.0.2.1:5432");
+        let empty = StateLedger::read_head(&store).await.unwrap();
+        let first = StateLedger::append(&store, grant).await.unwrap();
+        let prior = StateLedger::read_head(&store).await.unwrap();
+        let takeover = mk_entry("pg", key, "takeover", 2, "b", "192.0.2.2:5432");
+        let second = StateLedger::append(&store, takeover).await.unwrap();
+
+        assert_eq!(StateLedger::verify_at(&store, empty).await.unwrap().height, 0);
+        let blocks = StateLedger::list_at(&store, 1, 0, prior.0).await.unwrap();
+        assert_eq!(blocks, [first.clone()]);
+        let seen = StateLedger::verify_at(&store, prior).await.unwrap();
+        assert_eq!((seen.verified_blocks, seen.head_hash), (1, first.block_hash));
+        let (tip, blocks, _) = StateLedger::page(&store, 2, 10).await.unwrap();
+        assert_eq!(tip.head_hash, second.block_hash);
+        assert_eq!(blocks, [second]);
+        assert!(StateLedger::page(&store, 3, 0).await.unwrap().1.is_empty());
+        assert_eq!(StateLedger::verify(&store).await.unwrap().verified_blocks, 2);
+        store.stop().await;
+    }
+
+    #[tokio::test]
+    async fn delayed_grants_and_fences_cannot_roll_an_owner_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_quasar(dir.path()).await;
+        let key = "/hanzo/ha/pg/writer";
+        let entry = |action, epoch, owner| mk_entry("pg", key, action, epoch, owner, "192.0.2.1:5432");
+        let tip = StateLedger::append(&store, entry("takeover", 8, "b")).await.unwrap();
+        for action in ["grant", "renew", "reacquire", "takeover", "expired", "fence"] {
+            for (epoch, owner) in [(7, "a"), (7, "b"), (8, "a")] {
+                let error = StateLedger::append(&store, entry(action, epoch, owner)).await.unwrap_err();
+                assert!(error.contains("ledger owner"), "{action} {epoch}: {error}");
+            }
+        }
+        let report = StateLedger::verify(&store).await.unwrap();
+        assert_eq!((report.verified_blocks, report.head_hash), (1, tip.block_hash));
+        let valid = StateLedger::append(&store, entry("takeover", 9, "a")).await.unwrap();
+        assert_eq!(valid.height, 2);
+        assert_eq!(StateLedger::verify(&store).await.unwrap().verified_blocks, 2);
+        store.stop().await;
     }
 
     #[tokio::test]
