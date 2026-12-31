@@ -6,9 +6,13 @@
 //!
 //! A member acknowledges an append, a snapshot or a certified commit only after
 //! its promise is on stable storage, so a restart can never forget a term it
-//! already fenced. The record is one small file replaced atomically: write a
-//! temporary file, fsync it, rename it over `quasar.state`, fsync the directory.
-//! A reader sees the previous record or the new one, never a torn one.
+//! already fenced. A record of the size already on disk is written over it in
+//! place and synced with `fdatasync`. It changes no file metadata, so it does not
+//! wait for the filesystem journal, nor for the data other programs have queued
+//! behind it. A record fits in one disk sector, and a sector is written whole; if
+//! a disk ever tore one, the checksum refuses it. A record of another size
+//! replaces the file: write a temporary file, fsync it, rename it over
+//! `quasar.state`, fsync the directory.
 //!
 //! Layout: `magic u32 | term u64 | voted_for_len u16 | voted_for | crc32 u32`,
 //! all big endian, the checksum over everything before it.
@@ -163,8 +167,7 @@ pub fn load(dir: &Path) -> io::Result<Option<HardState>> {
     Ok(Some(HardState { term, voted_for }))
 }
 
-/// Replaces `dir/quasar.state` and returns only once the file and its directory
-/// entry are on stable storage.
+/// Writes `dir/quasar.state` and returns only once the record is on stable storage.
 pub fn save(dir: &Path, hs: &HardState) -> io::Result<()> {
     if hs.voted_for.len() > MAX_VOTE_LEN {
         return Err(io::Error::new(
@@ -180,13 +183,37 @@ pub fn save(dir: &Path, hs: &HardState) -> io::Result<()> {
     let sum = crc32fast::hash(&raw);
     raw.extend_from_slice(&sum.to_be_bytes());
 
+    if overwrite(&dir.join(STATE_FILE), &raw)? {
+        return Ok(());
+    }
+    replace(dir, &raw)
+}
+
+/// Writes `raw` over the record at `path`. False, with nothing written, when
+/// there is no record or it has another size.
+fn overwrite(path: &Path, raw: &[u8]) -> io::Result<bool> {
+    let mut f = match OpenOptions::new().write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if f.metadata()?.len() != raw.len() as u64 {
+        return Ok(false);
+    }
+    f.write_all(raw)?;
+    f.sync_data()?;
+    Ok(true)
+}
+
+/// Puts a new file holding `raw` in the place of `dir/quasar.state`.
+fn replace(dir: &Path, raw: &[u8]) -> io::Result<()> {
     let tmp = dir.join(TMP_FILE);
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&tmp)?;
-    f.write_all(&raw)?;
+    f.write_all(raw)?;
     f.sync_all()?;
     drop(f);
     fs::rename(&tmp, dir.join(STATE_FILE))?;
@@ -214,6 +241,31 @@ mod tests {
         save(dir.path(), &b).unwrap();
         assert_eq!(load(dir.path()).unwrap(), Some(b));
         assert!(!dir.path().join(TMP_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_of_the_same_size_keeps_its_file_and_another_size_replaces_it() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = || fs::metadata(dir.path().join(STATE_FILE)).unwrap().ino();
+        let put = |term, voted_for: &str| {
+            let hs = HardState {
+                term,
+                voted_for: voted_for.into(),
+            };
+            save(dir.path(), &hs).unwrap();
+            assert_eq!(load(dir.path()).unwrap(), Some(hs));
+        };
+        put(7, "evo");
+        // Held open, so its inode number cannot be given to another file.
+        let _first = File::open(dir.path().join(STATE_FILE)).unwrap();
+        let first = file();
+        put(8, "dgx");
+        put(u64::from(u32::MAX) + 9, "van");
+        assert_eq!(file(), first, "a term made a new file");
+        put(10_000_000_000, "other");
+        assert_ne!(file(), first);
     }
 
     #[test]
