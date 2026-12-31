@@ -3442,6 +3442,15 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
 
 #[tokio::test]
 async fn shutdown_interrupts_snapshot_repair_before_retry_without_losing_prior_uncertainty() {
+    check_stalled_snapshot(true).await;
+}
+
+#[tokio::test]
+async fn late_snapshot_ack_cannot_hold_the_writer_or_retry_an_abandoned_append() {
+    check_stalled_snapshot(false).await;
+}
+
+async fn check_stalled_snapshot(stop: bool) {
     for (error, expected) in [("", PeerReply::Refused), ("disk", PeerReply::Unknown)] {
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3470,7 +3479,7 @@ async fn shutdown_interrupts_snapshot_repair_before_retry_without_losing_prior_u
                 )
                 .await
         });
-        let _stalled = tokio::time::timeout(Duration::from_secs(3), async {
+        let (mut socket, req_id) = tokio::time::timeout(Duration::from_secs(3), async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (frame, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
             assert_eq!(frame.msg_type, MSG_APPEND_REQ);
@@ -3487,14 +3496,50 @@ async fn shutdown_interrupts_snapshot_repair_before_retry_without_losing_prior_u
             write_frame_async(&mut socket, &reply).await.unwrap();
             let (snapshot, _) = read_frame_async(&mut socket).await.unwrap().unwrap();
             assert_eq!(snapshot.msg_type, MSG_SNAPSHOT);
-            socket
+            (socket, snapshot.req_id)
         })
         .await
         .expect("the peer did not receive the snapshot");
-        tokio::time::timeout(Duration::from_secs(2), b.stop())
+        if stop {
+            tokio::time::timeout(Duration::from_secs(2), b.stop())
+                .await
+                .expect("shutdown waited for the snapshot transfer timeout");
+            assert_eq!(repair.await.unwrap(), expected);
+            continue;
+        }
+
+        // The ordinary RPC budget is two seconds. Only the prefix copy may
+        // continue with its original peer slot, never the writer lock.
+        let slot = Arc::clone(&b.peer_limits.read().unwrap()["n1"].append);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let result = tokio::time::timeout(Duration::from_secs(1), repair)
             .await
-            .expect("shutdown waited for the snapshot transfer timeout");
-        assert_eq!(repair.await.unwrap(), expected);
+            .expect("an unacknowledged snapshot stalled the writer")
+            .unwrap();
+        tokio::time::resume();
+        assert_eq!(result, expected);
+        assert!(b.write_mu.try_lock().is_ok());
+        assert_eq!(slot.available_permits(), 0);
+
+        let ack = ZapFrame {
+            msg_type: MSG_APPEND_RESP,
+            req_id,
+            flags: 0,
+            payload: encode_append_resp(&AppendResp { ok: true, ..Default::default() }),
+        };
+        write_frame_async(&mut socket, &ack).await.unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(2), slot.acquire())
+            .await
+            .expect("a completed prefix copy held its slot")
+            .unwrap();
+        drop(permit);
+        match socket.try_read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            other => panic!("unexpected traffic after a late snapshot ack: {other:?}"),
+        }
+        b.stop().await;
     }
 }
 

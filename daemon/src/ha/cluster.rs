@@ -2279,6 +2279,7 @@ impl QuasarBackend {
                     return true;
                 }
                 limits.reads.close();
+                limits.append.close();
                 false
             });
         }
@@ -4121,7 +4122,7 @@ impl QuasarBackend {
     }
 
     async fn replicate_one_peer_records(
-        &self,
+        self: &Arc<Self>,
         peer: &PeerInfo,
         term: u64,
         prev_rev: i64,
@@ -4129,26 +4130,25 @@ impl QuasarBackend {
         records: Vec<WalRecord>,
         timeout: Duration,
     ) -> PeerReply {
-        let sem_opt = self
+        let Some(sem) = self
             .peer_limits
             .read()
             .unwrap()
             .get(&peer.id)
-            .map(|p| p.append.clone());
-        let _permit = if let Some(ref sem) = sem_opt {
-            if self.is_peer_alive(&peer.id) && !self.is_peer_failing(&peer.id) {
-                match tokio::time::timeout(timeout, sem.acquire()).await {
-                    Ok(Ok(p)) => Some(p),
-                    _ => return PeerReply::NotSent,
-                }
-            } else {
-                match sem.try_acquire() {
-                    Ok(p) => Some(p),
-                    Err(_) => return PeerReply::NotSent,
-                }
+            .map(|p| Arc::clone(&p.append))
+        else {
+            return PeerReply::NotSent;
+        };
+        let permit = if self.is_peer_alive(&peer.id) && !self.is_peer_failing(&peer.id) {
+            match tokio::time::timeout(timeout, sem.acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => return PeerReply::NotSent,
             }
         } else {
-            None
+            match sem.try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => return PeerReply::NotSent,
+            }
         };
 
         let req = AppendReq {
@@ -4195,7 +4195,7 @@ impl QuasarBackend {
         // A peer that asks for a sync because its own write failed cannot say
         // what of the records is on its disk.
         let applied = earlier == Fate::Unknown || (resp.need_sync && !resp.err_msg.is_empty());
-        let reply = self.settle_append(peer, req, resp, timeout).await;
+        let reply = self.settle_append(peer, req, resp, timeout, permit).await;
         if !applied || reply == PeerReply::Accepted {
             return reply;
         }
@@ -4235,11 +4235,12 @@ impl QuasarBackend {
     /// and gets the records again. The result speaks for the answered append and
     /// for what is sent from here on, not for an earlier attempt.
     async fn settle_append(
-        &self,
+        self: &Arc<Self>,
         peer: &PeerInfo,
         req: AppendReq,
         resp: AppendResp,
         timeout: Duration,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> PeerReply {
         if resp.stale_term {
             return PeerReply::Stale(resp.term);
@@ -4251,41 +4252,25 @@ impl QuasarBackend {
             return PeerReply::Refused;
         }
 
-        // The peer lags: bring it up to date, then send the records again. Until
-        // the second append leaves, the records are applied nowhere new.
-        let stopped = self.stop_notify.notified();
-        if self.closed.load(Ordering::Acquire) {
-            return PeerReply::Refused;
-        }
-        let Some(repair) = self.prepare_peer_repair(resp.revision, req).await else {
-            return PeerReply::Refused;
+        // Copying the committed prefix can take minutes. Limit the writer's
+        // wait to one RPC. A late copy retains the peer slot until it settles
+        // but has no way to send this proposal after the writer moves on.
+        let retry_by = tokio::time::Instant::now() + timeout;
+        let member = Arc::clone(self);
+        let addr = peer.addr.clone();
+        let repair = tokio::spawn(async move {
+            let result = member.repair_prefix(&addr, resp.revision, req).await;
+            (permit, result)
+        });
+        let (_permit, append) = match tokio::time::timeout_at(retry_by, repair).await {
+            Ok(Ok((permit, Ok(append)))) => (permit, append),
+            Ok(Ok((_, Err(reply)))) => return reply,
+            _ => return PeerReply::Refused,
         };
-        if let Some(snapshot) = repair.snapshot {
-            // Only the committed prefix is in this snapshot. Before the retry
-            // there is no new proposal in flight. Earlier uncertainty stays
-            // with the caller in replicate_one_peer_records.
-            let snap_timeout = timeout.max(SNAPSHOT_TRANSFER_TIMEOUT);
-            let reply = tokio::select! {
-                biased;
-                _ = stopped => return PeerReply::Refused,
-                reply = self.transport.call(&peer.addr, MSG_SNAPSHOT, snapshot, snap_timeout) => reply,
-            };
-            let snap_resp = match reply {
-                Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
-                _ => return PeerReply::Refused,
-            };
-            let Ok(sr) = decode_append_resp(&snap_resp.payload) else {
-                return PeerReply::Refused;
-            };
-            if !sr.ok {
-                return if sr.stale_term {
-                    PeerReply::Stale(sr.term)
-                } else {
-                    PeerReply::Refused
-                };
-            }
-        }
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire)
+            || self.peer_addr(&peer.id).as_deref() != Some(peer.addr.as_str())
+            || tokio::time::Instant::now() >= retry_by
+        {
             return PeerReply::Refused;
         }
         match self
@@ -4293,10 +4278,10 @@ impl QuasarBackend {
             .exchange(
                 &peer.addr,
                 MSG_APPEND_REQ,
-                repair.append,
+                append,
                 tokio::time::Instant::now() + timeout,
                 1,
-                None,
+                Some(retry_by),
             )
             .await
         {

@@ -29,6 +29,48 @@ async fn large_decodes_leave_the_heartbeat_worker() {
 }
 
 impl QuasarBackend {
+    /// Send only the committed prefix. Only the waiting writer can retry the
+    /// pending append, using the bytes returned here after confirmation.
+    pub(super) async fn repair_prefix(
+        &self,
+        addr: &str,
+        revision: i64,
+        req: AppendReq,
+    ) -> Result<Vec<u8>, PeerReply> {
+        let stopped = self.stop_notify.notified();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PeerReply::Refused);
+        }
+        let repair = self
+            .prepare_peer_repair(revision, req)
+            .await
+            .ok_or(PeerReply::Refused)?;
+        if let Some(snapshot) = repair.snapshot {
+            let reply = tokio::select! {
+                biased;
+                _ = stopped => return Err(PeerReply::Refused),
+                reply = self.transport.call(addr, MSG_SNAPSHOT, snapshot, SNAPSHOT_TRANSFER_TIMEOUT) => reply,
+            };
+            let frame = match reply {
+                Ok(frame) if frame.msg_type == MSG_APPEND_RESP => frame,
+                _ => return Err(PeerReply::Refused),
+            };
+            let ack = decode_append_resp(&frame.payload).map_err(|_| PeerReply::Refused)?;
+            if ack.stale_term {
+                // Record the higher term even if the writer stopped waiting.
+                let mut state = self.state.write().unwrap();
+                if self.learn_locked(&mut state, ack.term) {
+                    state.writer_synced_term = 0;
+                }
+                return Err(PeerReply::Stale(ack.term));
+            }
+            if !ack.ok {
+                return Err(PeerReply::Refused);
+            }
+        }
+        Ok(repair.append)
+    }
+
     pub(super) async fn sync_rpc(
         &self,
         peer_addr: &str,
