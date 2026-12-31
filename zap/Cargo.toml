@@ -5,7 +5,7 @@ edition.workspace = true
 description = "Pure binary zero-copy ZAP v2 RPC frames, router envelopes, and RFC 6455 Binary WebSocket transport"
 authors.workspace = true
 repository.workspace = true
-license-file = "../LICENSE"
+license = "Apache-2.0 OR MIT"
 
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["io-util"] }

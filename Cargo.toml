@@ -6,7 +6,7 @@ members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap"]
 edition = "2021"
 authors = ["Hanzo AI, Inc."]
 repository = "https://git.hanzo.ai/hanzoai/node"
-license-file = "LICENSE"
+license = "Apache-2.0 OR MIT"
 
 [profile.release]
 opt-level = 3

@@ -6,7 +6,7 @@ description = "Proof-of-AI attestation: evidence, the per-validator signer and m
 authors.workspace = true
 repository.workspace = true
 homepage = "https://hanzo.ai"
-license-file = "../../LICENSE"
+license = "Apache-2.0 OR MIT"
 keywords = ["poai", "hanzo", "validator", "post-quantum", "attestation"]
 categories = ["cryptography", "network-programming"]
 

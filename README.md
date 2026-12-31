@@ -229,7 +229,7 @@ cargo test --release
 
 ## License
 
-Hanzo Ecosystem License — see [LICENSE](LICENSE). Third-party components are
+Dual-licensed under Apache-2.0 OR MIT — see [LICENSE](LICENSE), [LICENSE-APACHE](LICENSE-APACHE), and [LICENSE-MIT](LICENSE-MIT). Third-party components are
 listed in [NOTICE](NOTICE).
 
 Computer route CI retry after lux-rs/node fetch failure.

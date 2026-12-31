@@ -6,7 +6,7 @@ description = "Opt-in custody of hanzo-chain for hanzod: fetch, verify, run, sto
 authors.workspace = true
 repository.workspace = true
 homepage = "https://hanzo.ai"
-license-file = "../../LICENSE"
+license = "Apache-2.0 OR MIT"
 keywords = ["hanzo", "steward", "chain", "daemon"]
 categories = ["network-programming"]
 
