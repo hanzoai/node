@@ -519,6 +519,13 @@ is neither taken nor signalled. A recorded engine that never served, or does not
 started again. `POST /v1/ai/unload` and `swap` treat an engine taken back as any other.
 Declared `engines[]` and queue jobs still end with hanzod.
 
+### The store does not stop with one hanzod
+
+Two of three members keep the quorum, so while one hanzod restarts its clients use the others. hanzod gives the
+cluster VM it starts every member of `ha.peers` as `K3S_DATASTORE_ENDPOINT`, this host's first (`system_vm/stdio.rs`
+`store`); k3s moves to the next on a broken connection. A boot script must pass that variable on to
+`--datastore-endpoint`: one that names a single address stops its node with that hanzod.
+
 ## Reading the cluster (`daemon/src/cluster/read.rs`)
 
 `GET /v1/cluster/resources?kind=K&namespace=N[&name=X]` (also under `/v1/k3s`) is `kubectl get K -o json
