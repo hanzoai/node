@@ -2902,9 +2902,10 @@ pub(crate) fn dispatch_correlated_zap_kv_frame(
 
 /// Serves a direct `kv_zap.rs` (`ZAP_MSG_KV_BIN = 302`) stream on `:9182` after
 /// the first 4 magic bytes (`b"ZAP\0"`) were already consumed during framing auto-detection.
+#[allow(dead_code)]
 pub(crate) async fn serve_direct_zap_kv_from_magic<R, W>(
     mut reader: BufReader<R>,
-    mut writer: W,
+    writer: W,
     engine: Arc<EmbeddedKvEngine>,
     write_timeout: Duration,
     shutdown: Arc<AtomicBool>,
@@ -2925,6 +2926,32 @@ pub(crate) async fn serve_direct_zap_kv_from_magic<R, W>(
     ) {
         return;
     }
+    serve_direct_zap_kv_from_header(
+        hdr,
+        reader,
+        writer,
+        engine,
+        write_timeout,
+        shutdown,
+        shutdown_notify,
+    )
+    .await;
+}
+
+/// Serves a direct `kv_zap.rs` (`ZAP_MSG_KV_BIN = 302`) stream on `:9182` after
+/// the 16-byte `ZAP\0` frame header has already been read during framing auto-detection.
+pub(crate) async fn serve_direct_zap_kv_from_header<R, W>(
+    hdr: [u8; ZAP_KV_HEADER_SIZE],
+    mut reader: BufReader<R>,
+    mut writer: W,
+    engine: Arc<EmbeddedKvEngine>,
+    write_timeout: Duration,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
     let msg_type = u16::from_le_bytes([hdr[6], hdr[7]]);
     let total = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;

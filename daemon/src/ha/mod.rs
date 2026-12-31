@@ -28,6 +28,7 @@ pub mod quasar_zap;
 pub mod quasar_zap_kv;
 pub mod state_ledger;
 pub mod store;
+pub mod unified_storage;
 pub mod upgrade;
 pub mod zapdb_kv;
 pub mod zapdb_store;
@@ -51,6 +52,12 @@ use crate::ha::quasar_zap::{
     CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
+use crate::ha::unified_storage::{
+    parse_zapdb_sock_setting, EmbeddedZapDbEngine, ExternalZapDbClient, GroupCommitConfig,
+    StorageEngine, UnifiedStorageService, ZapDbEndpoint,
+};
+#[cfg(unix)]
+use crate::ha::unified_storage::{NamespaceAcl, UnifiedStorageUnixHandle};
 use crate::ha::upgrade::{
     ClusterUpgradeConfig, ClusterUpgradeCoordinator, ClusterUpgradeHandle, ClusterUpgradePlan,
     DefaultUpgradeInstallOps,
@@ -102,6 +109,12 @@ pub struct HaConfig {
     pub embedded_kv_addr: Option<String>,
     /// Optional shared secret (`HANZOD_KV_PASSWORD`) enforced by `AUTH` on embedded KV.
     pub embedded_kv_password: Option<String>,
+    /// Optional pluggable Unified ZapDB Storage Plane endpoint (`HANZOD_ZAPDB_ENDPOINT`,
+    /// e.g. `embedded`, `inproc://...`, `unix:///run/hanzo/zapdb.sock`, or `zap+pq://host:9182`).
+    pub zapdb_endpoint: Option<String>,
+    /// Optional local UDS listener path (`HANZOD_ZAPDB_SOCK`, defaults to `/run/hanzo/zapdb.sock`
+    /// when set to `1`/`true`/`default`) exposing opcodes `304..=308` to co-located services.
+    pub zapdb_sock: Option<String>,
     /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65`) config for the
     /// `:2380` Quasar consensus peer mesh (`HANZO_HA_PEER_REQUIRE_TLS` /
     /// `HANZO_HA_PEER_TLS_{CERT,KEY,CA,SERVER_NAME}` or `quasar://...?tls=true`).
@@ -243,6 +256,8 @@ impl HaConfig {
                 "bootstrap_zap_socket": cfg.bootstrap_zap_socket,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
                 "embedded_kv_addr": cfg.embedded_kv_addr,
+                "zapdb_endpoint": cfg.zapdb_endpoint,
+                "zapdb_sock": cfg.zapdb_sock,
                 "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
                 "quasar_peer_tls_mtls": cfg.peer_tls.is_enabled(),
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
@@ -548,6 +563,26 @@ impl HaConfig {
             &["HANZOD_KV_PASSWORD", "HANZO_HA_EMBEDDED_KV_PASSWORD"],
             "embedded_kv_password",
         );
+        let zapdb_endpoint = str_opt(
+            &["HANZOD_ZAPDB_ENDPOINT", "HANZO_HA_ZAPDB_ENDPOINT"],
+            "zapdb_endpoint",
+        );
+        if let Some(ref ep) = zapdb_endpoint {
+            if let Err(e) = ZapDbEndpoint::parse(ep) {
+                ha_config_errors.push(format!("invalid HANZOD_ZAPDB_ENDPOINT: {e}"));
+            }
+        }
+        let zapdb_sock = parse_zapdb_sock_setting(str_opt(
+            &["HANZOD_ZAPDB_SOCK", "HANZO_HA_ZAPDB_SOCK"],
+            "zapdb_sock",
+        ));
+        if let Some(ref sock) = zapdb_sock {
+            if !cfg!(unix) || !std::path::Path::new(sock).is_absolute() {
+                ha_config_errors.push(
+                    "HANZOD_ZAPDB_SOCK requires an absolute Unix domain socket path".into(),
+                );
+            }
+        }
         if lease_tls_listen.is_some()
             && (lease_tls.cert_path.is_none()
                 || lease_tls.key_path.is_none()
@@ -792,6 +827,8 @@ impl HaConfig {
             lease_token_file,
             embedded_kv_addr,
             embedded_kv_password,
+            zapdb_endpoint,
+            zapdb_sock,
             peer_tls,
             data_dir,
             quasar_listen,
@@ -886,6 +923,8 @@ struct RunningHa {
     quasar_zap_server: Option<QuasarZapServerHandle>,
     lease_tls_server: Option<LeaseTlsServerHandle>,
     embedded_kv_resp: Option<EmbeddedKvRespHandle>,
+    #[cfg(unix)]
+    unified_storage_unix: Option<UnifiedStorageUnixHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
     upgrade_coord: Option<Arc<ClusterUpgradeHandle>>,
     #[allow(dead_code)]
@@ -916,6 +955,7 @@ pub struct Ha {
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
     embedded_kv_ref: StdMutex<Option<SocketAddr>>,
+    unified_storage_ref: StdMutex<Option<(String, Option<String>)>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
@@ -988,6 +1028,7 @@ impl Ha {
             quasar_zap_ref: StdMutex::new(None),
             lease_tls_ref: StdMutex::new(None),
             embedded_kv_ref: StdMutex::new(None),
+            unified_storage_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
             upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
@@ -1177,6 +1218,10 @@ impl Ha {
         let quasar_zap_listen = self.cfg.quasar_zap_listen.clone();
         let embedded_kv_addr = self.cfg.embedded_kv_addr.clone();
         let embedded_kv_password = self.cfg.embedded_kv_password.clone();
+        let zapdb_endpoint_raw = self.cfg.zapdb_endpoint.clone();
+        let zapdb_tls_cfg = self.cfg.quasar_zap_tls.clone();
+        #[cfg(unix)]
+        let zapdb_sock_path = self.cfg.zapdb_sock.clone();
         let mut quasar_zap_cfg = QuasarZapServerConfig {
             node_id: self.cfg.node_id.clone(),
             chain_id: self.cfg.quasar_zap_chain_id,
@@ -1199,16 +1244,27 @@ impl Ha {
             token_file: self.cfg.lease_token_file.clone(),
         };
 
-        let boot_res: Result<
-            (
-                Arc<dyn StorageBackend>,
-                HaServerHandle,
-                Option<QuasarZapServerHandle>,
-                Option<LeaseTlsServerHandle>,
-                Option<EmbeddedKvRespHandle>,
-            ),
+        #[cfg(unix)]
+        type BootRes = (
+            Arc<dyn StorageBackend>,
+            HaServerHandle,
+            Option<QuasarZapServerHandle>,
+            Option<LeaseTlsServerHandle>,
+            Option<EmbeddedKvRespHandle>,
+            Option<UnifiedStorageUnixHandle>,
             String,
-        > = ha_handle
+        );
+        #[cfg(not(unix))]
+        type BootRes = (
+            Arc<dyn StorageBackend>,
+            HaServerHandle,
+            Option<QuasarZapServerHandle>,
+            Option<LeaseTlsServerHandle>,
+            Option<EmbeddedKvRespHandle>,
+            String,
+        );
+
+        let boot_res: Result<BootRes, String> = ha_handle
             .spawn(async move {
                 let quasar = QuasarBackend::open(qcfg).await.map_err(|e| e.to_string())?;
                 let backend: Arc<dyn StorageBackend> = Arc::new(quasar);
@@ -1221,6 +1277,46 @@ impl Ha {
                     embedded_kv_password,
                 ));
                 quasar_zap_cfg.embedded_kv = Some(Arc::clone(&embedded_kv_engine));
+
+                let parsed_zapdb_ep = match zapdb_endpoint_raw.as_deref() {
+                    Some(raw) => match ZapDbEndpoint::parse(raw) {
+                        Ok(ep) => ep,
+                        Err(e) => {
+                            backend.stop().await;
+                            return Err(e.to_string());
+                        }
+                    },
+                    None => ZapDbEndpoint::Embedded,
+                };
+                let (storage_engine, endpoint_label): (Arc<dyn StorageEngine>, String) =
+                    match &parsed_zapdb_ep {
+                        ZapDbEndpoint::Embedded => (
+                            Arc::new(EmbeddedZapDbEngine::new(Arc::clone(&backend))),
+                            "embedded".to_string(),
+                        ),
+                        external => match ExternalZapDbClient::from_endpoint(
+                            external,
+                            Some(zapdb_tls_cfg),
+                        ) {
+                            Ok(client) => (
+                                Arc::new(client),
+                                zapdb_endpoint_raw
+                                    .clone()
+                                    .unwrap_or_else(|| "external".to_string()),
+                            ),
+                            Err(e) => {
+                                backend.stop().await;
+                                return Err(format!("unified zapdb endpoint: {e}"));
+                            }
+                        },
+                    };
+                let unified_storage = Arc::new(UnifiedStorageService::new(
+                    storage_engine,
+                    GroupCommitConfig::default(),
+                    endpoint_label.clone(),
+                ));
+                quasar_zap_cfg.unified_storage = Some(Arc::clone(&unified_storage));
+
                 let listener =
                     HaServerHandle::metrics_only(Arc::clone(&backend), &metrics_addr).await;
                 let mut server = match listener {
@@ -1297,20 +1393,88 @@ impl Ha {
                 } else {
                     None
                 };
+                #[cfg(unix)]
+                let unified_storage_unix = if let Some(sock) = zapdb_sock_path {
+                    match UnifiedStorageUnixHandle::serve(
+                        Arc::clone(&unified_storage),
+                        PathBuf::from(sock),
+                        NamespaceAcl::allow_all(),
+                    )
+                    .await
+                    {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            if let Some(ekv) = embedded_kv_resp {
+                                ekv.stop().await;
+                            }
+                            if let Some(lt) = lease_tls_server {
+                                lt.stop().await;
+                            }
+                            if let Some(qz) = quasar_zap_server {
+                                qz.stop().await;
+                            }
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                #[cfg(unix)]
+                return Ok((
+                    backend,
+                    server,
+                    quasar_zap_server,
+                    lease_tls_server,
+                    embedded_kv_resp,
+                    unified_storage_unix,
+                    endpoint_label,
+                ));
+                #[cfg(not(unix))]
                 Ok((
                     backend,
                     server,
                     quasar_zap_server,
                     lease_tls_server,
                     embedded_kv_resp,
+                    endpoint_label,
                 ))
             })
             .await
             .map_err(|e| format!("ha boot join: {e}"))
             .and_then(|r| r);
 
-        let (backend, server, quasar_zap_server, lease_tls_server, embedded_kv_resp) = match boot_res {
-            Ok(quint) => quint,
+        #[cfg(unix)]
+        let (
+            backend,
+            server,
+            quasar_zap_server,
+            lease_tls_server,
+            embedded_kv_resp,
+            unified_storage_unix,
+            unified_storage_endpoint,
+        ) = match boot_res {
+            Ok(v) => v,
+            Err(msg) => {
+                dedicated_rt
+                    .shutdown_off_thread(Duration::from_secs(1))
+                    .await;
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                *self.mode.lock().unwrap() = "error".into();
+                return Err(io::Error::other(msg));
+            }
+        };
+        #[cfg(not(unix))]
+        let (
+            backend,
+            server,
+            quasar_zap_server,
+            lease_tls_server,
+            embedded_kv_resp,
+            unified_storage_endpoint,
+        ) = match boot_res {
+            Ok(v) => v,
             Err(msg) => {
                 dedicated_rt
                     .shutdown_off_thread(Duration::from_secs(1))
@@ -1360,6 +1524,14 @@ impl Ha {
             .as_ref()
             .map(|lt| (lt.listen_addr, lt.pure_pq, lt.mtls));
         *self.embedded_kv_ref.lock().unwrap() = embedded_kv_resp.as_ref().map(|kv| kv.listen_addr);
+        #[cfg(unix)]
+        let unified_sock_display = unified_storage_unix
+            .as_ref()
+            .map(|h| h.socket_path.display().to_string());
+        #[cfg(not(unix))]
+        let unified_sock_display: Option<String> = None;
+        *self.unified_storage_ref.lock().unwrap() =
+            Some((unified_storage_endpoint, unified_sock_display));
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
@@ -1367,6 +1539,8 @@ impl Ha {
             quasar_zap_server,
             lease_tls_server,
             embedded_kv_resp,
+            #[cfg(unix)]
+            unified_storage_unix,
             lease_coord,
             upgrade_coord,
             ha_handle,
@@ -1456,6 +1630,7 @@ impl Ha {
         *self.quasar_zap_ref.lock().unwrap() = None;
         *self.lease_tls_ref.lock().unwrap() = None;
         *self.embedded_kv_ref.lock().unwrap() = None;
+        *self.unified_storage_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
         *self.upgrade_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
@@ -1470,12 +1645,18 @@ impl Ha {
                 lc.stop();
             }
             if let Some(ha_handle) = r.dedicated_rt.handle() {
+                #[cfg(unix)]
+                let unified_storage_unix = r.unified_storage_unix.take();
                 let embedded_kv_resp = r.embedded_kv_resp.take();
                 let lease_tls_server = r.lease_tls_server.take();
                 let quasar_zap_server = r.quasar_zap_server.take();
                 let server = r.server;
                 let backend = r.backend;
                 let stop_fut = ha_handle.spawn(async move {
+                    #[cfg(unix)]
+                    if let Some(us) = unified_storage_unix {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), us.stop()).await;
+                    }
                     if let Some(ekv) = embedded_kv_resp {
                         let _ = tokio::time::timeout(Duration::from_secs(2), ekv.stop()).await;
                     }
@@ -1493,6 +1674,10 @@ impl Ha {
                     .shutdown_off_thread(Duration::from_millis(200))
                     .await;
             } else {
+                #[cfg(unix)]
+                if let Some(us) = r.unified_storage_unix.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), us.stop()).await;
+                }
                 if let Some(ekv) = r.embedded_kv_resp.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), ekv.stop()).await;
                 }
@@ -1627,6 +1812,21 @@ impl Ha {
                         "listen": addr.to_string(),
                         "protocol": "resp2/resp3+zap302",
                         "storage_engine": "zapdb-quasar",
+                    })
+                })
+                .unwrap_or(Value::Null),
+            "unified_storage": self
+                .unified_storage_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(endpoint, sock)| {
+                    json!({
+                        "running": true,
+                        "endpoint": endpoint,
+                        "unix_socket": sock,
+                        "opcodes": "304-308",
+                        "namespaces": ["0x01:kv", "0x02:sql", "0x03:datastore", "0x04:ledger"],
                     })
                 })
                 .unwrap_or(Value::Null),
@@ -3160,6 +3360,8 @@ mod tests {
             lease_token_file: None,
             embedded_kv_addr: None,
             embedded_kv_password: None,
+            zapdb_endpoint: None,
+            zapdb_sock: None,
             peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
@@ -4277,6 +4479,8 @@ mod tests {
             lease_token_file: None,
             embedded_kv_addr: None,
             embedded_kv_password: None,
+            zapdb_endpoint: None,
+            zapdb_sock: None,
             peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
@@ -4470,6 +4674,8 @@ mod tests {
             lease_token_file: None,
             embedded_kv_addr: None,
             embedded_kv_password: None,
+            zapdb_endpoint: None,
+            zapdb_sock: None,
             peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: d.to_path_buf(),
             quasar_listen: format!("127.0.0.1:{qp}"),
