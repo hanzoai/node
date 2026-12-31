@@ -912,8 +912,11 @@ fn ha_engines_key(node: &str) -> String {
     format!("{HA_ENGINES_PREFIX}{node}")
 }
 
-const DEFAULT_HA_WORKER_THREADS: usize = 2;
-const DEFAULT_HA_MAX_BLOCKING_THREADS: usize = 4;
+/// Quorum heartbeats, peer handshakes and lease renewals share these threads. Two workers saturate
+/// under a production member's load, and four blocking threads fill up while the disk is slow: the
+/// member then stops answering for seconds and leases lapse.
+const DEFAULT_HA_WORKER_THREADS: usize = 8;
+const DEFAULT_HA_MAX_BLOCKING_THREADS: usize = 32;
 
 fn parse_ha_runtime_thread_limits(
     workers_env: Option<&str>,
@@ -1126,8 +1129,7 @@ impl Ha {
 
         // Run Quasar consensus + Pure-PQ Quasar ZAP + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
-        // Keep defaults lean (2 workers, 4 blocking threads) to minimize idle CPU and
-        // per-thread memory overhead; override via `HA_WORKER_THREADS` / `HA_MAX_BLOCKING_THREADS`.
+        // Sized by `HA_WORKER_THREADS` / `HA_MAX_BLOCKING_THREADS`.
         let (ha_workers, ha_max_blocking) = ha_runtime_thread_limits();
         let dedicated_rt = DedicatedHaRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -4658,11 +4660,11 @@ mod tests {
     }
 
     #[test]
-    fn ha_runtime_thread_limits_default_to_2_workers_and_4_blocking() {
-        assert_eq!(parse_ha_runtime_thread_limits(None, None), (2, 4));
+    fn ha_runtime_thread_limits_have_defaults_and_bounds() {
+        assert_eq!(parse_ha_runtime_thread_limits(None, None), (8, 32));
         assert_eq!(parse_ha_runtime_thread_limits(Some("0"), Some("0")), (1, 1));
         assert_eq!(parse_ha_runtime_thread_limits(Some("6"), Some("12")), (6, 12));
         assert_eq!(parse_ha_runtime_thread_limits(Some("99"), Some("200")), (16, 64));
-        assert_eq!(parse_ha_runtime_thread_limits(Some("bad"), Some("")), (2, 4));
+        assert_eq!(parse_ha_runtime_thread_limits(Some("bad"), Some("")), (8, 32));
     }
 }
