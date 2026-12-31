@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::JoinHandle;
@@ -592,7 +592,10 @@ impl<W: AsyncWrite + Unpin> Replies<W> {
         if self.failed.is_none() {
             return false;
         }
-        let write = write_frame_async_with_buf(&mut self.stream, frame, &mut self.scratch);
+        let write = async {
+            write_frame_async_with_buf(&mut self.stream, frame, &mut self.scratch).await?;
+            self.stream.flush().await
+        };
         let error = match tokio::time::timeout(budget, write).await {
             Ok(Ok(_)) => return true,
             Ok(Err(e)) => e,
@@ -620,6 +623,7 @@ struct MuxPeerConn {
     writer: AsyncMutex<(tokio::io::WriteHalf<PeerStream>, Vec<u8>)>,
     pending: StdMutex<HashMap<u32, oneshot::Sender<ZapFrame>>>,
     dead: AtomicBool,
+    retired: AtomicBool,
     reader_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -630,19 +634,26 @@ impl MuxPeerConn {
             writer: AsyncMutex::new((wh, Vec::with_capacity(4096))),
             pending: StdMutex::new(HashMap::with_capacity(64)),
             dead: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             reader_task: StdMutex::new(None),
         });
-        let reader_conn = Arc::clone(&conn);
+        // The reader must not keep a retired socket alive after the last caller leaves.
+        let reader = Arc::downgrade(&conn);
         let handle = tokio::spawn(async move {
             let mut br = BufReader::with_capacity(32 * 1024, rh);
             while let Ok(Some((resp, _))) = read_frame_async(&mut br).await {
+                let Some(reader_conn) = reader.upgrade() else {
+                    return;
+                };
                 let tx = reader_conn.pending.lock().unwrap().remove(&resp.req_id);
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
             }
-            reader_conn.dead.store(true, Ordering::Release);
-            reader_conn.pending.lock().unwrap().clear();
+            if let Some(conn) = reader.upgrade() {
+                conn.dead.store(true, Ordering::Release);
+                conn.pending.lock().unwrap().clear();
+            }
         });
         *conn.reader_task.lock().unwrap() = Some(handle);
         conn
@@ -673,6 +684,15 @@ impl Drop for Whole<'_> {
     }
 }
 
+// A cancelled reader must not leave a sender in the shared pending map.
+struct PendingReply<'a>(&'a MuxPeerConn, u32);
+
+impl Drop for PendingReply<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
+}
+
 impl Drop for MuxPeerConn {
     fn drop(&mut self) {
         if let Some(h) = self.reader_task.lock().unwrap().take() {
@@ -688,6 +708,57 @@ impl Drop for MuxPeerConn {
 enum Fate {
     NotSent,
     Unknown,
+}
+
+// Only a complete acknowledgement or a matching response header earns
+// the transfer budget. One byte must not pin a snapshot pull for minutes.
+async fn read_reply<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    request: &ZapFrame,
+    start: tokio::time::Instant,
+) -> io::Result<Option<(ZapFrame, usize)>> {
+    use crate::ha::zap::{compute_frame_crc, parse_header, ZAP_HEADER_SIZE};
+
+    if request.flags != SYNC_WANT_ACK {
+        return read_frame_async(stream).await;
+    }
+    let mut hdr = [0; ZAP_HEADER_SIZE];
+    tokio::time::timeout_at(start, stream.read_exact(&mut hdr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "quasar sync header timed out"))??;
+    let (kind, flags, len, id, crc) = parse_header(&hdr)?;
+    let response = match request.msg_type {
+        MSG_SYNC_REQ => MSG_SYNC_RESP,
+        MSG_BFT_SYNC_REQ => MSG_BFT_SYNC_RESP,
+        _ => return Err(io::Error::other("unexpected sync request")),
+    };
+    if id == request.req_id && kind == response && flags == 0 {
+        return read_frame_async(&mut hdr.as_slice().chain(stream)).await;
+    }
+    if id != request.req_id
+        || kind != request.msg_type
+        || flags != SYNC_ACCEPTED
+        || len != 0
+        || crc != compute_frame_crc(&hdr, &[])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid quasar sync acknowledgement",
+        ));
+    }
+    read_frame_async(stream).await
+}
+
+async fn write_request<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    frame: &ZapFrame,
+    scratch: &mut Vec<u8>,
+    fate: &mut Fate,
+) -> io::Result<()> {
+    write_frame_async_with_buf(stream, frame, scratch).await?;
+    // TLS may have handed a complete request to the peer before flush fails.
+    *fate = Fate::Unknown;
+    stream.flush().await
 }
 
 struct CallFail {
@@ -1043,30 +1114,30 @@ impl ZapTransport {
     async fn get_or_dial_mux(
         &self,
         addr: &str,
-        timeout: Duration,
-        force_fresh: bool,
+        deadline: tokio::time::Instant,
     ) -> io::Result<Arc<MuxPeerConn>> {
         let slot = self.mux_slot(addr);
-        let mut guard = tokio::time::timeout(timeout, slot.lock())
+        let timeout = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("quasar dial {addr} timed out"),
+            )
+        };
+        let mut guard = tokio::time::timeout_at(deadline, slot.lock())
             .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("quasar dial lock {addr} timed out"),
-                )
-            })?;
-        if !force_fresh {
-            if let Some(existing) = guard.as_ref() {
-                if existing.is_live() {
-                    return Ok(Arc::clone(existing));
-                }
+            .map_err(|_| timeout())?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
+        if let Some(conn) = guard.as_ref() {
+            if conn.is_live() && !conn.retired.load(Ordering::Acquire) {
+                return Ok(Arc::clone(conn));
             }
         }
-        if let Some(old) = guard.take() {
-            old.mark_dead();
-        }
-        let peer_stream = self.dial_peer_stream(addr, timeout).await?;
-        let conn = MuxPeerConn::from_stream(peer_stream);
+        drop(guard.take());
+        let stream = self.dial_peer_stream(addr, remaining).await?;
+        let conn = MuxPeerConn::from_stream(stream);
         *guard = Some(Arc::clone(&conn));
         Ok(conn)
     }
@@ -1191,10 +1262,16 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<ZapFrame> {
-        self.exchange(addr, msg_type, payload, timeout, 2)
-            .await
-            .map(|a| a.frame)
-            .map_err(|f| f.err)
+        self.exchange(
+            addr,
+            msg_type,
+            payload,
+            tokio::time::Instant::now() + timeout,
+            2,
+        )
+        .await
+        .map(|a| a.frame)
+        .map_err(|f| f.err)
     }
 
     /// One attempt, never repeated: for requests that are not idempotent. The
@@ -1206,9 +1283,15 @@ impl ZapTransport {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<ZapFrame, CallFail> {
-        self.exchange(addr, msg_type, payload, timeout, 1)
-            .await
-            .map(|a| a.frame)
+        self.exchange(
+            addr,
+            msg_type,
+            payload,
+            tokio::time::Instant::now() + timeout,
+            1,
+        )
+        .await
+        .map(|a| a.frame)
     }
 
     async fn exchange(
@@ -1216,9 +1299,11 @@ impl ZapTransport {
         addr: &str,
         msg_type: u8,
         payload: Vec<u8>,
-        timeout: Duration,
+        call_deadline: tokio::time::Instant,
         attempts: usize,
     ) -> Result<Answer, CallFail> {
+        let call_started = tokio::time::Instant::now();
+        let timeout = call_deadline.saturating_duration_since(call_started);
         if self.closed.load(Ordering::Acquire) {
             return Err(CallFail {
                 fate: Fate::NotSent,
@@ -1245,125 +1330,76 @@ impl ZapTransport {
             MSG_SYNC_REQ | MSG_BFT_SYNC_REQ => timeout.min(self.rpc_timeout),
             _ => timeout,
         };
-        // What a peer answers from memory shares one connection. What waits for
-        // its disk, a quorum or a transfer has a connection of its own, so that
-        // nothing waits behind it, a member that answers in order included.
-        if matches!(msg_type, MSG_HEARTBEAT_REQ | MSG_READ_INDEX_REQ) {
-            for attempt in 0..attempts {
-                let earlier = fate;
-                let started = tokio::time::Instant::now();
-                let deadline = started + timeout;
-                let start_deadline = started + start_budget;
+        let call_start_deadline = call_started + start_budget;
 
-                let mux = match self.get_or_dial_mux(addr, start_budget, attempt > 0).await {
+        // Heartbeats and read barriers share one writer. All attempts spend
+        // the same budget, including time queued behind a concurrent dial.
+        if matches!(msg_type, MSG_HEARTBEAT_REQ | MSG_READ_INDEX_REQ) {
+            for attempt in 0..attempts.max(2) {
+                let earlier = fate;
+                let mux = match self.get_or_dial_mux(addr, call_deadline).await {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 };
-
                 let (tx, rx) = oneshot::channel();
                 mux.pending.lock().unwrap().insert(req_id, tx);
+                let _pending = PendingReply(&mux, req_id);
 
-                let write_res = tokio::time::timeout_at(start_deadline, async {
-                    let mut wguard = mux.writer.lock().await;
+                let write = async {
+                    let mut writer = mux.writer.lock().await;
                     if !mux.is_live() {
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "quasar: peer closed multiplexed connection",
                         ));
                     }
-                    let (wh, buf) = &mut *wguard;
+                    let (stream, scratch) = &mut *writer;
                     let whole = Whole(&mux);
-                    let written = write_frame_async_with_buf(wh, &frame, buf).await;
+                    write_request(stream, &frame, scratch, &mut fate).await?;
                     std::mem::forget(whole);
-                    written
-                })
-                .await;
-
-                match write_res {
-                    Ok(Ok(_)) => fate = Fate::Unknown,
+                    Ok(())
+                };
+                match tokio::time::timeout_at(call_deadline, write).await {
+                    Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        mux.pending.lock().unwrap().remove(&req_id);
-                        mux.mark_dead();
-                        // If the cached connection died before our write completed and
-                        // we haven't redialed yet, redial once even for `attempts == 1`
-                        // (`Fate` is still `NotSent`).
-                        if fate == Fate::NotSent && attempt + 1 == attempts {
-                            if let Ok(fresh) = self.get_or_dial_mux(addr, start_budget, true).await
-                            {
-                                let (tx2, rx2) = oneshot::channel();
-                                fresh.pending.lock().unwrap().insert(req_id, tx2);
-                                let wr2 = tokio::time::timeout_at(start_deadline, async {
-                                    let mut wg = fresh.writer.lock().await;
-                                    let (wh, buf) = &mut *wg;
-                                    let whole = Whole(&fresh);
-                                    let written = write_frame_async_with_buf(wh, &frame, buf).await;
-                                    std::mem::forget(whole);
-                                    written
-                                })
-                                .await;
-                                if let Ok(Ok(_)) = wr2 {
-                                    fate = Fate::Unknown;
-                                    match tokio::time::timeout_at(deadline, rx2).await {
-                                        Ok(Ok(resp)) => {
-                                            return Ok(Answer {
-                                                frame: resp,
-                                                earlier,
-                                            })
-                                        }
-                                        Ok(Err(_)) => {
-                                            fresh.mark_dead();
-                                            last_err = Some(io::Error::new(
-                                                io::ErrorKind::UnexpectedEof,
-                                                "quasar: peer closed connection",
-                                            ));
-                                        }
-                                        Err(_) => {
-                                            fresh.pending.lock().unwrap().remove(&req_id);
-                                            last_err = Some(io::Error::new(
-                                                io::ErrorKind::TimedOut,
-                                                format!("quasar rpc to {addr} timed out"),
-                                            ));
-                                        }
-                                    }
-                                    break;
-                                }
-                                fresh.pending.lock().unwrap().remove(&req_id);
-                                fresh.mark_dead();
-                            }
-                        }
                         last_err = Some(e);
+                        // One redial is safe for a call_once only if the write
+                        // never completed. Never resend after a failed flush.
+                        if attempt + 1 >= attempts && fate != Fate::NotSent {
+                            break;
+                        }
                         continue;
                     }
                     Err(_) => {
-                        mux.pending.lock().unwrap().remove(&req_id);
                         last_err = Some(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("quasar rpc to {addr} timed out writing"),
                         ));
-                        continue;
+                        break;
                     }
                 }
 
-                match tokio::time::timeout_at(deadline, rx).await {
-                    Ok(Ok(resp)) => {
-                        return Ok(Answer {
-                            frame: resp,
-                            earlier,
-                        })
-                    }
+                match tokio::time::timeout_at(call_deadline, rx).await {
+                    Ok(Ok(frame)) => return Ok(Answer { frame, earlier }),
                     Ok(Err(_)) => {
                         mux.mark_dead();
                         last_err = Some(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "quasar: peer closed connection",
                         ));
+                        if attempt + 1 >= attempts {
+                            break;
+                        }
                     }
                     Err(_) => {
-                        mux.pending.lock().unwrap().remove(&req_id);
+                        // Retire only this stream. Other readers may still
+                        // complete, and a newer connection is never evicted.
+                        mux.retired.store(true, Ordering::Release);
                         last_err = Some(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("quasar rpc to {addr} timed out"),
                         ));
+                        break;
                     }
                 }
             }
@@ -1373,9 +1409,6 @@ impl ZapTransport {
             });
         }
 
-        let call_started = tokio::time::Instant::now();
-        let call_deadline = call_started + timeout;
-        let call_start_deadline = call_started + start_budget;
         for attempt in 0..attempts {
             let remaining_start =
                 call_start_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1406,11 +1439,11 @@ impl ZapTransport {
             let start_deadline = call_start_deadline;
             match tokio::time::timeout_at(
                 start_deadline,
-                write_frame_async_with_buf(pc.stream.get_mut(), &frame, &mut pc.write_buf),
+                write_request(pc.stream.get_mut(), &frame, &mut pc.write_buf, &mut fate),
             )
             .await
             {
-                Ok(Ok(_)) => fate = Fate::Unknown,
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     last_err = Some(e);
                     continue;
@@ -1423,40 +1456,11 @@ impl ZapTransport {
                     break;
                 }
             }
-            if start_deadline < deadline {
-                // fill_buf leaves the first frame bytes for the decoder.
-                match tokio::time::timeout_at(start_deadline, pc.stream.fill_buf()).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                    Err(_) => {
-                        last_err = Some(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("quasar rpc to {addr} timed out before response"),
-                        ));
-                        break;
-                    }
-                }
-            }
-            let reply_res = if want_ack {
-                match tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await {
-                    Ok(Ok(Some((f, _))))
-                        if f.req_id == req_id
-                            && f.flags == SYNC_ACCEPTED
-                            && f.msg_type == msg_type
-                            && f.payload.is_empty() =>
-                    {
-                        // Snapshot disk hydration + full transfer may take the full `timeout`
-                        // after the peer confirms receipt via `SYNC_ACCEPTED`.
-                        tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await
-                    }
-                    other => other,
-                }
-            } else {
-                tokio::time::timeout_at(deadline, read_frame_async(&mut pc.stream)).await
-            };
+            let reply_res = tokio::time::timeout_at(
+                deadline,
+                read_reply(&mut pc.stream, &frame, start_deadline),
+            )
+            .await;
             match reply_res {
                 Ok(Ok(Some((resp, _)))) => {
                     if resp.req_id != req_id {
@@ -3125,13 +3129,8 @@ impl QuasarBackend {
         Ok(())
     }
 
-    fn sync_timeout_for(
-        &self,
-        peer_addr: &str,
-        local_rev: i64,
-        force_snapshot: bool,
-    ) -> Duration {
-        if force_snapshot || local_rev <= 0 {
+    fn sync_timeout_for(&self, peer_addr: &str, from_rev: i64, force_snapshot: bool) -> Duration {
+        if force_snapshot || from_rev < 0 {
             return self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT);
         }
         let peer_compacted_past = self
@@ -3141,7 +3140,7 @@ impl QuasarBackend {
             .alive
             .values()
             .find(|p| p.addr == peer_addr)
-            .is_some_and(|p| p.compact_revision > local_rev);
+            .is_some_and(|p| p.compact_revision > 0 && from_rev < p.compact_revision);
         if peer_compacted_past {
             self.cfg.rpc_timeout.max(SNAPSHOT_TRANSFER_TIMEOUT)
         } else {
@@ -3172,6 +3171,9 @@ impl QuasarBackend {
         if !force_snapshot && min_rev > 0 && local_rev >= min_rev {
             return Ok(());
         }
+        // Include our tip so the peer can expose a fork. Compaction is judged
+        // against that same request cursor in Store::sync_payload.
+        let from_rev = local_rev.saturating_sub(1);
         let sync_timeout = match sync_deadline {
             Some(d) => {
                 let remaining = d.saturating_duration_since(tokio::time::Instant::now());
@@ -3180,22 +3182,14 @@ impl QuasarBackend {
                 }
                 remaining
             }
-            None => self.sync_timeout_for(peer_addr, local_rev, force_snapshot),
+            None => self.sync_timeout_for(peer_addr, from_rev, force_snapshot),
         };
         // What the decision to pull was made on. A snapshot at this very
         // revision is installed only while the log still ends this way.
         let decided = (local_rev, local_last_term);
 
-        // Ask from one revision back: the entry this node holds at its own tip
-        // comes back with the rest, so a peer whose log forked from this one is
-        // seen before anything is applied.
         let resp = self
-            .sync_rpc(
-                peer_addr,
-                local_rev.saturating_sub(1),
-                force_snapshot,
-                sync_timeout,
-            )
+            .sync_rpc(peer_addr, from_rev, force_snapshot, sync_timeout)
             .await?;
         let reach = hardstate::reach(self.state.read().unwrap().term);
         let in_bounds = resp.term <= reach
@@ -3945,7 +3939,7 @@ impl QuasarBackend {
                 &peer.addr,
                 MSG_APPEND_REQ,
                 encode_append_req(&req),
-                timeout,
+                tokio::time::Instant::now() + timeout,
                 2,
             )
             .await
@@ -4059,7 +4053,13 @@ impl QuasarBackend {
         }
         match self
             .transport
-            .exchange(&peer.addr, MSG_APPEND_REQ, repair.append, timeout, 1)
+            .exchange(
+                &peer.addr,
+                MSG_APPEND_REQ,
+                repair.append,
+                tokio::time::Instant::now() + timeout,
+                1,
+            )
             .await
         {
             Ok(a) if a.frame.msg_type == MSG_APPEND_RESP => {
@@ -4103,13 +4103,13 @@ impl QuasarBackend {
         let addr = peer.addr.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
-            if remaining.is_zero() {
-                return None;
-            }
-            // A reconnect and the request share what is left after admission.
-            let call = transport.call(&addr, MSG_READ_INDEX_REQ, Vec::new(), remaining);
-            let frame = tokio::time::timeout_at(deadline, call).await.ok()?.ok()?;
+            // Admission, dial and response share one deadline. Let the transport
+            // retire a stalled connection before the read returns.
+            let frame = transport
+                .exchange(&addr, MSG_READ_INDEX_REQ, Vec::new(), deadline, 2)
+                .await
+                .ok()?
+                .frame;
             if frame.msg_type != MSG_READ_INDEX_RESP {
                 return None;
             }

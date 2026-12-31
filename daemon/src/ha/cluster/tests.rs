@@ -19,7 +19,7 @@ async fn a_partial_reply_stops_the_writer_and_wakes_the_reader() {
     use tokio::io::AsyncReadExt;
 
     let (stream, mut peer) = tokio::io::duplex(1);
-    let (mut replies, mut failed) = Replies::new(stream);
+    let (mut replies, mut failed) = Replies::new(tokio::io::BufWriter::new(stream));
     let frame = ZapFrame {
         msg_type: MSG_FORWARD_WRITE_RESP,
         flags: 0,
@@ -42,7 +42,7 @@ async fn a_partial_reply_stops_the_writer_and_wakes_the_reader() {
 #[tokio::test]
 async fn healthy_replies_share_the_connection_until_the_peer_leaves() {
     let (stream, mut peer) = tokio::io::duplex(512);
-    let (mut replies, mut failed) = Replies::new(stream);
+    let (mut replies, mut failed) = Replies::new(tokio::io::BufWriter::new(stream));
     let mut frame = ZapFrame {
         msg_type: MSG_SYNC_REQ,
         flags: SYNC_ACCEPTED,
@@ -54,6 +54,7 @@ async fn healthy_replies_share_the_connection_until_the_peer_leaves() {
     frame.msg_type = MSG_SYNC_RESP;
     frame.flags = 0;
     assert!(replies.send(&frame, budget, "test").await);
+    assert!(replies.stream.buffer().is_empty());
     let (ack, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
     let (answer, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
     assert_eq!(ack.flags, SYNC_ACCEPTED);
@@ -61,6 +62,90 @@ async fn healthy_replies_share_the_connection_until_the_peer_leaves() {
     drop(peer);
     assert!(!replies.send(&frame, budget, "test").await);
     failed.try_recv().expect("reader woken on broken pipe");
+}
+
+#[tokio::test]
+async fn failed_flush_leaves_a_complete_request_uncertain() {
+    let (stream, peer) = tokio::io::duplex(512);
+    drop(peer);
+    let mut stream = tokio::io::BufWriter::new(stream);
+    let mut fate = Fate::NotSent;
+    let request = ZapFrame {
+        msg_type: MSG_FORWARD_WRITE_REQ,
+        flags: 0,
+        req_id: 1,
+        payload: vec![42],
+    };
+    assert!(
+        write_request(&mut stream, &request, &mut Vec::new(), &mut fate)
+            .await
+            .is_err()
+    );
+    assert_eq!(fate, Fate::Unknown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_ack_does_not_earn_the_snapshot_deadline() {
+    let (mut peer, mut stream) = tokio::io::duplex(512);
+    let request = ZapFrame {
+        msg_type: MSG_SYNC_REQ,
+        flags: SYNC_WANT_ACK,
+        req_id: 7,
+        payload: Vec::new(),
+    };
+    let mut ack = ZapFrame {
+        flags: SYNC_ACCEPTED,
+        payload: Vec::new(),
+        ..request
+    };
+    let header = crate::ha::zap::encode_frame_header(&ack).unwrap();
+    peer.write_all(&header[..header.len() - 1]).await.unwrap();
+    let start = tokio::time::Instant::now() + Duration::from_secs(1);
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_reply(&mut stream, &request, start),
+    )
+    .await
+    .expect("sync header stalled")
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    let (mut peer, mut stream) = tokio::io::duplex(512);
+    ack.req_id += 1;
+    write_frame_async(&mut peer, &ack).await.unwrap();
+    let start = tokio::time::Instant::now() + Duration::from_secs(1);
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_reply(&mut stream, &request, start),
+    )
+    .await
+    .expect("sync header stalled")
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn overlap_at_the_compaction_boundary_gets_the_snapshot_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = "127.0.0.1:2";
+    let writer = open_beside(dir.path(), "n0", addr).await;
+    end_loops(&writer);
+    writer
+        .ingest_heartbeat(HeartbeatMsg {
+            revision: 12,
+            compact_revision: 7,
+            ..hello("n1", addr)
+        })
+        .await;
+    assert_eq!(
+        writer.sync_timeout_for(addr, 6, false),
+        SNAPSHOT_TRANSFER_TIMEOUT
+    );
+    assert_eq!(
+        writer.sync_timeout_for(addr, 7, false),
+        writer.cfg.rpc_timeout
+    );
+    StorageBackend::stop(&writer).await;
 }
 
 #[tokio::test]
@@ -803,6 +888,70 @@ async fn a_connection_the_peer_closed_is_not_reused() {
             .is_ok(),
         "a request was written into a connection the peer had already closed"
     );
+}
+
+#[tokio::test]
+async fn cancelling_a_read_removes_only_its_reply_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let budget = Duration::from_secs(5);
+    let transport = ZapTransport::new(budget);
+    let caller = Arc::clone(&transport);
+    let target = addr.clone();
+    let task = tokio::spawn(async move {
+        caller
+            .call(&target, MSG_HEARTBEAT_REQ, heartbeat_payload(), budget)
+            .await
+    });
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let (req, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+    let slot = transport.mux_slot(&addr);
+    let mux = Arc::clone(slot.lock().await.as_ref().unwrap());
+    assert!(mux.pending.lock().unwrap().contains_key(&req.req_id));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(mux.pending.lock().unwrap().is_empty());
+    let deadline = tokio::time::Instant::now() + budget;
+    let current = transport.get_or_dial_mux(&addr, deadline).await.unwrap();
+    assert!(Arc::ptr_eq(&mux, &current));
+    transport.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_redials_share_one_replacement_and_preserve_inflight_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let budget = Duration::from_secs(5);
+    let transport = ZapTransport::new(budget);
+    let deadline = tokio::time::Instant::now() + budget;
+    let old = transport.get_or_dial_mux(&addr, deadline).await.unwrap();
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let (tx, rx) = oneshot::channel();
+    old.pending.lock().unwrap().insert(7, tx);
+    old.retired.store(true, Ordering::Release);
+    let (first, second) = tokio::join!(
+        transport.get_or_dial_mux(&addr, deadline),
+        transport.get_or_dial_mux(&addr, deadline)
+    );
+    let first = first.unwrap();
+    assert!(!Arc::ptr_eq(&first, &old));
+    assert!(Arc::ptr_eq(&first, &second.unwrap()));
+    let reply = ZapFrame {
+        msg_type: MSG_HEARTBEAT_RESP,
+        flags: 0,
+        req_id: 7,
+        payload: Vec::new(),
+    };
+    write_frame_async(&mut peer, &reply).await.unwrap();
+    let received = tokio::time::timeout_at(deadline, rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.req_id, 7);
+    let weak = Arc::downgrade(&old);
+    drop(old);
+    assert!(weak.upgrade().is_none());
+    transport.close().await;
 }
 
 #[tokio::test]
