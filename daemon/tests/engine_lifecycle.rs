@@ -280,6 +280,14 @@ fn reload_never_interrupts_the_control_plane() {
                     }
                     *polls.lock().unwrap() += 1;
                     match r {
+                        // This engine-only fixture has no HA member. Its health
+                        // must stay explicitly disabled throughout every reload.
+                        Some((code, body)) if path == "/v1/ha/health" => {
+                            let data = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                            if code != 503 || data["mode"] != "disabled" || data["ok"] != false {
+                                failures.lock().unwrap().push(format!("{path}: {code} {body}"));
+                            }
+                        }
                         Some((200, body)) => {
                             if path == "/metrics" {
                                 for line in &before {

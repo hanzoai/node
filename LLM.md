@@ -1,6 +1,6 @@
 # node
 
-Quasar readiness requires quorum, a writer and a successful local writer sync. After failed replication, a writer stays unready until a batch commits. On /v1/ha/health, leases_ready reports current local observations for every enabled service. A follower observes the lease and cannot verify the remote database state. Lease operations read role status without measuring disk usage.
+Quasar readiness requires quorum, a writer and a successful local writer sync. After failed replication, a writer stays unready until a batch commits. On /v1/ha/health, leases_ready reports current local observations for every enabled service. A follower observes the lease and cannot verify the remote database state. Lease operations read role status without measuring disk usage. The health endpoint returns 503 when unready and leaves db_size null. GET /v1/ha measures storage separately.
 
 Quasar flushes replies through one writer per connection. Dial, lock and request share a deadline. Only a verified snapshot acknowledgment extends it. A failed flush closes the stream without replaying accepted writes. Sync encodes directly into the response and decodes the nested snapshot from a borrowed slice. Large transfers use blocking workers for record conversion.
 

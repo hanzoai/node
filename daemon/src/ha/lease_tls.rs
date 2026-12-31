@@ -459,10 +459,11 @@ async fn dispatch(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
     match (req.method.as_str(), path) {
         ("GET", "/v1/ha/health") => {
             let bstat = state.backend.role_status();
+            let ready = bstat.ready();
             (
-                200,
+                if ready { 200 } else { 503 },
                 json!({
-                    "ok": bstat.ready(),
+                    "ok": ready,
                     "listener": "lease-tls",
                     "writer_id": bstat.writer_id,
                     "last_sync_error": bstat.last_sync_error,

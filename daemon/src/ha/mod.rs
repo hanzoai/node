@@ -1518,6 +1518,15 @@ impl Ha {
         self.status_value(backend.map(|b| b.status()).unwrap_or_default())
     }
 
+    // A health check must not queue behind a journal flush or a diagnostic
+    // request. Only GET /v1/ha measures disk usage.
+    fn health_response(&self) -> Response {
+        let backend = self.backend_ref.lock().unwrap().clone();
+        let mut status = self.status_value(backend.map(|b| b.role_status()).unwrap_or_default());
+        status["db_size"] = Value::Null;
+        Response::json(if status["ok"] == true { 200 } else { 503 }, &status)
+    }
+
     // db_size acquires the journal writer lock, which may be doing a durable
     // flush. Never wait for that lock on an async worker or under backend_ref.
     async fn probe_status(&self) -> Result<Value, &'static str> {
@@ -2773,7 +2782,8 @@ impl Subsystem for Ha {
         Box::pin(async move {
             let path = req.target.split('?').next().unwrap_or(&req.target);
             match (req.method.as_str(), path) {
-                ("GET", "/v1/ha") | ("GET", "/v1/ha/health") => {
+                ("GET", "/v1/ha/health") => Ok(Reply::Whole(self.health_response())),
+                ("GET", "/v1/ha") => {
                     Ok(Reply::Whole(match self.probe_status().await {
                         Ok(status) => Response::json(200, &status),
                         Err(reason) => Response::error(503, reason),
@@ -2931,6 +2941,14 @@ mod tests {
                 Poll::Ready(())
             }).await;
             assert!(ha.status_probe.try_lock().is_err());
+            // The detailed probe is waiting for a thread. Health must still
+            // answer immediately and report the stopped coordinator.
+            let response = ha.health_response();
+            assert_eq!(response.status, 503);
+            let state: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(state["ok"], false);
+            assert_eq!(state["running"], false);
+            assert_eq!(state["db_size"], Value::Null);
             ha.backend_ref.try_lock().unwrap().take();
             resume.send(()).unwrap();
             worker.await.unwrap();
@@ -3309,6 +3327,16 @@ mod tests {
             headers: vec![],
             body: serde_json::to_vec(&val).unwrap(),
         };
+
+        let Reply::Whole(health) = ha.frame("test", req_get("/v1/ha/health")).await.unwrap()
+        else {
+            panic!("expected whole reply");
+        };
+        assert_eq!(health.status, 200);
+        let status: Value = serde_json::from_slice(&health.body).unwrap();
+        assert_eq!(status["ok"], true);
+        assert_eq!(status["leases_ready"], true);
+        assert_eq!(status["writer_id"], "lease-node");
 
         // Keys outside /hanzo/ha/ are rejected fail-closed.
         let Reply::Whole(bad) = ha
