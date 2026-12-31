@@ -749,7 +749,9 @@ pub fn dispatch_from_rpc_slot(
     Arc::new(move |method: &str, path: &str, host: Option<&str>, body: &[u8]| {
         let maybe_rpc = rpc_slot.read().ok().and_then(|g| g.clone());
         match maybe_rpc {
-            Some(rpc) => rpc.dispatch_http(method, path, host, body),
+            Some(rpc) => crate::native_rpc_compat::dispatch_http_with_native_compat(
+                &rpc, method, path, host, body,
+            ),
             None => hanzo_chain::RpcResponse::json(
                 503,
                 br#"{"healthy":false,"error":"embedded chain validator starting"}"#.to_vec(),
@@ -1637,5 +1639,65 @@ mod tests {
         );
 
         handle.stop();
+    }
+
+    #[tokio::test]
+    async fn zap_dispatch_supports_canonical_and_cross_node_native_chain_rpcs() {
+        let qchain = Arc::new(hanzo_chain::QChainVm::new_in_memory([0u8; 32]));
+        let committee = Arc::new(|| hanzo_chain::MpcCommitteeSnapshot {
+            epoch: 1,
+            threshold: 2,
+            members: Vec::new(),
+        });
+        let suite = hanzo_chain::NativeChainSuite::new_in_memory(qchain, committee);
+        let rpc = suite.register_on_rpc(hanzo_chain::Rpc::new(
+            36963,
+            "hanzod/zap-native-conformance",
+        ));
+
+        let rpc_slot = Arc::new(RwLock::new(Some(Arc::new(rpc))));
+        let dispatch = dispatch_from_rpc_slot(rpc_slot);
+
+        let probes = [
+            ("POST /v1/chain/Q/rpc", "qvm.getStatus", "Q"),
+            ("POST /v1/chain/Q/rpc", "quantumvm.getStatus", "Q"),
+            ("POST /v1/chain/B/rpc", "bvm.getStatus", "B"),
+            ("POST /v1/chain/B/rpc", "bridge_health", "B"),
+            ("POST /v1/chain/M/rpc", "mvm.getStatus", "M"),
+            ("POST /v1/chain/M/rpc", "threshold_getInfo", "M"),
+            ("POST /v1/chain/F/rpc", "fvm.getStatus", "F"),
+            ("POST /v1/chain/F/rpc", "fchain.health", "F"),
+            ("POST /v1/chain/Z/rpc", "zvm.getStatus", "Z"),
+            ("POST /v1/chain/Z/rpc", "zkvm.getStatus", "Z"),
+            ("POST /v1/chain/A/rpc", "avm.getStatus", "A"),
+            ("POST /v1/chain/A/rpc", "aivm.getStatus", "A"),
+        ];
+
+        for (op_id, method, expected_chain) in probes {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [],
+            }))
+            .unwrap();
+            let raw_req = encode_op_request(false, 0, 0, op_id, "", "", "", &[], &payload);
+            let raw_resp = dispatch_op_request_frame(&raw_req, Some(Arc::clone(&dispatch)))
+                .await
+                .unwrap();
+            let resp = decode_op_response(&raw_resp).unwrap();
+            assert_eq!(resp.status, 200, "{op_id} {method}");
+            let env: serde_json::Value = serde_json::from_slice(resp.payload).unwrap();
+            assert!(env.get("error").is_none(), "{op_id} {method}: {env}");
+            assert_eq!(env["result"]["chain"], expected_chain, "{op_id} {method}");
+            assert_eq!(env["result"]["status"], "healthy", "{op_id} {method}");
+            assert!(env["result"]["height"].is_u64(), "{op_id} {method}");
+            assert!(
+                env["result"]["tip"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("0x")),
+                "{op_id} {method}"
+            );
+        }
     }
 }

@@ -3,6 +3,8 @@
 
 //! In-process C-ABI library entry points for embedding `hanzod` inside iOS / mobile / desktop apps.
 
+#![recursion_limit = "256"]
+
 mod admit;
 mod app_services;
 mod attest;
@@ -51,6 +53,7 @@ mod mesh;
 mod mesh_cloud;
 pub mod mesh_rns;
 mod mine;
+pub mod native_rpc_compat;
 pub mod network_worker;
 pub mod node_capabilities;
 mod o11y;

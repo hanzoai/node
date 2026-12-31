@@ -2571,11 +2571,11 @@ impl UnifiedStorageUnixHandle {
         })
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         self.accept_task.abort();
-        let _ = self.accept_task.await;
+        let _ = (&mut self.accept_task).await;
         cleanup_socket_if_owned(&self.socket_path, self.inode);
     }
 }

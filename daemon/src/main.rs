@@ -12,6 +12,8 @@
 //!
 //! Owns `<data>/hanzo/hanzod.zap.sock` (0600) and loopback view `127.0.0.1:3690`.
 
+#![recursion_limit = "256"]
+
 mod admit;
 mod app_services;
 mod attest;
@@ -70,6 +72,8 @@ mod mesh_cloud;
 #[allow(dead_code)]
 mod mesh_rns;
 mod mine;
+#[allow(dead_code)]
+mod native_rpc_compat;
 mod network_worker;
 #[allow(dead_code)]
 mod node_capabilities;
