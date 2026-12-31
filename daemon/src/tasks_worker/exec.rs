@@ -4,12 +4,12 @@
 //! Activity execution dispatch (`hanzod.run`, `research.*`, `eval.run`, `gen.run`,
 //! `bot.run`, `team.task`) for `TasksWorker`.
 
-use super::authz::{chosen_workspace, gpu_visibility_env, job_sandbox};
+use super::authz::{chosen_workspace, gpu_visibility_env, job_sandbox, needs_gpu};
 use super::claim::attempt;
 use super::delivery::{capacity_mismatch, http_json_post};
 use super::{Own, TasksWorker, WorkerConfig, ENGINE_API};
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
-use crate::research::{ArtifactDigest, Checkout, ExecuteResearchReq};
+use crate::research::{ArtifactDigest, Checkout, ExecuteResearchReq, Gpu};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -238,6 +238,13 @@ impl TasksWorker {
                     sandbox: job_sandbox(input, is_queue_job, host_authorized, owner_host),
                     owner_host,
                     env,
+                    // A job that computes on the GPU was admitted alone on it. One that shares
+                    // the loaded model asks hanzod's engine.
+                    gpu: if shared_engine_url.is_none() && needs_gpu(input) {
+                        Gpu::Alone
+                    } else {
+                        Gpu::None
+                    },
                     checkout,
                 };
                 let _own = Own::hold(&self.own_research);

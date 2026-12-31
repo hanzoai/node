@@ -112,8 +112,15 @@ fn job_receipts_are_explicit_and_bounded() {
 async fn missing_vm_never_executes_on_host() {
     let dir = tempfile::tempdir().unwrap();
     let vm = dir.path().join("missing-hanzo-vm");
-    let result =
-        run_command_bounded(dir.path(), "echo unsafe > host-executed", Some(&vm), 5, &[]).await;
+    let result = run_command_bounded(
+        dir.path(),
+        "echo unsafe > host-executed",
+        Some(&vm),
+        5,
+        &[],
+        Gpu::None,
+    )
+    .await;
     assert!(result.is_err());
     assert!(!dir.path().join("host-executed").exists());
 }
@@ -146,6 +153,7 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                gpu: Gpu::None,
                 checkout: None,
             },
         )
@@ -197,6 +205,7 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                gpu: Gpu::None,
                 checkout: None,
             },
         )
@@ -228,6 +237,7 @@ async fn durable_execution_hashes_artifacts_enforces_budget_and_files_nothing() 
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                gpu: Gpu::None,
                 checkout: None,
             },
         )

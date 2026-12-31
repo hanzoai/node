@@ -13,12 +13,15 @@
 //!    same loaded engine with zero duplicate weight allocation, injecting
 //!    `HANZO_ENGINE_URL` and holding an engine [`Flight`] so the weights cannot be
 //!    unloaded mid-run.
-//! 2. **Exclusive GPU writers**: jobs requiring different weights, a standalone
-//!    engine, or training take a writer-preference lock — immediately halting new
+//! 2. **Exclusive GPU writers**: jobs that compute on the GPU themselves, such as
+//!    training, take a writer-preference lock — immediately halting new
 //!    shared readers so writers never starve — wait for active shared readers to
 //!    drain to `0`, then run with no other GPU job beside them.
 //!
 //! A job never unloads the resident engine. One that does not fit beside it waits.
+//! Nor does it run an engine of its own: a shared reader has no GPU and an exclusive
+//! writer cannot listen (see `research::fence`). A job that measures other weights names
+//! their `checkpoint_sha256` and waits until hanzod has been told to swap to them.
 
 use crate::engine::{Engine, Target};
 use crate::memory_admission::{self, LARGE_MODEL_THRESHOLD_BYTES};
@@ -55,7 +58,7 @@ pub enum GpuJobMode {
     SharedReader { engine_url: String },
     /// Job explicitly requested a shared resident model that is unavailable or mismatched.
     Defer(&'static str),
-    /// Job needs exclusive GPU ownership (different weights, standalone engine, or training).
+    /// Job computes on the GPU itself, and has it alone.
     Exclusive,
 }
 

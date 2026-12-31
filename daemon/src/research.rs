@@ -22,6 +22,7 @@ use crate::proc;
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 pub use checkout::Checkout;
+pub use fence::Gpu;
 pub use runner::{LiveOutput, LIVE};
 use replay::{request_digest, sweep_stale, Reserved};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,7 @@ use tokio::sync::Notify;
 use zapdb::{Database, Keyspace, PersistMode};
 
 mod bench;
+pub(crate) mod fence;
 mod policy;
 mod runner;
 #[cfg(test)]
@@ -688,8 +690,15 @@ impl Research {
                 if fetched {
                     record.commit_sha = detect_git_head(&workspace).await;
                 }
-                run_command_bounded(&workspace, &command, vm_bin.as_deref(), max_secs, &req.env)
-                    .await
+                run_command_bounded(
+                    &workspace,
+                    &command,
+                    vm_bin.as_deref(),
+                    max_secs,
+                    &req.env,
+                    req.gpu,
+                )
+                .await
             }
             Err(why) => Err(why),
         };

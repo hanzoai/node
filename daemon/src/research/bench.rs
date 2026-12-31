@@ -1,6 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
+use super::fence::{self, Gpu};
 use super::policy::{
     coded_error, discover_tool_binary, gen_backend_for_harness, is_forbidden_credential_source,
     is_supported_harness_id, scrub_secrets, BenchResearchReq, TempFileGuard, ALLOWED_SHARE_POOLS,
@@ -189,6 +190,9 @@ impl Research {
             .arg(&model)
             .arg("--no-link")
             .arg(&task);
+        if let Err(why) = fence::raise(&mut gen_cmd, Gpu::None) {
+            return coded_error(500, "BENCH_SPAWN_FAILED", &why);
+        }
         let output = match run_process_bounded(
             gen_cmd,
             Duration::from_secs(timeout_secs),

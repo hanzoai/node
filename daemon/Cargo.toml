@@ -93,6 +93,8 @@ subtle = "2"
 notify = "7"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The kernel's own fence: a run gets the GPU only from the queue.
+landlock = "0.4.8"
 # Pure-Rust D-Bus StatusNotifierItem (zero C/GTK deps) for the native hanzod system tray icon.
 ksni = "0.3"
 # The session bus ksni already speaks, to see whether Hanzo Desktop is running.
