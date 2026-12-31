@@ -11,5 +11,6 @@ jobs:
       contents: read
       id-token: write
     with:
+      test-runners: '["linux-amd64"]'
       mode: delegate
     secrets: inherit
