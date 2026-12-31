@@ -28,12 +28,12 @@ use crate::ha::quasar_zap::{
     OutboundSender, QuasarZapTlsConfig, ZAP_REQ_FLAG_RESP,
 };
 use rustls_pki_types::ServerName;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, RwLock as StdRwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -81,9 +81,25 @@ pub const MAX_STREAM_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_STREAM_READ: u32 = 1_024;
 /// Maximum bounded long-poll wait timeout in milliseconds (`30s`).
 pub const MAX_STREAM_WAIT_TIMEOUT_MS: u32 = 30_000;
+/// Default per-stream message ceiling for Workload `0x05` Hanzo Streams (`HANZO_STREAM_MAX_MESSAGES`).
+pub const DEFAULT_STREAM_MAX_MESSAGES: u64 = 1_000_000;
+/// Default per-stream byte ceiling (`256 MiB`) for Workload `0x05` Hanzo Streams (`HANZO_STREAM_MAX_BYTES`).
+pub const DEFAULT_STREAM_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 const MIN_STREAM_MSG_WIRE_LEN: usize = 8 + 8 + 4; // seq + timestamp_ns + payload_len
 const STREAM_NOTIFY_BROADCAST_CAP: usize = 4_096;
+/// Maximum auto-trimmed messages deleted per stream inside a single group-commit batch.
+const MAX_AUTO_TRIM_DELETES_PER_BATCH: u64 = 512;
+/// Maximum coalesced byte-accounting buckets tracked per stream in RAM (`~64 KiB` cap).
+const MAX_STREAM_BYTE_BUCKETS: usize = 2_048;
+/// Maximum active streams tracked concurrently in the in-memory byte retention ring map.
+const MAX_TRACKED_STREAM_RINGS: usize = 4_096;
+
+/// Default entry ceiling for [`HotReadCache`] (`4,096` entries across shards).
+pub const DEFAULT_HOT_CACHE_MAX_ENTRIES: usize = 4_096;
+/// Default memory ceiling for [`HotReadCache`] (`32 MiB` across shards).
+pub const DEFAULT_HOT_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const HOT_CACHE_SHARDS: usize = 16;
 
 pub const STORE_STATUS_OK: u32 = 0;
 pub const STORE_STATUS_NOT_FOUND: u32 = 1;
@@ -646,6 +662,13 @@ fn namespace_end_str(ns: StorageNamespace) -> String {
     format!("{UNIFIED_NS_ROOT}{:02x}0", ns.as_byte())
 }
 
+#[inline]
+fn unified_ns_end_str() -> &'static str {
+    // `'/'` (0x2f) < `'0'` (0x30), so every key across all five namespaces under
+    // `"/zapdb/ns/"` is strictly less than `"/zapdb/ns0"`.
+    "/zapdb/ns0"
+}
+
 fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut upper = prefix.to_vec();
     while let Some(last) = upper.last_mut() {
@@ -751,33 +774,456 @@ pub trait StorageEngine: Send + Sync {
     async fn flush(&self) -> Result<u64, StorageError>;
 
     /// Optionally attaches a background watcher that forwards replicated Quasar `HZQ2`
+    /// commits into the local hot-read cache (for strict cross-node coherence) and
     /// `0x05 PubSub` message commits into `hub` so follower `STREAM_WAIT` subscribers
     /// wake in `<1ms`.
     fn spawn_pubsub_watcher(&self, _hub: Weak<StreamNotifyHub>) {}
+
+    /// Invalidates any locally cached entries matching `(ns, prefix)` after range/prefix deletes.
+    fn invalidate_prefix(&self, _ns: StorageNamespace, _prefix: &[u8]) {}
+
+    /// Invalidates any locally cached entries in `[start, end)` under `ns`.
+    fn invalidate_range(&self, _ns: StorageNamespace, _start: &[u8], _end: &[u8]) {}
+}
+
+// ── Bounded Coherent Hot-Read Cache (Sharded CLOCK-FIFO, Zero Extra Deps) ────
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Point-in-time metrics snapshot for [`HotReadCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotReadCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub invalidations: u64,
+    pub entries: usize,
+    pub bytes: usize,
+}
+
+struct HotCacheEntry {
+    value: Vec<u8>,
+    bytes: usize,
+    rev: i64,
+    generation: u64,
+    accessed: AtomicBool,
+}
+
+struct HotCacheShard {
+    entries: HashMap<String, HotCacheEntry>,
+    order: VecDeque<(String, u64)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+    next_gen: u64,
+}
+
+impl HotCacheShard {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+            next_gen: 0,
+        }
+    }
+
+    fn remove_locked(&mut self, key: &str) -> bool {
+        if let Some(prev) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert_locked(&mut self, key: &str, value: Vec<u8>, rev: i64, evictions: &AtomicU64) {
+        let entry_bytes = key.len().saturating_add(value.len());
+        // Always remove any prior value first so byte/entry accounting stays exact
+        // and an oversized update never leaves a stale smaller value cached.
+        let _ = self.remove_locked(key);
+
+        if self.max_entries == 0 || self.max_bytes == 0 || entry_bytes > self.max_bytes {
+            return;
+        }
+
+        // Second-Chance (CLOCK-FIFO) eviction bounded to at most one extra pass over
+        // currently resident entries so eviction always terminates in O(1) amortized.
+        let mut second_chances = self.entries.len();
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            let Some((cand_key, cand_gen)) = self.order.pop_front() else {
+                if let Some(any_key) = self.entries.keys().next().cloned() {
+                    if self.remove_locked(&any_key) {
+                        evictions.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    break;
+                }
+                continue;
+            };
+
+            let Some(existing) = self.entries.get(&cand_key) else {
+                continue;
+            };
+            if existing.generation != cand_gen {
+                continue;
+            }
+            if second_chances > 0 && existing.accessed.swap(false, Ordering::Relaxed) {
+                second_chances -= 1;
+                self.order.push_back((cand_key, cand_gen));
+                continue;
+            }
+            if self.remove_locked(&cand_key) {
+                evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.insert(
+            key.to_owned(),
+            HotCacheEntry {
+                value,
+                bytes: entry_bytes,
+                rev,
+                generation,
+                accessed: AtomicBool::new(false),
+            },
+        );
+        self.order.push_back((key.to_owned(), generation));
+
+        // Bound stale generation slots in `order` under repeated hot-key overwrites.
+        let max_order = self.max_entries.saturating_mul(4).max(64);
+        if self.order.len() > max_order {
+            let entries = &self.entries;
+            self.order
+                .retain(|(k, g)| entries.get(k).is_some_and(|e| e.generation == *g));
+        }
+    }
+}
+
+struct HotCacheBucket {
+    epoch: AtomicU64,
+    shard: StdRwLock<HotCacheShard>,
+}
+
+/// Bounded, sharded, revision- and epoch-fenced RAM hot-read cache for
+/// [`EmbeddedZapDbEngine`] `GET` (`304`) and `0x05` `StreamMetaKey` lookups.
+///
+/// Uses only `std` primitives (`HashMap` + `VecDeque` + `RwLock`) for sub-microsecond
+/// concurrent read hits with zero external dependencies and strict coherence across
+/// local [`GroupCommitQueue`] commits and Quasar `HZQ2` follower applies.
+pub struct HotReadCache {
+    buckets: Vec<HotCacheBucket>,
+    disabled: bool,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    invalidations: AtomicU64,
+}
+
+impl HotReadCache {
+    /// Creates a bounded hot-read cache capped at `max_entries` and `max_bytes`.
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        if max_entries == 0 || max_bytes == 0 {
+            return Self::with_shards(1, 0, 0);
+        }
+        let num_shards =
+            if max_entries >= HOT_CACHE_SHARDS * 4 && max_bytes >= HOT_CACHE_SHARDS * 4096 {
+                HOT_CACHE_SHARDS
+            } else {
+                1
+            };
+        Self::with_shards(num_shards, max_entries, max_bytes)
+    }
+
+    /// Creates a bounded hot-read cache with an explicit shard count.
+    pub fn with_shards(num_shards: usize, max_entries: usize, max_bytes: usize) -> Self {
+        let disabled = max_entries == 0 || max_bytes == 0;
+        let shards = if disabled { 1 } else { num_shards.max(1) };
+        let per_shard_entries = if disabled {
+            0
+        } else {
+            (max_entries / shards).max(1)
+        };
+        let per_shard_bytes = if disabled {
+            0
+        } else {
+            (max_bytes / shards).max(1)
+        };
+        let mut buckets = Vec::with_capacity(shards);
+        for _ in 0..shards {
+            buckets.push(HotCacheBucket {
+                epoch: AtomicU64::new(0),
+                shard: StdRwLock::new(HotCacheShard::new(per_shard_entries, per_shard_bytes)),
+            });
+        }
+        Self {
+            buckets,
+            disabled,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            invalidations: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, key: &str) -> &HotCacheBucket {
+        let idx = (fnv1a_64(key.as_bytes()) as usize) % self.buckets.len();
+        &self.buckets[idx]
+    }
+
+    /// Samples the shard invalidation epoch prior to a backend miss read.
+    #[inline]
+    pub fn epoch_for(&self, key: &str) -> u64 {
+        self.bucket(key).epoch.load(Ordering::Acquire)
+    }
+
+    /// Sub-microsecond shared-lock RAM lookup.
+    pub fn get(&self, key: &str) -> Option<Vec<u8>> {
+        if self.disabled {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let guard = self
+            .bucket(key)
+            .shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.entries.get(key) {
+            if !entry.accessed.load(Ordering::Relaxed) {
+                entry.accessed.store(true, Ordering::Relaxed);
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(entry.value.clone())
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Populates a miss result only if no write/invalidation touched this shard
+    /// while the backend read was in flight.
+    pub fn insert_if_epoch(&self, key: &str, value: Vec<u8>, rev: i64, expected_epoch: u64) {
+        if self.disabled {
+            return;
+        }
+        let bucket = self.bucket(key);
+        if bucket.epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+        if bucket.epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        if let Some(existing) = guard.entries.get(key) {
+            if rev > 0 && existing.rev > rev {
+                return;
+            }
+        }
+        guard.insert_locked(key, value, rev, &self.evictions);
+    }
+
+    /// Atomically updates a key after local quorum commit, bumping the shard epoch
+    /// under the write lock to fence out concurrent miss-readers.
+    pub fn put_committed(&self, key: &str, value: Vec<u8>, rev: i64) {
+        let bucket = self.bucket(key);
+        let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+        bucket.epoch.fetch_add(1, Ordering::AcqRel);
+        if self.disabled {
+            return;
+        }
+        if let Some(existing) = guard.entries.get(key) {
+            if rev > 0 && existing.rev > rev {
+                return;
+            }
+        }
+        guard.insert_locked(key, value, rev, &self.evictions);
+    }
+
+    /// Atomically invalidates a single key and bumps its shard epoch.
+    pub fn invalidate(&self, key: &str) {
+        let bucket = self.bucket(key);
+        let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+        bucket.epoch.fetch_add(1, Ordering::AcqRel);
+        if guard.remove_locked(key) {
+            self.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Coherent invalidation invoked by the Quasar `HZQ2` follower-apply watcher.
+    ///
+    /// Always bumps the shard epoch to fence concurrent miss-readers, and evicts any
+    /// cached value whose revision is older than the replicated event (or `<=` for deletes),
+    /// while preserving fresher local commits that already raced ahead of the watcher.
+    pub fn invalidate_if_newer(&self, key: &str, rev: i64, is_delete: bool) {
+        let bucket = self.bucket(key);
+        let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+        bucket.epoch.fetch_add(1, Ordering::AcqRel);
+        let should_evict = match guard.entries.get(key) {
+            Some(entry) => {
+                rev == 0
+                    || entry.rev == 0
+                    || if is_delete {
+                        rev >= entry.rev
+                    } else {
+                        rev > entry.rev
+                    }
+            }
+            None => false,
+        };
+        if should_evict && guard.remove_locked(key) {
+            self.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Invalidates every cached key starting with `enc_prefix` across all shards.
+    pub fn invalidate_prefix(&self, enc_prefix: &str) {
+        for bucket in &self.buckets {
+            let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+            bucket.epoch.fetch_add(1, Ordering::AcqRel);
+            let shard = &mut *guard;
+            let mut removed = 0u64;
+            let mut removed_bytes = 0usize;
+            shard.entries.retain(|k, v| {
+                if k.starts_with(enc_prefix) {
+                    removed_bytes = removed_bytes.saturating_add(v.bytes);
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            shard.total_bytes = shard.total_bytes.saturating_sub(removed_bytes);
+            if removed > 0 {
+                self.invalidations.fetch_add(removed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Invalidates every cached key in half-open `[enc_start, enc_end)` across all shards.
+    pub fn invalidate_range(&self, enc_start: &str, enc_end: &str) {
+        for bucket in &self.buckets {
+            let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+            bucket.epoch.fetch_add(1, Ordering::AcqRel);
+            let shard = &mut *guard;
+            let mut removed = 0u64;
+            let mut removed_bytes = 0usize;
+            shard.entries.retain(|k, v| {
+                let in_range =
+                    k.as_str() >= enc_start && (enc_end.is_empty() || k.as_str() < enc_end);
+                if in_range {
+                    removed_bytes = removed_bytes.saturating_add(v.bytes);
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            shard.total_bytes = shard.total_bytes.saturating_sub(removed_bytes);
+            if removed > 0 {
+                self.invalidations.fetch_add(removed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Drops all cached entries and bumps every shard epoch (used on watch reconnect).
+    pub fn clear(&self) {
+        for bucket in &self.buckets {
+            let mut guard = bucket.shard.write().unwrap_or_else(|e| e.into_inner());
+            bucket.epoch.fetch_add(1, Ordering::AcqRel);
+            let cleared = guard.entries.len() as u64;
+            guard.entries.clear();
+            guard.order.clear();
+            guard.total_bytes = 0;
+            if cleared > 0 {
+                self.invalidations.fetch_add(cleared, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn stats(&self) -> HotReadCacheStats {
+        let mut entries = 0usize;
+        let mut bytes = 0usize;
+        for bucket in &self.buckets {
+            let guard = bucket.shard.read().unwrap_or_else(|e| e.into_inner());
+            entries = entries.saturating_add(guard.entries.len());
+            bytes = bytes.saturating_add(guard.total_bytes);
+        }
+        HotReadCacheStats {
+            hits: self.hits.load(Ordering::Acquire),
+            misses: self.misses.load(Ordering::Acquire),
+            evictions: self.evictions.load(Ordering::Acquire),
+            invalidations: self.invalidations.load(Ordering::Acquire),
+            entries,
+            bytes,
+        }
+    }
+}
+
+impl Default for HotReadCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_HOT_CACHE_MAX_ENTRIES, DEFAULT_HOT_CACHE_MAX_BYTES)
+    }
+}
+
+impl fmt::Debug for HotReadCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotReadCache")
+            .field("shards", &self.buckets.len())
+            .field("stats", &self.stats())
+            .finish()
+    }
 }
 
 // ── EmbeddedZapDbEngine (wraps hanzod's shared Quasar ZapDB StorageBackend) ──
 
 /// Embedded ZapDB engine backed directly by `hanzod`'s shared Quasar-replicated
-/// [`StorageBackend`], preserving single-WAL durability and single-stream replication.
+/// [`StorageBackend`], preserving single-WAL durability, single-stream replication,
+/// and sub-microsecond coherent RAM hot reads via [`HotReadCache`].
 pub struct EmbeddedZapDbEngine {
     backend: Arc<dyn StorageBackend>,
+    cache: Arc<HotReadCache>,
 }
 
 impl EmbeddedZapDbEngine {
     pub fn new(backend: Arc<dyn StorageBackend>) -> Self {
-        Self { backend }
+        Self::with_hot_cache(backend, Arc::new(HotReadCache::default()))
+    }
+
+    pub fn with_hot_cache(backend: Arc<dyn StorageBackend>, cache: Arc<HotReadCache>) -> Self {
+        Self { backend, cache }
     }
 
     #[allow(dead_code)]
     pub fn backend(&self) -> &Arc<dyn StorageBackend> {
         &self.backend
     }
+
+    #[allow(dead_code)]
+    pub fn hot_cache(&self) -> &Arc<HotReadCache> {
+        &self.cache
+    }
 }
 
 impl fmt::Debug for EmbeddedZapDbEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmbeddedZapDbEngine")
+            .field("cache", &self.cache.stats())
             .finish_non_exhaustive()
     }
 }
@@ -798,8 +1244,17 @@ enum BatchKeyState {
 impl StorageEngine for EmbeddedZapDbEngine {
     async fn get(&self, ns: StorageNamespace, key: &[u8]) -> Result<Option<Vec<u8>>, StorageError> {
         let enc = encode_namespaced_key(ns, key)?;
-        let (_, kv) = self.backend.get(&enc, 0, false).await?;
-        Ok(kv.map(|item| item.value))
+        if let Some(hit) = self.cache.get(&enc) {
+            return Ok(Some(hit));
+        }
+        let epoch_before = self.cache.epoch_for(&enc);
+        let (rev, kv) = self.backend.get(&enc, 0, false).await?;
+        let val = kv.map(|item| item.value);
+        if let Some(ref bytes) = val {
+            self.cache
+                .insert_if_epoch(&enc, bytes.clone(), rev, epoch_before);
+        }
+        Ok(val)
     }
 
     async fn put(
@@ -896,16 +1351,44 @@ impl StorageEngine for EmbeddedZapDbEngine {
             }
 
             if batch_ops.is_empty() {
+                for (enc_key, _) in &encoded {
+                    self.cache.invalidate(enc_key);
+                }
                 let rev = self.backend.current_revision().await?;
                 return Ok(rev.max(0) as u64);
             }
 
-            let (rev, committed) = self.backend.commit_batch(batch_ops).await?;
-            if committed {
-                return Ok(rev.max(0) as u64);
+            match self.backend.commit_batch(batch_ops).await {
+                Ok((rev, true)) => {
+                    // Fold to final per-key state and update/invalidate HotReadCache
+                    // atomically before returning to callers.
+                    let mut final_state: HashMap<&str, Option<&[u8]>> =
+                        HashMap::with_capacity(encoded.len());
+                    for (enc_key, val_opt) in &encoded {
+                        final_state.insert(enc_key.as_str(), val_opt.as_deref());
+                    }
+                    for (enc_key, val_opt) in final_state {
+                        match val_opt {
+                            Some(v) => self.cache.put_committed(enc_key, v.to_vec(), rev),
+                            None => self.cache.invalidate(enc_key),
+                        }
+                    }
+                    return Ok(rev.max(0) as u64);
+                }
+                Ok((_, false)) => continue,
+                Err(err) => {
+                    // Fail-safe invalidation (critical on OutcomeUnknown where commit may land).
+                    for (enc_key, _) in &encoded {
+                        self.cache.invalidate(enc_key);
+                    }
+                    return Err(err.into());
+                }
             }
         }
 
+        for (enc_key, _) in &encoded {
+            self.cache.invalidate(enc_key);
+        }
         Err(StorageError::Unavailable(
             "zapdb batch commit conflicted with concurrent delete".into(),
         ))
@@ -966,17 +1449,39 @@ impl StorageEngine for EmbeddedZapDbEngine {
         Ok(rev.max(0) as u64)
     }
 
+    fn invalidate_prefix(&self, ns: StorageNamespace, prefix: &[u8]) {
+        if let Ok((start, end)) = encode_prefix_bounds(ns, prefix) {
+            self.cache.invalidate_range(&start, &end);
+        } else {
+            self.cache.invalidate_prefix(&namespace_prefix_str(ns));
+        }
+    }
+
+    fn invalidate_range(&self, ns: StorageNamespace, start: &[u8], end: &[u8]) {
+        if let Ok((enc_start, enc_end)) = encode_range_bounds(ns, start, end) {
+            if enc_end > enc_start {
+                self.cache.invalidate_range(&enc_start, &enc_end);
+            }
+        } else {
+            self.cache.invalidate_prefix(&namespace_prefix_str(ns));
+        }
+    }
+
     fn spawn_pubsub_watcher(&self, hub: Weak<StreamNotifyHub>) {
         let backend = Arc::clone(&self.backend);
+        let cache = Arc::downgrade(&self.cache);
         tokio::spawn(async move {
-            let start = namespace_prefix_str(StorageNamespace::PubSub);
-            let end = namespace_end_str(StorageNamespace::PubSub);
+            let start = UNIFIED_NS_ROOT;
+            let end = unified_ns_end_str();
             loop {
                 if hub.upgrade().is_none() {
                     return;
                 }
-                let watch = backend.watch_with_range(0, &start, &end).await;
+                let watch = backend.watch_with_range(0, start, end).await;
                 if watch.error.is_some() {
+                    if let Some(live_cache) = cache.upgrade() {
+                        live_cache.clear();
+                    }
                     return;
                 }
                 let mut rx = watch.events;
@@ -986,7 +1491,12 @@ impl StorageEngine for EmbeddedZapDbEngine {
                     let Some(live_hub) = hub.upgrade() else {
                         return;
                     };
+                    let live_cache = cache.upgrade();
                     for ev in batch.events {
+                        if let Some(ref c) = live_cache {
+                            let ev_rev = ev.kv.mod_revision.max(batch.current_rev);
+                            c.invalidate_if_newer(&ev.kv.key, ev_rev, ev.delete);
+                        }
                         if ev.delete {
                             continue;
                         }
@@ -999,6 +1509,11 @@ impl StorageEngine for EmbeddedZapDbEngine {
                         }
                     }
                 }
+                // Watch stream closed or lagged: drop cached entries before reconnecting
+                // so missed replicated Quasar HZQ2 writes can never leave stale state.
+                if let Some(live_cache) = cache.upgrade() {
+                    live_cache.clear();
+                }
                 if !saw_any || hub.upgrade().is_none() {
                     return;
                 }
@@ -1009,6 +1524,233 @@ impl StorageEngine for EmbeddedZapDbEngine {
 }
 
 // ── Bounded Group-Commit Write Coalescer (GroupCommitQueue) ──────────────────
+
+#[inline]
+fn parse_u64_setting(raw: Option<&str>, default: u64) -> u64 {
+    match raw {
+        Some(s) => s.trim().parse::<u64>().unwrap_or(default),
+        None => default,
+    }
+}
+
+/// Configurable per-stream NVMe retention ceiling for Workload `0x05` Hanzo Streams.
+///
+/// Enforced inline inside [`GroupCommitQueue`] during `STREAM_APPEND` (`310`)
+/// batches so telemetry/event streams never exhaust NVMe disk if Hanzo Datastore
+/// is temporarily down (zero background polling threads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRetentionConfig {
+    /// Maximum retained messages per stream (`0` disables count-based auto-trim).
+    /// Configurable via `HANZO_STREAM_MAX_MESSAGES` (default `1_000_000`).
+    pub max_messages: u64,
+    /// Maximum retained bytes per stream (`0` disables byte-based auto-trim).
+    /// Configurable via `HANZO_STREAM_MAX_BYTES` (default `256 MiB`).
+    pub max_bytes: u64,
+}
+
+impl StreamRetentionConfig {
+    pub fn from_env() -> Self {
+        Self {
+            max_messages: parse_u64_setting(
+                std::env::var("HANZO_STREAM_MAX_MESSAGES").ok().as_deref(),
+                DEFAULT_STREAM_MAX_MESSAGES,
+            ),
+            max_bytes: parse_u64_setting(
+                std::env::var("HANZO_STREAM_MAX_BYTES").ok().as_deref(),
+                DEFAULT_STREAM_MAX_BYTES,
+            ),
+        }
+    }
+}
+
+impl Default for StreamRetentionConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamByteBucket {
+    start_seq: u64,
+    end_seq: u64,
+    count: u64,
+    bytes: u64,
+}
+
+/// Bounded in-memory byte-retention ring per active `0x05` stream.
+///
+/// Tracks exact per-message byte sizes up to `MAX_STREAM_BYTE_BUCKETS` (`2,048`)
+/// and coalesces consecutive buckets pairwise above that threshold so RAM stays
+/// capped at `~64 KiB` per stream even at `1,000,000+` retained messages.
+#[derive(Debug, Default)]
+struct StreamByteRing {
+    buckets: VecDeque<StreamByteBucket>,
+    total_bytes: u64,
+}
+
+impl StreamByteRing {
+    fn push(&mut self, seq: u64, msg_bytes: u64) {
+        self.buckets.push_back(StreamByteBucket {
+            start_seq: seq,
+            end_seq: seq,
+            count: 1,
+            bytes: msg_bytes,
+        });
+        self.total_bytes = self.total_bytes.saturating_add(msg_bytes);
+        if self.buckets.len() > MAX_STREAM_BYTE_BUCKETS {
+            self.compact_pairs();
+        }
+    }
+
+    fn compact_pairs(&mut self) {
+        let mut merged = VecDeque::with_capacity((self.buckets.len() + 1) / 2);
+        while let Some(first) = self.buckets.pop_front() {
+            if let Some(second) = self.buckets.pop_front() {
+                merged.push_back(StreamByteBucket {
+                    start_seq: first.start_seq,
+                    end_seq: second.end_seq,
+                    count: first.count.saturating_add(second.count),
+                    bytes: first.bytes.saturating_add(second.bytes),
+                });
+            } else {
+                merged.push_back(first);
+            }
+        }
+        self.buckets = merged;
+    }
+
+    /// Discards byte accounting for messages strictly older than `min_seq`.
+    fn trim_before(&mut self, min_seq: u64) {
+        while let Some(&front) = self.buckets.front() {
+            if front.end_seq < min_seq {
+                self.buckets.pop_front();
+                self.total_bytes = self.total_bytes.saturating_sub(front.bytes);
+            } else if front.start_seq < min_seq {
+                let span = front
+                    .end_seq
+                    .saturating_sub(front.start_seq)
+                    .saturating_add(1);
+                let dropped = min_seq.saturating_sub(front.start_seq).min(span);
+                let est_drop_bytes = if span > 0 {
+                    ((u128::from(front.bytes) * u128::from(dropped)) / u128::from(span)) as u64
+                } else {
+                    front.bytes
+                };
+                let actual_drop = est_drop_bytes.min(front.bytes);
+                if let Some(head) = self.buckets.front_mut() {
+                    head.start_seq = min_seq;
+                    head.count = head.count.saturating_sub(dropped).max(1);
+                    head.bytes = head.bytes.saturating_sub(actual_drop);
+                }
+                self.total_bytes = self.total_bytes.saturating_sub(actual_drop);
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Read-only peek computing the minimum `min_seq` required to keep total bytes
+    /// within `max_bytes` after committing `staged` `(seq, msg_bytes)` appends,
+    /// always preserving at least `latest_seq`.
+    fn target_min_seq_for_bytes(
+        &self,
+        staged: &[(u64, u64)],
+        current_min_seq: u64,
+        latest_seq: u64,
+        max_bytes: u64,
+    ) -> u64 {
+        if max_bytes == 0 || latest_seq == 0 {
+            return current_min_seq;
+        }
+        let staged_bytes = staged
+            .iter()
+            .fold(0u64, |acc, &(_, b)| acc.saturating_add(b));
+        let mut rem_bytes = self.total_bytes.saturating_add(staged_bytes);
+
+        // Exclude bytes already scheduled for removal by count-based retention (`< current_min_seq`).
+        for bucket in &self.buckets {
+            if bucket.end_seq < current_min_seq {
+                rem_bytes = rem_bytes.saturating_sub(bucket.bytes);
+            } else if bucket.start_seq < current_min_seq {
+                let span = bucket
+                    .end_seq
+                    .saturating_sub(bucket.start_seq)
+                    .saturating_add(1);
+                let dropped = current_min_seq.saturating_sub(bucket.start_seq).min(span);
+                let est = if span > 0 {
+                    ((u128::from(bucket.bytes) * u128::from(dropped)) / u128::from(span)) as u64
+                } else {
+                    bucket.bytes
+                };
+                rem_bytes = rem_bytes.saturating_sub(est.min(bucket.bytes));
+                break;
+            } else {
+                break;
+            }
+        }
+        for &(seq, bytes) in staged {
+            if seq < current_min_seq {
+                rem_bytes = rem_bytes.saturating_sub(bytes);
+            }
+        }
+
+        if rem_bytes <= max_bytes {
+            return current_min_seq;
+        }
+
+        let mut candidate_min = current_min_seq;
+
+        for bucket in &self.buckets {
+            if rem_bytes <= max_bytes {
+                return candidate_min;
+            }
+            if bucket.end_seq < candidate_min {
+                continue;
+            }
+            let effective_bytes = if bucket.start_seq < candidate_min {
+                let span = bucket
+                    .end_seq
+                    .saturating_sub(bucket.start_seq)
+                    .saturating_add(1);
+                let dropped = candidate_min.saturating_sub(bucket.start_seq).min(span);
+                let already_dropped = if span > 0 {
+                    ((u128::from(bucket.bytes) * u128::from(dropped)) / u128::from(span)) as u64
+                } else {
+                    bucket.bytes
+                };
+                bucket
+                    .bytes
+                    .saturating_sub(already_dropped.min(bucket.bytes))
+            } else {
+                bucket.bytes
+            };
+            if bucket.end_seq < latest_seq {
+                rem_bytes = rem_bytes.saturating_sub(effective_bytes);
+                candidate_min = candidate_min.max(bucket.end_seq.saturating_add(1));
+            } else {
+                return candidate_min.max(latest_seq);
+            }
+        }
+
+        for &(seq, bytes) in staged {
+            if rem_bytes <= max_bytes {
+                break;
+            }
+            if seq < candidate_min {
+                continue;
+            }
+            if seq < latest_seq {
+                rem_bytes = rem_bytes.saturating_sub(bytes);
+                candidate_min = candidate_min.max(seq.saturating_add(1));
+            } else {
+                break;
+            }
+        }
+
+        candidate_min.min(latest_seq)
+    }
+}
 
 /// Configuration for [`GroupCommitQueue`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1021,6 +1763,8 @@ pub struct GroupCommitConfig {
     pub max_batch_bytes: usize,
     /// Coalescing linger window after the first write arrives (`0` = drain already-queued only).
     pub linger: Duration,
+    /// Per-stream NVMe retention ceiling enforced inline during `STREAM_APPEND` batches.
+    pub stream_retention: StreamRetentionConfig,
 }
 
 impl Default for GroupCommitConfig {
@@ -1030,6 +1774,7 @@ impl Default for GroupCommitConfig {
             max_batch_ops: 512,
             max_batch_bytes: 4 * 1024 * 1024,
             linger: Duration::from_micros(500),
+            stream_retention: StreamRetentionConfig::from_env(),
         }
     }
 }
@@ -1042,6 +1787,7 @@ struct GroupCommitStats {
     committed_ops: AtomicU64,
     coalesced_requests: AtomicU64,
     failed_batches: AtomicU64,
+    auto_trimmed_messages: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1052,6 +1798,7 @@ pub struct GroupCommitStatsSnapshot {
     pub committed_ops: u64,
     pub coalesced_requests: u64,
     pub failed_batches: u64,
+    pub auto_trimmed_messages: u64,
 }
 
 struct PendingCommit {
@@ -1145,6 +1892,7 @@ impl GroupCommitQueue {
         let max_batch_ops = cfg.max_batch_ops.max(1);
         let max_batch_bytes = cfg.max_batch_bytes.max(1024);
         let linger = cfg.linger;
+        let retention = cfg.stream_retention;
         let (tx, rx) = mpsc::channel::<CommitMsg>(depth);
         let stats = Arc::new(GroupCommitStats::default());
         let hub = Arc::new(StreamNotifyHub::new());
@@ -1162,6 +1910,7 @@ impl GroupCommitQueue {
                 max_batch_ops,
                 max_batch_bytes,
                 linger,
+                retention,
             )
             .await;
         });
@@ -1182,6 +1931,7 @@ impl GroupCommitQueue {
             committed_ops: self.stats.committed_ops.load(Ordering::Acquire),
             coalesced_requests: self.stats.coalesced_requests.load(Ordering::Acquire),
             failed_batches: self.stats.failed_batches.load(Ordering::Acquire),
+            auto_trimmed_messages: self.stats.auto_trimmed_messages.load(Ordering::Acquire),
         }
     }
 
@@ -1449,6 +2199,9 @@ async fn execute_stream_trim(
             last_lsn = engine.write_batch(del_ops).await?;
             total_deleted = total_deleted.saturating_add(fetched as u64);
             if is_final {
+                let trim_start = encode_stream_msg_key(stream_id, 0);
+                let trim_end = encode_stream_msg_key(stream_id, min_seq);
+                engine.invalidate_range(StorageNamespace::PubSub, &trim_start, &trim_end);
                 return Ok(StreamTrimResult {
                     lsn: last_lsn,
                     deleted_count: total_deleted,
@@ -1460,6 +2213,9 @@ async fn execute_stream_trim(
             };
             cursor_start = encode_stream_msg_key(stream_id, next_seq);
         }
+        let trim_start = encode_stream_msg_key(stream_id, 0);
+        let trim_end = encode_stream_msg_key(stream_id, min_seq);
+        engine.invalidate_range(StorageNamespace::PubSub, &trim_start, &trim_end);
     }
 
     if effective_min != meta.min_seq {
@@ -1482,6 +2238,7 @@ async fn execute_stream_trim(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_group_commit_worker(
     engine: Arc<dyn StorageEngine>,
     mut rx: mpsc::Receiver<CommitMsg>,
@@ -1490,8 +2247,10 @@ async fn run_group_commit_worker(
     max_batch_ops: usize,
     max_batch_bytes: usize,
     linger: Duration,
+    retention: StreamRetentionConfig,
 ) {
     let mut carry: Option<CommitMsg> = None;
+    let mut stream_rings: HashMap<[u8; 16], StreamByteRing> = HashMap::new();
 
     loop {
         let first = match carry.take() {
@@ -1516,6 +2275,9 @@ async fn run_group_commit_worker(
                 let res = execute_stream_trim(&engine, stream_id, min_seq).await;
                 stats.committed_batches.fetch_add(1, Ordering::AcqRel);
                 if let Ok(r) = &res {
+                    if let Some(ring) = stream_rings.get_mut(&stream_id) {
+                        ring.trim_before(r.min_seq);
+                    }
                     stats
                         .committed_ops
                         .fetch_add(r.deleted_count.saturating_add(1), Ordering::AcqRel);
@@ -1709,11 +2471,15 @@ async fn run_group_commit_worker(
             }
         }
 
-        // Materialize all coalesced items (including atomic per-stream seq assignment)
-        // into one `Vec<WriteOp>` committed as a single Quasar `HZQ2` batch.
+        // Materialize all coalesced items (including atomic per-stream seq assignment
+        // and bounded NVMe retention auto-trim) into one `Vec<WriteOp>` committed as
+        // a single Quasar `HZQ2` batch.
         let mut ops: Vec<WriteOp> = Vec::with_capacity(total_ops);
         let mut waiters: Vec<BatchWaiter> = Vec::with_capacity(items.len());
+        let mut initial_metas: HashMap<[u8; 16], StreamMeta> = HashMap::new();
         let mut dirty_metas: HashMap<[u8; 16], StreamMeta> = HashMap::new();
+        let mut pending_stream_puts: Vec<([u8; 16], u64, Vec<u8>)> = Vec::new();
+        let mut staged_ring_adds: HashMap<[u8; 16], Vec<(u64, u64)>> = HashMap::new();
         let mut dirty_acks: HashMap<([u8; 16], [u8; 16]), u64> = HashMap::new();
         let mut wakeups: HashMap<[u8; 16], u64> = HashMap::new();
 
@@ -1745,6 +2511,7 @@ async fn run_group_commit_worker(
                             continue;
                         }
                     };
+                    initial_metas.entry(stream_id).or_insert(meta);
                     let Some(next_seq) = meta.latest_seq.checked_add(1) else {
                         let _ = reply.send(Err(StorageError::Internal(
                             "stream sequence overflow".into(),
@@ -1757,11 +2524,15 @@ async fn run_group_commit_worker(
                     }
                     dirty_metas.insert(stream_id, meta);
                     let timestamp_ns = now_unix_ns();
-                    ops.push(WriteOp::Put {
-                        ns: StorageNamespace::PubSub,
-                        key: encode_stream_msg_key(stream_id, next_seq).to_vec(),
-                        value: encode_stream_msg_value(timestamp_ns, &payload),
-                    });
+                    let encoded_val = encode_stream_msg_value(timestamp_ns, &payload);
+                    let msg_bytes = encoded_val.len() as u64;
+                    pending_stream_puts.push((stream_id, next_seq, encoded_val));
+                    if retention.max_bytes > 0 {
+                        staged_ring_adds
+                            .entry(stream_id)
+                            .or_default()
+                            .push((next_seq, msg_bytes));
+                    }
                     let entry = wakeups.entry(stream_id).or_insert(0);
                     if next_seq > *entry {
                         *entry = next_seq;
@@ -1808,6 +2579,86 @@ async fn run_group_commit_worker(
             }
         }
 
+        // Enforce per-stream bounded NVMe retention inline inside the same atomic batch
+        // (zero background polling thread, zero unbounded disk growth).
+        let mut auto_trim_cutoffs: HashMap<[u8; 16], u64> = HashMap::new();
+        let mut auto_trimmed_in_batch: u64 = 0;
+
+        for (&stream_id, meta) in &mut dirty_metas {
+            let init = initial_metas.get(&stream_id).copied().unwrap_or_default();
+            let old_min = if meta.min_seq == 0 { 1 } else { meta.min_seq };
+            let mut target_min = old_min;
+
+            if retention.max_messages > 0 && meta.latest_seq > retention.max_messages {
+                let count_min = meta
+                    .latest_seq
+                    .saturating_sub(retention.max_messages)
+                    .saturating_add(1);
+                target_min = target_min.max(count_min);
+            }
+
+            if retention.max_bytes > 0 {
+                let staged = staged_ring_adds
+                    .get(&stream_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let byte_min = match stream_rings.get(&stream_id) {
+                    Some(ring) => ring.target_min_seq_for_bytes(
+                        staged,
+                        target_min,
+                        meta.latest_seq,
+                        retention.max_bytes,
+                    ),
+                    None => {
+                        let empty = StreamByteRing::default();
+                        empty.target_min_seq_for_bytes(
+                            staged,
+                            target_min,
+                            meta.latest_seq,
+                            retention.max_bytes,
+                        )
+                    }
+                };
+                target_min = target_min.max(byte_min);
+            }
+
+            // Always retain at least the newest appended sequence in this batch.
+            target_min = target_min.min(meta.latest_seq);
+
+            if target_min > old_min {
+                let trim_end =
+                    target_min.min(old_min.saturating_add(MAX_AUTO_TRIM_DELETES_PER_BATCH));
+                meta.min_seq = trim_end;
+                auto_trim_cutoffs.insert(stream_id, trim_end);
+                auto_trimmed_in_batch =
+                    auto_trimmed_in_batch.saturating_add(trim_end.saturating_sub(old_min));
+
+                // Emit deletes for sequences already persisted before this batch;
+                // doomed in-batch puts (`seq < trim_end`) are omitted below.
+                if init.latest_seq > 0 {
+                    let persisted_start = if init.min_seq == 0 { 1 } else { init.min_seq };
+                    let persisted_end = trim_end.min(init.latest_seq.saturating_add(1));
+                    for seq in persisted_start..persisted_end {
+                        ops.push(WriteOp::Delete {
+                            ns: StorageNamespace::PubSub,
+                            key: encode_stream_msg_key(stream_id, seq).to_vec(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for (stream_id, seq, encoded_val) in pending_stream_puts {
+            let cutoff = auto_trim_cutoffs.get(&stream_id).copied().unwrap_or(0);
+            if seq >= cutoff {
+                ops.push(WriteOp::Put {
+                    ns: StorageNamespace::PubSub,
+                    key: encode_stream_msg_key(stream_id, seq).to_vec(),
+                    value: encoded_val,
+                });
+            }
+        }
+
         for (stream_id, meta) in dirty_metas {
             ops.push(WriteOp::Put {
                 ns: StorageNamespace::PubSub,
@@ -1844,10 +2695,33 @@ async fn run_group_commit_worker(
         stats.committed_batches.fetch_add(1, Ordering::AcqRel);
         if res.is_ok() {
             stats.committed_ops.fetch_add(op_count, Ordering::AcqRel);
+            if auto_trimmed_in_batch > 0 {
+                stats
+                    .auto_trimmed_messages
+                    .fetch_add(auto_trimmed_in_batch, Ordering::AcqRel);
+            }
             if waiter_count > 1 {
                 stats
                     .coalesced_requests
                     .fetch_add(waiter_count, Ordering::AcqRel);
+            }
+            if retention.max_bytes > 0 {
+                for (stream_id, adds) in staged_ring_adds {
+                    if !stream_rings.contains_key(&stream_id)
+                        && stream_rings.len() >= MAX_TRACKED_STREAM_RINGS
+                    {
+                        if let Some(evict_key) = stream_rings.keys().next().copied() {
+                            stream_rings.remove(&evict_key);
+                        }
+                    }
+                    let ring = stream_rings.entry(stream_id).or_default();
+                    for (seq, bytes) in adds {
+                        ring.push(seq, bytes);
+                    }
+                    if let Some(&cutoff) = auto_trim_cutoffs.get(&stream_id) {
+                        ring.trim_before(cutoff);
+                    }
+                }
             }
             for (stream_id, seq) in wakeups {
                 hub.notify(stream_id, seq);
@@ -1993,6 +2867,14 @@ impl StorageEngine for GroupCommitQueue {
             .await
             .map_err(|_| StorageError::Unavailable("group-commit worker stopped".into()))?
     }
+
+    fn invalidate_prefix(&self, ns: StorageNamespace, prefix: &[u8]) {
+        self.engine.invalidate_prefix(ns, prefix);
+    }
+
+    fn invalidate_range(&self, ns: StorageNamespace, start: &[u8], end: &[u8]) {
+        self.engine.invalidate_range(ns, start, end);
+    }
 }
 
 // ── Endpoint Configuration & Pluggable ExternalZapDbClient ───────────────────
@@ -2072,9 +2954,7 @@ impl ZapDbEndpoint {
                     )));
                 }
                 let port: u16 = port_s.parse().ok().filter(|&p| p > 0).ok_or_else(|| {
-                    StorageError::InvalidArgument(format!(
-                        "zap endpoint has invalid port: {raw:?}"
-                    ))
+                    StorageError::InvalidArgument(format!("zap endpoint has invalid port: {raw:?}"))
                 })?;
                 (h, format!("{h}:{port}"))
             } else {
@@ -4467,6 +5347,7 @@ mod tests {
     struct CountingMemBackend {
         state: StdMutex<MemState>,
         commit_batch_calls: AtomicU64,
+        get_calls: AtomicU64,
         batch_delay: Duration,
         watch_enabled: bool,
     }
@@ -4476,6 +5357,7 @@ mod tests {
             Self {
                 state: StdMutex::new(MemState::default()),
                 commit_batch_calls: AtomicU64::new(0),
+                get_calls: AtomicU64::new(0),
                 batch_delay,
                 watch_enabled: false,
             }
@@ -4485,6 +5367,7 @@ mod tests {
             Self {
                 state: StdMutex::new(MemState::default()),
                 commit_batch_calls: AtomicU64::new(0),
+                get_calls: AtomicU64::new(0),
                 batch_delay: Duration::ZERO,
                 watch_enabled: true,
             }
@@ -4492,6 +5375,10 @@ mod tests {
 
         fn batch_calls(&self) -> u64 {
             self.commit_batch_calls.load(Ordering::Acquire)
+        }
+
+        fn get_calls(&self) -> u64 {
+            self.get_calls.load(Ordering::Acquire)
         }
     }
 
@@ -4513,6 +5400,7 @@ mod tests {
             _revision: i64,
             keys_only: bool,
         ) -> Result<(i64, Option<KeyValue>), BackendError> {
+            self.get_calls.fetch_add(1, Ordering::AcqRel);
             let st = self.state.lock().unwrap();
             let kv = st.data.get(key).cloned().map(|mut v| {
                 if keys_only {
@@ -4931,6 +5819,7 @@ mod tests {
                 max_batch_ops: 64,
                 max_batch_bytes: 1024 * 1024,
                 linger: Duration::from_millis(15),
+                stream_retention: StreamRetentionConfig::default(),
             },
         ));
 
@@ -5476,6 +6365,7 @@ mod tests {
                 max_batch_ops: 64,
                 max_batch_bytes: 1024 * 1024,
                 linger: Duration::from_millis(10),
+                stream_retention: StreamRetentionConfig::default(),
             },
             "embedded-test".into(),
         ));
@@ -5696,5 +6586,400 @@ mod tests {
 
         kv_handle.stop().await;
         handle.stop().await;
+    }
+
+    #[test]
+    fn hot_read_cache_hit_miss_byte_cap_eviction_and_prefix_invalidation() {
+        let cache = HotReadCache::new(16, 128);
+
+        // Cold miss
+        assert_eq!(cache.get("/zapdb/ns/01/00"), None);
+        assert_eq!(cache.stats().misses, 1);
+
+        // Three 40-byte entries (15B key + 25B val) fit inside 128B cap (120B <= 128B).
+        let k1 = "/zapdb/ns/01/01";
+        let k2 = "/zapdb/ns/01/02";
+        let k3 = "/zapdb/ns/01/03";
+        let k4 = "/zapdb/ns/01/04";
+        cache.put_committed(k1, vec![1u8; 25], 1);
+        cache.put_committed(k2, vec![2u8; 25], 2);
+        cache.put_committed(k3, vec![3u8; 25], 3);
+        assert_eq!(cache.stats().entries, 3);
+        assert_eq!(cache.stats().bytes, 120);
+
+        // Access k1 so Second-Chance keeps hot k1 alive while evicting cold k2.
+        assert_eq!(cache.get(k1), Some(vec![1u8; 25]));
+        assert_eq!(cache.stats().hits, 1);
+
+        // Adding k4 (40B) pushes total to 160B > 128B -> evicts oldest cold entry (k2).
+        cache.put_committed(k4, vec![4u8; 25], 4);
+        let st = cache.stats();
+        assert!(st.bytes <= 128, "cache bytes {} exceeded cap 128", st.bytes);
+        assert_eq!(st.entries, 3);
+        assert!(st.evictions >= 1);
+        assert_eq!(cache.get(k1), Some(vec![1u8; 25]));
+        assert_eq!(cache.get(k2), None);
+        assert_eq!(cache.get(k3), Some(vec![3u8; 25]));
+        assert_eq!(cache.get(k4), Some(vec![4u8; 25]));
+
+        // Oversized update evicts prior cached value and never leaves stale data behind.
+        cache.put_committed(k4, vec![9u8; 200], 5);
+        assert_eq!(cache.get(k4), None);
+
+        // Prefix & range invalidations stay strictly scoped.
+        let scoped = HotReadCache::new(32, 4_096);
+        scoped.put_committed("/zapdb/ns/02/aa01", b"r1".to_vec(), 1);
+        scoped.put_committed("/zapdb/ns/02/aa02", b"r2".to_vec(), 2);
+        scoped.put_committed("/zapdb/ns/03/bb01", b"d1".to_vec(), 3);
+        scoped.invalidate_prefix("/zapdb/ns/02/aa");
+        assert_eq!(scoped.get("/zapdb/ns/02/aa01"), None);
+        assert_eq!(scoped.get("/zapdb/ns/02/aa02"), None);
+        assert_eq!(scoped.get("/zapdb/ns/03/bb01"), Some(b"d1".to_vec()));
+
+        scoped.invalidate_range("/zapdb/ns/03/bb00", "/zapdb/ns/03/bb02");
+        assert_eq!(scoped.get("/zapdb/ns/03/bb01"), None);
+
+        // Env setting parser handles valid, missing, and invalid inputs safely.
+        assert_eq!(parse_u64_setting(Some("42"), 100), 42);
+        assert_eq!(parse_u64_setting(Some("  0  "), 100), 0);
+        assert_eq!(parse_u64_setting(Some("not-a-number"), 100), 100);
+        assert_eq!(parse_u64_setting(None, 100), 100);
+    }
+
+    #[tokio::test]
+    async fn embedded_engine_hot_cache_coherence_local_writes_and_hzq2_follower_apply() {
+        let mem = Arc::new(CountingMemBackend::with_watch());
+        let backend: Arc<dyn StorageBackend> = Arc::clone(&mem) as Arc<dyn StorageBackend>;
+        let engine = Arc::new(EmbeddedZapDbEngine::new(Arc::clone(&backend)));
+        let cache = Arc::clone(engine.hot_cache());
+        let svc = Arc::new(UnifiedStorageService::new(
+            Arc::clone(&engine) as Arc<dyn StorageEngine>,
+            GroupCommitConfig {
+                max_queue_depth: 64,
+                max_batch_ops: 32,
+                max_batch_bytes: 1024 * 1024,
+                linger: Duration::ZERO,
+                stream_retention: StreamRetentionConfig::default(),
+            },
+            "hot-cache-coherence".into(),
+        ));
+
+        // Let the spawned HZQ2 coherence watcher register on `backend.watch_with_range`.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // 1. Local PUT warms HotReadCache -> subsequent GET hits RAM with 0 backend.get calls.
+        svc.queue()
+            .put(StorageNamespace::Kv, b"hot/k1", b"local-v1".to_vec())
+            .await
+            .unwrap();
+        let gets_before = mem.get_calls();
+        assert_eq!(
+            svc.queue()
+                .get(StorageNamespace::Kv, b"hot/k1")
+                .await
+                .unwrap(),
+            Some(b"local-v1".to_vec())
+        );
+        assert_eq!(
+            mem.get_calls(),
+            gets_before,
+            "hot GET must be served from RAM without hitting StorageBackend"
+        );
+        assert!(cache.stats().hits >= 1);
+
+        // 2. Local PUT overwrite updates cache atomically (zero stale read, zero backend get).
+        svc.queue()
+            .put(StorageNamespace::Kv, b"hot/k1", b"local-v2".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.queue()
+                .get(StorageNamespace::Kv, b"hot/k1")
+                .await
+                .unwrap(),
+            Some(b"local-v2".to_vec())
+        );
+        assert_eq!(mem.get_calls(), gets_before);
+
+        // 3. Workload 0x05 StreamMetaKey lookup hits HotReadCache with 0 backend.get calls.
+        let sid = [0x42u8; 16];
+        let appended = svc
+            .queue()
+            .stream_append(sid, b"stream-evt-1".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(appended.seq, 1);
+        let gets_before_info = mem.get_calls();
+        let info = svc.queue().stream_info(sid, None).await.unwrap();
+        assert_eq!(info.max_seq, 1);
+        assert_eq!(info.min_seq, 1);
+        assert_eq!(
+            mem.get_calls(),
+            gets_before_info,
+            "0x05 StreamMetaKey lookup must hit HotReadCache"
+        );
+
+        // 4. Local DELETE atomically invalidates cached entry.
+        svc.queue()
+            .delete(StorageNamespace::Kv, b"hot/k1")
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.queue()
+                .get(StorageNamespace::Kv, b"hot/k1")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 5. Simulated Quasar HZQ2 follower apply (peer commit directly into StorageBackend)
+        //    invalidates both 0x01 KV and 0x05 StreamMetaKey in HotReadCache -> zero stale reads.
+        svc.queue()
+            .put(StorageNamespace::Kv, b"hot/k2", b"pre-peer".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.queue()
+                .get(StorageNamespace::Kv, b"hot/k2")
+                .await
+                .unwrap(),
+            Some(b"pre-peer".to_vec())
+        );
+
+        let inv_before = cache.stats().invalidations;
+        let enc_k2 = encode_namespaced_key(StorageNamespace::Kv, b"hot/k2").unwrap();
+        let enc_meta =
+            encode_namespaced_key(StorageNamespace::PubSub, &encode_stream_meta_key(sid)).unwrap();
+        let (_, committed) = backend
+            .commit_batch(vec![
+                BatchOp::PutOrUpdate {
+                    key: enc_k2.clone(),
+                    value: b"peer-hzq2-v2".to_vec(),
+                    expected_rev: None,
+                    lease: 0,
+                },
+                BatchOp::PutOrUpdate {
+                    key: enc_meta,
+                    value: StreamMeta {
+                        latest_seq: 5,
+                        min_seq: 1,
+                    }
+                    .encode_le()
+                    .to_vec(),
+                    expected_rev: None,
+                    lease: 0,
+                },
+            ])
+            .await
+            .unwrap();
+        assert!(committed);
+
+        // Wait deterministically for the async HZQ2 watcher to invalidate both cached keys.
+        for _ in 0..200 {
+            if cache.stats().invalidations >= inv_before + 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            cache.stats().invalidations >= inv_before + 2,
+            "HZQ2 watcher must invalidate replicated peer writes"
+        );
+        assert_eq!(
+            svc.queue()
+                .get(StorageNamespace::Kv, b"hot/k2")
+                .await
+                .unwrap(),
+            Some(b"peer-hzq2-v2".to_vec())
+        );
+        let peer_info = svc.queue().stream_info(sid, None).await.unwrap();
+        assert_eq!(peer_info.max_seq, 5);
+        assert_eq!(peer_info.msg_count, 5);
+
+        // 6. Simulated Quasar HZQ2 follower delete invalidates cached key cleanly.
+        let inv_before_del = cache.stats().invalidations;
+        let (_, del_ok) = backend
+            .commit_batch(vec![BatchOp::Delete {
+                key: enc_k2,
+                expected_rev: None,
+            }])
+            .await
+            .unwrap();
+        assert!(del_ok);
+        for _ in 0..200 {
+            if cache.stats().invalidations >= inv_before_del + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            svc.queue()
+                .get(StorageNamespace::Kv, b"hot/k2")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pubsub_stream_bounded_retention_auto_trim_messages_and_bytes() {
+        // 1. Sequential appends: max_messages = 5, append 12 -> oldest 7 auto-trimmed inline.
+        let backend_seq: Arc<dyn StorageBackend> =
+            Arc::new(CountingMemBackend::new(Duration::ZERO));
+        let svc_seq = Arc::new(UnifiedStorageService::new(
+            Arc::new(EmbeddedZapDbEngine::new(backend_seq)),
+            GroupCommitConfig {
+                max_queue_depth: 64,
+                max_batch_ops: 64,
+                max_batch_bytes: 1024 * 1024,
+                linger: Duration::ZERO,
+                stream_retention: StreamRetentionConfig {
+                    max_messages: 5,
+                    max_bytes: 0,
+                },
+            },
+            "retention-seq".into(),
+        ));
+
+        let sid_seq = [0x11u8; 16];
+        for i in 1..=12u64 {
+            let res = svc_seq
+                .queue()
+                .stream_append(sid_seq, format!("msg-{i:02}").into_bytes())
+                .await
+                .unwrap();
+            assert_eq!(res.seq, i);
+        }
+
+        let info_seq = svc_seq.queue().stream_info(sid_seq, None).await.unwrap();
+        assert_eq!(info_seq.min_seq, 8);
+        assert_eq!(info_seq.max_seq, 12);
+        assert_eq!(info_seq.msg_count, 5);
+        assert_eq!(svc_seq.queue().stats().auto_trimmed_messages, 7);
+
+        let retained_seq = svc_seq.queue().stream_read(sid_seq, 0, 100).await.unwrap();
+        assert_eq!(
+            retained_seq.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![8, 9, 10, 11, 12]
+        );
+        assert_eq!(retained_seq[0].payload, b"msg-08");
+        assert_eq!(retained_seq[4].payload, b"msg-12");
+
+        // 2. Concurrent coalesced batch appends: max_messages = 5, 12 concurrent appends ->
+        //    identical bounded window (`min_seq == 8`, `max_seq == 12`, `msg_count == 5`).
+        let backend_batch: Arc<dyn StorageBackend> =
+            Arc::new(CountingMemBackend::new(Duration::from_millis(1)));
+        let svc_batch = Arc::new(UnifiedStorageService::new(
+            Arc::new(EmbeddedZapDbEngine::new(backend_batch)),
+            GroupCommitConfig {
+                max_queue_depth: 128,
+                max_batch_ops: 64,
+                max_batch_bytes: 1024 * 1024,
+                linger: Duration::from_millis(15),
+                stream_retention: StreamRetentionConfig {
+                    max_messages: 5,
+                    max_bytes: 0,
+                },
+            },
+            "retention-batch".into(),
+        ));
+
+        let sid_batch = [0x22u8; 16];
+        let mut tasks = Vec::new();
+        for i in 0..12u32 {
+            let s = Arc::clone(&svc_batch);
+            tasks.push(tokio::spawn(async move {
+                s.queue()
+                    .stream_append(sid_batch, format!("coal-{i:02}").into_bytes())
+                    .await
+            }));
+        }
+        let mut seqs = Vec::new();
+        for t in tasks {
+            seqs.push(t.await.unwrap().expect("coalesced append ok").seq);
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1u64..=12).collect::<Vec<_>>());
+
+        let info_batch = svc_batch
+            .queue()
+            .stream_info(sid_batch, None)
+            .await
+            .unwrap();
+        assert_eq!(info_batch.min_seq, 8);
+        assert_eq!(info_batch.max_seq, 12);
+        assert_eq!(info_batch.msg_count, 5);
+        let retained_batch = svc_batch
+            .queue()
+            .stream_read(sid_batch, 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            retained_batch.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![8, 9, 10, 11, 12]
+        );
+
+        // 3. Byte-ceiling auto-trim: max_bytes = 120, each stored message is 8B ts + 32B payload = 40B
+        //    -> at most 3 messages (120B) retained; oversized single message always keeps latest.
+        let backend_bytes: Arc<dyn StorageBackend> =
+            Arc::new(CountingMemBackend::new(Duration::ZERO));
+        let svc_bytes = Arc::new(UnifiedStorageService::new(
+            Arc::new(EmbeddedZapDbEngine::new(backend_bytes)),
+            GroupCommitConfig {
+                max_queue_depth: 64,
+                max_batch_ops: 64,
+                max_batch_bytes: 1024 * 1024,
+                linger: Duration::ZERO,
+                stream_retention: StreamRetentionConfig {
+                    max_messages: 1_000_000,
+                    max_bytes: 120,
+                },
+            },
+            "retention-bytes".into(),
+        ));
+
+        let sid_bytes = [0x33u8; 16];
+        for i in 1..=6u8 {
+            let res = svc_bytes
+                .queue()
+                .stream_append(sid_bytes, vec![i; 32])
+                .await
+                .unwrap();
+            assert_eq!(res.seq, u64::from(i));
+        }
+        let info_bytes = svc_bytes
+            .queue()
+            .stream_info(sid_bytes, None)
+            .await
+            .unwrap();
+        assert_eq!(info_bytes.min_seq, 4);
+        assert_eq!(info_bytes.max_seq, 6);
+        assert_eq!(info_bytes.msg_count, 3);
+        let retained_bytes = svc_bytes
+            .queue()
+            .stream_read(sid_bytes, 0, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            retained_bytes.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![4, 5, 6]
+        );
+
+        // Appending a single message larger than max_bytes still retains that newest message.
+        let big = svc_bytes
+            .queue()
+            .stream_append(sid_bytes, vec![0xEE; 200])
+            .await
+            .unwrap();
+        assert_eq!(big.seq, 7);
+        let info_big = svc_bytes
+            .queue()
+            .stream_info(sid_bytes, None)
+            .await
+            .unwrap();
+        assert_eq!(info_big.min_seq, 7);
+        assert_eq!(info_big.max_seq, 7);
+        assert_eq!(info_big.msg_count, 1);
     }
 }
