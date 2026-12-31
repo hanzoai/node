@@ -150,6 +150,12 @@ impl StoredRecord {
                 out.extend_from_slice(v);
             }
             StoredValue::List(items) => {
+                if items.len() > MAX_COLLECTION_ITEMS {
+                    return Err(format!(
+                        "ERR list exceeds maximum item count ({} > {MAX_COLLECTION_ITEMS})",
+                        items.len()
+                    ));
+                }
                 let count = u32::try_from(items.len())
                     .map_err(|_| "ERR list too large to encode".to_string())?;
                 out.extend_from_slice(&count.to_le_bytes());
@@ -161,6 +167,12 @@ impl StoredRecord {
                 }
             }
             StoredValue::Hash(map) => {
+                if map.len() > MAX_COLLECTION_ITEMS {
+                    return Err(format!(
+                        "ERR hash exceeds maximum entry count ({} > {MAX_COLLECTION_ITEMS})",
+                        map.len()
+                    ));
+                }
                 let count = u32::try_from(map.len())
                     .map_err(|_| "ERR hash too large to encode".to_string())?;
                 out.extend_from_slice(&count.to_le_bytes());
@@ -176,6 +188,12 @@ impl StoredRecord {
                 }
             }
             StoredValue::Set(set) => {
+                if set.len() > MAX_COLLECTION_ITEMS {
+                    return Err(format!(
+                        "ERR set exceeds maximum member count ({} > {MAX_COLLECTION_ITEMS})",
+                        set.len()
+                    ));
+                }
                 let count = u32::try_from(set.len())
                     .map_err(|_| "ERR set too large to encode".to_string())?;
                 out.extend_from_slice(&count.to_le_bytes());
@@ -1090,6 +1108,8 @@ impl EmbeddedKvEngine {
                 _ => return ZapKvValue::Error("NOPROTO unsupported protocol version".into()),
             }
         }
+        let mut authed = session.authenticated;
+        let mut next_name: Option<String> = None;
         while i < args.len() {
             let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
             match opt.as_str() {
@@ -1102,21 +1122,25 @@ impl EmbeddedKvEngine {
                             "WRONGPASS invalid username-password pair or user is disabled.".into(),
                         );
                     }
-                    session.authenticated = true;
+                    authed = true;
                     i += 3;
                 }
                 "SETNAME" => {
                     if i + 1 >= args.len() {
                         return ZapKvValue::Error("ERR syntax error".into());
                     }
-                    session.client_name = Some(String::from_utf8_lossy(&args[i + 1]).into_owned());
+                    next_name = Some(String::from_utf8_lossy(&args[i + 1]).into_owned());
                     i += 2;
                 }
                 _ => return ZapKvValue::Error("ERR syntax error".into()),
             }
         }
-        if !session.authenticated {
+        if !authed {
             return ZapKvValue::Error("NOAUTH Authentication required.".into());
+        }
+        session.authenticated = true;
+        if let Some(name) = next_name {
+            session.client_name = Some(name);
         }
         session.resp3 = proto == 3;
         ZapKvValue::Array(vec![
@@ -2787,8 +2811,11 @@ fn parse_f64(raw: &[u8]) -> Result<f64, ZapKvValue> {
 
 #[inline]
 fn format_delay_us(wait_duration: f64) -> String {
-    if !wait_duration.is_finite() || wait_duration <= 0.0 {
+    if wait_duration.is_nan() || wait_duration <= 0.0 {
         return "0".to_string();
+    }
+    if !wait_duration.is_finite() {
+        return i64::MAX.to_string();
     }
     let clamped = wait_duration.min(i64::MAX as f64);
     let rounded = clamped.round();
@@ -5002,5 +5029,106 @@ mod tests {
         assert_eq!((st, val), (200, ZapKvValue::Int64(0)));
 
         zap_srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn ratelimit_rejects_nan_inf_negative_and_saturates_subnormal_overflow() {
+        let backend: Arc<dyn StorageBackend> = MemStorageBackend::new();
+        let engine = EmbeddedKvEngine::new(Arc::clone(&backend));
+
+        for bad_rate in ["NaN", "inf", "-inf", "-0.001"] {
+            assert!(matches!(
+                engine
+                    .execute(
+                        0,
+                        "RATELIMIT",
+                        &[
+                            b("rate:invalid"),
+                            b(bad_rate),
+                            b("3"),
+                            b("60"),
+                            b("1000"),
+                            b("500"),
+                        ],
+                    )
+                    .await,
+                ZapKvValue::Error(_)
+            ));
+        }
+
+        // Negative TTL or burst or max_delay fails closed.
+        assert!(matches!(
+            engine
+                .execute(
+                    0,
+                    "RATELIMIT",
+                    &[
+                        b("rate:neg"),
+                        b("0.001"),
+                        b("3"),
+                        b("-1"),
+                        b("1000"),
+                        b("500")
+                    ],
+                )
+                .await,
+            ZapKvValue::Error(_)
+        ));
+
+        // Subnormal positive rate overflows (-tokens)/rate to +Inf; must deny and saturate delay to i64::MAX.
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "RATELIMIT",
+                    &[
+                        b("rate:subnormal"),
+                        b("1e-320"),
+                        b("0"),
+                        b("60"),
+                        b("1000"),
+                        b("500"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Array(vec![
+                ZapKvValue::String(b("false")),
+                ZapKvValue::String(i64::MAX.to_string().into_bytes()),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn hello_syntax_error_does_not_authenticate_session() {
+        let backend: Arc<dyn StorageBackend> = MemStorageBackend::new();
+        let engine = EmbeddedKvEngine::with_password(Arc::clone(&backend), Some("s3cr3t".into()));
+        let mut sess = KvSessionState::new(engine.requires_auth());
+
+        let res = engine
+            .execute_session(
+                &mut sess,
+                "HELLO",
+                &[b("3"), b("AUTH"), b("default"), b("s3cr3t"), b("BOGUS")],
+            )
+            .await;
+        assert!(matches!(res, ZapKvValue::Error(_)));
+        assert!(!sess.authenticated);
+        assert!(matches!(
+            engine.execute_session(&mut sess, "PING", &[]).await,
+            ZapKvValue::Error(ref e) if e.starts_with("NOAUTH")
+        ));
+    }
+
+    #[test]
+    fn encode_binary_enforces_max_collection_items() {
+        let mut list = VecDeque::with_capacity(MAX_COLLECTION_ITEMS + 1);
+        for _ in 0..=MAX_COLLECTION_ITEMS {
+            list.push_back(Vec::new());
+        }
+        let rec = StoredRecord {
+            expires_at_ms: 0,
+            value: StoredValue::List(list),
+        };
+        assert!(rec.encode_binary().is_err());
     }
 }
