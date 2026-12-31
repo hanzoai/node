@@ -25,20 +25,20 @@ use crate::ha::quasar_zap::{
 };
 use crate::ha::zap::configure_low_latency_tcp;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
@@ -65,8 +65,19 @@ const MAX_RESP_ARGS: usize = 4096;
 const MAX_RESP_BULK_LEN: usize = 32 * 1024 * 1024;
 const MAX_RESP_LINE_LEN: usize = 64 * 1024;
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const PUBSUB_CHANNEL_CAPACITY: usize = 256;
+const PUBSUB_MAX_CHANNELS: usize = 4096;
 
 const WRONGTYPE_ERR: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+const EVAL_UNSUPPORTED_ERR: &str =
+    "ERR EVAL not supported on embedded ZapDB KV; use native CASDEL/CASEXTEND/RATELIMIT";
+
+/// Canonical SHA-1 hex digests of built-in scripts from `commerce/infra/kv.go`
+/// (`casDelScript`, `casExtendScript`) and `ingress/pkg/middlewares/ratelimiter/lua.go`
+/// (`AllowTokenBucketScript`).
+const CAS_DEL_SCRIPT_SHA1: &[u8] = b"cf0e94b2e9ffc7e04395cf88f7583fc309985910";
+const CAS_EXTEND_SCRIPT_SHA1: &[u8] = b"a7aba3bc5d6e99b3003da8b9d80a63b9f4092ecf";
+const ALLOW_TOKEN_BUCKET_SCRIPT_SHA1: &[u8] = b"a82138cfb0cc9aa6e05d666c1f912744aefbe711";
 
 #[inline]
 fn now_ms() -> u64 {
@@ -441,6 +452,7 @@ pub struct EmbeddedKvEngine {
     backend: Arc<dyn StorageBackend>,
     password: Option<String>,
     stripes: Vec<AsyncMutex<()>>,
+    pubsub: StdMutex<HashMap<Vec<u8>, broadcast::Sender<Vec<u8>>>>,
 }
 
 impl fmt::Debug for EmbeddedKvEngine {
@@ -467,7 +479,34 @@ impl EmbeddedKvEngine {
             backend,
             password,
             stripes,
+            pubsub: StdMutex::new(HashMap::new()),
         }
+    }
+
+    /// Subscribe to a bounded `tokio::sync::broadcast` pub/sub channel (created lazily
+    /// per channel and capped at `PUBSUB_MAX_CHANNELS`).
+    pub fn subscribe(&self, channel: &[u8]) -> Result<broadcast::Receiver<Vec<u8>>, String> {
+        if channel.len() > MAX_KEY_LEN {
+            return Err(format!(
+                "ERR channel exceeds maximum length ({} > {MAX_KEY_LEN})",
+                channel.len()
+            ));
+        }
+        let mut map = self.pubsub.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(channel) {
+            return Ok(tx.subscribe());
+        }
+        if map.len() >= PUBSUB_MAX_CHANNELS {
+            map.retain(|_, tx| tx.receiver_count() > 0);
+            if map.len() >= PUBSUB_MAX_CHANNELS {
+                return Err(format!(
+                    "ERR pubsub channel limit reached ({PUBSUB_MAX_CHANNELS})"
+                ));
+            }
+        }
+        let (tx, rx) = broadcast::channel(PUBSUB_CHANNEL_CAPACITY);
+        map.insert(channel.to_vec(), tx);
+        Ok(rx)
     }
 
     #[inline]
@@ -650,7 +689,7 @@ impl EmbeddedKvEngine {
                     .first()
                     .is_some_and(|a| a.eq_ignore_ascii_case(b"COUNT"))
                 {
-                    ZapKvValue::Int64(45)
+                    ZapKvValue::Int64(51)
                 } else {
                     ZapKvValue::Array(Vec::new())
                 }
@@ -979,6 +1018,37 @@ impl EmbeddedKvEngine {
                 }
                 self.cmd_scard(db, &args[0]).await
             }
+
+            // ── Atomic CAS, Rate Limiting, Pub/Sub & Built-In Script Fast-Path ──
+            "CASDEL" => {
+                if args.len() != 2 {
+                    return wrong_arity("casdel");
+                }
+                self.cmd_casdel(db, &args[0], &args[1]).await
+            }
+            "CASEXTEND" => {
+                if args.len() != 3 {
+                    return wrong_arity("casextend");
+                }
+                self.cmd_casextend(db, &args[0], &args[1], &args[2]).await
+            }
+            "RATELIMIT" => {
+                if args.len() != 6 {
+                    return wrong_arity("ratelimit");
+                }
+                self.cmd_ratelimit(
+                    db, &args[0], &args[1], &args[2], &args[3], &args[4], &args[5],
+                )
+                .await
+            }
+            "PUBLISH" => {
+                if args.len() != 2 {
+                    return wrong_arity("publish");
+                }
+                self.cmd_publish(&args[0], &args[1])
+            }
+            "EVAL" | "EVAL_RO" => self.cmd_eval(db, &up, args, false).await,
+            "EVALSHA" | "EVALSHA_RO" => self.cmd_eval(db, &up, args, true).await,
 
             other => ZapKvValue::Error(format!(
                 "ERR unknown command '{}'",
@@ -2285,6 +2355,321 @@ impl EmbeddedKvEngine {
         }
     }
 
+    // ── Atomic CAS, Rate Limiting, Pub/Sub & Built-In Script Fast-Path ───────
+
+    async fn cmd_casdel(&self, db: u32, key: &[u8], expected: &[u8]) -> ZapKvValue {
+        let full_key = match encode_full_key(db, key) {
+            Ok(k) => k,
+            Err(e) => return ZapKvValue::Error(e),
+        };
+        let _guard = self.stripe(&full_key).lock().await;
+
+        for _ in 0..MAX_CAS_RETRIES {
+            let now = now_ms();
+            let (existing_rev, live_opt) = match self.load_record(&full_key, now, false).await {
+                Ok(v) => v,
+                Err(e) => return ZapKvValue::Error(e),
+            };
+            let (Some(rev), Some(rec)) = (existing_rev, live_opt) else {
+                if let Some(rev) = existing_rev {
+                    self.spawn_lazy_delete(full_key.clone(), rev);
+                }
+                return ZapKvValue::Int64(0);
+            };
+            match rec.value {
+                StoredValue::String(ref cur) => {
+                    if cur.as_slice() != expected {
+                        return ZapKvValue::Int64(0);
+                    }
+                    match self.delete_at_rev(&full_key, rev).await {
+                        Ok(true) => return ZapKvValue::Int64(1),
+                        Ok(false) => continue,
+                        Err(e) => return ZapKvValue::Error(e),
+                    }
+                }
+                _ => return ZapKvValue::Error(WRONGTYPE_ERR.into()),
+            }
+        }
+        ZapKvValue::Error("ERR concurrent modification retry budget exhausted".into())
+    }
+
+    async fn cmd_casextend(
+        &self,
+        db: u32,
+        key: &[u8],
+        expected: &[u8],
+        ttl_ms_raw: &[u8],
+    ) -> ZapKvValue {
+        let ttl_ms = match parse_i64(ttl_ms_raw) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let full_key = match encode_full_key(db, key) {
+            Ok(k) => k,
+            Err(e) => return ZapKvValue::Error(e),
+        };
+        let _guard = self.stripe(&full_key).lock().await;
+
+        for _ in 0..MAX_CAS_RETRIES {
+            let now = now_ms();
+            let (existing_rev, live_opt) = match self.load_record(&full_key, now, false).await {
+                Ok(v) => v,
+                Err(e) => return ZapKvValue::Error(e),
+            };
+            let (Some(rev), Some(mut rec)) = (existing_rev, live_opt) else {
+                if let Some(rev) = existing_rev {
+                    self.spawn_lazy_delete(full_key.clone(), rev);
+                }
+                return ZapKvValue::Int64(0);
+            };
+            match rec.value {
+                StoredValue::String(ref cur) => {
+                    if cur.as_slice() != expected {
+                        return ZapKvValue::Int64(0);
+                    }
+                }
+                _ => return ZapKvValue::Error(WRONGTYPE_ERR.into()),
+            }
+            if ttl_ms <= 0 {
+                match self.delete_at_rev(&full_key, rev).await {
+                    Ok(true) => return ZapKvValue::Int64(1),
+                    Ok(false) => continue,
+                    Err(e) => return ZapKvValue::Error(e),
+                }
+            }
+            rec.expires_at_ms = now.saturating_add(ttl_ms as u64);
+            match self.write_record(&full_key, Some(rev), &rec).await {
+                Ok(true) => return ZapKvValue::Int64(1),
+                Ok(false) => continue,
+                Err(e) => return ZapKvValue::Error(e),
+            }
+        }
+        ZapKvValue::Error("ERR concurrent modification retry budget exhausted".into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cmd_ratelimit(
+        &self,
+        db: u32,
+        key: &[u8],
+        rate_raw: &[u8],
+        burst_raw: &[u8],
+        ttl_s_raw: &[u8],
+        now_us_raw: &[u8],
+        max_delay_us_raw: &[u8],
+    ) -> ZapKvValue {
+        let rate_per_us = match parse_f64(rate_raw) {
+            Ok(v) if v >= 0.0 => v,
+            Ok(_) => {
+                return ZapKvValue::Error("ERR ratelimit rate_per_us must be non-negative".into())
+            }
+            Err(e) => return e,
+        };
+        let burst = match parse_i64(burst_raw) {
+            Ok(v) if v >= 0 => v,
+            Ok(_) => return ZapKvValue::Error("ERR ratelimit burst must be non-negative".into()),
+            Err(e) => return e,
+        };
+        let ttl_s = match parse_i64(ttl_s_raw) {
+            Ok(v) if v >= 0 => v,
+            Ok(_) => {
+                return ZapKvValue::Error("ERR invalid expire time in 'ratelimit' command".into())
+            }
+            Err(e) => return e,
+        };
+        let now_us = match parse_i64(now_us_raw) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let max_delay_us = match parse_i64(max_delay_us_raw) {
+            Ok(v) if v >= 0 => v,
+            Ok(_) => {
+                return ZapKvValue::Error("ERR ratelimit max_delay_us must be non-negative".into())
+            }
+            Err(e) => return e,
+        };
+
+        let full_key = match encode_full_key(db, key) {
+            Ok(k) => k,
+            Err(e) => return ZapKvValue::Error(e),
+        };
+        let _guard = self.stripe(&full_key).lock().await;
+
+        let burst_f = burst as f64;
+        let max_delay_f = max_delay_us as f64;
+
+        for _ in 0..MAX_CAS_RETRIES {
+            let now = now_ms();
+            let (existing_rev, live_opt) = match self.load_record(&full_key, now, false).await {
+                Ok(v) => v,
+                Err(e) => return ZapKvValue::Error(e),
+            };
+            let (mut map, bucket_last, bucket_tokens) = match live_opt {
+                None => (BTreeMap::new(), now_us, burst_f),
+                Some(rec) => match rec.value {
+                    StoredValue::Hash(m) => {
+                        let parsed_last = m
+                            .get(b"last".as_slice())
+                            .and_then(|v| std::str::from_utf8(v).ok())
+                            .and_then(|s| s.parse::<i64>().ok());
+                        let parsed_tokens = m
+                            .get(b"tokens".as_slice())
+                            .and_then(|v| std::str::from_utf8(v).ok())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite());
+                        match (parsed_last, parsed_tokens) {
+                            (Some(l), Some(t)) => (m, l, t),
+                            _ => (m, now_us, burst_f),
+                        }
+                    }
+                    _ => return ZapKvValue::Error(WRONGTYPE_ERR.into()),
+                },
+            };
+
+            let last = bucket_last.min(now_us);
+            let elapsed = now_us.saturating_sub(last) as f64;
+            let delta = rate_per_us * elapsed;
+            let mut tokens = (bucket_tokens + delta).min(burst_f) - 1.0;
+
+            let (allowed, wait_duration) = if tokens < 0.0 {
+                if rate_per_us == 0.0 {
+                    tokens = (tokens + 1.0).min(burst_f);
+                    (false, 0.0)
+                } else {
+                    let wait = (-tokens) / rate_per_us;
+                    if wait > max_delay_f {
+                        tokens = (tokens + 1.0).min(burst_f);
+                        (false, wait)
+                    } else {
+                        (true, wait)
+                    }
+                }
+            } else {
+                (true, 0.0)
+            };
+
+            map.insert(b"last".to_vec(), now_us.to_string().into_bytes());
+            map.insert(b"tokens".to_vec(), tokens.to_string().into_bytes());
+
+            let expires_at_ms = if ttl_s > 0 {
+                now.saturating_add((ttl_s as u64).saturating_mul(1000))
+            } else {
+                0
+            };
+            let next = StoredRecord {
+                expires_at_ms,
+                value: StoredValue::Hash(map),
+            };
+            match self.write_record(&full_key, existing_rev, &next).await {
+                Ok(true) => {
+                    return ZapKvValue::Array(vec![
+                        ZapKvValue::String(if allowed {
+                            b"true".to_vec()
+                        } else {
+                            b"false".to_vec()
+                        }),
+                        ZapKvValue::String(format_delay_us(wait_duration).into_bytes()),
+                    ]);
+                }
+                Ok(false) => continue,
+                Err(e) => return ZapKvValue::Error(e),
+            }
+        }
+        ZapKvValue::Error("ERR concurrent modification retry budget exhausted".into())
+    }
+
+    fn cmd_publish(&self, channel: &[u8], message: &[u8]) -> ZapKvValue {
+        if channel.len() > MAX_KEY_LEN {
+            return ZapKvValue::Error(format!(
+                "ERR channel exceeds maximum length ({} > {MAX_KEY_LEN})",
+                channel.len()
+            ));
+        }
+        if message.len() > MAX_VALUE_LEN {
+            return ZapKvValue::Error(format!(
+                "ERR message exceeds maximum size ({} > {MAX_VALUE_LEN})",
+                message.len()
+            ));
+        }
+        let mut map = self.pubsub.lock().unwrap_or_else(|e| e.into_inner());
+        let send_res = {
+            let Some(tx) = map.get(channel) else {
+                return ZapKvValue::Int64(0);
+            };
+            if tx.receiver_count() == 0 {
+                None
+            } else {
+                Some(tx.send(message.to_vec()))
+            }
+        };
+        match send_res {
+            Some(Ok(receivers)) => ZapKvValue::Int64(receivers as i64),
+            None | Some(Err(_)) => {
+                map.remove(channel);
+                ZapKvValue::Int64(0)
+            }
+        }
+    }
+
+    async fn cmd_eval(
+        &self,
+        db: u32,
+        cmd_name: &str,
+        args: &[Vec<u8>],
+        by_sha: bool,
+    ) -> ZapKvValue {
+        if args.len() < 2 {
+            return wrong_arity(cmd_name);
+        }
+        let numkeys = match parse_i64(&args[1]) {
+            Ok(n) if n >= 0 => n as usize,
+            Ok(_) => return ZapKvValue::Error("ERR Number of keys can't be negative".into()),
+            Err(e) => return e,
+        };
+        let rest = &args[2..];
+        if numkeys > rest.len() {
+            return ZapKvValue::Error(
+                "ERR Number of keys can't be greater than number of args".into(),
+            );
+        }
+        let keys = &rest[..numkeys];
+        let argv = &rest[numkeys..];
+
+        let builtin = if by_sha {
+            classify_builtin_sha(&args[0])
+        } else {
+            classify_builtin_script(&args[0])
+        };
+
+        let Some(kind) = builtin else {
+            return ZapKvValue::Error(EVAL_UNSUPPORTED_ERR.into());
+        };
+
+        match kind {
+            BuiltinScript::CasDel => {
+                if keys.len() != 1 || argv.len() != 1 {
+                    return wrong_arity("casdel");
+                }
+                self.cmd_casdel(db, &keys[0], &argv[0]).await
+            }
+            BuiltinScript::CasExtend => {
+                if keys.len() != 1 || argv.len() != 2 {
+                    return wrong_arity("casextend");
+                }
+                self.cmd_casextend(db, &keys[0], &argv[0], &argv[1]).await
+            }
+            BuiltinScript::AllowTokenBucket => {
+                if keys.len() != 1 || argv.len() != 5 {
+                    return wrong_arity("ratelimit");
+                }
+                self.cmd_ratelimit(
+                    db, &keys[0], &argv[0], &argv[1], &argv[2], &argv[3], &argv[4],
+                )
+                .await
+            }
+        }
+    }
+
     // ── Frontend 1: Pure Binary ZAP (`ZAP_MSG_KV_BIN = 302`) Execution ───────
 
     /// Execute one raw binary ZAP v1 KV frame (`ZAP_MSG_KV_BIN = 302`) statelessly.
@@ -2327,6 +2712,92 @@ enum SetTtl {
     None,
     Keep,
     AtMs(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinScript {
+    CasDel,
+    CasExtend,
+    AllowTokenBucket,
+}
+
+fn classify_builtin_sha(sha: &[u8]) -> Option<BuiltinScript> {
+    if sha.eq_ignore_ascii_case(CAS_DEL_SCRIPT_SHA1) {
+        Some(BuiltinScript::CasDel)
+    } else if sha.eq_ignore_ascii_case(CAS_EXTEND_SCRIPT_SHA1) {
+        Some(BuiltinScript::CasExtend)
+    } else if sha.eq_ignore_ascii_case(ALLOW_TOKEN_BUCKET_SCRIPT_SHA1) {
+        Some(BuiltinScript::AllowTokenBucket)
+    } else {
+        None
+    }
+}
+
+fn normalize_lua_script(raw: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(raw).ok()?;
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(if ch == '\'' { '"' } else { ch });
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    Some(out)
+}
+
+fn classify_builtin_script(script: &[u8]) -> Option<BuiltinScript> {
+    let norm = normalize_lua_script(script)?;
+    if norm.eq_ignore_ascii_case(
+        r#"if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end"#,
+    ) {
+        return Some(BuiltinScript::CasDel);
+    }
+    if norm.eq_ignore_ascii_case(
+        r#"if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end"#,
+    ) {
+        return Some(BuiltinScript::CasExtend);
+    }
+    if norm.contains(r#"local rl_source = redis.call("hgetall", key)"#)
+        && norm.contains(r#"redis.call("hset", key, "last", t, "tokens", tokens)"#)
+        && norm.contains(r#"redis.call("expire", key, ttl)"#)
+        && norm.contains("wait_duration > max_delay")
+    {
+        return Some(BuiltinScript::AllowTokenBucket);
+    }
+    None
+}
+
+#[inline]
+fn parse_f64(raw: &[u8]) -> Result<f64, ZapKvValue> {
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| ZapKvValue::Error("ERR value is not a valid float".into()))
+}
+
+#[inline]
+fn format_delay_us(wait_duration: f64) -> String {
+    if !wait_duration.is_finite() || wait_duration <= 0.0 {
+        return "0".to_string();
+    }
+    let clamped = wait_duration.min(i64::MAX as f64);
+    let rounded = clamped.round();
+    let us = if (clamped - rounded).abs() < 1e-9 {
+        rounded as i64
+    } else {
+        clamped.ceil() as i64
+    };
+    us.to_string()
 }
 
 #[inline]
@@ -3045,7 +3516,6 @@ mod tests {
         decode_zap_node_id_handshake, encode_zap_node_id_handshake, unwrap_zap_correlated,
         QuasarZapServer, QuasarZapServerConfig, ZAP_REQ_FLAG_REQ,
     };
-    use std::sync::Mutex as StdMutex;
     use tokio::net::TcpStream;
     use tokio::sync::mpsc;
 
@@ -3937,5 +4407,556 @@ mod tests {
         assert_eq!(read_line(&mut r).await, "+OK\r\n");
 
         srv.stop().await;
+    }
+
+    #[tokio::test]
+    async fn casdel_and_casextend_atomic_semantics() {
+        let backend: Arc<dyn StorageBackend> = MemStorageBackend::new();
+        let engine = EmbeddedKvEngine::new(Arc::clone(&backend));
+
+        // CASDEL on missing key returns 0.
+        assert_eq!(
+            engine
+                .execute(0, "CASDEL", &[b("lock:missing"), b("tok-a")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        // CASDEL mismatch leaves key untouched; match deletes atomically.
+        assert_eq!(
+            engine.execute(0, "SET", &[b("lock:1"), b("tok-a")]).await,
+            ok_val()
+        );
+        assert_eq!(
+            engine
+                .execute(0, "CASDEL", &[b("lock:1"), b("tok-b")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+        assert_eq!(
+            engine.execute(0, "GET", &[b("lock:1")]).await,
+            ZapKvValue::String(b("tok-a"))
+        );
+        assert_eq!(
+            engine
+                .execute(0, "CASDEL", &[b("lock:1"), b("tok-a")])
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert_eq!(
+            engine.execute(0, "GET", &[b("lock:1")]).await,
+            ZapKvValue::Null
+        );
+        assert_eq!(
+            engine
+                .execute(0, "CASDEL", &[b("lock:1"), b("tok-a")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        // CASDEL on expired key returns 0.
+        assert_eq!(
+            engine
+                .execute(0, "PSETEX", &[b("lock:exp"), b("30"), b("tok-a")])
+                .await,
+            ok_val()
+        );
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        assert_eq!(
+            engine
+                .execute(0, "CASDEL", &[b("lock:exp"), b("tok-a")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        // CASEXTEND on missing key returns 0.
+        assert_eq!(
+            engine
+                .execute(0, "CASEXTEND", &[b("lock:missing"), b("tok-a"), b("5000")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        // CASEXTEND mismatch leaves TTL untouched; match refreshes TTL.
+        assert_eq!(
+            engine
+                .execute(0, "PSETEX", &[b("lock:2"), b("200"), b("tok-a")])
+                .await,
+            ok_val()
+        );
+        assert_eq!(
+            engine
+                .execute(0, "CASEXTEND", &[b("lock:2"), b("tok-b"), b("15000")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+        assert!(matches!(
+            engine.execute(0, "PTTL", &[b("lock:2")]).await,
+            ZapKvValue::Int64(ms) if ms > 0 && ms <= 250
+        ));
+        assert_eq!(
+            engine
+                .execute(0, "CASEXTEND", &[b("lock:2"), b("tok-a"), b("15000")])
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert!(matches!(
+            engine.execute(0, "PTTL", &[b("lock:2")]).await,
+            ZapKvValue::Int64(ms) if ms > 10_000
+        ));
+        assert_eq!(
+            engine.execute(0, "GET", &[b("lock:2")]).await,
+            ZapKvValue::String(b("tok-a"))
+        );
+
+        // CASEXTEND on expired key returns 0.
+        assert_eq!(
+            engine
+                .execute(0, "PSETEX", &[b("lock:exp2"), b("30"), b("tok-a")])
+                .await,
+            ok_val()
+        );
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        assert_eq!(
+            engine
+                .execute(0, "CASEXTEND", &[b("lock:exp2"), b("tok-a"), b("15000")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        // CASEXTEND with non-positive TTL deletes matching key.
+        assert_eq!(
+            engine
+                .execute(0, "CASEXTEND", &[b("lock:2"), b("tok-a"), b("0")])
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert_eq!(
+            engine.execute(0, "GET", &[b("lock:2")]).await,
+            ZapKvValue::Null
+        );
+
+        // WRONGTYPE guard on non-string key.
+        assert_eq!(
+            engine
+                .execute(0, "HSET", &[b("hash:lock"), b("f"), b("v")])
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert!(matches!(
+            engine
+                .execute(0, "CASDEL", &[b("hash:lock"), b("v")])
+                .await,
+            ZapKvValue::Error(ref e) if e.starts_with("WRONGTYPE")
+        ));
+        assert!(matches!(
+            engine
+                .execute(0, "CASEXTEND", &[b("hash:lock"), b("v"), b("1000")])
+                .await,
+            ZapKvValue::Error(ref e) if e.starts_with("WRONGTYPE")
+        ));
+    }
+
+    #[tokio::test]
+    async fn ratelimit_token_bucket_allow_burst_delay_reject() {
+        let backend: Arc<dyn StorageBackend> = MemStorageBackend::new();
+        let engine = EmbeddedKvEngine::new(Arc::clone(&backend));
+
+        // 1000 req/s (0.001 req/us), burst=3, ttl=60s, max_delay=500us.
+        let t0 = 1_000_000i64;
+        for _ in 0..3 {
+            assert_eq!(
+                engine
+                    .execute(
+                        0,
+                        "RATELIMIT",
+                        &[
+                            b("rate:ip1"),
+                            b("0.001"),
+                            b("3"),
+                            b("60"),
+                            b(&t0.to_string()),
+                            b("500"),
+                        ],
+                    )
+                    .await,
+                ZapKvValue::Array(vec![
+                    ZapKvValue::String(b("true")),
+                    ZapKvValue::String(b("0")),
+                ])
+            );
+        }
+
+        // 600us later -> +0.6 tokens -> after consuming 1, tokens = -0.4 -> 400us delay (<= 500us).
+        let t1 = t0 + 600;
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "RATELIMIT",
+                    &[
+                        b("rate:ip1"),
+                        b("0.001"),
+                        b("3"),
+                        b("60"),
+                        b(&t1.to_string()),
+                        b("500"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Array(vec![
+                ZapKvValue::String(b("true")),
+                ZapKvValue::String(b("400")),
+            ])
+        );
+
+        // Immediate retry at t1 -> tokens would be -1.4 -> 1400us > 500us -> rejected & rolled back.
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "RATELIMIT",
+                    &[
+                        b("rate:ip1"),
+                        b("0.001"),
+                        b("3"),
+                        b("60"),
+                        b(&t1.to_string()),
+                        b("500"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Array(vec![
+                ZapKvValue::String(b("false")),
+                ZapKvValue::String(b("1400")),
+            ])
+        );
+
+        // 1400us after t1 -> +1.4 tokens onto rolled-back -0.4 -> 1.0 token available -> allowed with 0 delay.
+        let t2 = t1 + 1400;
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "RATELIMIT",
+                    &[
+                        b("rate:ip1"),
+                        b("0.001"),
+                        b("3"),
+                        b("60"),
+                        b(&t2.to_string()),
+                        b("500"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Array(vec![
+                ZapKvValue::String(b("true")),
+                ZapKvValue::String(b("0")),
+            ])
+        );
+
+        // Bucket key TTL was applied.
+        assert!(matches!(
+            engine.execute(0, "TTL", &[b("rate:ip1")]).await,
+            ZapKvValue::Int64(s) if (55..=60).contains(&s)
+        ));
+
+        // Invalid parameters fail closed.
+        assert!(matches!(
+            engine
+                .execute(
+                    0,
+                    "RATELIMIT",
+                    &[b("rate:bad"), b("-1"), b("3"), b("60"), b("1000"), b("500")],
+                )
+                .await,
+            ZapKvValue::Error(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn publish_broadcast_channels_and_receiver_count() {
+        let backend: Arc<dyn StorageBackend> = MemStorageBackend::new();
+        let engine = EmbeddedKvEngine::new(Arc::clone(&backend));
+
+        // No subscribers -> returns 0 without allocating a channel.
+        assert_eq!(
+            engine
+                .execute(0, "PUBLISH", &[b("events:deploy"), b("v1")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        let mut rx1 = engine.subscribe(b("events:deploy")).unwrap();
+        let mut rx2 = engine.subscribe(b("events:deploy")).unwrap();
+
+        assert_eq!(
+            engine
+                .execute(0, "PUBLISH", &[b("events:deploy"), b("v2")])
+                .await,
+            ZapKvValue::Int64(2)
+        );
+        assert_eq!(rx1.recv().await.unwrap(), b("v2"));
+        assert_eq!(rx2.recv().await.unwrap(), b("v2"));
+
+        drop(rx2);
+        assert_eq!(
+            engine
+                .execute(0, "PUBLISH", &[b("events:deploy"), b("v3")])
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert_eq!(rx1.recv().await.unwrap(), b("v3"));
+
+        drop(rx1);
+        assert_eq!(
+            engine
+                .execute(0, "PUBLISH", &[b("events:deploy"), b("v4")])
+                .await,
+            ZapKvValue::Int64(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn eval_and_evalsha_builtin_fast_path_and_zap_302() {
+        let backend: Arc<dyn StorageBackend> = MemStorageBackend::new();
+        let engine = Arc::new(EmbeddedKvEngine::new(Arc::clone(&backend)));
+
+        let cas_del_src = r#"if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end"#;
+        let cas_ext_src = r#"if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end"#;
+        let rl_src = "\nlocal key = KEYS[1]\n\
+            local limit, burst, ttl, t, max_delay = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4]),\n\
+                tonumber(ARGV[5])\n\
+            local rl_source = redis.call('hgetall', key)\n\
+            if wait_duration > max_delay then tokens = tokens + 1 end\n\
+            redis.call('hset', key, 'last', t, 'tokens', tokens)\n\
+            redis.call('expire', key, ttl)\n\
+            return {tostring(true), tostring(wait_duration),tostring(tokens)}";
+
+        // EVAL / EVALSHA for casDelScript.
+        assert_eq!(
+            engine.execute(0, "SET", &[b("ev:lock"), b("owner1")]).await,
+            ok_val()
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVAL",
+                    &[b(cas_del_src), b("1"), b("ev:lock"), b("wrong")]
+                )
+                .await,
+            ZapKvValue::Int64(0)
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVALSHA",
+                    &[
+                        CAS_DEL_SCRIPT_SHA1.to_vec(),
+                        b("1"),
+                        b("ev:lock"),
+                        b("owner1"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert_eq!(
+            engine.execute(0, "GET", &[b("ev:lock")]).await,
+            ZapKvValue::Null
+        );
+
+        // EVAL / EVALSHA for casExtendScript.
+        assert_eq!(
+            engine
+                .execute(0, "PSETEX", &[b("ev:ext"), b("200"), b("owner2")])
+                .await,
+            ok_val()
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVAL",
+                    &[b(cas_ext_src), b("1"), b("ev:ext"), b("owner2"), b("20000")],
+                )
+                .await,
+            ZapKvValue::Int64(1)
+        );
+        assert!(matches!(
+            engine.execute(0, "PTTL", &[b("ev:ext")]).await,
+            ZapKvValue::Int64(ms) if ms > 15_000
+        ));
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVALSHA",
+                    &[
+                        CAS_EXTEND_SCRIPT_SHA1.to_vec(),
+                        b("1"),
+                        b("ev:ext"),
+                        b("wrong"),
+                        b("20000"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Int64(0)
+        );
+
+        // EVAL / EVALSHA for AllowTokenBucketScript.
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVAL",
+                    &[
+                        b(rl_src),
+                        b("1"),
+                        b("rate:eval"),
+                        b("0.001"),
+                        b("1"),
+                        b("60"),
+                        b("2000000"),
+                        b("0"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Array(vec![
+                ZapKvValue::String(b("true")),
+                ZapKvValue::String(b("0")),
+            ])
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVALSHA",
+                    &[
+                        ALLOW_TOKEN_BUCKET_SCRIPT_SHA1.to_vec(),
+                        b("1"),
+                        b("rate:eval"),
+                        b("0.001"),
+                        b("1"),
+                        b("60"),
+                        b("2000000"),
+                        b("0"),
+                    ],
+                )
+                .await,
+            ZapKvValue::Array(vec![
+                ZapKvValue::String(b("false")),
+                ZapKvValue::String(b("1000")),
+            ])
+        );
+
+        // Unknown scripts return the canonical native guidance error.
+        assert_eq!(
+            engine.execute(0, "EVAL", &[b("return 42"), b("0")]).await,
+            ZapKvValue::Error(EVAL_UNSUPPORTED_ERR.into())
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    0,
+                    "EVALSHA",
+                    &[b("0000000000000000000000000000000000000000"), b("0")],
+                )
+                .await,
+            ZapKvValue::Error(EVAL_UNSUPPORTED_ERR.into())
+        );
+
+        // End-to-end binary ZAP_MSG_KV_BIN = 302 round-trip for native atomic ops & pub/sub.
+        let zap_srv = EmbeddedKvZapHandle::serve(Arc::clone(&engine), "127.0.0.1:0", None)
+            .await
+            .unwrap();
+        let mut s = TcpStream::connect(zap_srv.listen_addr).await.unwrap();
+        let mut rx = engine.subscribe(b"zap:ch").unwrap();
+
+        let (st, val) = send_and_recv(
+            &mut s,
+            0,
+            "SET",
+            &[b"zap:lock".as_slice(), b"tok-z".as_slice()],
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, val), (200, ok_val()));
+        let (st, val) = send_and_recv(
+            &mut s,
+            0,
+            "CASEXTEND",
+            &[
+                b"zap:lock".as_slice(),
+                b"tok-z".as_slice(),
+                b"9000".as_slice(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, val), (200, ZapKvValue::Int64(1)));
+        let (st, val) = send_and_recv(
+            &mut s,
+            0,
+            "CASDEL",
+            &[b"zap:lock".as_slice(), b"tok-z".as_slice()],
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, val), (200, ZapKvValue::Int64(1)));
+        let (st, val) = send_and_recv(
+            &mut s,
+            0,
+            "RATELIMIT",
+            &[
+                b"zap:rl".as_slice(),
+                b"0.001".as_slice(),
+                b"2".as_slice(),
+                b"60".as_slice(),
+                b"5000000".as_slice(),
+                b"100".as_slice(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (st, val),
+            (
+                200,
+                ZapKvValue::Array(vec![
+                    ZapKvValue::String(b("true")),
+                    ZapKvValue::String(b("0")),
+                ])
+            )
+        );
+        let (st, val) = send_and_recv(
+            &mut s,
+            0,
+            "PUBLISH",
+            &[b"zap:ch".as_slice(), b"ping".as_slice()],
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, val), (200, ZapKvValue::Int64(1)));
+        assert_eq!(rx.recv().await.unwrap(), b("ping"));
+
+        let (st, val) = send_and_recv(
+            &mut s,
+            0,
+            "EVALSHA",
+            &[
+                CAS_DEL_SCRIPT_SHA1,
+                b"1".as_slice(),
+                b"zap:lock".as_slice(),
+                b"tok-z".as_slice(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, val), (200, ZapKvValue::Int64(0)));
+
+        zap_srv.stop().await;
     }
 }
