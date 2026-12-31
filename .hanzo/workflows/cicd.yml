@@ -53,10 +53,11 @@ jobs:
           cargo test --release --locked -p hanzod --test p0_failure_matrix -- --test-threads 1
           cargo test --release --locked -p hanzod --test engine_lifecycle
           cargo test --release --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests network_worker:: chain_native_zap:: hardening:: mesh_rns::
-          # Settlement outbox, PoAI receipts, protocol, fault-evidence, explorer and chain genesis gates.
-          cargo test --release --locked -p lux-node --lib -- explorer:: rpc::tests
+          # Settlement outbox, PoAI receipts, protocol, fault-evidence, and chain genesis gates.
+          cargo test --release --locked -p hanzo-poai
           cargo test --release --locked -p hanzo-chain
-          cargo test --release --locked -p steward
+          cargo test --release --locked -p hanzo-steward
+          cargo test --manifest-path kv/Cargo.toml
       - name: Prepare draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:

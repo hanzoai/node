@@ -1,17 +1,24 @@
 [package]
-name = "poai"
+name = "hanzo-poai"
 version = "0.1.0"
 edition.workspace = true
 description = "Proof-of-AI attestation: evidence, the per-validator signer and mint settlement"
 authors.workspace = true
 repository.workspace = true
+homepage = "https://hanzo.ai"
 license-file = "../../LICENSE"
+keywords = ["poai", "hanzo", "validator", "post-quantum", "attestation"]
+categories = ["cryptography", "network-programming"]
+
+[lib]
+name = "poai"
+path = "src/lib.rs"
 
 [dependencies]
 # The node's keys and RPC, and the precompile that verifies what is signed here.
-lux-node = { git = "https://github.com/luxfi/hanzod-node.git", tag = "v0.2.2" }
-lux-evm = { git = "ssh://git@github.com/lux-rs/evm.git", tag = "v0.1.13" }
-lux-consensus = "1.23.1"
+lux-node = "0.2.13"
+lux-evm = "0.1.14"
+lux-consensus = "1.24.0"
 alloy-primitives = "1.6"
 alloy-eips = { version = "2.4", default-features = false }
 ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom"] }

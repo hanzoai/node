@@ -1,11 +1,18 @@
 [package]
-name = "steward"
+name = "hanzo-steward"
 version = "0.1.0"
 edition.workspace = true
 description = "Opt-in custody of hanzo-chain for hanzod: fetch, verify, run, stop"
 authors.workspace = true
 repository.workspace = true
+homepage = "https://hanzo.ai"
 license-file = "../../LICENSE"
+keywords = ["hanzo", "steward", "chain", "daemon"]
+categories = ["network-programming"]
+
+[lib]
+name = "steward"
+path = "src/lib.rs"
 
 [dependencies]
 serde_json = "1"

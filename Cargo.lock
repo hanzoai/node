@@ -4118,7 +4118,7 @@ dependencies = [
 
 [[package]]
 name = "hanzo-chain"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "alloy-primitives",
  "blst",
@@ -4591,6 +4591,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-poai"
+version = "0.1.0"
+dependencies = [
+ "alloy-eips 2.4.2",
+ "alloy-primitives",
+ "hex",
+ "lux-consensus",
+ "lux-evm",
+ "lux-node",
+ "ml-dsa",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sha3 0.10.9",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "hanzo-quant"
 version = "1.7.110"
 source = "git+https://github.com/hanzoai/engine?rev=ad41347e4b985716f717edfeb20e4fa5b14473b9#ad41347e4b985716f717edfeb20e4fa5b14473b9"
@@ -4730,6 +4749,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hanzo-steward"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "hanzo-tokenizer"
 version = "1.7.110"
 source = "git+https://github.com/hanzoai/engine?rev=ad41347e4b985716f717edfeb20e4fa5b14473b9#ad41347e4b985716f717edfeb20e4fa5b14473b9"
@@ -4819,7 +4851,7 @@ dependencies = [
 
 [[package]]
 name = "hanzod"
-version = "0.6.25"
+version = "0.6.26"
 dependencies = [
  "alloy-primitives",
  "async-trait",
@@ -4837,6 +4869,8 @@ dependencies = [
  "hanzo-gen 0.2.3 (git+https://github.com/hanzoai/gen?rev=5ab99a30a2e6cc3e0394f6ce245b423cdc54f96a)",
  "hanzo-identity",
  "hanzo-o11y",
+ "hanzo-poai",
+ "hanzo-steward",
  "hanzo-zap",
  "hex",
  "ksni",
@@ -4845,7 +4879,6 @@ dependencies = [
  "lux-evm",
  "ml-dsa",
  "notify",
- "poai",
  "rcgen 0.13.2",
  "ring",
  "rustls",
@@ -4855,7 +4888,6 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "sha3 0.10.9",
- "steward",
  "subtle",
  "tempfile",
  "tokio",
@@ -4865,7 +4897,7 @@ dependencies = [
  "ureq",
  "wtransport",
  "zap",
- "zapdb",
+ "zap-db",
  "zbus",
  "zip 9.8.2",
 ]
@@ -5713,7 +5745,6 @@ dependencies = [
  "elliptic-curve",
  "once_cell",
  "sha2 0.10.9",
- "signature 2.2.0",
 ]
 
 [[package]]
@@ -5986,6 +6017,8 @@ dependencies = [
 [[package]]
 name = "lux-consensus"
 version = "1.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9366462df40a431a55e238ea07fecccd6c44c24f1840ac1d21ea12ab86c2a14"
 dependencies = [
  "blst",
  "hex",
@@ -5995,7 +6028,9 @@ dependencies = [
 
 [[package]]
 name = "lux-evm"
-version = "0.1.13"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed83780d65773546ec3484ab43b8d6bcb87493ce7aaba9055a61f34f15a9b357"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.2",
@@ -6014,7 +6049,9 @@ dependencies = [
 
 [[package]]
 name = "lux-node"
-version = "0.2.12"
+version = "0.2.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d982cd7636fbfea22e8bd230e1c51313a384cef38b647e23261f9897b8166a1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips 2.4.2",
@@ -6023,7 +6060,6 @@ dependencies = [
  "blst",
  "bs58",
  "chacha20poly1305",
- "k256",
  "libc",
  "lux-consensus",
  "lux-evm",
@@ -7130,25 +7166,6 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
-]
-
-[[package]]
-name = "poai"
-version = "0.1.0"
-dependencies = [
- "alloy-eips 2.4.2",
- "alloy-primitives",
- "hex",
- "lux-consensus",
- "lux-evm",
- "lux-node",
- "ml-dsa",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sha3 0.10.9",
- "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -9306,19 +9323,6 @@ dependencies = [
  "nalgebra",
  "num-traits",
  "rand 0.8.8",
-]
-
-[[package]]
-name = "steward"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "libc",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "ureq",
 ]
 
 [[package]]
@@ -11612,18 +11616,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "zapc"
-version = "1.0.0"
-source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
-dependencies = [
- "anyhow",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "zapdb"
-version = "3.1.16"
-source = "git+https://factory.hanzo.ai/lux-rs/zapdb.git?rev=01fee3318ab06792c98d3789d1bdc01bcdb9e922#01fee3318ab06792c98d3789d1bdc01bcdb9e922"
+name = "zap-db"
+version = "3.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2abccbcf9e9ab77ff5c70eaa94dc6d830ad2cf50be0a77d4a5f4c285fa692ae0"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -11634,6 +11630,15 @@ dependencies = [
  "lz4_flex",
  "tempfile",
  "xxhash-rust",
+]
+
+[[package]]
+name = "zapc"
+version = "1.0.0"
+source = "git+https://factory.hanzo.ai/hanzoai/zap.git?rev=46a536e80ac02e2519341b4138689e354c17eede#46a536e80ac02e2519341b4138689e354c17eede"
+dependencies = [
+ "anyhow",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

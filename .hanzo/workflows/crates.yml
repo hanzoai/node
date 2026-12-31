@@ -1,7 +1,7 @@
 name: Publish Crates
 on:
   push:
-    tags: ['hanzo-kv-v*', 'hanzo-o11y-v*', 'hanzod-v*']
+    tags: ['hanzo-kv-v*', 'hanzo-o11y-v*', 'hanzo-chain-v*', 'hanzo-poai-v*', 'hanzo-steward-v*', 'hanzod-v*']
   workflow_dispatch:
 
 jobs:
