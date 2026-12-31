@@ -6,7 +6,7 @@ name: CI/CD
 #
 #   gate ─→ build (linux-amd64 | linux-arm64 | darwin-arm64 | darwin-amd64 | windows-amd64) ─→ release (tags only)
 #
-# A job must name a label a registered runner carries, or the forge fails it
+# A job must name a label a registered runner carries, or the Factory fails it
 # unstarted. Every job names a Linux architecture: linux-amd64 or linux-arm64.
 on:
   push:
