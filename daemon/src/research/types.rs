@@ -171,6 +171,10 @@ pub struct ExecuteResearchReq {
     /// `CUDA_VISIBLE_DEVICES` / `ROCR_VISIBLE_DEVICES` scoping on multi-GPU hosts).
     #[serde(skip)]
     pub env: Vec<(String, String)>,
+    /// The GPU lease the task worker holds for this run. A request body cannot ask for one:
+    /// the queue is the one way to the GPU.
+    #[serde(skip)]
+    pub gpu: super::fence::Gpu,
     /// The commit the command runs on, set by the task worker.
     #[serde(skip)]
     pub checkout: Option<super::checkout::Checkout>,

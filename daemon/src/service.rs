@@ -90,7 +90,7 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK\n\
 SystemCallArchitectures=native\n\
 SystemCallFilter=@system-service\n\
 SystemCallFilter=~@privileged @mount @module @raw-io @reboot @swap @clock @cpu-emulation @obsolete @debug\n\
-SystemCallFilter=@chown\n\
+SystemCallFilter=@chown @sandbox\n\
 SystemCallErrorNumber=EPERM\n\
 DevicePolicy=closed\n\
 DeviceAllow=/dev/kvm rw\n\
@@ -835,7 +835,8 @@ mod tests {
         // must be refused, not end the process.
         assert!(u.contains("SystemCallErrorNumber=EPERM"));
         let deny = u.find("SystemCallFilter=~@privileged").unwrap();
-        assert!(u.find("SystemCallFilter=@chown").unwrap() > deny);
+        // Landlock, which keeps a run off the GPU, is in `@sandbox`.
+        assert!(u.find("SystemCallFilter=@chown @sandbox").unwrap() > deny);
         assert!(u.contains("RestrictNamespaces=true"));
         assert!(u.contains("SystemCallFilter=@system-service"));
         assert!(u.contains("DevicePolicy=closed"));

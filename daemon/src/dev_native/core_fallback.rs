@@ -8,6 +8,7 @@ use super::{DevNative, RunTurnReq, TurnActionRecord, TurnResult, DEFAULT_CLOUD_A
 use crate::catalog;
 use crate::me;
 use crate::paths;
+use crate::research::{fence, Gpu};
 use dev_protocol::{
     Answer, Ask, Browse, Call, Cancel, Event, Exec, Git, Message, Op, Outcome, Output, Patch,
     Read, Reply, Turn, Write,
@@ -438,8 +439,12 @@ async fn exec_cmd(workspace: &Path, e: &Exec) -> (String, bool) {
         },
         None => workspace.to_path_buf(),
     };
-    let fut = crate::proc::bg_tokio_cmd(prog).args(args).current_dir(&cwd).output();
-    match tokio::time::timeout(EXEC_TIMEOUT, fut).await {
+    let mut cmd = crate::proc::bg_tokio_cmd(prog);
+    cmd.args(args).current_dir(&cwd);
+    if let Err(e) = fence::raise(&mut cmd, Gpu::None) {
+        return (e, true);
+    }
+    match tokio::time::timeout(EXEC_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -457,8 +462,12 @@ async fn exec_cmd(workspace: &Path, e: &Exec) -> (String, bool) {
 }
 
 async fn exec_git(workspace: &Path, g: &Git) -> (String, bool) {
-    let fut = crate::proc::bg_tokio_cmd("git").args(&g.argv).current_dir(workspace).output();
-    match tokio::time::timeout(GIT_TIMEOUT, fut).await {
+    let mut cmd = crate::proc::bg_tokio_cmd("git");
+    cmd.args(&g.argv).current_dir(workspace);
+    if let Err(e) = fence::raise(&mut cmd, Gpu::None) {
+        return (e, true);
+    }
+    match tokio::time::timeout(GIT_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr);

@@ -24,6 +24,9 @@ use tokio::net::UnixStream;
 use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
+#[cfg(unix)]
+use crate::research::{fence, Gpu};
+
 pub const KIND_DATA: u8 = 0;
 pub const KIND_OPEN: u8 = 1;
 pub const KIND_CLOSE: u8 = 2;
@@ -99,7 +102,10 @@ pub fn spawn(spec: &Spec) -> io::Result<Worker> {
             Ok(())
         });
     }
-    let spawned = cmd.spawn();
+    // It runs what a coding session asks for, and no model.
+    let spawned = fence::raise(&mut cmd, Gpu::None)
+        .map_err(io::Error::other)
+        .and_then(|()| cmd.spawn());
     unsafe { libc::close(theirs) };
     let mut child = match spawned {
         Ok(c) => c,

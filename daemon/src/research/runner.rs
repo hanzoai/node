@@ -1,6 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
+use super::fence::{self, Gpu};
 use super::policy::{scrub_secrets, MAX_CAPTURE_BYTES};
 use super::types::{output_tail, sha256_hex, ArtifactDigest};
 use crate::proc;
@@ -180,6 +181,7 @@ pub(super) async fn run_command_bounded(
     vm_bin: Option<&Path>,
     max_secs: u64,
     extra_env: &[(String, String)],
+    gpu: Gpu,
 ) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
     if let Some(vm) = vm_bin {
         let mut vm_cmd = proc::bg_tokio_cmd(vm);
@@ -255,6 +257,8 @@ pub(super) async fn run_command_bounded(
             Ok(())
         });
     }
+    // Last, so that nothing set up above is behind it.
+    fence::raise(&mut cmd, gpu)?;
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
     proc::RunProcesses::spawned(pid);
@@ -493,7 +497,7 @@ mod live {
         let live = LiveOutput::default();
         let run = LIVE.scope(
             live.clone(),
-            run_command_bounded(dir.path(), "echo early; sleep 30", None, 20, &[]),
+            run_command_bounded(dir.path(), "echo early; sleep 30", None, 20, &[], Gpu::None),
         );
         let seen = async {
             while !live.tail().contains("early") {

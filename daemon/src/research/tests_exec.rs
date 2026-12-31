@@ -808,6 +808,7 @@ async fn research_subsystem_runs_crud_health_vm_fallback_and_artifact_guards() {
                 sandbox: Some("workspace".into()),
                 owner_host: false,
                 env: Vec::new(),
+                gpu: Gpu::None,
                 checkout: None,
             },
         )
@@ -847,7 +848,7 @@ test "$7" = 'echo hi'
 echo vm-ran
 "#,
     );
-    let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5, &[])
+    let (code, so, _se, sb) = run_command_bounded(&ws, "echo hi", Some(&vm_ok), 5, &[], Gpu::None)
         .await
         .unwrap();
     assert_eq!(code, 0);
@@ -855,16 +856,23 @@ echo vm-ran
     assert!(String::from_utf8_lossy(&so).contains("vm-ran"));
 
     let vm_no_exec = make_vm("vm-exit2.sh", "#!/bin/sh\nexit 2\n");
-    let vm_refused = run_command_bounded(&ws, "echo fallback-ran", Some(&vm_no_exec), 5, &[])
-        .await
-        .unwrap_err();
+    let vm_refused = run_command_bounded(
+        &ws,
+        "echo fallback-ran",
+        Some(&vm_no_exec),
+        5,
+        &[],
+        Gpu::None,
+    )
+    .await
+    .unwrap_err();
     assert!(
         vm_refused.contains("refused execution (exit 2)"),
         "got {vm_refused}"
     );
 
     let vm_slow = make_vm("vm-slow.sh", "#!/bin/sh\nsleep 5\n");
-    let vm_err = run_command_bounded(&ws, "echo hi", Some(&vm_slow), 1, &[])
+    let vm_err = run_command_bounded(&ws, "echo hi", Some(&vm_slow), 1, &[], Gpu::None)
         .await
         .unwrap_err();
     assert!(vm_err.contains("inside hanzo-vm"));
@@ -878,7 +886,7 @@ mod bounded_tests {
     async fn timeout_kills_descendants_not_just_the_shell() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = "sleep 60 & echo $! > child.pid; wait";
-        let r = run_command_bounded(dir.path(), cmd, None, 1, &[]).await;
+        let r = run_command_bounded(dir.path(), cmd, None, 1, &[], Gpu::None).await;
         assert!(r.is_err(), "must time out");
         let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
             .unwrap()
@@ -899,6 +907,7 @@ mod bounded_tests {
             None,
             30,
             &[],
+            Gpu::None,
         )
         .await;
         assert!(r.is_ok());
@@ -924,6 +933,7 @@ mod bounded_tests {
             None,
             30,
             &[],
+            Gpu::None,
         )
         .await
         .unwrap();
