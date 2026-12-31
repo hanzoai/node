@@ -232,6 +232,16 @@ fn is_sha256(s: &str) -> bool {
 }
 
 impl Engine {
+    /// Match the process and the current model identity across asynchronous reads.
+    /// An in-place change can invalidate identity without changing the port or PID.
+    pub(crate) fn observation_version(&self) -> (Option<u16>, u64, u64) {
+        (
+            self.port(),
+            self.generation(),
+            self.identity_epoch.load(Ordering::Acquire),
+        )
+    }
+
     /// OS PID of the managed `hanzo-engine` child process, when running.
     pub fn child_pid(&self) -> Option<u32> {
         *self.child_pid.lock().unwrap()

@@ -4,13 +4,72 @@
 //! Fleet registration, heartbeat, and schedule-workflow bridging for `TasksWorker`.
 
 use super::delivery::http_json_post;
-use super::{rfc3339_now, TasksWorker, ENGINE_API, FLEET_NS, JOBS_NS};
+use super::{rfc3339_now, TasksWorker, WorkerConfig, ENGINE_API, FLEET_NS, JOBS_NS};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+// Only the managed engine's loaded entries can report model presence.
+// Never send paths, credentials or the disk catalog as residency evidence.
+fn residency(loaded: &[Value], observed_at: &str) -> (Vec<Value>, Value) {
+    let mut entries = Vec::new();
+    let mut models = Vec::new();
+    for m in loaded {
+        let Some(id) = m.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if id.len() > 128
+            || id == "default"
+            || id.contains("..")
+            || id.contains(":/")
+            || id.matches('/').count() > 1
+            || !id.split('/').all(|part| {
+                part.as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-:@+".contains(&b))
+            })
+            || models.contains(&id)
+        {
+            continue;
+        }
+        // Project the same IDs onto registration and the periodic report.
+        // Never forward unrecognized engine fields or filesystem names.
+        let mut entry = json!({"id": id});
+        if let Some(bytes) = m.get("bytes").and_then(Value::as_u64) {
+            entry["bytes"] = json!(bytes);
+        }
+        if let Some(accepts) = m.get("accepts").and_then(Value::as_array) {
+            let modalities: Vec<_> = accepts
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| matches!(*s, "text" | "image" | "audio" | "video"))
+                .take(4)
+                .collect();
+            if !modalities.is_empty() {
+                entry["accepts"] = json!(modalities);
+            }
+        }
+        entries.push(entry);
+        models.push(id);
+        if models.len() == 64 {
+            break;
+        }
+    }
+    // A missing/failed engine read and an empty response are indistinguishable.
+    let report = if models.is_empty() {
+        Value::Null
+    } else {
+        json!({ "models": models, "observed_at": observed_at })
+    };
+    (entries, report)
+}
+
 struct HeartbeatTelemetry {
+    residency: Value,
     gpus_count: usize,
     ts: String,
     is_busy: bool,
@@ -43,12 +102,27 @@ fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
             "gpu_util": t.gpu_util,
             "gpuUtil": t.gpu_util,
             "placement": t.placement,
+            "residency": t.residency,
             "memoryFree": t.memory_free,
         }
     })
 }
 
 impl TasksWorker {
+    // A swap or in-place edit can invalidate a model between the engine
+    // inventory read and the placement identity check. Wait for a fresh beat.
+    async fn observations(&self, cfg: &WorkerConfig) -> (Vec<Value>, Value, Value) {
+        let start = self.engine.observation_version();
+        let observed_at = rfc3339_now();
+        let loaded = self.engine.loaded().await;
+        let placement = self.placement(cfg).await;
+        if self.engine.observation_version() != start {
+            return (Vec::new(), Value::Null, Value::Null);
+        }
+        let (entries, report) = residency(&loaded, &observed_at);
+        (entries, report, placement)
+    }
+
     /// Bytes a job could be admitted with now: what the machine has available,
     /// less what is already reserved.
     pub(super) fn memory_free(&self) -> Option<usize> {
@@ -57,8 +131,7 @@ impl TasksWorker {
 
     pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
-            self.telemetry_busy_status().await;
+        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) = self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
@@ -70,11 +143,10 @@ impl TasksWorker {
             st.gpu_util_pct = gpu_util;
         }
 
-        let loaded = self.engine.loaded().await;
+        let (loaded, residency, placement) = self.observations(&cfg).await;
         let reg = self.registration_payload(&cfg.worker_id, &loaded);
         let active_dev = self.dev.active_sessions_count();
         let active_res = self.research.active_runs();
-        let placement = self.placement(&cfg).await;
         let memory_free = self.memory_free();
         let gpus_count = self.effective().gpus;
         let api = cfg.cloud_api.clone();
@@ -119,6 +191,7 @@ impl TasksWorker {
                 active_res,
                 gpu_util,
                 placement,
+                residency,
                 memory_free,
             });
             http_json_post(
@@ -152,8 +225,7 @@ impl TasksWorker {
 
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
-        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
-            self.telemetry_busy_status().await;
+        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) = self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
@@ -166,7 +238,7 @@ impl TasksWorker {
         let api = cfg.cloud_api.clone();
         let wid = cfg.worker_id.clone();
         let tok = token.to_string();
-        let placement = self.placement(&cfg).await;
+        let (_, residency, placement) = self.observations(&cfg).await;
         let memory_free = self.memory_free();
         let gpus_count = self.effective().gpus;
         let active_dev = self.dev.active_sessions_count();
@@ -185,6 +257,7 @@ impl TasksWorker {
                 active_res,
                 gpu_util,
                 placement,
+                residency,
                 memory_free,
             });
             http_json_post(
@@ -354,6 +427,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn residency_only_reports_distinct_model_labels_from_loaded_entries() {
+        let observed = "2026-12-01T12:00:00Z";
+        let loaded = [
+            json!({"id": "zenlm/zen7", "bytes": 1048576, "path": "/private/weights", "accepts": ["text", "/private/weights"]}),
+            json!({"id": "zenlm/zen7"}),
+            json!({"id": "zen8-beta"}),
+            json!({"id": "default"}),
+            json!({"id": "/private/weights"}),
+            json!({"id": "corp/internal/path"}),
+            json!({"id": "https://private"}),
+            json!({"id": "bad\ntext"}),
+            json!({"path": "local"}),
+            json!({"id": "team/"}),
+            json!({"id": "team/.config"}),
+        ];
+        let (entries, report) = residency(&loaded, observed);
+        assert_eq!(
+            entries,
+            vec![
+                json!({"id": "zenlm/zen7", "bytes": 1048576, "accepts": ["text"]}),
+                json!({"id": "zen8-beta"}),
+            ]
+        );
+        assert_eq!(
+            report,
+            json!({"models": ["zenlm/zen7", "zen8-beta"], "observed_at": observed})
+        );
+        assert!(residency(&[], observed).1.is_null());
+        assert!(residency(&loaded[3..], observed).1.is_null());
+    }
+
+    #[test]
     fn the_heartbeat_reports_free_memory() {
         let body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
             gpus_count: 1,
@@ -366,8 +471,10 @@ mod tests {
             active_res: 0,
             gpu_util: None,
             placement: Value::Null,
+            residency: Value::Null,
             memory_free: Some(7 << 30),
         });
         assert_eq!(body["details"]["memoryFree"], 7u64 << 30);
+        assert!(body["details"]["residency"].is_null());
     }
 }
