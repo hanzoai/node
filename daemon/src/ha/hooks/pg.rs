@@ -50,6 +50,14 @@ fn unprivileged(is_superuser: Option<&str>) -> Result<(), HookError> {
     }
 }
 
+fn in_recovery(value: &str) -> Result<bool, HookError> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(HookError::Engine("missing or invalid SQL recovery state".into())),
+    }
+}
+
 /// One connection's worth of SQL. Each call runs on a fresh session so a
 /// verification never reads a stale one.
 pub trait Sql: Send + Sync {
@@ -146,12 +154,12 @@ pub fn ensure_same_arch_for_physical(writer_arch: Option<&str>, local_arch: &str
 /// What the hook runs in `ReplicationMode::Logical` to inspect `pg_stat_subscription` lag/state,
 /// read-only GUC, WAL timeline, and unprivileged role check (does NOT require `pg_is_in_recovery()`).
 const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read_only'), \
-    COALESCE(COUNT(*) FILTER (WHERE pid IS NOT NULL), 0)::text, \
+    COUNT(*) FILTER (WHERE s.pid IS NOT NULL OR sub.subenabled)::text, \
     COALESCE((MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn))) - '0/0'::pg_lsn)::numeric::text, '0'), \
     COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint::text, '0'), \
     substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8), \
     current_setting('is_superuser') \
-    FROM pg_stat_subscription WHERE relid IS NULL";
+    FROM pg_catalog.pg_stat_subscription s JOIN pg_catalog.pg_subscription sub ON sub.oid = s.subid";
 
 pub struct PgBackend<S: Sql> {
     pub sql: S,
@@ -243,14 +251,18 @@ impl<S: Sql> PgBackend<S> {
 
     /// Queries `pg_stat_subscription` lag/state + read-only GUC for `ReplicationMode::Logical`
     /// without requiring `pg_is_in_recovery() == true`.
-    async fn logical_role_position(&self) -> Result<(Role, u64, Option<u64>, u64), HookError> {
+    async fn logical_role_position(&self) -> Result<(Role, u64, Option<u64>, bool), HookError> {
         let r = self.sql.rows(LOGICAL_POSITION).await?;
         let row = r
             .first()
             .filter(|r| r.len() == 6)
             .ok_or_else(|| HookError::Engine("no logical subscription row".into()))?;
         unprivileged(row.get(5).map(String::as_str))?;
-        let read_only = row[0] == "on";
+        let read_only = match row[0].as_str() {
+            "on" => true,
+            "off" => false,
+            _ => return Err(HookError::Engine("invalid SQL read-only state".into())),
+        };
         let active_subs = row[1]
             .parse::<u64>()
             .map_err(|_| HookError::Engine(format!("bad logical subscription count {:?}", row[1])))?;
@@ -264,10 +276,13 @@ impl<S: Sql> PgBackend<S> {
             .next()
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(|| HookError::Engine(format!("bad logical lag {:?}", row[3])))?;
-        let timeline = u64::from_str_radix(&row[4], 16).ok().filter(|t| *t > 0);
+        let timeline = u64::from_str_radix(&row[4], 16)
+            .ok()
+            .filter(|t| *t > 0)
+            .ok_or_else(|| HookError::Engine("invalid logical timeline".into()))?;
         self.logical_lag.store(lag, Ordering::SeqCst);
         let role = if read_only || active_subs > 0 { Role::Replica } else { Role::Primary };
-        Ok((role, pos, timeline, lag))
+        Ok((role, pos, Some(timeline), active_subs == 0 && lag == 0))
     }
 
     /// Physical streaming follow (`primary_conninfo`). Enforces the hard cross-arch guard
@@ -313,7 +328,7 @@ impl<S: Sql> PgBackend<S> {
     async fn state(&self) -> Result<(bool, Option<String>), HookError> {
         let r = self.sql.rows(IN_RECOVERY).await?;
         let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no recovery row".into()))?;
-        Ok((row[0] == "true", row.get(1).cloned()))
+        Ok((in_recovery(&row[0])?, row.get(1).cloned()))
     }
 
     /// Whether the engine is a standby; and the first thing every operation that widens what the engine does
@@ -402,7 +417,7 @@ impl<S: Sql> Backend for PgBackend<S> {
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
             if self.current_replication_mode() == ReplicationMode::Logical {
-                let (role, pos, timeline, _lag) = self.logical_role_position().await?;
+                let (role, pos, timeline, _) = self.logical_role_position().await?;
                 return Ok((role, pos, timeline));
             }
             // The timeline leads a WAL segment's name, in hex. A primary names the segment it
@@ -422,7 +437,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                 .await?;
             let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
             unprivileged(row.get(3).map(String::as_str))?;
-            let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
+            let role = if in_recovery(&row[0])? { Role::Replica } else { Role::Primary };
             let pos = row[1]
                 .split('.')
                 .next()
@@ -464,7 +479,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                         .filter(|r| r.len() == 5)
                         .ok_or_else(|| HookError::Engine("no position row".into()))?;
                     unprivileged(row.get(4).map(String::as_str))?;
-                    let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
+                    let role = if in_recovery(&row[0])? { Role::Replica } else { Role::Primary };
                     let pos = row[1]
                         .split('.')
                         .next()
@@ -528,10 +543,15 @@ impl<S: Sql> Backend for PgBackend<S> {
         Box::pin(async move {
             let logical = self.current_replication_mode() == ReplicationMode::Logical;
             if logical {
-                // Logical standbys run with pg_is_in_recovery() == false; verify unprivileged
-                // role without requiring physical recovery or invoking pg_promote().
-                let (_standby, superuser) = self.state().await?;
-                unprivileged(superuser.as_deref())?;
+                // A receipt LSN is not proof of applied transactions. A stopped
+                // worker can also reconnect while its subscription is enabled.
+                if self.in_recovery().await? {
+                    return Err(HookError::Engine("logical writer is in physical recovery".into()));
+                }
+                let (_, _, _, stopped) = self.logical_role_position().await?;
+                if !stopped {
+                    return Err(HookError::Unsupported("logical replication still active or behind".into()));
+                }
             } else {
                 if self.in_recovery().await? {
                     self.sql.exec("SELECT pg_promote(true, 60)").await?;
@@ -551,9 +571,6 @@ impl<S: Sql> Backend for PgBackend<S> {
             self.settled("transaction_read_only", |v| v == "off").await?;
             for slot in &self.replication_slots {
                 self.sql.exec(&format!("SELECT hanzo_ha.ensure_slot({})", quote_lit(slot))).await?;
-            }
-            if logical {
-                self.logical_lag.store(0, Ordering::SeqCst);
             }
             Ok(())
         })
@@ -791,7 +808,7 @@ pub(crate) mod tests {
                 if sql == LOGICAL_POSITION {
                     let su = if is_super(&p) { "on" } else { "off" }.to_string();
                     let ro = p.live.get("default_transaction_read_only").cloned().unwrap_or_else(|| "off".into());
-                    let lag = if p.logical_active_subs == 0 { 0 } else { p.logical_lag_bytes };
+                    let lag = p.logical_lag_bytes;
                     return Ok(vec![vec![
                         ro,
                         p.logical_active_subs.to_string(),
@@ -1569,6 +1586,40 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_recovery_state_is_never_primary() {
+        assert!(in_recovery("true").unwrap());
+        assert!(!in_recovery("false").unwrap());
+        for value in ["", "NULL", "0", "unavailable"] {
+            assert!(in_recovery(value).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_logical_writer_requires_drained_apply_and_a_valid_engine_state() {
+        let f = fake(false, 500);
+        let b = PgBackend::new(f.clone(), "", None).with_replication_mode(ReplicationMode::Logical);
+        for (subs, lag, recovery, setting) in [
+            (1, 0, false, "on"),
+            (1, 2048, false, "on"),
+            (0, 2048, false, "on"),
+            (0, 0, true, "on"),
+            (0, 0, false, ""),
+        ] {
+            {
+                let mut p = f.0.lock().unwrap();
+                p.logical_active_subs = subs;
+                p.logical_lag_bytes = lag;
+                p.recovery = recovery;
+                p.live.insert("default_transaction_read_only".into(), setting.into());
+            }
+            assert!(b.make_writable(&promotion()).await.is_err());
+            let p = f.0.lock().unwrap();
+            assert_eq!(p.live["default_transaction_read_only"], setting);
+            assert!(p.log.is_empty(), "no write should precede verification: {:?}", p.log);
+        }
+    }
+
     #[tokio::test]
     async fn cross_arch_follow_refuses_physical_primary_conninfo_and_switches_to_logical_mode() {
         for (writer_arch, local_arch) in [("arm64", "amd64"), ("amd64", "arm64")] {
@@ -1611,7 +1662,11 @@ pub(crate) mod tests {
             assert_eq!(b.logical_lag_bytes(), Some(2048));
 
             // Clean logical-standby promotion does NOT require pg_is_in_recovery() == true and does NOT call pg_promote!
-            f.0.lock().unwrap().logical_active_subs = 0;
+            {
+                let mut p = f.0.lock().unwrap();
+                p.logical_active_subs = 0;
+                p.logical_lag_bytes = 0;
+            }
             b.make_writable(&promotion()).await.unwrap();
             {
                 let s = f.0.lock().unwrap();

@@ -1460,6 +1460,8 @@ impl Elector {
             timeline: p.timeline,
             fenced_epoch: p.fenced_epoch,
             ready: p.ready,
+            replication_mode: p.replication_mode,
+            logical_lag_bytes: p.logical_lag_bytes,
             reseeded: p.reseeded,
             updated_at: system_time_to_rfc3339(now),
         };
@@ -1502,18 +1504,22 @@ impl Elector {
         let began = Instant::now();
         let prefix = positions_prefix(self.service.key);
         let backend = Arc::clone(backend);
+        let start = prefix.clone();
         let (_, kvs) = self.quorum_read("positions-read", self.read_deadline(), async move {
-            backend.list(&prefix, &prefix_end(&prefix), 0, 0, false).await
+            backend.list(&start, &prefix_end(&start), 0, 0, false).await
         }).await?;
         let now = now + began.elapsed();
         Ok(kvs
             .into_iter()
-            .filter_map(|kv| serde_json::from_slice::<PositionRecord>(&kv.value).ok())
-            .map(|r| {
+            .filter_map(|kv| {
+                let r = serde_json::from_slice::<PositionRecord>(&kv.value).ok()?;
+                if kv.key.strip_prefix(prefix.as_str())? != r.node || r.node.is_empty() {
+                    return None;
+                }
                 let fresh = parse_rfc3339_utc(&r.updated_at)
-                    .and_then(|t| now.duration_since(t).ok().or(Some(Duration::ZERO)))
-                    .is_some_and(|age| age <= lease_ttl);
-                (r, fresh)
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age < lease_ttl);
+                Some((r, fresh))
             })
             .collect())
     }
@@ -1623,7 +1629,9 @@ impl Elector {
             );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
-        let epoch = lease.epoch.max(st.high_water) + 1;
+        let Some(epoch) = lease.epoch.max(st.high_water).checked_add(1) else {
+            return self.decide(Outcome::Refused, Some(lease), "writer epoch exhausted".into());
+        };
         let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
             .swap(
@@ -1879,7 +1887,9 @@ impl Elector {
             .await;
             return self.decide(Outcome::Expired, Some(lease), detail);
         }
-        let epoch = lease.epoch.max(st.high_water) + 1;
+        let Some(epoch) = lease.epoch.max(st.high_water).checked_add(1) else {
+            return self.decide(Outcome::Refused, Some(lease), "writer epoch exhausted".into());
+        };
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
@@ -1995,7 +2005,10 @@ impl Elector {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             return self.decide(Outcome::Refused, None, detail);
         }
-        let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
+        let Some(epoch) = floor.max(st.high_water).checked_add(1) else {
+            return self.decide(Outcome::Refused, None, "writer epoch exhausted".into());
+        };
+        let next = self.mint(epoch, sent, policy.lease_ttl);
         // A delayed probe cannot create authority measured from its reply.
         // Keep the original issue time, including whole-second fencing.
         if next.is_expired(now) {
@@ -2012,7 +2025,18 @@ impl Elector {
 #[derive(Clone)]
 struct Observation {
     generation: u64,
+    start: SystemTime,
+    began: Instant,
     decision: Decision,
+}
+
+impl Observation {
+    fn status_at(self, wall: SystemTime, now: Instant) -> Decision {
+        // A delayed check spends its lease while it runs. Rolling the wall
+        // clock back cannot refund that time or extend a cached grant.
+        let elapsed = now.saturating_duration_since(self.began);
+        self.decision.status_at(wall.max(self.start + elapsed))
+    }
 }
 
 pub struct LeaseCoordinatorHandle {
@@ -2054,6 +2078,8 @@ impl LeaseCoordinatorHandle {
                     let delay = step.next_delay(start, began.elapsed(), policy.renew_interval);
                     l.lock().unwrap()[slot] = Some(Observation {
                         generation: policy.generation,
+                        start,
+                        began,
                         decision: step,
                     });
                     elector.mark_phase("idle");
@@ -2118,14 +2144,15 @@ impl LeaseCoordinatorHandle {
     /// A pending first check must not disappear from the aggregate.
     pub(super) fn status(&self) -> (bool, Vec<Decision>) {
         let last = self.last.lock().unwrap().clone();
-        let now = SystemTime::now();
+        let wall = SystemTime::now();
+        let now = Instant::now();
         let mut ready = true;
         let mut decisions = Vec::with_capacity(last.len());
         for (elector, observation) in self.electors.iter().zip(last) {
             let policy = elector.runtime_policy();
             let step = observation
                 .filter(|o| o.generation == policy.generation)
-                .map(|o| o.decision.status_at(now));
+                .map(|o| o.status_at(wall, now));
             if policy.enabled {
                 ready &= step.as_ref().is_some_and(Decision::lease_ready);
             }
@@ -2837,6 +2864,8 @@ mod tests {
             };
             coord.last.lock().unwrap()[0] = Some(Observation {
                 generation: coord.electors[0].runtime_policy().generation,
+                start: SystemTime::now(),
+                began: Instant::now(),
                 decision,
             });
             health()
@@ -2880,6 +2909,14 @@ mod tests {
             detail: String::new(),
         };
         let before = expiry - Duration::from_nanos(1);
+        let start = expiry - Duration::from_secs(30);
+        let began = Instant::now();
+        let observed = Observation { generation: 1, start, began, decision: step.clone() };
+        let end = began + Duration::from_secs(30);
+        let rolled_back = start - Duration::from_secs(120);
+        assert!(observed.clone().status_at(rolled_back, end - Duration::from_nanos(1)).lease_ready());
+        assert!(!observed.clone().status_at(rolled_back, end).authorized);
+        assert!(!observed.status_at(expiry, began).authorized);
         assert!(step.clone().status_at(before).lease_ready());
         let stale = step.clone().status_at(expiry);
         assert!(!stale.lease_ready());
@@ -3463,6 +3500,61 @@ mod tests {
         assert_eq!((d.outcome, d.authorized), (Outcome::Granted, true));
         let (_, l) = stored(&store).await.unwrap();
         assert_eq!((l.node.as_str(), l.addr.as_str(), l.epoch), ("a", A_PG, 6));
+    }
+
+    #[tokio::test]
+    async fn quorum_requires_current_positions_bound_to_their_member_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ttl = Duration::from_secs(30);
+        let prefix = positions_prefix(CANONICAL_PG_WRITER_KEY);
+        for (key, node, reported) in [
+            ("a", "a", now),
+            ("b", "b", now - ttl),
+            ("c", "c", now + ttl),
+            ("d", "b", now),
+        ] {
+            let record = PositionRecord {
+                node: node.into(),
+                role: "replica".into(),
+                position: 10,
+                timeline: Some(1),
+                fenced_epoch: 5,
+                ready: true,
+                replication_mode: None,
+                logical_lag_bytes: None,
+                reseeded: Some(true),
+                updated_at: system_time_to_rfc3339(reported),
+            };
+            let bytes = serde_json::to_vec(&record).unwrap();
+            store.create(&format!("{prefix}{key}"), bytes, 0).await.unwrap();
+        }
+        let a = local("a", A_PG, true, Verdict::Primary);
+        let positions = a.elector.read_positions(&store, now, ttl).await.unwrap();
+        assert_eq!(positions.len(), 3);
+        let votes: Vec<_> = positions.iter().filter(|(_, fresh)| *fresh).map(|(p, _)| p.node.as_str()).collect();
+        assert_eq!(votes, ["a"]);
+        let members = ["a".into(), "b".into(), "c".into()];
+        assert!(eligible("a", "b", 5, &members, &positions).is_err());
+    }
+
+    #[tokio::test]
+    async fn neither_takeover_nor_operator_grant_wraps_the_writer_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, u64::MAX, at(-30)).await;
+        let before = stored(&store).await.unwrap();
+        let a = local("a", A_PG, true, Verdict::Primary);
+        for d in [
+            a.elector.reconcile(&store, SystemTime::now()).await,
+            a.elector.grant(&store, SystemTime::now()).await,
+        ] {
+            assert_eq!(d.outcome, Outcome::Refused);
+            assert!(!d.authorized);
+            assert!(d.detail.contains("epoch exhausted"));
+        }
+        assert_eq!(stored(&store).await.unwrap(), before);
     }
 
     #[tokio::test]

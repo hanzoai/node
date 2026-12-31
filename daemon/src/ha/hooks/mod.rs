@@ -1153,7 +1153,11 @@ mod tests {
         assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
 
         // Later, evo promotes cleanly from logical standby (pg_is_in_recovery() == false)!
-        f.0.lock().unwrap().logical_active_subs = 0;
+        {
+            let mut p = f.0.lock().unwrap();
+            p.logical_active_subs = 0;
+            p.logical_lag_bytes = 0;
+        }
         let mut prom = call(14, "evo");
         prom.service = "pg".into();
         prom.arch = Some("amd64".into());

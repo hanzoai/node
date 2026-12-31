@@ -389,6 +389,10 @@ pub struct PositionRecord {
     #[serde(default)]
     pub fenced_epoch: u64,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_mode: Option<super::hooks::ReplicationMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_lag_bytes: Option<u64>,
     /// `None` is unknown, never "re-seeded".
     #[serde(default)]
     pub reseeded: Option<bool>,
@@ -456,6 +460,10 @@ pub fn eligible(
     if members.is_empty() {
         return Err("no quorum members configured".into());
     }
+    let mut unique = std::collections::BTreeSet::new();
+    if members.iter().any(|id| id.trim().is_empty() || !unique.insert(id)) {
+        return Err("quorum members must have unique nonempty identifiers".into());
+    }
     if !members.iter().any(|m| m == me) {
         return Err(format!("node {me:?} is not a configured quorum member"));
     }
@@ -465,6 +473,14 @@ pub fn eligible(
     };
     if !mine.ready {
         return Err("local engine is not ready".into());
+    }
+    // A subscriber can witness quorum while it catches up. Its receipt
+    // position alone cannot justify taking the writer lease. The SQL hook
+    // rechecks the engine before enabling writes.
+    if mine.replication_mode == Some(super::hooks::ReplicationMode::Logical)
+        && (mine.logical_lag_bytes != Some(0) || mine.position == 0)
+    {
+        return Err("logical replica has no position or has unknown or outstanding lag".into());
     }
     if mine.reseeded.is_none() {
         return Err("local engine does not report whether it was re-seeded".into());
@@ -549,6 +565,8 @@ mod tests {
                 timeline: Some(2),
                 fenced_epoch: LEASE_EPOCH,
                 ready,
+                replication_mode: None,
+                logical_lag_bytes: None,
                 reseeded: Some(true),
                 updated_at: String::new(),
             },
@@ -590,6 +608,33 @@ mod tests {
         let recs = vec![rec("a", 10, true), rec("b", 12, true), rec("c", 12, true)];
         assert!(ok("b", &recs).is_ok());
         assert!(ok("c", &recs).is_err());
+    }
+
+    #[test]
+    fn repeated_member_ids_cannot_turn_one_vote_into_a_majority() {
+        let members = ["a".into(), "a".into(), "b".into()];
+        let votes = [rec("a", 8, true)];
+        assert!(eligible("a", "b", LEASE_EPOCH, &members, &votes).is_err());
+    }
+
+    #[test]
+    fn a_lagging_logical_replica_can_witness_but_cannot_promote() {
+        let mut votes = [rec("a", 110, true), rec("b", 100, true)];
+        votes[0].0.replication_mode = Some(crate::ha::hooks::ReplicationMode::Logical);
+        for lag in [None, Some(2048)] {
+            votes[0].0.logical_lag_bytes = lag;
+            assert!(ok("a", &votes).unwrap_err().contains("logical replica"));
+            // An observed higher position is still evidence against b.
+            assert!(ok("b", &votes).is_err());
+            votes[1].0.position = 120;
+            ok("b", &votes).unwrap();
+            votes[1].0.position = 100;
+        }
+        votes[0].0.logical_lag_bytes = Some(0);
+        ok("a", &votes).unwrap();
+        votes[0].0.position = 0;
+        votes[1].0.position = 0;
+        assert!(ok("a", &votes).is_err());
     }
 
     #[test]
