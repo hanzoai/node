@@ -66,6 +66,8 @@ pub const LEASE_ERR_STALE_EPOCH: u8 = 2;
 pub const LEASE_ERR_INVALID_KEY: u8 = 3;
 pub const LEASE_ERR_UNAVAILABLE: u8 = 4;
 pub const LEASE_ERR_MALFORMED: u8 = 5;
+/// Reconcile with a read. Replaying a write cannot resolve a missing receipt.
+pub const LEASE_ERR_UNCONFIRMED: u8 = 6;
 
 pub const ZAP_WIRE_VERSION_2: u16 = 2;
 pub const ZAP_HEADER_SIZE: usize = 16;
@@ -4167,24 +4169,12 @@ pub fn decode_lease_resp(raw: &[u8]) -> Option<LeaseZapResp> {
     })
 }
 
-fn validate_zap_lease_key(key: &str) -> Result<(), String> {
-    if !key.starts_with("/hanzo/ha/") || key.len() > 256 || key.contains("..") {
-        return Err(format!("invalid HA lease key {key:?}: must start with /hanzo/ha/"));
-    }
-    Ok(())
-}
-
-fn extract_lease_epoch(raw: &[u8]) -> Option<u64> {
-    let v: serde_json::Value = serde_json::from_slice(raw).ok()?;
-    v.get("epoch").and_then(|e| e.as_u64())
-}
-
 async fn execute_lease_get(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZapResp {
     let Some(key) = decode_lease_get_req_str(payload) else {
         return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_GET request");
     };
-    if let Err(e) = validate_zap_lease_key(key) {
-        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, e);
+    if !super::lease::valid_key(key) {
+        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, "invalid HA lease key");
     }
     match adapter.backend().get(key, 0, false).await {
         Ok((_, None)) => LeaseZapResp {
@@ -4208,95 +4198,64 @@ async fn execute_lease_get(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZa
 }
 
 async fn execute_lease_create(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZapResp {
-    let Some((key, _service, value)) = decode_lease_create_req(payload) else {
+    let Some((key, service, value)) = decode_lease_create_req(payload) else {
         return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_CREATE request");
     };
-    if let Err(e) = validate_zap_lease_key(&key) {
-        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, e);
-    }
-    match adapter.backend().create(&key, value.clone(), 0).await {
-        Ok(new_rev) => LeaseZapResp {
-            ok: true,
-            exists: true,
-            err_code: LEASE_ERR_OK,
-            mod_rev: new_rev,
-            value,
-            err: String::new(),
-        },
-        Err(BackendError::KeyExists) => {
-            let (exists, mod_rev, cur_val) = match adapter.backend().get(&key, 0, false).await {
-                Ok((_, Some(kv))) => (true, kv.mod_revision, kv.value),
-                _ => (false, 0, Vec::new()),
-            };
-            LeaseZapResp {
-                ok: false,
-                exists,
-                err_code: LEASE_ERR_CONFLICT,
-                mod_rev,
-                value: cur_val,
-                err: "lease already exists".into(),
-            }
-        }
-        Err(e) => LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
-    }
+    write_lease(adapter, &key, &service, None, value).await
 }
 
 async fn execute_lease_cas(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZapResp {
-    let Some((key, expected_mod_rev, _service, value)) = decode_lease_cas_req(payload) else {
+    let Some((key, rev, service, value)) = decode_lease_cas_req(payload) else {
         return LeaseZapResp::err(LEASE_ERR_MALFORMED, "malformed LEASE_CAS request");
     };
-    if let Err(e) = validate_zap_lease_key(&key) {
-        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, e);
+    write_lease(adapter, &key, &service, Some(rev), value).await
+}
+
+async fn write_lease(
+    adapter: &Arc<QuasarTree>,
+    key: &str,
+    service: &str,
+    revision: Option<i64>,
+    value: Vec<u8>,
+) -> LeaseZapResp {
+    use super::lease::{apply, Proposal, Reject};
+
+    if !super::lease::valid_key(key) {
+        return LeaseZapResp::err(LEASE_ERR_INVALID_KEY, "invalid HA lease key");
     }
-    let next_epoch = extract_lease_epoch(&value);
-    if !key.ends_with("/state") {
-        match adapter.backend().get(&key, 0, false).await {
-            Ok((_, Some(kv))) => {
-                if let (Some(prev), Some(next)) = (extract_lease_epoch(&kv.value), next_epoch) {
-                    if next < prev {
-                        return LeaseZapResp {
-                            ok: false,
-                            exists: true,
-                            err_code: LEASE_ERR_STALE_EPOCH,
-                            mod_rev: kv.mod_revision,
-                            value: kv.value,
-                            err: "stale or regressive epoch".into(),
-                        };
-                    }
-                }
-            }
-            Ok((_, None)) => {}
-            Err(e) => return LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
-        }
-    }
-    match adapter
-        .backend()
-        .update(&key, value.clone(), expected_mod_rev, 0)
-        .await
-    {
-        Ok((new_rev, _, true)) => LeaseZapResp {
+    let proposal = Proposal { key, service: Some(service), revision, bytes: value.clone() };
+    let (current, code, reason) = match apply(adapter.backend(), "", "ha/zap", proposal).await {
+        Ok((rev, _)) => return LeaseZapResp {
             ok: true,
             exists: true,
             err_code: LEASE_ERR_OK,
-            mod_rev: new_rev,
+            mod_rev: rev,
             value,
             err: String::new(),
         },
-        Ok((_, cur_opt, false)) => {
-            let (exists, mod_rev, cur_val) = match cur_opt {
-                Some(kv) => (true, kv.mod_revision, kv.value),
-                None => (false, 0, Vec::new()),
-            };
-            LeaseZapResp {
-                ok: false,
-                exists,
-                err_code: LEASE_ERR_CONFLICT,
-                mod_rev,
-                value: cur_val,
-                err: "lease CAS revision mismatch".into(),
-            }
+        Err(Reject::Invalid(why)) => return LeaseZapResp::err(LEASE_ERR_MALFORMED, why),
+        Err(Reject::Store(BackendError::OutcomeUnknown(_))) => {
+            return LeaseZapResp::err(LEASE_ERR_UNCONFIRMED, "lease outcome unknown");
         }
-        Err(e) => LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
+        Err(Reject::Store(e)) => return LeaseZapResp::err(LEASE_ERR_UNAVAILABLE, e.to_string()),
+        Err(Reject::Unconfirmed(rev)) => return LeaseZapResp {
+            ok: false,
+            exists: true,
+            err_code: LEASE_ERR_UNCONFIRMED,
+            mod_rev: rev,
+            value,
+            err: "lease committed but ledger append unconfirmed".into(),
+        },
+        Err(Reject::Conflict(current)) => (current, LEASE_ERR_CONFLICT, "revision changed"),
+        Err(Reject::Epoch(current, why)) => (current, LEASE_ERR_STALE_EPOCH, why),
+    };
+    LeaseZapResp {
+        ok: false,
+        exists: current.is_some(),
+        err_code: code,
+        mod_rev: current.as_ref().map_or(0, |kv| kv.mod_revision),
+        value: current.map(|kv| kv.value).unwrap_or_default(),
+        err: reason.into(),
     }
 }
 
@@ -6547,36 +6506,56 @@ pub(crate) mod tests {
         assert_eq!(rop, ZAP_OP_LEASE_GET_RESP);
         assert!(r.ok && !r.exists && r.mod_rev == 0);
 
-        // 3. Create epoch 1 succeeds; duplicate create conflicts with current record.
-        let v1 = br#"{"key":"/hanzo/ha/git/writer","node":"evo","addr":"10.42.1.39:3030","epoch":1}"#;
+        // Refuse a live takeover and the delayed renewal of a released
+        // epoch even with the correct revision. Only grants enter the ledger.
+        use crate::ha::lease_coordinator::system_time_to_rfc3339 as stamp;
+        use crate::ha::state_ledger::StateLedger;
+        let now = std::time::SystemTime::now();
+        let start = now - std::time::Duration::from_secs(2);
+        let end = now + std::time::Duration::from_secs(60);
+        let grant = |node: &str, addr: &str, epoch: u64, updated, expires| {
+            serde_json::to_vec(&serde_json::json!({
+                "key": key, "node": node, "addr": addr, "epoch": epoch,
+                "updated_at": stamp(updated), "expires_at": stamp(expires),
+            })).unwrap()
+        };
+        let old = grant("evo", "192.0.2.1:3030", 1, start, end);
+        let v1 = old.as_slice();
+        let next = grant("dgx", "192.0.2.2:3030", 2, now, end);
+        let v2 = next.as_slice();
         let (rop, r) = rpc(&mut stream, 3, ZAP_OP_LEASE_CREATE, &encode_lease_create_req(key, "git", v1)).await;
         assert_eq!(rop, ZAP_OP_LEASE_CREATE_RESP);
         assert!(r.ok && r.exists && r.mod_rev > 0);
         let rev1 = r.mod_rev;
 
-        let (rop, r) = rpc(&mut stream, 4, ZAP_OP_LEASE_CREATE, &encode_lease_create_req(key, "git", v1)).await;
-        assert_eq!(rop, ZAP_OP_LEASE_CREATE_RESP);
+        let (_, r) = rpc(&mut stream, 4, ZAP_OP_LEASE_CREATE, &encode_lease_create_req(key, "git", v1)).await;
         assert!(!r.ok && r.exists && r.err_code == LEASE_ERR_CONFLICT && r.mod_rev == rev1);
+        let (_, early) = rpc(&mut stream, 5, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", v2)).await;
+        assert!(!early.ok && early.err_code == LEASE_ERR_STALE_EPOCH && early.mod_rev == rev1);
+        assert_eq!(early.value, v1);
 
-        // 4. CAS to epoch 2 succeeds; stale rev fails with conflict; regressive epoch fails with STALE_EPOCH.
-        let v2 = br#"{"key":"/hanzo/ha/git/writer","node":"dgx","addr":"10.42.2.203:3030","epoch":2}"#;
-        let (rop, r) = rpc(&mut stream, 5, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", v2)).await;
+        let release = grant("evo", "192.0.2.1:3030", 1, now, now - std::time::Duration::from_secs(1));
+        let (_, released) = rpc(&mut stream, 6, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", &release)).await;
+        assert!(released.ok && released.mod_rev > rev1);
+        let renew = grant("evo", "192.0.2.1:3030", 1, now, end);
+        let (_, late) = rpc(&mut stream, 7, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, released.mod_rev, "git", &renew)).await;
+        assert!(!late.ok && late.err_code == LEASE_ERR_STALE_EPOCH && late.mod_rev == released.mod_rev);
+        assert_eq!(late.value, release);
+
+        let (rop, r) = rpc(&mut stream, 8, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, released.mod_rev, "git", v2)).await;
         assert_eq!(rop, ZAP_OP_LEASE_CAS_RESP);
-        assert!(r.ok && r.mod_rev > rev1);
+        assert!(r.ok && r.mod_rev > released.mod_rev);
         let rev2 = r.mod_rev;
-
-        let (rop, r) = rpc(&mut stream, 6, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", v2)).await;
-        assert_eq!(rop, ZAP_OP_LEASE_CAS_RESP);
-        assert!(!r.ok && r.err_code == LEASE_ERR_CONFLICT && r.mod_rev == rev2);
-
-        let (rop, r) = rpc(&mut stream, 7, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev2, "git", v1)).await;
-        assert_eq!(rop, ZAP_OP_LEASE_CAS_RESP);
-        assert!(!r.ok && r.err_code == LEASE_ERR_STALE_EPOCH && r.mod_rev == rev2);
-
-        // 5. GET sees epoch 2 cleanly.
-        let (rop, r) = rpc(&mut stream, 8, ZAP_OP_LEASE_GET, &encode_lease_get_req(key)).await;
+        let (_, stale) = rpc(&mut stream, 9, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev1, "git", v2)).await;
+        assert!(!stale.ok && stale.err_code == LEASE_ERR_CONFLICT && stale.mod_rev == rev2);
+        let (_, old) = rpc(&mut stream, 10, ZAP_OP_LEASE_CAS, &encode_lease_cas_req(key, rev2, "git", v1)).await;
+        assert!(!old.ok && old.err_code == LEASE_ERR_STALE_EPOCH && old.mod_rev == rev2);
+        let (rop, r) = rpc(&mut stream, 11, ZAP_OP_LEASE_GET, &encode_lease_get_req(key)).await;
         assert_eq!(rop, ZAP_OP_LEASE_GET_RESP);
         assert!(r.ok && r.exists && r.mod_rev == rev2 && r.value == v2);
+        let (_, head) = StateLedger::read_head(adapter.backend()).await.unwrap().1.unwrap();
+        assert_eq!(head.height, 2);
+        assert_eq!(head.services[key].epoch, 2);
 
         handle.stop().await;
         backend.stop().await;

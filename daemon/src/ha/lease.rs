@@ -1,4 +1,4 @@
-//! Writer transitions shared by the daemon and the lease listener.
+//! Writer transitions shared by the daemon, lease listener and native ZAP.
 //! A storage revision orders updates. It does not extend the old writer's term.
 use super::backend::{BackendError, KeyValue, StorageBackend};
 use super::lease_coordinator::{parse_rfc3339_utc, HaWriterLease, COMMIT_MARGIN};
@@ -20,21 +20,12 @@ pub(super) struct Commit {
 
 type Error = (u16, Value);
 
-pub(super) fn validate_key(key: &str) -> Result<(), (u16, Value)> {
-    if !key.starts_with("/hanzo/ha/")
-        || key.len() <= "/hanzo/ha/".len()
-        || key.len() > 256
-        || key.contains("..")
-        || key
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err((
-            400,
-            json!({"error": "lease key must be a valid path under /hanzo/ha/"}),
-        ));
-    }
-    Ok(())
+pub(super) fn valid_key(key: &str) -> bool {
+    key.starts_with("/hanzo/ha/")
+        && key.len() > "/hanzo/ha/".len()
+        && key.len() <= 256
+        && !key.contains("..")
+        && !key.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
 }
 
 fn normalize_service_name(service_hint: Option<&str>, key: &str) -> String {
@@ -55,16 +46,43 @@ fn invalid(why: &str) -> Error {
     (400, json!({"error": why}))
 }
 
-fn unavailable(err: BackendError) -> Error {
-    (503, json!({"error": err.to_string()}))
+pub(super) fn validate_key(key: &str) -> Result<(), Error> {
+    valid_key(key).then_some(()).ok_or_else(|| invalid("invalid HA lease key"))
 }
 
-fn conflict(key: &str, current: Option<&KeyValue>, why: &str) -> Error {
-    let value = current.and_then(|kv| serde_json::from_slice::<Value>(&kv.value).ok());
-    (409, json!({
-        "ok": false, "key": key, "error": why, "exists": current.is_some(),
-        "mod_rev": current.map_or(0, |kv| kv.mod_revision), "value": value,
-    }))
+pub(super) struct Proposal<'a> {
+    pub key: &'a str,
+    pub service: Option<&'a str>,
+    pub revision: Option<i64>,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) enum Reject {
+    Invalid(&'static str),
+    Conflict(Option<KeyValue>),
+    Epoch(Option<KeyValue>, &'static str),
+    Store(BackendError),
+    Unconfirmed(i64),
+}
+
+impl Reject {
+    fn response(self, key: &str) -> Error {
+        let (current, why) = match self {
+            Self::Invalid(why) => return invalid(why),
+            Self::Store(err) => return (503, json!({"error": err.to_string()})),
+            Self::Unconfirmed(rev) => return (503, json!({
+                "ok": false, "committed": true, "mod_rev": rev, "key": key,
+                "error": "lease committed but ledger append unconfirmed",
+            })),
+            Self::Conflict(current) => (current, "revision changed"),
+            Self::Epoch(current, why) => (current, why),
+        };
+        let value = current.as_ref().and_then(|kv| serde_json::from_slice::<Value>(&kv.value).ok());
+        (409, json!({
+            "ok": false, "key": key, "error": why, "exists": current.is_some(),
+            "mod_rev": current.map_or(0, |kv| kv.mod_revision), "value": value,
+        }))
+    }
 }
 
 fn validate(key: &str, lease: &HaWriterLease) -> Result<(), &'static str> {
@@ -141,52 +159,75 @@ pub(super) async fn write(
     validate_key(key)?;
     let val = req.get("value").ok_or_else(|| invalid("missing value"))?;
     let bytes = serde_json::to_vec(val).map_err(|_| invalid("invalid value"))?;
-    let current = match operation {
+    let revision = match operation {
         Write::Create => None,
-        Write::Compare => {
-            let rev = req["expected_mod_rev"].as_i64().filter(|r| *r > 0)
-                .ok_or_else(|| invalid("expected_mod_rev must be a positive integer"))?;
-            let (_, kv) = backend.get(key, 0, false).await.map_err(unavailable)?;
-            if kv.as_ref().map(|v| v.mod_revision) != Some(rev) {
-                return Err(conflict(key, kv.as_ref(), "revision changed"));
-            }
-            kv
-        }
+        Write::Compare => Some(req["expected_mod_rev"].as_i64()
+            .ok_or_else(|| invalid("expected_mod_rev must be an integer"))?),
     };
-    let revision = current.as_ref().map(|kv| kv.mod_revision);
+    let proposal = Proposal { key, service: req["service"].as_str(), revision, bytes };
+    let (rev, recorded) = apply(backend, node, who, proposal).await.map_err(|e| e.response(key))?;
+    Ok(Commit {
+        body: json!({"ok": true, "exists": true, "mod_rev": rev, "key": key, "value": val}),
+        recorded,
+    })
+}
+
+/// Validate the exact revision we modify. Preserve the original payload bytes
+/// across native requests and return the winning record on a contested CAS.
+pub(super) async fn apply(
+    backend: &Arc<dyn StorageBackend>,
+    node: &str,
+    who: &str,
+    proposal: Proposal<'_>,
+) -> Result<(i64, bool), Reject> {
+    let Proposal { key, service, revision, bytes } = proposal;
+    let current = if let Some(rev) = revision {
+        if rev <= 0 {
+            return Err(Reject::Invalid("expected_mod_rev must be positive"));
+        }
+        let (_, kv) = backend.get(key, 0, false).await.map_err(Reject::Store)?;
+        if kv.as_ref().map(|v| v.mod_revision) != Some(rev) {
+            return Err(Reject::Conflict(kv));
+        }
+        kv
+    } else {
+        None
+    };
     let previous = current.as_ref().and_then(|kv| serde_json::from_slice::<HaWriterLease>(&kv.value).ok());
     let next = serde_json::from_slice::<HaWriterLease>(&bytes).ok();
     let writer = matches!(key.rsplit('/').next(), Some("writer" | "master" | "leader"))
         || (!key.ends_with("/state") && (previous.is_some() || next.is_some()));
     let committed = if writer {
-        let lease = next.as_ref().ok_or_else(|| invalid("invalid writer lease"))?;
+        let lease = next.as_ref().ok_or(Reject::Invalid("invalid writer lease"))?;
         if current.is_some() && previous.is_none() {
-            return Err(conflict(key, current.as_ref(), "invalid existing grant"));
+            return Err(Reject::Epoch(current, "invalid existing grant"));
         }
         let start = Instant::now();
         let now = SystemTime::now();
-        let end = deadline(key, previous.as_ref(), lease, now)
-            .map_err(|why| conflict(key, current.as_ref(), why))?;
+        let end = match deadline(key, previous.as_ref(), lease, now) {
+            Ok(end) => end,
+            Err(why) => return Err(Reject::Epoch(current, why)),
+        };
         let until = end.duration_since(now).ok().and_then(|left| start.checked_add(left))
-            .ok_or_else(|| invalid("invalid lease deadline"))?;
-        backend.compare_before(key, bytes, revision, until).await.map_err(unavailable)?
+            .ok_or(Reject::Invalid("invalid lease deadline"))?;
+        backend.compare_before(key, bytes, revision, until).await.map_err(Reject::Store)?
     } else if let Some(rev) = revision {
         // Companion state is revisioned data, never a writer grant.
-        let (n, current, updated) = backend.update(key, bytes, rev, 0).await.map_err(unavailable)?;
+        let (n, current, updated) = backend.update(key, bytes, rev, 0).await.map_err(Reject::Store)?;
         if !updated {
-            return Err(conflict(key, current.as_ref(), "revision changed"));
+            return Err(Reject::Conflict(current));
         }
         Some(n)
     } else {
         match backend.create(key, bytes, 0).await {
             Ok(n) => Some(n),
             Err(BackendError::KeyExists) => None,
-            Err(e) => return Err(unavailable(e)),
+            Err(e) => return Err(Reject::Store(e)),
         }
     };
     let Some(rev) = committed else {
-        let (_, kv) = backend.get(key, 0, false).await.map_err(unavailable)?;
-        return Err(conflict(key, kv.as_ref(), "revision changed"));
+        let (_, kv) = backend.get(key, 0, false).await.map_err(Reject::Store)?;
+        return Err(Reject::Conflict(kv));
     };
     let mut recorded = false;
     if let Some(lease) = next.filter(|_| writer) {
@@ -201,7 +242,7 @@ pub(super) async fn write(
             let entry = StateLedgerEntry {
                 timestamp_ms: now_timestamp_ms(),
                 node_id: if status.node_id.is_empty() { node.into() } else { status.node_id },
-                service: normalize_service_name(req["service"].as_str(), key),
+                service: normalize_service_name(service, key),
                 key: key.into(),
                 action: action.into(),
                 epoch: lease.epoch,
@@ -214,18 +255,12 @@ pub(super) async fn write(
             if StateLedger::append(backend, entry).await.is_err() {
                 // The CAS is durable. Do not report success or ask the caller
                 // to replay a grant when its audit record is unconfirmed.
-                return Err((503, json!({
-                    "ok": false, "committed": true, "mod_rev": rev, "key": key,
-                    "error": "lease committed but ledger append unconfirmed",
-                })));
+                return Err(Reject::Unconfirmed(rev));
             }
             recorded = true;
         }
     }
-    Ok(Commit {
-        body: json!({"ok": true, "exists": true, "mod_rev": rev, "key": key, "value": val}),
-        recorded,
-    })
+    Ok((rev, recorded))
 }
 
 #[cfg(test)]
