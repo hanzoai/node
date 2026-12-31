@@ -5,7 +5,7 @@
 //!
 //! Persists atomically (`0600`) to `<data>/lifecycle.json` and mirrors/reads
 //! `~/.hanzo/lifecycle/state.json`, while inspecting `~/.hanzo/up/` and
-//! `~/.kube/hanzo.yaml` so CLI/VM runs and `hanzod` stay synchronized.
+//! `~/.hanzo/kube.yml` so CLI/VM runs and `hanzod` stay synchronized.
 
 use crate::paths;
 use serde::{Deserialize, Serialize};
@@ -640,7 +640,7 @@ impl StorePaths {
             primary_file: data.join("lifecycle.json"),
             mirror_file: hanzo_home.join("lifecycle").join("state.json"),
             up_dir: hanzo_home.join("up"),
-            kubeconfig_file: home.join(".kube").join("hanzo.yaml"),
+            kubeconfig_file: hanzo_home.join("kube.yml"),
             vm_dir: hanzo_home.join("vm"),
             logs_dir: data.join("lifecycle").join("logs"),
             k3s_api_addr: SocketAddr::from(([127, 0, 0, 1], 6443)),
@@ -656,7 +656,7 @@ impl StorePaths {
             primary_file: data.join("lifecycle.json"),
             mirror_file: hanzo_home.join("lifecycle").join("state.json"),
             up_dir: hanzo_home.join("up"),
-            kubeconfig_file: home.join(".kube").join("hanzo.yaml"),
+            kubeconfig_file: hanzo_home.join("kube.yml"),
             vm_dir: hanzo_home.join("vm"),
             logs_dir: data.join("lifecycle").join("logs"),
             k3s_api_addr,
@@ -670,6 +670,23 @@ impl StorePaths {
             .join("services")
     }
 
+    pub fn legacy_kubeconfig_file(&self) -> Option<PathBuf> {
+        self.kubeconfig_file
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|home| home.join(".kube").join("hanzo.yaml"))
+    }
+
+    pub fn active_kubeconfig(&self) -> PathBuf {
+        if self.kubeconfig_file.is_file() {
+            return self.kubeconfig_file.clone();
+        }
+        if let Some(legacy) = self.legacy_kubeconfig_file().filter(|p| p.is_file()) {
+            return legacy;
+        }
+        self.kubeconfig_file.clone()
+    }
+
     pub fn inspect_external(&self) -> ExternalUpProbe {
         let vm_alive = pid_file_alive(&self.up_dir.join("vm.pid"))
             || pid_file_alive(&self.up_dir.join("supervisor.pid"));
@@ -677,7 +694,7 @@ impl StorePaths {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let kubeconfig_exists = self.kubeconfig_file.is_file();
+        let kubeconfig_exists = self.active_kubeconfig().is_file();
         let k3s_tcp_reachable =
             TcpStream::connect_timeout(&self.k3s_api_addr, Duration::from_millis(80)).is_ok();
         ExternalUpProbe { vm_alive, up_state_label, kubeconfig_exists, k3s_tcp_reachable }

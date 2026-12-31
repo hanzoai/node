@@ -647,10 +647,18 @@ impl UniverseReconciler {
 
 fn resolve_kubeconfig() -> Option<PathBuf> {
     if let Ok(kc) = std::env::var("KUBECONFIG") {
-        if !kc.trim().is_empty() { return Some(PathBuf::from(kc.trim())); }
+        if !kc.trim().is_empty() {
+            return Some(PathBuf::from(kc.trim()));
+        }
     }
-    let default_kc = dirs::home_dir()?.join(".kube").join("hanzo.yaml");
-    default_kc.is_file().then_some(default_kc)
+    let home = dirs::home_dir()?;
+    for rel in [".hanzo/kube.yml", ".kube/hanzo.yaml"] {
+        let candidate = home.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 async fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<Vec<u8>, String> {
@@ -920,9 +928,9 @@ mod tests {
             version: Some("1.2.0".into()), namespace: Some("hanzo".into()),
             values_files: vec!["values/{env}/cloud.yaml".into()], envs: vec!["local".into()],
         };
-        let plan = build_chart_plan(&entry, Path::new("/srv/universe"), "local", Some(Path::new("/home/z/.kube/hanzo.yaml")));
+        let plan = build_chart_plan(&entry, Path::new("/srv/universe"), "local", Some(Path::new("/home/z/.hanzo/kube.yml")));
         assert_eq!(plan.helm_args, vec!["template", "cloud", "oci://oci.hanzo.ai/charts/app", "--namespace", "hanzo", "--version", "1.2.0", "--include-crds", "-f", "/srv/universe/values/local/cloud.yaml"]);
-        assert_eq!(plan.kubectl_args, vec!["--kubeconfig", "/home/z/.kube/hanzo.yaml", "apply", "--server-side", "--force-conflicts", "--field-manager", FIELD_MANAGER, "-n", "hanzo", "-f", "-"]);
+        assert_eq!(plan.kubectl_args, vec!["--kubeconfig", "/home/z/.hanzo/kube.yml", "apply", "--server-side", "--force-conflicts", "--field-manager", FIELD_MANAGER, "-n", "hanzo", "-f", "-"]);
     }
 
     #[tokio::test]

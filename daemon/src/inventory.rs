@@ -59,6 +59,7 @@ impl InventoryConfig {
                 }
             }
         }
+        kubeconfig_candidates.push(home.join(".hanzo").join("kube.yml"));
         kubeconfig_candidates.push(home.join(".kube").join("hanzo.yaml"));
         kubeconfig_candidates.push(home.join(".kube").join("config"));
         kubeconfig_candidates.push(PathBuf::from("/etc/hanzo/k3s/k3s.yaml"));

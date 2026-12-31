@@ -59,7 +59,7 @@ pub struct ClusterCore {
 impl ClusterCore {
     pub fn new(ledger: Arc<Ledger>, upstream: Upstream) -> Arc<Self> {
         let system_vm = SystemVm::from_env(ledger.clone());
-        let vm = VmNode::new(ledger.clone(), Env::machine(Self::kubeconfig_path()));
+        let vm = VmNode::new(ledger.clone(), Env::machine(Self::existing_kubeconfig_path()));
         Self::with_vms(ledger, upstream, system_vm, vm)
     }
 
@@ -68,7 +68,7 @@ impl ClusterCore {
         upstream: Upstream,
         system_vm: Arc<SystemVm>,
     ) -> Arc<Self> {
-        let vm = VmNode::new(ledger.clone(), Env::machine(Self::kubeconfig_path()));
+        let vm = VmNode::new(ledger.clone(), Env::machine(Self::existing_kubeconfig_path()));
         Self::with_vms(ledger, upstream, system_vm, vm)
     }
 
@@ -140,8 +140,27 @@ impl ClusterCore {
     pub(crate) fn kubeconfig_path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
+            .join(".hanzo")
+            .join("kube.yml")
+    }
+
+    fn legacy_kubeconfig_path() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
             .join(".kube")
             .join("hanzo.yaml")
+    }
+
+    pub(crate) fn existing_kubeconfig_path() -> PathBuf {
+        let canonical = Self::kubeconfig_path();
+        if canonical.is_file() {
+            return canonical;
+        }
+        let legacy = Self::legacy_kubeconfig_path();
+        if legacy.is_file() {
+            return legacy;
+        }
+        canonical
     }
 
     fn tasksd_socket_path() -> PathBuf {
@@ -191,14 +210,14 @@ impl ClusterCore {
         let attestation = up_dir.join("measure.json").is_file();
         if Self::pid_alive(&up_dir.join("vm.pid")) || Self::pid_alive(&up_dir.join("supervisor.pid")) {
             let st = std::fs::read_to_string(up_dir.join("state")).unwrap_or_default();
-            let state = if st.trim() == "ready" || Self::kubeconfig_path().is_file() {
+            let state = if st.trim() == "ready" || Self::existing_kubeconfig_path().is_file() {
                 "ready"
             } else {
                 "booting"
             };
             return (Some(state), Some("hanzo-vm-k3s"), attestation);
         }
-        if Self::kubeconfig_path().is_file()
+        if Self::existing_kubeconfig_path().is_file()
             && std::net::TcpStream::connect_timeout(
                 &"127.0.0.1:6443".parse().unwrap(),
                 Duration::from_millis(120),
@@ -261,7 +280,7 @@ impl ClusterCore {
             ("stopped".into(), "none".into())
         };
 
-        let kubeconfig = Self::kubeconfig_path();
+        let kubeconfig = Self::existing_kubeconfig_path();
         let cloud_up = self.upstream.lock().unwrap().map(|a| a.to_string());
         json!({
             "ok": true,
@@ -546,7 +565,7 @@ impl ClusterCore {
     }
 
     async fn workloads(&self) -> Response {
-        let kube = Self::kubeconfig_path();
+        let kube = Self::existing_kubeconfig_path();
         if !kube.is_file() {
             return Response::json(
                 200,
@@ -603,7 +622,7 @@ impl ClusterCore {
             ("GET", "" | "health") => Response::json(200, &self.status().await),
             ("GET", "workloads") => self.workloads().await,
             (_, "resources") => {
-                let kubeconfig = Self::kubeconfig_path();
+                let kubeconfig = Self::existing_kubeconfig_path();
                 let kubectl = Self::find_bin("kubectl");
                 self.read(who, standing, &req, kubectl.as_deref(), &kubeconfig).await
             }

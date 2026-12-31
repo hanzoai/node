@@ -266,7 +266,7 @@ impl SystemExecutor {
         let Some(kubectl) = Self::find_host_bin("kubectl") else {
             return false;
         };
-        let kube = self.paths.kubeconfig_file.display().to_string();
+        let kube = self.paths.active_kubeconfig().display().to_string();
         let res = tokio::time::timeout(
             Duration::from_secs(8),
             proc::bg_tokio_cmd(&kubectl)
@@ -874,6 +874,11 @@ impl LifecycleExecutor for SystemExecutor {
             }
             if paths.kubeconfig_file.exists() {
                 let _ = std::fs::remove_file(&paths.kubeconfig_file);
+            }
+            if let Some(legacy) = paths.legacy_kubeconfig_file() {
+                if legacy.exists() {
+                    let _ = std::fs::remove_file(&legacy);
+                }
             }
             if all && paths.vm_dir.exists() {
                 let _ = std::fs::remove_dir_all(&paths.vm_dir);
