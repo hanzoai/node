@@ -149,7 +149,7 @@ const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read
     COALESCE(COUNT(*) FILTER (WHERE pid IS NOT NULL), 0)::text, \
     COALESCE((MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn))) - '0/0'::pg_lsn)::numeric::text, '0'), \
     COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint::text, '0'), \
-    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8), \
     current_setting('is_superuser') \
     FROM pg_stat_subscription WHERE relid IS NULL";
 
@@ -339,7 +339,9 @@ pub(crate) fn quote_lit(s: &str) -> String {
 /// in a single round trip (reducing PQ TLS handshakes and PG session count when `reseed_above` is set).
 const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    CASE WHEN pg_is_in_recovery() \
+    THEN (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$') \
+    ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
     hanzo_ha.backup_label_timeline(), \
     current_setting('is_superuser')";
 
@@ -403,14 +405,18 @@ impl<S: Sql> Backend for PgBackend<S> {
                 let (role, pos, timeline, _lag) = self.logical_role_position().await?;
                 return Ok((role, pos, timeline));
             }
-            // The timeline is the newest one any WAL segment on disk carries: the
-            // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
+            // The timeline leads a WAL segment's name, in hex. A primary names the segment it
+            // writes, which costs the same however many are on disk; a standby takes the newest
+            // on disk, since its checkpoint's timeline lags. Listing pg_wal stats every file, and
+            // on a busy disk that outlasts HOOK_TIMEOUT and fences a healthy writer.
             let r = self
                 .sql
                 .rows(
                     "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
                      THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+                     CASE WHEN pg_is_in_recovery() \
+                     THEN (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$') \
+                     ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
                      current_setting('is_superuser')",
                 )
                 .await?;

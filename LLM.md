@@ -459,7 +459,7 @@ refused; the run stops if anything of it remains. It grants `ALTER SYSTEM` on `d
 with a certificate, or with a password under `require_auth=scram-sha-256` (libpq 16) written in the template. The
 follow template carries no `password` and no fixed `hostaddr`. Not run against a live Postgres. A mark of `u64::MAX` is never exceeded; the re-seed of
 that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
-carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
+carries `timeline` (on a primary, of the segment it writes; on a standby, the newest in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
 timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced
 below the lease epoch never promotes and is not counted as ahead. A hook that does not report
