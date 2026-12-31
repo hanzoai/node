@@ -429,7 +429,7 @@ async fn maybe_record_transition(
         Some(p) if next.epoch > p.epoch || next.node != p.node => "takeover",
         Some(_) => return,
     };
-    let bstat = state.backend.status();
+    let bstat = state.backend.role_status();
     let entry = StateLedgerEntry {
         timestamp_ms: now_timestamp_ms(),
         node_id: if bstat.node_id.is_empty() {
@@ -458,12 +458,15 @@ async fn dispatch(state: &ServerState, req: &HttpRequest) -> (u16, Value) {
     let path = req.target.split('?').next().unwrap_or(&req.target);
     match (req.method.as_str(), path) {
         ("GET", "/v1/ha/health") => {
-            let bstat = state.backend.status();
+            let bstat = state.backend.role_status();
             (
                 200,
                 json!({
-                    "ok": true,
+                    "ok": bstat.ready(),
                     "listener": "lease-tls",
+                    "writer_id": bstat.writer_id,
+                    "last_sync_error": bstat.last_sync_error,
+                    "sync_failures": bstat.sync_failures,
                     "pure_pq": true,
                     "mtls": true,
                     "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
@@ -808,6 +811,9 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(j["pure_pq"], json!(true));
         assert_eq!(j["mtls"], json!(true));
+        assert_eq!(j["ok"], json!(true));
+        assert_eq!(j["writer_id"], j["node_id"]);
+        assert_eq!(j["sync_failures"], json!(0));
 
         for forbidden in ["/v1/lifecycle/status", "/v1/ha/config", "/v1/node", "/v1/tasks"] {
             let (st, _) = http_roundtrip(&mut s, "GET", forbidden, Some("test-pure-pq-lease-secret"), None).await;

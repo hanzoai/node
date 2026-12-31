@@ -944,8 +944,18 @@ pub(crate) mod tests {
     /// and role probes. This test only binds inside the loopback interface and
     /// generates isolated ML-DSA identities. No deployed KV or PKI is used.
     #[tokio::test]
-    #[ignore = "set HANZO_TEST_KV_SERVER and HANZO_TEST_KV_MODULE to local binaries"]
+    #[ignore = "requires the isolated Hanzo Factory KV artifacts"]
     async fn native_kv_role_and_position() {
+        exercise_kv(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated Hanzo Factory KV artifacts and gateway"]
+    async fn native_kv_role_and_position_via_gateway() {
+        exercise_kv(Some("/fixtures/gateway")).await;
+    }
+
+    async fn exercise_kv(gateway: Option<&str>) {
         use std::process::{Child, Command};
         struct Service(Child);
         impl Drop for Service {
@@ -973,7 +983,7 @@ pub(crate) mod tests {
         };
         let addr = bind();
         let mut server = Service(
-            Command::new(std::env::var("HANZO_TEST_KV_SERVER").unwrap())
+            Command::new("/fixtures/kv")
                 .env_clear()
                 .env("HANZO_PQ_TLS_DIR", root)
                 .env("HANZO_ZAP_REQUIRE_PQ", "true")
@@ -991,14 +1001,14 @@ pub(crate) mod tests {
                     "users.acl",
                     "--loadmodule",
                 ])
-                .arg(std::env::var("HANZO_TEST_KV_MODULE").unwrap())
+                .arg("/fixtures/zap.so")
                 .args(["BIND", "127.0.0.1", "PORT", &addr.port().to_string()])
                 .spawn()
                 .unwrap(),
         );
         let mut _gateway = None;
-        let target = match std::env::var("HANZO_TEST_KV_GATEWAY") {
-            Ok(path) => {
+        let target = match gateway {
+            Some(path) => {
                 let front = bind();
                 _gateway = Some(Service(
                     Command::new(path)
@@ -1014,7 +1024,7 @@ pub(crate) mod tests {
                 ));
                 front
             }
-            Err(_) => addr,
+            None => addr,
         };
         let cfg = KvZapClientConfig {
             addr: target.to_string(),

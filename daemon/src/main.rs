@@ -145,6 +145,7 @@ With no command, runs the daemon.
   version       this binary's version
   queue         submit, list, read and cancel queue jobs
   worker        serve queue jobs only
+  guest         run this host's cluster VM, and nothing else
   admit         exit 1 when a caller must wait
   chain         run the chain with validator flags
   ha-serve      run the state store only
@@ -169,6 +170,7 @@ enum CliAction {
     Chain(Vec<String>),
     Queue(Vec<String>),
     Worker,
+    Guest,
     Admit(Vec<String>),
     SiAtHome(Vec<String>),
     PublicRlvr(Vec<String>),
@@ -186,6 +188,12 @@ const WORKER_USAGE: &str = "\
 usage: hanzod worker
 
 Serve queue jobs only (requires HANZO_DATA_DIR set to a dedicated directory).";
+
+const GUEST_USAGE: &str = "\
+usage: hanzod guest
+
+Run the cluster VM that HANZO_K3S_VM_* names, until it is told to stop. As a
+service of its own (hanzo-vm-k3s.service) it runs on while hanzod restarts.";
 
 const HA_SERVE_USAGE: &str = "\
 usage: hanzod ha-serve
@@ -224,6 +232,14 @@ fn parse_cli_args(args: &[String], chain_mode: bool) -> CliAction {
             Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(WORKER_USAGE),
             Some(a) => CliAction::UnknownSubcommandArg {
                 cmd: "worker",
+                arg: a.to_string(),
+            },
+        },
+        "guest" => match rest.first().map(String::as_str) {
+            None => CliAction::Guest,
+            Some(a) if is_help_flag(a) => CliAction::SubcommandHelp(GUEST_USAGE),
+            Some(a) => CliAction::UnknownSubcommandArg {
+                cmd: "guest",
                 arg: a.to_string(),
             },
         },
@@ -298,7 +314,11 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     if matches!(
         action,
-        CliAction::ExecChain | CliAction::RunDaemon | CliAction::Worker | CliAction::HaServe
+        CliAction::ExecChain
+            | CliAction::RunDaemon
+            | CliAction::Worker
+            | CliAction::HaServe
+            | CliAction::Guest
     ) {
         proc::raise_open_files();
     }
@@ -382,6 +402,26 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("hanzod worker: {e}");
                     ExitCode::from(1)
+                }
+            };
+        }
+        #[cfg(not(unix))]
+        CliAction::Guest => {
+            eprintln!("hanzod guest: runs on Linux and macOS hosts");
+            return ExitCode::from(2);
+        }
+        #[cfg(unix)]
+        CliAction::Guest => {
+            let run = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .and_then(|rt| rt.block_on(guest()));
+            return match run {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("hanzod guest: {e}");
+                    ExitCode::FAILURE
                 }
             };
         }
@@ -535,6 +575,27 @@ fn tune_host_allocator() {
         let _ = libc::mallopt(-1, 128 * 1024);
         let _ = libc::mallopt(-3, 128 * 1024);
     }
+}
+
+/// Runs the cluster VM under the supervisor hanzod itself uses, in a process that
+/// restarts only when the VM is meant to.
+#[cfg(unix)]
+async fn guest() -> std::io::Result<()> {
+    // Heard before the VM starts: a stop during its boot must still shut it down.
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let ledger = Arc::new(ledger::Ledger::open(paths::data().join("guest")));
+    let vm = system_vm::SystemVm::from_env(ledger);
+    if !vm.has_explicit_config() {
+        return Err(std::io::Error::other("HANZO_K3S_VM_* names no VM"));
+    }
+    vm.start("hanzod").await.map_err(std::io::Error::other)?;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    vm.stop("hanzod").await;
+    Ok(())
 }
 
 async fn queue_worker() -> std::io::Result<()> {
@@ -1083,6 +1144,7 @@ mod cli_tests {
         for (cmd, expected_help) in [
             ("ha-serve", HA_SERVE_USAGE),
             ("worker", WORKER_USAGE),
+            ("guest", GUEST_USAGE),
             ("status", STATUS_USAGE),
             ("ha-preflight", HA_PREFLIGHT_USAGE),
         ] {
@@ -1093,7 +1155,7 @@ mod cli_tests {
                 );
             }
         }
-        for cmd in ["ha-serve", "worker", "status"] {
+        for cmd in ["ha-serve", "worker", "guest", "status"] {
             assert_eq!(
                 parse_cli_args(&s(&[cmd, "--bogus"]), false),
                 CliAction::UnknownSubcommandArg {

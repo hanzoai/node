@@ -24,7 +24,7 @@ enum Act {
 }
 
 /// A peer that follows the script, one act for each frame.
-async fn scripted_peer(acts: Vec<Act>) -> String {
+async fn scripted_peer(acts: Vec<Act>, compacted: bool) -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
     tokio::spawn(async move {
@@ -53,6 +53,11 @@ async fn scripted_peer(acts: Vec<Act>) -> String {
                     return;
                 }
                 if write_frame_async(br.get_mut(), &out).await.is_err() {
+                    break;
+                }
+                // A pushed snapshot uses a separate connection. Finish this
+                // serial peer stream before accepting that next scripted frame.
+                if compacted && resp.need_sync {
                     break;
                 }
             }
@@ -149,7 +154,7 @@ async fn no_later_answer_undoes_an_append_whose_answer_was_lost() {
             if lost {
                 script.insert(0, Drop);
             }
-            let n1 = peer("n1", &scripted_peer(script).await);
+            let n1 = peer("n1", &scripted_peer(script, compacted).await);
             let got = b
                 .replicate_one_peer_records(
                     &n1,

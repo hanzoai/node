@@ -110,6 +110,7 @@ fn ready_components(backend: &str) -> RuntimeComponents {
 }
 
 impl LifecycleExecutor for MockExecutor {
+    fn control_hold(&self) -> Option<&'static str> { None }
     fn observe<'a>(&'a self, _state: &'a LifecycleState) -> Fut<'a, Observation> {
         Box::pin(async move {
             let w = self.world.lock().unwrap();
@@ -921,4 +922,59 @@ fn canonical_service_name_accepts_iam_and_rejects_legacy_casdoor_alias() {
     assert_eq!(canonical_service_name("HANZO-IAM"), Some("iam"));
     assert_eq!(canonical_service_name("casdoor"), None);
     assert_eq!(canonical_service_name("Casdoor"), None);
+}
+
+#[tokio::test]
+async fn external_owner_rejects_lifecycle_mutations_before_recovery_or_cleanup() {
+    for invalid in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StorePaths::for_root(tmp.path(), dead_probe_port());
+        let ledger = Arc::new(Ledger::open(tmp.path().join("ledger")));
+        let upstream = Arc::new(Mutex::new(None));
+        let cluster = ClusterCore::held_fixture(tmp.path(), ledger.clone(), upstream.clone(), invalid);
+        let engine = Arc::new(Engine::new(Arc::new(Pins::load(&tmp.path().join("pins")))));
+        let dev = Arc::new(Dev::new(ledger.clone(), Some(engine.clone())));
+        let exec = SystemExecutor::new(cluster, engine, upstream, dev, paths.clone());
+        let rec = Arc::new(Reconciler::new(StateStore::new(paths.clone()), exec.clone(), ledger));
+        let lifecycle = Lifecycle::with_reconciler(rec.clone());
+        let mut initial = LifecycleState::default();
+        initial.runtime.desired = "running".into();
+        initial.runtime.actual = "crashed".into();
+        initial.runtime.backend = "native-linux".into();
+        *rec.state.lock().await = initial.clone();
+        std::fs::create_dir_all(&paths.vm_dir).unwrap();
+        let sentinel = paths.vm_dir.join("spec.json");
+        std::fs::write(&sentinel, "preserve").unwrap();
+        for (endpoint, action) in [
+            ("runtime", "start"), ("runtime", "stop"), ("runtime", "restart"),
+            ("runtime", "resize"), ("environment", "up"), ("environment", "down"),
+            ("service", "restart"), ("app", "start"), ("sandbox", "start"),
+            ("reset", "reset"), ("reconcile", "reconcile"),
+        ] {
+            let response = lifecycle.handle("fixture", Request {
+                method: "POST".into(),
+                target: format!("/v1/lifecycle/{endpoint}"),
+                headers: vec![],
+                body: format!(r#"{{"action":"{action}","all":true}}"#).into_bytes(),
+            }).await;
+            assert_eq!(response.status, 409, "{endpoint} {action}");
+        }
+        assert_eq!(rec.reconcile_once("system/supervisor").await.unwrap_err().0, 409);
+        assert_eq!(rec.state.lock().await.runtime.actual, "crashed");
+        assert_eq!(rec.state.lock().await.runtime.desired, "running");
+        assert_eq!(exec.boot_runtime(&initial.runtime).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(exec.drain_and_stop_runtime(&initial).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(exec.resize_runtime(&initial.runtime, true).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(exec.reset(true, &paths).await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "preserve");
+        assert_eq!(rec.status_json().await["runtime"]["actual"], "unknown");
+        assert_eq!(rec.doctor_json().await["healthy"], false);
+        for endpoint in ["services", "apps", "sandboxes"] {
+            let response = lifecycle.handle("fixture", Request {
+                method: "GET".into(), target: format!("/v1/lifecycle/{endpoint}"),
+                headers: vec![], body: vec![],
+            }).await;
+            assert_eq!(response.status, 200);
+        }
+    }
 }

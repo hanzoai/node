@@ -3062,14 +3062,13 @@ mod tests {
     };
     use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
-    use ml_dsa::{MlDsa65, MlDsa87, Seed, SigningKey};
+    use ml_dsa::{MlDsa65, Seed, SigningKey};
     use rustls_pki_types::ServerName;
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use tokio::net::TcpStream;
 
     const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
-    const OID_ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
 
     fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
@@ -3184,10 +3183,10 @@ mod tests {
         pem_encode("PRIVATE KEY", &pkcs8)
     }
 
-    fn mldsa87_ca_pem(cn: &str, ca_seed: &[u8; 32]) -> String {
-        let ca_sk = SigningKey::<MlDsa87>::from_seed(&Seed::from(*ca_seed));
+    fn mldsa65_ca_pem(cn: &str, ca_seed: &[u8; 32]) -> String {
+        let ca_sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(*ca_seed));
         let ca_pub = ca_sk.expanded_key().verifying_key().encode();
-        let spki = der_seq(&[der_alg_id(OID_ML_DSA_87), der_bit_string(ca_pub.as_slice())]);
+        let spki = der_seq(&[der_alg_id(OID_ML_DSA_65), der_bit_string(ca_pub.as_slice())]);
         let exts = vec![
             der_ext(
                 &[0x55, 0x1D, 0x13],
@@ -3199,7 +3198,7 @@ mod tests {
         let tbs = der_seq(&[
             der_tlv(0xA0, &der_int(2)),
             der_int(1),
-            der_alg_id(OID_ML_DSA_87),
+            der_alg_id(OID_ML_DSA_65),
             der_name(None, None, cn),
             der_validity(),
             der_name(None, None, cn),
@@ -3209,7 +3208,7 @@ mod tests {
         let sig = ca_sk.expanded_key().sign_deterministic(&tbs, &[]).unwrap();
         let cert_der = der_seq(&[
             tbs,
-            der_alg_id(OID_ML_DSA_87),
+            der_alg_id(OID_ML_DSA_65),
             der_bit_string(sig.encode().as_slice()),
         ]);
         pem_encode("CERTIFICATE", &cert_der)
@@ -3255,18 +3254,18 @@ mod tests {
         let tbs = der_seq(&[
             der_tlv(0xA0, &der_int(2)),
             der_int(serial),
-            der_alg_id(OID_ML_DSA_87),
+            der_alg_id(OID_ML_DSA_65),
             der_name(None, None, issuer_cn),
             der_validity(),
             der_name(o, ou, cn),
             spki,
             der_tlv(0xA3, &der_seq(&exts)),
         ]);
-        let ca_sk = SigningKey::<MlDsa87>::from_seed(&Seed::from(*ca_seed));
+        let ca_sk = SigningKey::<MlDsa65>::from_seed(&Seed::from(*ca_seed));
         let sig = ca_sk.expanded_key().sign_deterministic(&tbs, &[]).unwrap();
         let cert_der = der_seq(&[
             tbs,
-            der_alg_id(OID_ML_DSA_87),
+            der_alg_id(OID_ML_DSA_65),
             der_bit_string(sig.encode().as_slice()),
         ]);
         let pem = pem_encode("CERTIFICATE", &cert_der);
@@ -4166,7 +4165,7 @@ mod tests {
         let tree = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
 
         let ca_seed = seed_from("zapdb-kv-e2e-ca");
-        let ca_pem = mldsa87_ca_pem("hanzo-e2e-ca", &ca_seed);
+        let ca_pem = mldsa65_ca_pem("hanzo-e2e-ca", &ca_seed);
         let (_, srv_cert, srv_key) = mldsa65_leaf(
             10,
             "hanzo-e2e-ca",

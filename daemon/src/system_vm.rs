@@ -1015,11 +1015,20 @@ pub(crate) fn cmdline_holds_persist_disk(cmdline: &[u8], target: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n == "hanzo-vm");
-    if !is_hanzo_vm || args[1] != "run" {
+    if !is_hanzo_vm {
         return false;
     }
+    // The existing-disk guard is a top-level CLI option. Both the joined
+    // and split forms precede "run". Never search arbitrary guest argv for
+    // a subcommand, and keep the ordinary unprefixed invocation recognized.
+    let run = match args.as_slice() {
+        [_, "run", ..] => 1,
+        [_, flag, "run", ..] if flag.starts_with("--require-existing-persist=") => 2,
+        [_, "--require-existing-persist", _, "run", ..] => 3,
+        _ => return false,
+    };
     let eq_flag = format!("--persist={target}");
-    for i in 2..args.len() {
+    for i in run + 1..args.len() {
         if args[i] == eq_flag {
             return true;
         }

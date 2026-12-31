@@ -2451,7 +2451,7 @@ pub struct UnifiedStorageUnixHandle {
     inode: u64,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
-    accept_task: JoinHandle<()>,
+    accept_task: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -2564,15 +2564,17 @@ impl UnifiedStorageUnixHandle {
             inode,
             shutdown,
             shutdown_notify,
-            accept_task,
+            accept_task: Some(accept_task),
         })
     }
 
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
-        self.accept_task.abort();
-        let _ = self.accept_task.await;
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         cleanup_socket_if_owned(&self.socket_path, self.inode);
     }
 }
@@ -2582,7 +2584,9 @@ impl Drop for UnifiedStorageUnixHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
-        self.accept_task.abort();
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
         cleanup_socket_if_owned(&self.socket_path, self.inode);
     }
 }

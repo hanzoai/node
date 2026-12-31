@@ -58,6 +58,13 @@ pub struct SystemExecutor {
 }
 
 impl SystemExecutor {
+    fn require_local_control(&self) -> io::Result<()> {
+        match self.cluster.control_hold() {
+            Some(reason) => Err(io::Error::new(io::ErrorKind::PermissionDenied, reason)),
+            None => Ok(()),
+        }
+    }
+
     pub fn new(
         cluster: Arc<ClusterCore>,
         engine: Arc<Engine>,
@@ -285,8 +292,13 @@ impl SystemExecutor {
 }
 
 impl LifecycleExecutor for SystemExecutor {
+    fn control_hold(&self) -> Option<&'static str> {
+        self.cluster.control_hold()
+    }
+
     fn observe<'a>(&'a self, state: &'a LifecycleState) -> Fut<'a, Observation> {
         Box::pin(async move {
+            if self.control_hold().is_some() { return Observation::default(); }
             let ext = self.paths.inspect_external();
             let runtime_running = if ext.vm_alive
                 || (ext.kubeconfig_exists && ext.k3s_tcp_reachable)
@@ -462,6 +474,7 @@ impl LifecycleExecutor for SystemExecutor {
 
     fn boot_runtime<'a>(&'a self, runtime: &'a RuntimeState) -> Fut<'a, io::Result<BootOutcome>> {
         Box::pin(async move {
+            self.require_local_control()?;
             let ext = self.paths.inspect_external();
             if ext.vm_alive || (ext.kubeconfig_exists && ext.k3s_tcp_reachable) {
                 return Ok(BootOutcome {
@@ -552,6 +565,7 @@ impl LifecycleExecutor for SystemExecutor {
 
     fn drain_and_stop_runtime<'a>(&'a self, state: &'a LifecycleState) -> Fut<'a, io::Result<()>> {
         Box::pin(async move {
+            self.require_local_control()?;
             let drained = {
                 let mut apps = self.app_children.lock().await;
                 std::mem::take(&mut *apps)
@@ -612,6 +626,7 @@ impl LifecycleExecutor for SystemExecutor {
         was_running: bool,
     ) -> Fut<'a, io::Result<BootOutcome>> {
         Box::pin(async move {
+            self.require_local_control()?;
             let spec_doc = json!({
                 "backend": runtime.backend,
                 "cpus": runtime.cpus,
@@ -869,6 +884,7 @@ impl LifecycleExecutor for SystemExecutor {
 
     fn reset<'a>(&'a self, all: bool, paths: &'a StorePaths) -> Fut<'a, io::Result<()>> {
         Box::pin(async move {
+            self.require_local_control()?;
             if paths.up_dir.exists() {
                 let _ = std::fs::remove_dir_all(&paths.up_dir);
             }
@@ -925,6 +941,7 @@ impl Lifecycle {
     pub fn spawn_supervisor(&self, interval: Duration) -> SupervisorGuard {
         let reconciler = self.reconciler.clone();
         let handle = tokio::spawn(async move {
+            if reconciler.executor.control_hold().is_some() { return; }
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;

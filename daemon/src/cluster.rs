@@ -23,7 +23,17 @@ use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
+mod owner;
+use owner::Owner;
 mod read;
+
+/// A daemon reload can terminate a direct child even if the cluster retains
+/// quorum. Include implicit Linux auto-enable in the decision. This is a
+/// refusal interlock only. Independent guest health is verified by the caller.
+pub(crate) fn check_ha_reload() -> Result<(), String> {
+    let owner = Owner::from_env();
+    owner.check_ha_reload(crate::system_vm::SystemVmConfig::from_env().enabled)
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ClusterUpReq {
@@ -45,6 +55,7 @@ pub struct ClusterDownReq {
 }
 
 pub struct ClusterCore {
+    owner: Owner,
     ledger: Arc<Ledger>,
     upstream: Upstream,
     system_vm: Arc<SystemVm>,
@@ -84,6 +95,7 @@ impl ClusterCore {
         vm: Arc<VmNode>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            owner: Owner::from_env(),
             ledger,
             upstream,
             system_vm,
@@ -96,9 +108,14 @@ impl ClusterCore {
         })
     }
 
+    pub(crate) fn control_hold(&self) -> Option<&'static str> {
+        self.owner.hold()
+    }
+
     /// Start the daemon-owned `SystemVm` (`k3s-node`) automatically on boot only when
     /// explicitly enabled and explicit (or auto-discovered host) config exists.
     pub async fn autostart_if_enabled(&self) {
+        if self.control_hold().is_some() { return; }
         if !self.system_vm.is_enabled() || !self.system_vm.has_explicit_config() {
             return;
         }
@@ -130,6 +147,7 @@ impl ClusterCore {
     }
 
     async fn boot_vm_node(&self) {
+        if self.control_hold().is_some() { return; }
         let _transition = self.vm_transition.lock().await;
         if self.k3s_child.lock().await.is_none() && !self.system_vm.is_active() {
             let direct_auto = self.system_vm.is_enabled() && self.system_vm.has_explicit_config();
@@ -230,6 +248,7 @@ impl ClusterCore {
     }
 
     pub fn is_ready(&self) -> bool {
+        if self.control_hold().is_some() { return false; }
         if self.system_vm.is_ready() {
             return true;
         }
@@ -253,6 +272,19 @@ impl ClusterCore {
             tasksd_running = true;
         }
 
+        if let Some(reason) = self.control_hold() {
+            // No manager calls or stale PID/port-based readiness claims in observer mode.
+            return json!({
+                "ok": false, "state": "unverified", "control_hold": reason,
+                "driver": if self.owner == Owner::External { "external" } else { "invalid" },
+                "tasksd_running": tasksd_running,
+                "system_vm": {"enabled": false, "ready": false},
+                "vm_node": {"unit": "unknown"},
+                "capabilities": {"system_vm": false, "vm_k3s": false, "native_k3s": false,
+                                 "cloud_host": false, "tasksd": Self::find_bin("tasksd").is_some(),
+                                 "kubectl": Self::find_bin("kubectl").is_some()},
+            });
+        }
         let sys_vm = self.system_vm.status();
         let (ext_state, ext_driver, attestation) = Self::detect_external_up();
         let vm_node = self.vm.status().await;
@@ -340,6 +372,11 @@ impl ClusterCore {
 
     async fn up(self: &Arc<Self>, who: &str, req: ClusterUpReq) -> Response {
         let requested = req.mode.as_deref().unwrap_or("auto");
+        if let Some(reason) = self.control_hold() {
+            if requested != "tasksd" || req.restart == Some(true) {
+                return Response::error(409, reason);
+            }
+        }
         if requested == "vm-node" {
             let _transition = self.vm_transition.lock().await;
             if self.system_vm.is_active() || self.k3s_child.lock().await.as_mut()
@@ -550,6 +587,7 @@ impl ClusterCore {
     }
 
     pub async fn down(&self, who: &str) -> Response {
+        if let Some(reason) = self.control_hold() { return Response::error(409, reason); }
         let _ = self.system_vm.stop(who).await;
         if let Some(mut c) = self.k3s_child.lock().await.take() {
             proc::terminate(&mut c, Duration::from_secs(10)).await;
@@ -638,6 +676,7 @@ impl ClusterCore {
                 self.up(who, up_req).await
             }
             ("POST", "down") => {
+                if let Some(reason) = self.control_hold() { return Response::error(409, reason); }
                 let down_req: ClusterDownReq = if req.body.is_empty() {
                     ClusterDownReq::default()
                 } else {
@@ -696,7 +735,14 @@ impl Subsystem for ClusterSub {
     }
     fn stop(&self) -> Fut<'_, ()> {
         Box::pin(async move {
-            let _ = self.core.down("hanzod").await;
+            if self.core.control_hold().is_some() {
+                // A tasksd started by this daemon still belongs to it.
+                if let Some(mut child) = self.core.tasksd_child.lock().await.take() {
+                    proc::terminate(&mut child, Duration::from_secs(5)).await;
+                }
+            } else {
+                let _ = self.core.down("hanzod").await;
+            }
         })
     }
 }

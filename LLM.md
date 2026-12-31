@@ -1,6 +1,20 @@
 # node
 
+SQL promotion uses verified physical replay positions from the writer's architecture. A logical subscription can move data across ARM64 and AMD64. Its receive offset cannot prove applied transactions or DDL parity. Keep subscribers fenced through worker loss and restarts. Exclude them from physical readiness counts while retaining the full Quasar membership threshold.
+
+Quasar retains up to four idle dedicated sync sockets per peer. Heartbeats sweep closed or expired sockets every five seconds. Multiplexed appends never use this pool.
+
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
+
+Quasar readiness requires quorum, a writer and a successful local writer sync. After failed replication, a writer stays unready until a batch commits. On /v1/ha/health, leases_ready reports current local observations for every enabled service. A follower observes the lease and cannot verify the remote database state. Lease operations read role status without measuring disk usage.
+
+Quasar flushes replies through one writer per peer. Dial, lock and request share a deadline. Only a verified snapshot header extends it. A failed flush closes the stream without replaying accepted writes.
+
+Quasar opens at most one additional multiplexed repair lane per peer address on demand for snapshot pushes and multiplexed syncs. One repair can use this lane at a time. Read barriers share one on-demand connection per peer, separate from heartbeats, appends and repairs. A serial peer waiting on disk cannot hold up a quorum read. A reader observing its own pending write waits only for the remainder of its quorum round. The separate acknowledged sync path is unchanged. A repair still cannot vote for a write. If the other replica refuses, the writer must wait for the snapshot and a positive append response or report the existing failure outcome. The snapshot deadline and durable install are unchanged.
+
+A Quasar read-index catch-up shares the remaining quorum round deadline (RPC timeout capped at two seconds) across queueing, transfer including the snapshot fallback, and waiting to apply. An expired or invalidated round cannot authorize a read. A started durable operation finishes before releasing its gate, even after the deadline. After a forwarded write succeeds, its local catch-up spends at most one RPC timeout capped at ten seconds. The writer’s original answer stands even if catch-up expires. Incremental sync retries share one RPC timeout. Cold, forced and compacted transfers keep the snapshot allowance. A slow replica may need periodic replication to catch up before it can serve linearizable reads.
+
+For HA qualification use a Hanzo Factory Linux VM with isolated user namespaces and a dedicated Go cache. Pass absolute paths to `scripts/check-ha-interop.sh` in order for the hanzod libtest binary, native KV server, ZAP module, HA gateway and K3s checkout. The optional last argument is the matching musl library directory. The checkout must accept `-bootstrap-fixture` and `-quasar-fixture`. The sandbox generates fresh identities and runs the two native KV cases, Go bootstrap and Quasar KV/watch on private loopback. Require four passes and exit zero. The ordinary Rust suite skips these cross-project cases.
 
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.
 
@@ -238,6 +252,23 @@ backends (python-sdk `pkg/hanzo-research`).
 
 ## Schedulable capacity (`/v1/node/capacity`)
 
+On Linux, a noninteractive research workspace job runs through
+`research::runner::run_command_bounded`. Before the shell starts,
+`capacity::confine` sets the child's nice value to at least 10 and its
+I/O class to idle even without a CPU cap. Descendants inherit that starting
+priority. Failure to apply it fails the spawn. It does not reprioritize
+existing jobs or guarantee a disk bandwidth ceiling. Keep this policy at
+the job boundary. The shared process helpers also launch services, the
+system VM and foreground tools. A process name alone cannot identify a job.
+
+When a writable cgroup v2 job subgroup exists, the daemon opens its
+`cgroup.procs` once before spawning the job. The child moves itself through
+that descriptor before exec. `HANZO_JOB_CGROUP_PROCS` can select a delegated
+subgroup under `/sys/fs/cgroup`. The defaults are `research.slice/jobs` and
+`hanzo-build.slice/jobs`, in that order. If delegation is absent or revoked,
+CPU affinity, nice and idle I/O still apply. This creates no idle runner or
+resource reservation.
+
 `node.capacity` in `hanzod.json` (`daemon/src/capacity.rs`) says how much of the machine the
 schedulers may use: `{"gpu": bool, "cpus": N, "memory_gib": N, "windows": [{"days":
 "mon-fri"|"sat,sun"|"daily"|"fri-mon", "from": "22:00", "to": "07:00", "gpu"|"cpus"|"memory_gib"}]}`.
@@ -343,6 +374,21 @@ enable-linger` for the user; a `hanzo-vm` that takes `--net tap=,mac=,ip=,gw=[,d
 They run the real `mke2fs`, `posix_fallocate`, `sh -n` and `nft -c` (in a user and network namespace),
 a real TLS probe, and a runner function in place of `systemctl`, `systemd-run`, `kubectl` and `hanzo`.
 
+## Restarting hanzod under a running cluster
+
+hanzod can restart while the cluster VM, SQL and KV run on.
+
+- **The VM has its own service.** `hanzod guest` runs the VM that `HANZO_K3S_VM_*` names and nothing else,
+  under the supervisor hanzod itself uses. `service::render_linux_vm_systemd_unit` renders its unit,
+  `hanzo-vm-k3s.service`: the user and confinement of `hanzo.service`, no `PartOf=` or `BindsTo=`, the
+  variables in `~/.config/hanzo/hanzo-vm-k3s.env`. On such a host `hanzo.service` carries `HANZO_K3S_VM=0` and
+  none of the others. The disk lock keeps a second VM off the same disk. Moving a VM that hanzod runs
+  as its child stops it once.
+- **An engine stays writable inside its lease.** The hook writes the lease it was last authorized for (epoch,
+  end, boot id) to `<fence file>.lease`. A hook that starts on the same boot, holds the same epoch and finds the
+  lease unexpired leaves the engine as it is until that lease ends; anything else fences it at start. A fence
+  removes the file.
+
 ## Node IAM
 
 `daemon/src/auth.rs` checks IAM discovery, the unique signing key named by the JWS,
@@ -406,7 +452,12 @@ primary fenced at the lease epoch, and for no more than five minutes from the fi
 (a working probe restarts the count). Past either, the renewal is withheld and the engine fenced,
 so a process that answers where the server should be, or a certificate left broken, pins nothing.
 The reason is in the hanzod log (`hanzod ha pg probe misconfigured`). Fix the certificate or the
-CA; the next probe recovers.
+CA. The next probe recovers.
+
+When a current writer fails verification, the elector runs its configured demotion hook before
+reporting the withheld renewal to the ledger. It retains the elector lock during that transition.
+A blocked ledger head read consumes at most one renewal interval and a single reporting slot.
+A timed-out read cannot start an append. Once a durable block write begins it must settle.
 
 `HANZO_HA_PG_ADDR` is the address standbys dial: an IP and a port (`10.0.0.57:5432`,
 `[2001:db8::1]:5432`), parsed whole; a name or anything else stops hanzod starting. The hook
@@ -457,7 +508,7 @@ refused; the run stops if anything of it remains. It grants `ALTER SYSTEM` on `d
 with a certificate, or with a password under `require_auth=scram-sha-256` (libpq 16) written in the template. The
 follow template carries no `password` and no fixed `hostaddr`. Not run against a live Postgres. A mark of `u64::MAX` is never exceeded; the re-seed of
 that member ends with removing `reseed_above` from its fence file, hanzod stopped. `/position` also
-carries `timeline` (the newest timeline in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
+carries `timeline` (on a primary, of the segment it writes; on a standby, the newest in `pg_wal`, read with `pg_ls_waldir()`, so the hook's role
 needs it) and `fenced_epoch`. A promote clears the mark. `ha::promoter::eligible` ranks members by
 timeline then position, and a member that is not `reseeded`, does not say, or is a primary fenced
 below the lease epoch never promotes and is not counted as ahead. A hook that does not report
@@ -689,7 +740,8 @@ A member acknowledges nothing it has not first made durable.
   another's revision, without its own moving, for a lease timeout is not elected either (`electable`);
   a heartbeat that has not yet reported a commit is not staying behind. When every member is passed over
   all stay electable. Members see these runs at different moments, so they can disagree for a lease
-  timeout about who leads; terms and the quorum decide what commits. `last_sync_error` and `sync_failures`
+  timeout about who leads; terms and the quorum decide what commits. The member passed over is not told, so a
+  member never names itself while a majority names another (`elect`, from the writer each heartbeat carries). `last_sync_error` and `sync_failures`
   on the health and metrics ports say why a member could not take the role.
 - **A batch through `quasar_zap` is not atomic.** Items before a failure are committed; the reply is
   `ok:false` with their results and the `OUTCOME_UNKNOWN` text.
