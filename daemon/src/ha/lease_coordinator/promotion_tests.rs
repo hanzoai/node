@@ -280,7 +280,7 @@ async fn an_early_writer_tick_waits_only_until_the_original_renewal_boundary() {
 }
 
 #[tokio::test]
-async fn stalled_position_publication_is_bounded_and_charged_to_renewal() {
+async fn stalled_position_publication_is_bounded_and_cannot_delay_renewal() {
     let (t, t0) = trio((100, 100, 99)).await;
     let el = &t.a.elector;
     let mut policy = el.current_policy();
@@ -294,13 +294,22 @@ async fn stalled_position_publication_is_bounded_and_charged_to_renewal() {
     let deadline_ms = t.a.eng.lock().unwrap().last_deadline_ms.unwrap();
     assert!(UNIX_EPOCH + Duration::from_millis(deadline_ms) <= expiry);
     assert!(deadline_ms > 0);
-    // No advisory position reached quorum. The next delayed publication
-    // uses the last 100ms of slack above the required commit margin.
-    let near = expiry - COMMIT_MARGIN - Duration::from_millis(100);
+    // A 2s advisory budget would consume the last second above the margin.
+    policy.renew_interval_ms = 4_000;
+    el.apply_policy(&policy);
+    let near = expiry - COMMIT_MARGIN - s(1);
     let d = el.reconcile(&t.store, near).await;
+    assert_eq!((d.outcome, d.authorized), (Outcome::Renewed, true), "{d:?}");
+    let renewed = lease_of(&t.store).await;
+    assert_eq!(renewed.epoch, lease.epoch);
+    assert!(renewed.expiry().unwrap() > expiry);
+
+    // The original commit margin still fences a late writer.
+    t.a.eng.lock().unwrap().position_delay = None;
+    let d = el.reconcile(&t.store, renewed.expiry().unwrap() - COMMIT_MARGIN).await;
     assert_eq!(d.outcome, Outcome::Withheld, "{d:?}");
     assert!(!d.authorized);
-    assert_eq!(lease_of(&t.store).await, lease);
+    assert_eq!(lease_of(&t.store).await, renewed);
 }
 
 #[tokio::test]
@@ -748,8 +757,8 @@ async fn a_position_reply_crossing_the_blind_hold_deadline_cannot_renew() {
     let since = now - BLIND_HOLD + Duration::from_millis(100);
     el.state.lock().await.blind_since = Some((before.epoch, since));
     t.a.eng.lock().unwrap().position_delay = Some(Duration::from_millis(200));
-    // Enter after advisory publication so only the confirmation is delayed.
-    let d = el.reconcile_core(&t.store, now, el.runtime_policy()).await;
+    // The confirmation still precedes renewal even though publication follows it.
+    let d = el.reconcile(&t.store, now).await;
     assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{d:?}");
     assert!(d.detail.contains("longer than the lease is held unverified"));
     assert_eq!(lease_of(&t.store).await, before);

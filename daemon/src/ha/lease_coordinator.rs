@@ -1244,8 +1244,7 @@ impl Elector {
     }
 
     /// One step of the loop, started at `now`. Never creates a missing lease.
-    /// With an engine hook configured the step also publishes this node's
-    /// position before deciding and fences or keeps alive the engine after.
+    /// Publish before election, but renew and fence an existing holder first.
     pub async fn reconcile(&self, backend: &Arc<dyn StorageBackend>, now: SystemTime) -> Decision {
         let policy = self.runtime_policy();
         if !policy.enabled {
@@ -1257,36 +1256,39 @@ impl Elector {
         }
         let start = Instant::now();
         let hook = self.hook();
-        if let Some(hook) = &hook {
-            // Position is advisory, but election must still use only fresh records.
-            // Keep publication ahead of eligibility, with one budget across hook,
-            // quorum read and CAS. A late write retains its original timestamp.
-            let budget = (policy.renew_interval / 2).min(Duration::from_secs(2));
+        // Only takeover needs our position to decide. A stalled hook or
+        // position write must not spend the holder's last renewal window.
+        let deadline = start + (policy.renew_interval / 2).min(Duration::from_secs(2));
+        let mut position = hook.as_ref().map(|hook| async move {
+            if Instant::now() >= deadline {
+                return;
+            }
             let mut phase = "position-hook";
             self.mark_phase(phase);
-            let deadline = start + budget;
             let publication = self.publish_position(backend, hook, now, deadline, &mut phase);
             if tokio::time::timeout_at(deadline, publication).await.is_err() {
                 self.report_phase(phase, "publication timed out", start);
             }
-        }
-        let core = Instant::now();
-        let mut d = self.reconcile_core(backend, now + start.elapsed(), policy).await;
+        });
+        let mut d = self.reconcile_core(backend, now, policy, start, &mut position).await;
         if matches!(d.outcome, Outcome::QuorumLost | Outcome::Lost | Outcome::Withheld)
-            || core.elapsed() >= policy.renew_interval
+            || start.elapsed() >= policy.renew_interval
         {
-            self.report_phase("reconcile", &format!("{:?} {}", d.outcome, d.detail), core);
+            self.report_phase("reconcile", &format!("{:?} {}", d.outcome, d.detail), start);
         }
-        if let Some(hook) = hook.filter(|_| policy.fencing) {
+        if let Some(hook) = hook.as_ref().filter(|_| policy.fencing) {
             let began = Instant::now();
             let remaining = d.lease.as_ref().and_then(HaWriterLease::expiry)
                 .and_then(|expiry| expiry.duration_since(now + start.elapsed()).ok())
                 .unwrap_or_default();
             self.mark_phase("fence-hook");
-            self.fence(&hook, &d, remaining.min(policy.lease_ttl)).await;
+            self.fence(hook, &d, remaining.min(policy.lease_ttl)).await;
             if began.elapsed() >= policy.renew_interval {
                 self.report_phase("fence", "slow hook", began);
             }
+        }
+        if let Some(report) = position {
+            report.await;
         }
         if d.authorized && d.lease.as_ref().is_some_and(|l| l.is_expired(now + start.elapsed())) {
             self.report_phase("reconcile", "lease expired before completion", start);
@@ -1578,8 +1580,9 @@ impl Elector {
         backend: &Arc<dyn StorageBackend>,
         now: SystemTime,
         policy: RuntimePolicy,
+        began: Instant,
+        position: &mut Option<impl Future<Output = ()>>,
     ) -> Decision {
-        let began = Instant::now();
         let clock = || now + began.elapsed();
         self.mark_phase("lease-read");
         let (mut st, record) = match self.read_locked(backend).await {
@@ -1782,6 +1785,11 @@ impl Elector {
             return kept;
         }
 
+        // An election needs a fresh position. Consume the same one-shot
+        // report, with its original timestamp and deadline, before eligibility.
+        if let Some(report) = position.take() {
+            report.await;
+        }
         let sent = clock();
         self.mark_phase("writer-probe");
         let verdict = self.verify_local().await;
