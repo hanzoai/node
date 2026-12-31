@@ -2,7 +2,7 @@
 
 Quasar readiness requires quorum, a writer and a successful local writer sync. After failed replication, a writer stays unready until a batch commits. On /v1/ha/health, leases_ready reports current local observations for every enabled service. A follower observes the lease and cannot verify the remote database state. Lease operations read role status without measuring disk usage.
 
-Quasar flushes replies through one writer per peer. Dial, lock and request share a deadline. Only a verified snapshot header extends it. A failed flush closes the stream without replaying accepted writes.
+Quasar flushes replies through one writer per connection. Dial, lock and request share a deadline. Only a verified snapshot acknowledgment extends it. A failed flush closes the stream without replaying accepted writes. Sync encodes directly into the response and decodes the nested snapshot from a borrowed slice. Large transfers use blocking workers for record conversion.
 
 Quasar compaction visits the keys touched through the boundary and retains the boundary revision for replay. ZAPDB deletes the obsolete log prefix in the same batch as the floor changes, using the installed database’s compact revision even after a snapshot replacement. Watches, lease changes and peer comparisons seek actual revisions. A gap in an append suffix requires a snapshot. Peer repair and sync pin the ZAPDB floor and memory index between commits, then read values outside both locks. Missing or inconsistent floor records stop the transfer. Replay validates the retained revision keys against their payloads and skips obsolete history below the floor.
 

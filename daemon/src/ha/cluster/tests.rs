@@ -2509,7 +2509,7 @@ async fn a_pushed_snapshot_with_a_key_the_log_cannot_hold_is_refused_and_changes
     floor.compact_revision = 2;
     floor.floor_entries = vec![tail(5, 1, "", "x")];
     let frame = b
-        .handle_install_snapshot(&encode_snapshot_payload(&floor))
+        .handle_install_snapshot(encode_snapshot_payload(&floor))
         .await;
     let r = decode_append_resp(&frame.payload).unwrap();
     assert!(!r.ok && r.err_msg.contains("key"), "{r:?}");

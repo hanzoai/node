@@ -58,6 +58,8 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, OwnedMutexG
 use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+mod snapshot;
+
 pub const HEALTH_KEY: &str = "/registry/health";
 pub const HEALTH_VAL: &[u8] = br#"{"health":"true"}"#;
 /// Consensus-replicated live Quasar cluster membership (`Vec<PeerInfo>` JSON).
@@ -3565,41 +3567,6 @@ impl QuasarBackend {
         self.store.install_snapshot_async(snap).await
     }
 
-    async fn sync_rpc(
-        &self,
-        peer_addr: &str,
-        from_rev: i64,
-        force_snapshot: bool,
-        timeout: Duration,
-    ) -> Result<SyncResp, BackendError> {
-        let resp_frame = self
-            .transport
-            .call(
-                peer_addr,
-                MSG_SYNC_REQ,
-                encode_sync_req(&SyncReq {
-                    from_rev,
-                    force_snapshot,
-                }),
-                timeout,
-            )
-            .await
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::TimedOut {
-                    BackendError::NoLeader
-                } else {
-                    BackendError::Internal(format!("quasar sync rpc: {e}"))
-                }
-            })?;
-        if resp_frame.msg_type != MSG_SYNC_RESP {
-            return Err(BackendError::Internal(
-                "quasar: unexpected sync response frame type".into(),
-            ));
-        }
-        decode_sync_resp(&resp_frame.payload)
-            .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))
-    }
-
     // Election allows a lagging member one lease to catch up. A writer
     // cannot use that grace to extend a log behind a live member's tip.
     fn ready_to_claim(&self, st: &ClusterState) -> bool {
@@ -5253,7 +5220,7 @@ impl QuasarBackend {
         match req.msg_type {
             MSG_HEARTBEAT_REQ => self.handle_heartbeat(&req.payload).await,
             MSG_APPEND_REQ => self.handle_append(&req.payload).await,
-            MSG_SNAPSHOT => self.handle_install_snapshot(&req.payload).await,
+            MSG_SNAPSHOT => self.handle_install_snapshot(req.payload).await,
             MSG_SYNC_REQ => self.handle_sync(&req.payload).await,
             MSG_FORWARD_WRITE_REQ => self.handle_forward_write(&req.payload).await,
             MSG_READ_INDEX_REQ => self.handle_read_index(),
@@ -5741,166 +5708,6 @@ impl QuasarBackend {
                 revision: self.store.current_revision(),
                 ..Default::default()
             }),
-        }
-    }
-
-    async fn handle_install_snapshot(&self, payload: &[u8]) -> ZapFrame {
-        if self.bft.is_some() {
-            return ZapFrame {
-                msg_type: MSG_APPEND_RESP,
-                flags: 0,
-                req_id: 0,
-                payload: encode_append_resp(&AppendResp {
-                    err_msg: "quasar-bft: uncertified snapshot forbidden; QuorumCert required"
-                        .into(),
-                    ..Default::default()
-                }),
-            };
-        }
-        let snap = match decode_snapshot_payload(payload) {
-            Ok(s) => s,
-            Err(e) => {
-                return ZapFrame {
-                    msg_type: MSG_APPEND_RESP,
-                    flags: 0,
-                    req_id: 0,
-                    payload: encode_append_resp(&AppendResp {
-                        err_msg: e.to_string(),
-                        ..Default::default()
-                    }),
-                };
-            }
-        };
-
-        if !snapshot_within(&snap) {
-            return refusal("quasar: snapshot carries a record from a later term than its own");
-        }
-        if !snapshot_fits(&snap) {
-            return refusal("quasar: invalid snapshot key or log revision");
-        }
-        let local_term = match self.follow(snap.term, None).await {
-            Ok(Grant::Granted(t)) => t,
-            Ok(Grant::Stale(t)) => {
-                return ZapFrame {
-                    msg_type: MSG_APPEND_RESP,
-                    flags: 0,
-                    req_id: 0,
-                    payload: encode_append_resp(&AppendResp {
-                        stale_term: true,
-                        term: t,
-                        revision: self.store.current_revision(),
-                        ..Default::default()
-                    }),
-                }
-            }
-            Err(e) => {
-                return ZapFrame {
-                    msg_type: MSG_APPEND_RESP,
-                    flags: 0,
-                    req_id: 0,
-                    payload: encode_append_resp(&AppendResp {
-                        term: self.state.read().unwrap().term,
-                        revision: self.store.current_revision(),
-                        err_msg: e.to_string(),
-                        ..Default::default()
-                    }),
-                }
-            }
-        };
-
-        let _sync_guard = self.sync_mu.lock().await;
-        // A pushed snapshot may only move this replica forward. One that is
-        // behind, or that forks at the same revision, comes from a writer that
-        // lacks entries this replica holds; installing it would erase them.
-        let (_, held_rev, held_term, _) = self.store.meta();
-        if snap.current_revision < held_rev
-            || (snap.current_revision == held_rev
-                && held_rev > 0
-                && snap.last_entry_term != held_term)
-        {
-            return ZapFrame {
-                msg_type: MSG_APPEND_RESP,
-                flags: 0,
-                req_id: 0,
-                payload: encode_append_resp(&AppendResp {
-                    term: local_term,
-                    revision: held_rev,
-                    err_msg: "snapshot would erase committed entries".into(),
-                    ..Default::default()
-                }),
-            };
-        }
-        match self.store.install_snapshot_async(snap).await {
-            Ok(true) => {}
-            // A commit landed between the check above and the install.
-            Ok(false) => {
-                return ZapFrame {
-                    msg_type: MSG_APPEND_RESP,
-                    flags: 0,
-                    req_id: 0,
-                    payload: encode_append_resp(&AppendResp {
-                        term: local_term,
-                        revision: self.store.current_revision(),
-                        err_msg: "snapshot would erase committed entries".into(),
-                        ..Default::default()
-                    }),
-                };
-            }
-            Err(e) => {
-                return ZapFrame {
-                    msg_type: MSG_APPEND_RESP,
-                    flags: 0,
-                    req_id: 0,
-                    payload: encode_append_resp(&AppendResp {
-                        err_msg: e.to_string(),
-                        ..Default::default()
-                    }),
-                };
-            }
-        }
-
-        ZapFrame {
-            msg_type: MSG_APPEND_RESP,
-            flags: 0,
-            req_id: 0,
-            payload: encode_append_resp(&AppendResp {
-                ok: true,
-                term: local_term,
-                revision: self.store.current_revision(),
-                ..Default::default()
-            }),
-        }
-    }
-
-    async fn handle_sync(self: &Arc<Self>, payload: &[u8]) -> ZapFrame {
-        let req = match decode_sync_req(payload) {
-            Ok(r) => r,
-            Err(_) => {
-                return ZapFrame {
-                    msg_type: MSG_SYNC_RESP,
-                    flags: 0,
-                    req_id: 0,
-                    payload: encode_sync_resp(&SyncResp::default()),
-                };
-            }
-        };
-        let store = Arc::clone(&self.store);
-        let Ok(Ok(mut resp)) = tokio::task::spawn_blocking(move || {
-            store.sync_payload(req.from_rev, req.force_snapshot)
-        })
-        .await
-        else {
-            return refusal("quasar: synchronization data unavailable");
-        };
-        let term = self.state.read().unwrap().term;
-        if term > resp.term {
-            resp.term = term;
-        }
-        ZapFrame {
-            msg_type: MSG_SYNC_RESP,
-            flags: 0,
-            req_id: 0,
-            payload: encode_sync_resp(&resp),
         }
     }
 

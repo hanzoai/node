@@ -553,6 +553,10 @@ impl<'a> BinReader<'a> {
     }
 
     pub fn opt_bytes(&mut self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.opt_slice()?.map(<[u8]>::to_vec))
+    }
+
+    fn opt_slice(&mut self) -> io::Result<Option<&'a [u8]>> {
         let n = self.u32()?;
         if n == 0xffff_ffff {
             return Ok(None);
@@ -561,7 +565,7 @@ impl<'a> BinReader<'a> {
         if self.off.saturating_add(n) > self.b.len() {
             return Err(Self::short());
         }
-        let out = self.b[self.off..self.off + n].to_vec();
+        let out = &self.b[self.off..self.off + n];
         self.off += n;
         Ok(Some(out))
     }
@@ -582,6 +586,10 @@ pub struct WalRecord {
     pub key: String,
     pub value: Option<Vec<u8>>,
     pub compact_revision: i64,
+}
+
+fn entry_size(rec: &WalRecord) -> usize {
+    49 + rec.key.len() + rec.value.as_ref().map_or(0, Vec::len)
 }
 
 pub fn write_entry_payload(w: &mut BinWriter, rec: &WalRecord) {
@@ -663,7 +671,7 @@ pub fn encode_wal_record_frame_into(rec: &WalRecord, dst: &mut Vec<u8>) -> io::R
     let est_payload = if msg_type == MSG_COMPACT {
         24
     } else {
-        49 + rec.key.len() + rec.value.as_ref().map_or(0, Vec::len)
+        entry_size(rec)
     };
     dst.reserve(ZAP_HEADER_SIZE + est_payload);
     dst.extend_from_slice(&[0u8; ZAP_HEADER_SIZE]);
@@ -782,49 +790,10 @@ pub struct SnapshotData {
     pub log_entries: Vec<WalRecord>,
 }
 
-pub fn encode_snapshot_payload(snap: &SnapshotData) -> Vec<u8> {
-    let mut w =
-        BinWriter::with_capacity(64 + (snap.floor_entries.len() + snap.log_entries.len()) * 64);
-    w.u64(snap.term);
-    w.i64(snap.compact_revision);
-    w.i64(snap.current_revision);
-    w.u64(snap.last_entry_term);
-    w.u32(snap.floor_entries.len() as u32);
-    for rec in &snap.floor_entries {
-        write_entry_payload(&mut w, rec);
-    }
-    w.u32(snap.log_entries.len() as u32);
-    for rec in &snap.log_entries {
-        write_entry_payload(&mut w, rec);
-    }
-    w.buf
-}
-
-pub fn decode_snapshot_payload(payload: &[u8]) -> io::Result<SnapshotData> {
-    let mut r = BinReader::new(payload);
-    let term = r.u64()?;
-    let compact_revision = r.i64()?;
-    let current_revision = r.i64()?;
-    let last_entry_term = r.u64()?;
-    let floor_count = r.u32()? as usize;
-    let mut floor_entries = Vec::with_capacity(floor_count.min(1 << 20));
-    for _ in 0..floor_count {
-        floor_entries.push(read_entry_payload(&mut r)?);
-    }
-    let log_count = r.u32()? as usize;
-    let mut log_entries = Vec::with_capacity(log_count.min(1 << 20));
-    for _ in 0..log_count {
-        log_entries.push(read_entry_payload(&mut r)?);
-    }
-    Ok(SnapshotData {
-        term,
-        compact_revision,
-        current_revision,
-        last_entry_term,
-        floor_entries,
-        log_entries,
-    })
-}
+mod snapshot;
+pub use snapshot::{
+    decode_snapshot_payload, decode_sync_resp, encode_snapshot_payload, encode_sync_resp,
+};
 
 // ── Peer RPC Payloads ────────────────────────────────────────────────────────
 
@@ -1006,64 +975,6 @@ pub struct SyncResp {
     pub is_snapshot: bool,
     pub snapshot: Option<SnapshotData>,
     pub entries: Vec<WalRecord>,
-}
-
-pub fn encode_sync_resp(resp: &SyncResp) -> Vec<u8> {
-    if resp.is_snapshot {
-        if let Some(snap) = &resp.snapshot {
-            let snap_bytes = encode_snapshot_payload(snap);
-            let mut w = BinWriter::with_capacity(32 + snap_bytes.len());
-            w.u64(resp.term);
-            w.i64(resp.compact_revision);
-            w.i64(resp.current_revision);
-            w.bool(true);
-            w.opt_bytes(Some(&snap_bytes));
-            return w.buf;
-        }
-    }
-    let mut w = BinWriter::with_capacity(32 + resp.entries.len() * 64);
-    w.u64(resp.term);
-    w.i64(resp.compact_revision);
-    w.i64(resp.current_revision);
-    w.bool(false);
-    w.u32(resp.entries.len() as u32);
-    for rec in &resp.entries {
-        write_entry_payload(&mut w, rec);
-    }
-    w.buf
-}
-
-pub fn decode_sync_resp(b: &[u8]) -> io::Result<SyncResp> {
-    let mut r = BinReader::new(b);
-    let term = r.u64()?;
-    let compact_revision = r.i64()?;
-    let current_revision = r.i64()?;
-    let is_snapshot = r.bool()?;
-    if is_snapshot {
-        let snap_bytes = r.opt_bytes()?.unwrap_or_default();
-        let snap = decode_snapshot_payload(&snap_bytes)?;
-        return Ok(SyncResp {
-            term,
-            compact_revision,
-            current_revision,
-            is_snapshot: true,
-            snapshot: Some(snap),
-            entries: Vec::new(),
-        });
-    }
-    let cnt = r.u32()? as usize;
-    let mut entries = Vec::with_capacity(cnt.min(1 << 20));
-    for _ in 0..cnt {
-        entries.push(read_entry_payload(&mut r)?);
-    }
-    Ok(SyncResp {
-        term,
-        compact_revision,
-        current_revision,
-        is_snapshot: false,
-        snapshot: None,
-        entries,
-    })
 }
 
 #[derive(Debug, Clone, Default)]
