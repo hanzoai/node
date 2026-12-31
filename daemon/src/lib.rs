@@ -94,7 +94,6 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use hanzo_zap as zap;
 
@@ -172,6 +171,14 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 }
             };
             rt.block_on(async move {
+                let addr = format!("127.0.0.1:{listen_port}");
+                let control = match socket::reserve_http(&addr).await {
+                    Ok(socket) => socket,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
                 let sock = match socket::bind().await {
                     Ok(sock) => sock,
                     Err(e) => {
@@ -362,7 +369,6 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
                     .unwrap_or_else(|| SIGNIN_ORIGIN.into());
-                let addr = format!("127.0.0.1:{listen_port}");
                 let events_bus = events::StateBus::start(
                     addr.clone(),
                     engine.clone(),
@@ -413,14 +419,14 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 };
                 storage_core.spawn_watcher();
                 sync_core.spawn_background();
-                match TcpListener::bind(&addr).await {
+                match control.listen(1024) {
                     Ok(l) => {
                         tokio::spawn(http::serve(l, d.clone()));
                         RUNNING.store(true, Ordering::SeqCst);
                         let _ = ready_tx.send(Ok(()));
                     }
                     Err(e) => {
-                        let _ = ready_tx.send(Err(format!("bind {addr}: {e}")));
+                        let _ = ready_tx.send(Err(format!("listen {addr}: {e}")));
                         return;
                     }
                 }

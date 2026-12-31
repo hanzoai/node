@@ -22,6 +22,28 @@ use tokio::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(not(unix))]
 use tokio::net::{TcpListener as Listener, TcpStream as Stream};
 
+/// Reserve the configured control address before opening any local state.
+/// Listen only once the daemon is ready to handle requests.
+pub(crate) async fn reserve_http(addr: &str) -> io::Result<tokio::net::TcpSocket> {
+    use tokio::net::{lookup_host, TcpSocket};
+
+    let addr = lookup_host(addr)
+        .await?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no control address"))?;
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr).map_err(|e| {
+        io::Error::new(e.kind(), format!("cannot bind control address {addr}: {e}"))
+    })?;
+    Ok(socket)
+}
+
 /// One resident per brand and Linux network namespace, even across users,
 /// private home directories and different HTTP ports. The kernel drops the
 /// abstract address on exit, including a crash. No PID files or polling.
@@ -366,6 +388,22 @@ async fn session(mut conn: Stream, head: [u8; 4 + zap::HEADER], d: Arc<Daemon>) 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn control_port_is_reserved_without_advertising_readiness() {
+        let control = reserve_http("127.0.0.1:0").await.unwrap();
+        let addr = control.local_addr().unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+
+        let listener = control.listen(8).unwrap();
+        let duplicate = reserve_http(&addr.to_string()).await.err().unwrap();
+        assert_eq!(duplicate.kind(), io::ErrorKind::AddrInUse);
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (_, peer) = listener.accept().await.unwrap();
+        assert_eq!(client.local_addr().unwrap(), peer);
+        drop(listener);
+        drop(reserve_http(&addr.to_string()).await.unwrap());
+    }
 
     #[test]
     fn single_daemon_lock_rejects_second_holder_and_releases_on_drop() {

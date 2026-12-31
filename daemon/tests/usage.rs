@@ -4,6 +4,13 @@ use std::time::Duration;
 use tokio::process::Command;
 
 async fn run_args(args: &[&str]) -> (Option<i32>, String, String) {
+    run_at(args, None).await
+}
+
+async fn run_at(
+    args: &[&str],
+    addr: Option<std::net::SocketAddr>,
+) -> (Option<i32>, String, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_hanzod"));
     cmd.args(args)
@@ -12,6 +19,9 @@ async fn run_args(args: &[&str]) -> (Option<i32>, String, String) {
         .env("HANZO_HA_ENABLED", "0")
         .env("HANZO_DATA_DIR", dir.path())
         .kill_on_drop(true);
+    if let Some(addr) = addr {
+        cmd.env("HANZOD_HTTP_ADDR", addr.to_string());
+    }
     let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
         .await
         .expect("command started the resident daemon")
@@ -42,7 +52,18 @@ async fn one_resident_across_data_directories() {
     }
     assert_eq!(run_args(&["--version"]).await.0, Some(0));
     drop(owner);
-    UnixDatagram::bind_addr(&addr).expect("address released on close");
+
+    // The incumbent may own only the control listener. The rejected child
+    // must neither leave a socket or ledger behind nor retain the claim.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = listener.local_addr().unwrap();
+    let (code, _, err) = run_at(&[], Some(http)).await;
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains(&format!("cannot bind control address {http}")),
+        "{err}"
+    );
+    UnixDatagram::bind_addr(&addr).expect("address released on rejection");
 }
 
 #[tokio::test]

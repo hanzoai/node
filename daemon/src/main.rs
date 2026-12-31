@@ -117,7 +117,6 @@ mod zt;
 
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use hanzo_zap as zap;
@@ -656,6 +655,8 @@ async fn ha_serve_only() -> std::io::Result<()> {
 }
 
 async fn run() -> std::io::Result<()> {
+    let http = paths::resolve_http_addr(&config());
+    let control = socket::reserve_http(&http).await?;
     let sock = socket::bind().await?;
     let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
@@ -859,7 +860,6 @@ async fn run() -> std::io::Result<()> {
         .and_then(|v| v.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| SIGNIN_ORIGIN.into());
-    let http = paths::resolve_http_addr(&config());
     let events_bus =
         events::StateBus::start(http.clone(), engine.clone(), Some(mesh_fabric.clone()));
     let zt_handle = zt::maybe_spawn(&config(), Some(events_bus.notifier()));
@@ -879,27 +879,7 @@ async fn run() -> std::io::Result<()> {
         si_at_home: Some(si_at_home),
     });
 
-    let http_listener = match TcpListener::bind(&http).await {
-        Ok(l) => Some(l),
-        Err(e) => {
-            // On Windows `socket::bind` uses an ephemeral TCP loopback port, so
-            // `http_addr` (127.0.0.1:3690) IS the single-instance lock: if another
-            // hanzod already holds it, exit cleanly instead of leaking a zombie.
-            #[cfg(not(unix))]
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    format!("another hanzod is already serving {http}: {e}"),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                eprintln!("hanzod: {http}: {e}; serving the socket only");
-                None
-            }
-        }
-    };
-
+    let http_listener = control.listen(1024)?;
     let pidfile = paths::data().join("hanzod.pid");
     std::fs::write(&pidfile, std::process::id().to_string())?;
     tokio::spawn(socket::serve(sock, d.clone()));
@@ -927,9 +907,7 @@ async fn run() -> std::io::Result<()> {
             None
         }
     };
-    if let Some(l) = http_listener {
-        tokio::spawn(http::serve(l, d.clone()));
-    }
+    tokio::spawn(http::serve(http_listener, d.clone()));
     let _ = mesh_fabric.spawn_background().await;
     let (rns_lan_handle, zt_browser_proxy_handle) = match rns_router {
         Some(router) => {
