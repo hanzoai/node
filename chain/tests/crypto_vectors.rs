@@ -4,7 +4,7 @@
 //! Shared normative cross-client cryptographic test vectors (Go / Rust / C++).
 //!
 //! Reads the byte-identical `normative_crypto_vectors.json` verified by Go
-//! (`luxfi/consensus/validator/pop`), C++ (`luxcpp/crypto` and `lux-cpp/node`),
+//! (`lux.network/consensus/validator/pop`), C++ (`luxcpp/crypto` and `lux-cpp/node`),
 //! and proves `hanzo-chain` + `lux-node` + `lux-consensus` agree byte-for-byte on:
 //!   1. `NODE_ID_V1` derivation (LP-10602 / LP-10603)
 //!   2. LP-10603 BLS12-381 chain-scoped PoP + legacy V1 registration PoP

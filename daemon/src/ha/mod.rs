@@ -11,6 +11,7 @@ mod bft_tests;
 mod chaos_tests;
 pub mod backend;
 pub mod cluster;
+pub mod embedded_kv;
 pub mod hardstate;
 pub mod hooks;
 pub mod quasar_tree;
@@ -35,6 +36,7 @@ pub mod zap;
 
 use crate::ha::backend::{BackendError, BackendKind, BackendStatus, StorageBackend};
 use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend, QuasarPeerTlsConfig};
+use crate::ha::embedded_kv::{EmbeddedKvEngine, EmbeddedKvRespHandle};
 use crate::ha::quasar_tree::QuasarTree;
 use crate::ha::metrics::{is_metrics_addr_disabled, HaServerHandle};
 use crate::ha::lease_coordinator::{
@@ -95,6 +97,11 @@ pub struct HaConfig {
     pub lease_tls: QuasarZapTlsConfig,
     /// Optional Bearer token file (`HANZO_HA_LEASE_TOKEN_FILE`) authorizing lease writes.
     pub lease_token_file: Option<PathBuf>,
+    /// Optional wire-compatible RESP2/RESP3 TCP listener (`HANZOD_EMBEDDED_KV_ADDR`, e.g.
+    /// `127.0.0.1:6381`) backed by `hanzod`'s embedded Quasar-replicated ZapDB KV.
+    pub embedded_kv_addr: Option<String>,
+    /// Optional shared secret (`HANZOD_KV_PASSWORD`) enforced by `AUTH` on embedded KV.
+    pub embedded_kv_password: Option<String>,
     /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65`) config for the
     /// `:2380` Quasar consensus peer mesh (`HANZO_HA_PEER_REQUIRE_TLS` /
     /// `HANZO_HA_PEER_TLS_{CERT,KEY,CA,SERVER_NAME}` or `quasar://...?tls=true`).
@@ -235,6 +242,7 @@ impl HaConfig {
                 "adapter": cfg.adapter,
                 "bootstrap_zap_socket": cfg.bootstrap_zap_socket,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
+                "embedded_kv_addr": cfg.embedded_kv_addr,
                 "quasar_zap_tls_mtls": cfg.quasar_zap_tls.is_enabled(),
                 "quasar_peer_tls_mtls": cfg.peer_tls.is_enabled(),
                 "sync_writes": cfg.client_endpoint().contains("sync=true"),
@@ -531,6 +539,15 @@ impl HaConfig {
         };
         let lease_token_file = str_opt(&["HANZO_HA_LEASE_TOKEN_FILE"], "lease_token_file")
             .map(PathBuf::from);
+        let embedded_kv_addr = str_opt(
+            &["HANZOD_EMBEDDED_KV_ADDR", "HANZO_HA_EMBEDDED_KV_ADDR"],
+            "embedded_kv_addr",
+        )
+        .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
+        let embedded_kv_password = str_opt(
+            &["HANZOD_KV_PASSWORD", "HANZO_HA_EMBEDDED_KV_PASSWORD"],
+            "embedded_kv_password",
+        );
         if lease_tls_listen.is_some()
             && (lease_tls.cert_path.is_none()
                 || lease_tls.key_path.is_none()
@@ -773,6 +790,8 @@ impl HaConfig {
             lease_tls_listen,
             lease_tls,
             lease_token_file,
+            embedded_kv_addr,
+            embedded_kv_password,
             peer_tls,
             data_dir,
             quasar_listen,
@@ -866,6 +885,7 @@ struct RunningHa {
     server: HaServerHandle,
     quasar_zap_server: Option<QuasarZapServerHandle>,
     lease_tls_server: Option<LeaseTlsServerHandle>,
+    embedded_kv_resp: Option<EmbeddedKvRespHandle>,
     lease_coord: Option<Arc<LeaseCoordinatorHandle>>,
     upgrade_coord: Option<Arc<ClusterUpgradeHandle>>,
     #[allow(dead_code)]
@@ -895,6 +915,7 @@ pub struct Ha {
     status_probe: Arc<AsyncMutex<()>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
+    embedded_kv_ref: StdMutex<Option<SocketAddr>>,
     coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
@@ -966,6 +987,7 @@ impl Ha {
             status_probe: Arc::new(AsyncMutex::new(())),
             quasar_zap_ref: StdMutex::new(None),
             lease_tls_ref: StdMutex::new(None),
+            embedded_kv_ref: StdMutex::new(None),
             coord_ref: StdMutex::new(None),
             upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
@@ -1153,7 +1175,9 @@ impl Ha {
         let bootstrap_tls = self.cfg.bootstrap_zap_tls_dir.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
         let quasar_zap_listen = self.cfg.quasar_zap_listen.clone();
-        let quasar_zap_cfg = QuasarZapServerConfig {
+        let embedded_kv_addr = self.cfg.embedded_kv_addr.clone();
+        let embedded_kv_password = self.cfg.embedded_kv_password.clone();
+        let mut quasar_zap_cfg = QuasarZapServerConfig {
             node_id: self.cfg.node_id.clone(),
             chain_id: self.cfg.quasar_zap_chain_id,
             tls: self.cfg.quasar_zap_tls.clone(),
@@ -1164,6 +1188,7 @@ impl Ha {
                 .map(|s| s.as_bytes().to_vec()),
             chain_rpc: self.chain_rpc_slot.clone(),
             rns_router: self.rns_router_slot.clone(),
+            embedded_kv_password: embedded_kv_password.clone(),
             ..Default::default()
         };
 
@@ -1180,6 +1205,7 @@ impl Ha {
                 HaServerHandle,
                 Option<QuasarZapServerHandle>,
                 Option<LeaseTlsServerHandle>,
+                Option<EmbeddedKvRespHandle>,
             ),
             String,
         > = ha_handle
@@ -1190,6 +1216,11 @@ impl Ha {
                     backend.stop().await;
                     return Err(e.to_string());
                 }
+                let embedded_kv_engine = Arc::new(EmbeddedKvEngine::with_password(
+                    Arc::clone(&backend),
+                    embedded_kv_password,
+                ));
+                quasar_zap_cfg.embedded_kv = Some(Arc::clone(&embedded_kv_engine));
                 let listener =
                     HaServerHandle::metrics_only(Arc::clone(&backend), &metrics_addr).await;
                 let mut server = match listener {
@@ -1246,14 +1277,40 @@ impl Ha {
                 } else {
                     None
                 };
-                Ok((backend, server, quasar_zap_server, lease_tls_server))
+                let embedded_kv_resp = if let Some(ekv_addr) = embedded_kv_addr {
+                    match EmbeddedKvRespHandle::serve(Arc::clone(&embedded_kv_engine), &ekv_addr)
+                        .await
+                    {
+                        Ok(h) => Some(h),
+                        Err(e) => {
+                            if let Some(lt) = lease_tls_server {
+                                lt.stop().await;
+                            }
+                            if let Some(qz) = quasar_zap_server {
+                                qz.stop().await;
+                            }
+                            server.stop().await;
+                            backend.stop().await;
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((
+                    backend,
+                    server,
+                    quasar_zap_server,
+                    lease_tls_server,
+                    embedded_kv_resp,
+                ))
             })
             .await
             .map_err(|e| format!("ha boot join: {e}"))
             .and_then(|r| r);
 
-        let (backend, server, quasar_zap_server, lease_tls_server) = match boot_res {
-            Ok(quad) => quad,
+        let (backend, server, quasar_zap_server, lease_tls_server, embedded_kv_resp) = match boot_res {
+            Ok(quint) => quint,
             Err(msg) => {
                 dedicated_rt
                     .shutdown_off_thread(Duration::from_secs(1))
@@ -1302,12 +1359,14 @@ impl Ha {
         *self.lease_tls_ref.lock().unwrap() = lease_tls_server
             .as_ref()
             .map(|lt| (lt.listen_addr, lt.pure_pq, lt.mtls));
+        *self.embedded_kv_ref.lock().unwrap() = embedded_kv_resp.as_ref().map(|kv| kv.listen_addr);
         *self.backend_ref.lock().unwrap() = Some(Arc::clone(&backend));
         *rt = Some(RunningHa {
             backend,
             server,
             quasar_zap_server,
             lease_tls_server,
+            embedded_kv_resp,
             lease_coord,
             upgrade_coord,
             ha_handle,
@@ -1396,6 +1455,7 @@ impl Ha {
         *self.backend_ref.lock().unwrap() = None;
         *self.quasar_zap_ref.lock().unwrap() = None;
         *self.lease_tls_ref.lock().unwrap() = None;
+        *self.embedded_kv_ref.lock().unwrap() = None;
         *self.coord_ref.lock().unwrap() = None;
         *self.upgrade_ref.lock().unwrap() = None;
         let running = match tokio::time::timeout(Duration::from_secs(2), self.runtime.lock()).await {
@@ -1410,11 +1470,15 @@ impl Ha {
                 lc.stop();
             }
             if let Some(ha_handle) = r.dedicated_rt.handle() {
+                let embedded_kv_resp = r.embedded_kv_resp.take();
                 let lease_tls_server = r.lease_tls_server.take();
                 let quasar_zap_server = r.quasar_zap_server.take();
                 let server = r.server;
                 let backend = r.backend;
                 let stop_fut = ha_handle.spawn(async move {
+                    if let Some(ekv) = embedded_kv_resp {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), ekv.stop()).await;
+                    }
                     if let Some(lt) = lease_tls_server {
                         let _ = tokio::time::timeout(Duration::from_secs(2), lt.stop()).await;
                     }
@@ -1429,6 +1493,9 @@ impl Ha {
                     .shutdown_off_thread(Duration::from_millis(200))
                     .await;
             } else {
+                if let Some(ekv) = r.embedded_kv_resp.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ekv.stop()).await;
+                }
                 if let Some(lt) = r.lease_tls_server.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), lt.stop()).await;
                 }
@@ -1559,6 +1626,21 @@ impl Ha {
                 })
                 .unwrap_or(Value::Null),
             "lease_tls_listen": self.cfg.lease_tls_listen,
+            "embedded_kv_addr": self.cfg.embedded_kv_addr,
+            "embedded_kv": self
+                .embedded_kv_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|addr| {
+                    json!({
+                        "running": true,
+                        "listen": addr.to_string(),
+                        "protocol": "resp2/resp3+zap302",
+                        "storage_engine": "zapdb-quasar",
+                    })
+                })
+                .unwrap_or(Value::Null),
             "lease_tls": self
                 .lease_tls_ref
                 .lock()
@@ -3085,6 +3167,8 @@ mod tests {
             lease_tls_listen: None,
             lease_tls: QuasarZapTlsConfig::default(),
             lease_token_file: None,
+            embedded_kv_addr: None,
+            embedded_kv_password: None,
             peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: String::new(),
@@ -4200,6 +4284,8 @@ mod tests {
             lease_tls_listen: None,
             lease_tls: QuasarZapTlsConfig::default(),
             lease_token_file: None,
+            embedded_kv_addr: None,
+            embedded_kv_password: None,
             peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: dir.path().to_path_buf(),
             quasar_listen: format!("127.0.0.1:{quasar_port}"),
@@ -4391,6 +4477,8 @@ mod tests {
             lease_tls_listen: None,
             lease_tls: QuasarZapTlsConfig::default(),
             lease_token_file: None,
+            embedded_kv_addr: None,
+            embedded_kv_password: None,
             peer_tls: QuasarPeerTlsConfig::default(),
             data_dir: d.to_path_buf(),
             quasar_listen: format!("127.0.0.1:{qp}"),

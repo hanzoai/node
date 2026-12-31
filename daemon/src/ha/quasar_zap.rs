@@ -2009,6 +2009,11 @@ pub struct QuasarZapServerConfig {
     pub rns_router: RnsRouterSlot,
     /// Periodic background TTL sweep interval for multi-tenant `zapdb` KV (`0x60`–`0x6F`).
     pub kv_ttl_sweep_interval: Duration,
+    /// Optional password enforced by the embedded unified ZapDB KV (`ZAP_MSG_KV_BIN = 302`).
+    pub embedded_kv_password: Option<String>,
+    /// Optional shared embedded ZapDB KV engine (`ZAP_MSG_KV_BIN = 302`). When `None`,
+    /// `QuasarZapServer::serve` creates one over `adapter.backend()` automatically.
+    pub embedded_kv: Option<Arc<crate::ha::embedded_kv::EmbeddedKvEngine>>,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -2027,6 +2032,8 @@ impl Default for QuasarZapServerConfig {
             chain_rpc: ChainRpcSlot::default(),
             rns_router: RnsRouterSlot::default(),
             kv_ttl_sweep_interval: crate::ha::zapdb_kv::DEFAULT_KV_TTL_SWEEP_INTERVAL,
+            embedded_kv_password: None,
+            embedded_kv: None,
         }
     }
 }
@@ -2040,6 +2047,7 @@ pub struct QuasarZapServerHandle {
     chain: Arc<QuasarChainTracker>,
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
+    embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -2061,6 +2069,10 @@ impl QuasarZapServerHandle {
 
     pub fn kv_engine(&self) -> &Arc<crate::ha::zapdb_kv::ZapdbKvEngine> {
         &self.kv_engine
+    }
+
+    pub fn embedded_kv(&self) -> &Arc<crate::ha::embedded_kv::EmbeddedKvEngine> {
+        &self.embedded_kv
     }
 
     pub fn last_height(&self) -> u64 {
@@ -2322,6 +2334,14 @@ impl QuasarZapServer {
             }
         });
 
+        // 3b. Unified embedded ZapDB KV engine (`ZAP_MSG_KV_BIN = 302`) over shared Quasar backend.
+        let embedded_kv = cfg.embedded_kv.clone().unwrap_or_else(|| {
+            Arc::new(crate::ha::embedded_kv::EmbeddedKvEngine::with_password(
+                Arc::clone(adapter.backend()),
+                cfg.embedded_kv_password.clone(),
+            ))
+        });
+
         // 4. TCP + Pure-PQ mTLS 1.3 accept loop.
         let accept_adapter = Arc::clone(&adapter);
         let accept_chain = Arc::clone(&chain);
@@ -2335,6 +2355,7 @@ impl QuasarZapServer {
         let chain_rpc = cfg.chain_rpc.clone();
         let accept_rns = rns_router.clone();
         let accept_kv = Arc::clone(&kv_engine);
+        let accept_embedded_kv = Arc::clone(&embedded_kv);
         let max_conns = cfg.max_connections.max(1);
         let conn_limits = ConnIoLimits {
             write_timeout: cfg.write_timeout.max(Duration::from_millis(50)),
@@ -2356,6 +2377,7 @@ impl QuasarZapServer {
                 chain_rpc,
                 accept_rns,
                 accept_kv,
+                accept_embedded_kv,
                 accept_conns,
                 next_conn_id,
                 max_conns,
@@ -2375,6 +2397,7 @@ impl QuasarZapServer {
             chain,
             rns_router,
             kv_engine,
+            embedded_kv,
             watch_subs,
             active_connections,
             shutdown,
@@ -2560,6 +2583,7 @@ async fn accept_loop(
     chain_rpc: ChainRpcSlot,
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
+    embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
     active_connections: Arc<AtomicUsize>,
     next_conn_id: Arc<AtomicU64>,
     max_conns: usize,
@@ -2608,6 +2632,7 @@ async fn accept_loop(
         let chain_rpc_conn = chain_rpc.clone();
         let rns_router_conn = rns_router.clone();
         let kv_engine_conn = Arc::clone(&kv_engine);
+        let embedded_kv_conn = Arc::clone(&embedded_kv);
         let conns = Arc::clone(&active_connections);
         let shut = Arc::clone(&shutdown);
         let shut_notify = Arc::clone(&shutdown_notify);
@@ -2649,6 +2674,7 @@ async fn accept_loop(
                     chain_rpc_conn,
                     rns_router_conn,
                     kv_engine_conn,
+                    embedded_kv_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2672,6 +2698,7 @@ async fn accept_loop(
                     chain_rpc_conn,
                     rns_router_conn,
                     kv_engine_conn,
+                    embedded_kv_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2969,6 +2996,7 @@ async fn serve_connection<R, W>(
     chain_rpc: ChainRpcSlot,
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
+    embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
     conn_limits: ConnIoLimits,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -2998,6 +3026,18 @@ async fn serve_connection<R, W>(
     })
     .await;
     if !matches!(first_hdr, Ok(Ok(true))) {
+        return;
+    }
+    if &len_buf == crate::ha::kv_zap::ZAP_KV_MAGIC {
+        crate::ha::embedded_kv::serve_direct_zap_kv_from_magic(
+            reader,
+            writer,
+            embedded_kv,
+            conn_limits.write_timeout,
+            shutdown,
+            shutdown_notify,
+        )
+        .await;
         return;
     }
     let len_le = u32::from_le_bytes(len_buf) as usize;
@@ -3080,6 +3120,9 @@ async fn serve_connection<R, W>(
     let writer_abort = Arc::new(AtomicBool::new(false));
     let writer_abort_notify = Arc::new(Notify::new());
     let kv_state = Arc::new(crate::ha::quasar_zap_kv::KvConnState::new());
+    let embedded_kv_session = Arc::new(AsyncMutex::new(
+        crate::ha::embedded_kv::KvSessionState::new(embedded_kv.requires_auth()),
+    ));
     let chain_rpc_sem = Arc::new(Semaphore::new(64));
 
     // 2. Dedicated outbound writer task so concurrent 0x39 acks, 0x3A reads, 0x3D apply
@@ -3542,6 +3585,19 @@ async fn serve_connection<R, W>(
                 let frame = wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &resp_msg);
                 let _ = out_tx_rpc.send(frame);
             });
+            continue;
+        }
+        // Route pure binary ZAP v1 KV (`ZAP_MSG_KV_BIN = 302`) directly to `EmbeddedKvEngine`
+        // BEFORE `decode_zap_raw_view`, because ZAP v1 carries unshifted `msg_type = 302`
+        // with a 20-byte root object matching `kv_zap.rs`.
+        if crate::ha::embedded_kv::is_zap_kv_bin_frame(inner_zap) {
+            crate::ha::embedded_kv::dispatch_correlated_zap_kv_frame(
+                corr_id,
+                inner_zap.to_vec(),
+                Arc::clone(&embedded_kv),
+                Arc::clone(&embedded_kv_session),
+                out_tx.clone(),
+            );
             continue;
         }
         let Some((op, payload)) = decode_zap_raw_view(inner_zap) else {
