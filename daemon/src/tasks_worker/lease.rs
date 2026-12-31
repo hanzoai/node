@@ -79,6 +79,20 @@ impl Lease {
         )
     }
 
+    /// The lease of a job an earlier hanzod held. How much of it is left is not known, so it is
+    /// taken for one beat old, and beaten at once.
+    pub(super) fn resumed(act: &ClaimedActivity) -> Self {
+        let beat = parse_duration(&act.heartbeat_timeout)
+            .unwrap_or(Duration::from_secs(HEARTBEAT_LEASE_SECS));
+        let old = (beat / 4).min(Duration::from_secs(JOB_HEARTBEAT_SECS));
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let sent = (
+            now.checked_sub(old).unwrap_or(now),
+            wall.checked_sub(old).unwrap_or(wall),
+        );
+        Self::new(sent, beat, beat)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }

@@ -519,6 +519,19 @@ is neither taken nor signalled. A recorded engine that never served, or does not
 started again. `POST /v1/ai/unload` and `swap` treat an engine taken back as any other.
 Host services (`hanzo-kv`, `hanzo-sql` and the rest of `lifecycle/host_service.rs`) and applications with a command are
 kept the same way (`proc/held.rs`); their names are in `<logs>/services` and `<logs>/apps`.
+A declared `engines[]` entry still ends with hanzod.
+
+### A queue job does not stop with hanzod (`daemon/src/tasks_worker/resume.rs`, `research/keep.rs`)
+
+On SIGTERM the command of a running `hanzod.run`, `research.bench`, `research.tick` or `fn.run` job runs on. The next
+hanzod beats its lease at once, holds its slot, GPU lock and memory again, reads its output and exit code, and reports
+the result. A lease runs 60 s from its last beat unless the job names a `heartbeatTimeout`: hanzod back later than that
+finds the job may be another worker's, and stops the command when a beat is refused. SIGINT stops the jobs. Other job types end
+with hanzod.
+
+A command writes `out`, `err` and then `code` in `<data>/research/running/<run id>`; its claim, lease token included,
+is `<data>/research/claims/<run id>.json` (0600). Both go when the job ends. A command that ended with neither a process nor a
+`code` (a reboot, a kill) is saved as `interrupted`, and the queue offers the job again when the lease runs out.
 
 ### The store does not stop with one hanzod
 

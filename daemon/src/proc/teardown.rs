@@ -29,7 +29,7 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct State {
-    mark: String,
+    mark: Mutex<String>,
     teardowns: Mutex<Vec<JoinHandle<()>>>,
     groups: Mutex<Vec<u32>>,
     #[cfg(unix)]
@@ -59,7 +59,7 @@ impl RunProcesses {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         Self(Arc::new(State {
-            mark: format!("{}-{}-{n}", std::process::id(), now.as_nanos()),
+            mark: Mutex::new(format!("{}-{}-{n}", std::process::id(), now.as_nanos())),
             ..State::default()
         }))
     }
@@ -72,7 +72,7 @@ impl RunProcesses {
     /// the run is over: it holds this process's end of the pipe.
     pub fn adopt(cmd: &mut Command) {
         let _ = RUN.try_with(|run| {
-            cmd.env(MARK, &run.0.mark);
+            cmd.env(MARK, lock(&run.0.mark).as_str());
             #[cfg(unix)]
             if let Err(e) = run.tether(cmd) {
                 eprintln!("hanzod: cannot follow a job's processes by pipe: {e}");
@@ -88,6 +88,21 @@ impl RunProcesses {
     /// The process group a command of the current run was spawned as.
     pub fn spawned(pid: Option<u32>) {
         let _ = RUN.try_with(|run| lock(&run.0.groups).extend(pid));
+    }
+
+    /// What marks the current run's processes.
+    pub fn mark() -> Option<String> {
+        RUN.try_with(|run| lock(&run.0.mark).clone()).ok()
+    }
+
+    /// The current run is one an earlier hanzod started, as group `pid` and under `mark`.
+    pub fn follow(mark: Option<String>, pid: u32) {
+        let _ = RUN.try_with(|run| {
+            if let Some(mark) = mark {
+                *lock(&run.0.mark) = mark;
+            }
+            lock(&run.0.groups).push(pid);
+        });
     }
 
     /// Records, on a system that cannot end a process tree, that a run was cut short.
@@ -148,7 +163,7 @@ impl RunProcesses {
                 return Some("a process it started is still running".into());
             }
         }
-        marked(&self.0.mark).map(|pid| format!("process {pid} it started is still running"))
+        marked(&lock(&self.0.mark)).map(|pid| format!("process {pid} it started is still running"))
     }
 
     /// Waits for every teardown started so far, then says what is left of the run.

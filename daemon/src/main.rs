@@ -611,7 +611,7 @@ async fn queue_worker() -> std::io::Result<()> {
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
         tokio::select! {
-            _ = term.recv() => {}
+            _ = term.recv() => worker.leave(),
             _ = int.recv() => {}
         }
     }
@@ -1031,6 +1031,9 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
     {
         let _ = tokio::signal::ctrl_c().await;
         interrupted = true;
+    }
+    if !interrupted {
+        tasks_worker.leave();
     }
     me::stop_token_commands();
     if let Some(tr) = target_runner {

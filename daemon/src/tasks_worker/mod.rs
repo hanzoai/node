@@ -24,6 +24,7 @@ mod heartbeat;
 mod lease;
 mod meter;
 mod placement;
+mod resume;
 mod run;
 mod scientist_telemetry;
 mod stream;
@@ -47,6 +48,8 @@ mod tests_lease;
 mod tests_mock;
 #[cfg(test)]
 mod tests_queue;
+#[cfg(all(test, target_os = "linux"))]
+mod tests_resume;
 #[cfg(test)]
 mod tests_queue_extra;
 
@@ -678,8 +681,12 @@ impl TasksWorker {
         tokio::spawn(async move {
             let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
             let mut registered = false;
+            let mut resumed = false;
 
             while !me.stopped.load(Ordering::Relaxed) {
+                if !resumed {
+                    resumed = me.resume().await;
+                }
                 let enabled = me.cfg.lock().unwrap().enabled;
                 if !enabled {
                     me.state.lock().unwrap().linked = false;

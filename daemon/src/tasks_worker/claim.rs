@@ -52,8 +52,8 @@ pub(super) fn transient_forbidden_cooldown(count: u32) -> Duration {
     Duration::from_secs((30u64 << shift).min(300))
 }
 
-/// Activity types that run external subprocesses and may unload an idle resident engine.
-fn is_subprocess_gpu_activity(act_type: &str) -> bool {
+/// Activity types that run a command of the job's own.
+pub(super) fn is_command(act_type: &str) -> bool {
     matches!(
         act_type,
         "hanzod.run" | "research.bench" | "research.tick" | "fn.run"
@@ -128,6 +128,12 @@ impl TasksWorker {
         let Some(job) = self.claim_and_admit(token, long_poll_wait_secs).await? else {
             return Ok(false);
         };
+        self.run_apart(job);
+        Ok(true)
+    }
+
+    /// Runs a job on a task of its own.
+    pub(super) fn run_apart(self: &Arc<Self>, job: Admitted) {
         let me = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(e) = me.run_admitted(job).await {
@@ -135,7 +141,6 @@ impl TasksWorker {
             }
             me.idle_notify.notify_one();
         });
-        Ok(true)
     }
 
     #[cfg(test)]
@@ -332,7 +337,7 @@ impl TasksWorker {
 
         let eval = act.r#type.name == super::eval::TYPE;
         let gpu = needs_gpu(&act.input);
-        let subprocess_gpu = gpu && is_subprocess_gpu_activity(&act.r#type.name);
+        let subprocess_gpu = gpu && is_command(&act.r#type.name);
         let reserved = is_queue_job || eval || act.input.get("placement_device").is_some();
 
         let target_gpu_index = if gpu {

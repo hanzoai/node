@@ -107,11 +107,13 @@ pub(super) struct Reserved<'a> {
     pub(super) who: &'a str,
     pub(super) id: String,
     pub(super) done: bool,
+    /// Its command runs on when hanzod goes.
+    pub(super) kept: bool,
 }
 
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
-        if !self.done {
+        if !self.done && !(self.kept && self.research.keeps.leaving()) {
             if let Err(e) = self.research.interrupt(self.who, &self.id) {
                 eprintln!("hanzod research: could not save run {} as interrupted: {e}", self.id);
             }
@@ -135,7 +137,7 @@ impl Research {
     }
 
     /// Saves a run that is still `running` as interrupted.
-    fn interrupt(&self, who: &str, id: &str) -> io::Result<()> {
+    pub(super) fn interrupt(&self, who: &str, id: &str) -> io::Result<()> {
         let Some(mut run) = self.get_run(id)? else {
             return Ok(());
         };
