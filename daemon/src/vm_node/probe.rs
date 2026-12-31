@@ -159,11 +159,11 @@ mod tests {
     async fn an_api_server_that_answers_ready_is_ready() {
         assert!(ready(serve("200 OK").await).await);
         // Classical-only TLS server without PQ key exchange must be rejected fail-closed.
-        let classical = serve_with_provider(
-            "200 OK",
-            Arc::new(rustls::crypto::ring::default_provider()),
-        )
-        .await;
+        let classical_provider = Arc::new(CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        let classical = serve_with_provider("200 OK", classical_provider).await;
         assert!(!ready(classical).await);
     }
 

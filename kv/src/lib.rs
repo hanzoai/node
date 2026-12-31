@@ -145,6 +145,29 @@ pub enum RespFrame {
     Array(Vec<RespFrame>),
 }
 
+#[inline]
+fn put_u64_ascii(out: &mut BytesMut, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn put_i64_ascii(out: &mut BytesMut, n: i64) {
+    if n < 0 {
+        out.put_u8(b'-');
+    }
+    put_u64_ascii(out, n.unsigned_abs());
+}
+
 impl RespFrame {
     pub fn encode(&self, out: &mut BytesMut) {
         match self {
@@ -160,12 +183,12 @@ impl RespFrame {
             }
             Self::Integer(n) => {
                 out.put_u8(b':');
-                out.extend_from_slice(n.to_string().as_bytes());
+                put_i64_ascii(out, *n);
                 out.extend_from_slice(b"\r\n");
             }
             Self::Bulk(b) => {
                 out.put_u8(b'$');
-                out.extend_from_slice(b.len().to_string().as_bytes());
+                put_u64_ascii(out, b.len() as u64);
                 out.extend_from_slice(b"\r\n");
                 out.extend_from_slice(b);
                 out.extend_from_slice(b"\r\n");
@@ -173,7 +196,7 @@ impl RespFrame {
             Self::Null => out.extend_from_slice(b"$-1\r\n"),
             Self::Array(items) => {
                 out.put_u8(b'*');
-                out.extend_from_slice(items.len().to_string().as_bytes());
+                put_u64_ascii(out, items.len() as u64);
                 out.extend_from_slice(b"\r\n");
                 for item in items {
                     item.encode(out);

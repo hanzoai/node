@@ -3273,6 +3273,29 @@ pub async fn read_resp_command<R: AsyncBufRead + Unpin>(
     }
 }
 
+#[inline]
+fn push_u64_ascii(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_i64_ascii(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+    }
+    push_u64_ascii(out, n.unsigned_abs());
+}
+
 /// Encode a [`ZapKvValue`] into RESP2 (or RESP3 when `resp3 == true`) wire bytes.
 pub fn encode_resp_value(out: &mut Vec<u8>, val: &ZapKvValue, simple_status: bool, resp3: bool) {
     match val {
@@ -3290,7 +3313,7 @@ pub fn encode_resp_value(out: &mut Vec<u8>, val: &ZapKvValue, simple_status: boo
                 out.extend_from_slice(b"\r\n");
             } else {
                 out.push(b'$');
-                out.extend_from_slice(bytes.len().to_string().as_bytes());
+                push_u64_ascii(out, bytes.len() as u64);
                 out.extend_from_slice(b"\r\n");
                 out.extend_from_slice(bytes);
                 out.extend_from_slice(b"\r\n");
@@ -3298,7 +3321,7 @@ pub fn encode_resp_value(out: &mut Vec<u8>, val: &ZapKvValue, simple_status: boo
         }
         ZapKvValue::Int64(n) => {
             out.push(b':');
-            out.extend_from_slice(n.to_string().as_bytes());
+            push_i64_ascii(out, *n);
             out.extend_from_slice(b"\r\n");
         }
         ZapKvValue::Error(msg) => {
@@ -3310,7 +3333,7 @@ pub fn encode_resp_value(out: &mut Vec<u8>, val: &ZapKvValue, simple_status: boo
         }
         ZapKvValue::Array(items) => {
             out.push(b'*');
-            out.extend_from_slice(items.len().to_string().as_bytes());
+            push_u64_ascii(out, items.len() as u64);
             out.extend_from_slice(b"\r\n");
             for item in items {
                 encode_resp_value(out, item, false, resp3);
@@ -3331,7 +3354,7 @@ pub fn encode_resp_value(out: &mut Vec<u8>, val: &ZapKvValue, simple_status: boo
                 out.extend_from_slice(b"\r\n");
             } else {
                 out.push(b'$');
-                out.extend_from_slice(s.len().to_string().as_bytes());
+                push_u64_ascii(out, s.len() as u64);
                 out.extend_from_slice(b"\r\n");
                 out.extend_from_slice(s.as_bytes());
                 out.extend_from_slice(b"\r\n");
@@ -3378,7 +3401,6 @@ async fn serve_resp_connection<R, W>(
                 Ok(Some(v)) => v,
                 Ok(None) => break,
                 Err(e) => {
-                    out_buf.clear();
                     encode_resp_value(
                         &mut out_buf,
                         &ZapKvValue::Error(format!("ERR Protocol error: {e}")),
@@ -3386,6 +3408,7 @@ async fn serve_resp_connection<R, W>(
                         session.resp3,
                     );
                     let _ = write_with_timeout(&mut writer, &out_buf, DEFAULT_IO_TIMEOUT).await;
+                    out_buf.clear();
                     break;
                 }
             }
@@ -3393,18 +3416,39 @@ async fn serve_resp_connection<R, W>(
         if argv.is_empty() {
             continue;
         }
-        let cmd = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
+        // Stack-uppercased ASCII fast-path eliminates 2 heap String allocs per command.
+        let mut cmd_stack = [0u8; 32];
+        let cmd_owned: String;
+        let cmd: &str = if argv[0].len() <= cmd_stack.len() && argv[0].is_ascii() {
+            for (dst, &src) in cmd_stack.iter_mut().zip(argv[0].iter()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            std::str::from_utf8(&cmd_stack[..argv[0].len()]).unwrap_or("")
+        } else {
+            cmd_owned = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
+            &cmd_owned
+        };
         let args = &argv[1..];
-        let reply = engine.execute_session(&mut session, &cmd, args).await;
-        let simple = resp_uses_simple_status(&cmd, args);
-        out_buf.clear();
+        let reply = engine.execute_session(&mut session, cmd, args).await;
+        let simple = resp_uses_simple_status(cmd, args);
         encode_resp_value(&mut out_buf, &reply, simple, session.resp3);
-        if write_with_timeout(&mut writer, &out_buf, DEFAULT_IO_TIMEOUT)
-            .await
-            .is_err()
-        {
-            break;
+        // Coalesce pipelined replies already buffered in `reader`, flushing immediately when
+        // no further pipelined command bytes are buffered (zero added latency for single ops).
+        if reader.buffer().is_empty() || out_buf.len() >= 16 * 1024 || session.quit {
+            if write_with_timeout(&mut writer, &out_buf, DEFAULT_IO_TIMEOUT)
+                .await
+                .is_err()
+            {
+                break;
+            }
+            out_buf.clear();
+            if out_buf.capacity() > 64 * 1024 {
+                out_buf = Vec::with_capacity(1024);
+            }
         }
+    }
+    if !out_buf.is_empty() {
+        let _ = write_with_timeout(&mut writer, &out_buf, DEFAULT_IO_TIMEOUT).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
 }

@@ -16,7 +16,9 @@ repository = "https://github.com/hanzoai/node"
 license-file = "LICENSE"
 
 [profile.release]
+opt-level = 3
 lto = true
+codegen-units = 1
 strip = true
 
 [patch."https://github.com/luxfi/hanzod-node.git"]
