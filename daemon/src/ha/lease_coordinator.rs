@@ -2507,7 +2507,7 @@ mod tests {
         assert_eq!(cfg.services.len(), 1);
         let kv = &cfg.services[0];
         assert_eq!(kv.addr, "192.0.2.1:9653");
-        assert_eq!(kv.default_port, 9653);
+        assert_eq!(kv.default_port, crate::ha::kv_zap::ZAP_KV_DEFAULT_PORT);
         match &kv.probe {
             Probe::KvZap { client, user, password_file } => {
                 assert_eq!(client.addr, "127.0.0.1:9653");
@@ -2515,6 +2515,27 @@ mod tests {
                 assert_eq!(user.as_deref(), Some("ha"));
                 assert_eq!(password_file.as_deref(), Some(std::path::Path::new("/run/hanzo/kv.pass")));
             }
+            other => panic!("expected Probe::KvZap, got {other:?}"),
+        }
+
+        // 1b. Port-less zap://<host> defaults to canonical :9999.
+        let portless_cfg = LeaseCoordinatorConfig::from_lookup(
+            "a",
+            &members(&["a", "b", "c"]),
+            env_of(&[
+                ("HANZO_HA_KV_ADDR", "zap://dgx.zt"),
+                ("HANZO_HA_KV_PROBE_ADDR", "zap://127.0.0.1"),
+                ("HANZO_HA_QUASAR_ZAP_TLS_CERT", "/etc/pq/tls.crt"),
+                ("HANZO_HA_QUASAR_ZAP_TLS_KEY", "/etc/pq/tls.key"),
+                ("HANZO_HA_QUASAR_ZAP_TLS_CA", "/etc/pq/ca.crt"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(portless_cfg.services[0].addr, "dgx.zt:9999");
+        assert_eq!(portless_cfg.services[0].default_port, 9999);
+        match &portless_cfg.services[0].probe {
+            Probe::KvZap { client, .. } => assert_eq!(client.addr, "127.0.0.1:9999"),
             other => panic!("expected Probe::KvZap, got {other:?}"),
         }
 

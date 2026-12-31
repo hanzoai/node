@@ -27,7 +27,7 @@ pub const ZAP_MSG_KV_BIN: u16 = 302;
 pub const ZAP_KV_MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const ZAP_KV_MAX_ARGS: usize = 4096;
 pub const ZAP_KV_MAX_CMD_LEN: usize = 64;
-pub const ZAP_KV_DEFAULT_PORT: u16 = 9653;
+pub const ZAP_KV_DEFAULT_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
 pub const DEFAULT_KV_ZAP_SERVER_NAME: &str = "hanzo-pq-zap.internal";
 
 const ZAP_REQ_DB: usize = 0;
@@ -489,7 +489,7 @@ fn validate_host_port(name: &str, raw: &str, default_port: Option<u16>) -> Resul
     if v.is_empty() || v.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
         return Err(format!("{name}={raw:?} is not host:port"));
     }
-    // IPv6 bracketed form: `[::1]:9653` or `[::1]`
+    // IPv6 bracketed form: `[::1]:9999` or `[::1]`
     if let Some(after_open) = v.strip_prefix('[') {
         let Some((host, rest)) = after_open.split_once(']') else {
             return Err(format!("{name}={raw:?} has unterminated IPv6 host"));
@@ -1331,6 +1331,42 @@ pub(crate) mod tests {
         let mut bad_magic = master_frame;
         bad_magic[0..4].copy_from_slice(b"HTTP");
         assert!(decode_kv_response(&bad_magic).is_err());
+    }
+
+    #[test]
+    fn parse_kv_addr_defaults_portless_zap_to_9999_and_honors_explicit_ports() {
+        for raw in ["zap://dgx.zt", "zap+pq://dgx.zt", "zap+purepq://dgx.zt"] {
+            let parsed = parse_kv_addr("HANZO_HA_KV_ADDR", raw).unwrap();
+            assert_eq!(parsed.host_port, "dgx.zt:9999", "raw={raw}");
+            assert!(parsed.is_zap);
+        }
+        let ipv6 =
+            parse_kv_addr("HANZO_HA_KV_ADDR", "zap+purepq://[::1]/2?server_name=kv.zt").unwrap();
+        assert_eq!(ipv6.host_port, "[::1]:9999");
+        assert_eq!(ipv6.db, 2);
+        assert_eq!(ipv6.server_name.as_deref(), Some("kv.zt"));
+
+        for (raw, want) in [
+            ("zap://dgx.zt:9653", "dgx.zt:9653"),
+            ("zap://dgx.zt:9182", "dgx.zt:9182"),
+            ("zap+pq://[::1]:9653", "[::1]:9653"),
+        ] {
+            let parsed = parse_kv_addr("HANZO_HA_KV_ADDR", raw).unwrap();
+            assert_eq!(parsed.host_port, want, "raw={raw}");
+            assert!(parsed.is_zap);
+        }
+        assert_eq!(
+            split_follow_host_port("zap://dgx.zt").unwrap(),
+            ("dgx.zt".into(), "9999".into())
+        );
+        assert_eq!(
+            split_follow_host_port("zap://dgx.zt:9653").unwrap(),
+            ("dgx.zt".into(), "9653".into())
+        );
+        assert_eq!(
+            split_follow_host_port("zap://dgx.zt:9182").unwrap(),
+            ("dgx.zt".into(), "9182".into())
+        );
     }
 
     #[test]

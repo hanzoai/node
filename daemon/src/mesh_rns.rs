@@ -1648,17 +1648,36 @@ impl RnsRouter {
     }
 }
 
-/// Parses an endpoint URI like `zap+pq://10.0.0.19:9182` or `zap+pq://[fd00::1]:9182`
-/// into `(IpAddr, u16)`.
+/// Parses an endpoint URI like `zap://10.0.0.19`, `zap+pq://10.0.0.19:9182`, or
+/// `zap+pq://[fd00::1]:9182` into `(IpAddr, u16)`. Port-less `zap*://` endpoints
+/// default to canonical ZAP port `9999`.
 pub fn parse_endpoint_ip_port(ep: &str) -> Option<(IpAddr, u16)> {
     let trimmed = ep.trim();
-    let without_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
+    let (is_zap, without_scheme) = if let Some(rest) = crate::zap_ws::strip_zap_scheme(trimmed) {
+        (true, rest)
+    } else {
+        (
+            false,
+            trimmed
+                .split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(trimmed),
+        )
+    };
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-    let sa: SocketAddr = authority.parse().ok()?;
-    Some((sa.ip(), sa.port()))
+    if let Ok(sa) = authority.parse::<SocketAddr>() {
+        return Some((sa.ip(), sa.port()));
+    }
+    if is_zap {
+        let ip_str = authority
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(authority);
+        if let Ok(ip) = ip_str.parse::<IpAddr>() {
+            return Some((ip, crate::zap_ws::ZAP_DEFAULT_PORT));
+        }
+    }
+    None
 }
 
 /// Builds this node's shared [`RnsRouter`] from the existing Hanzo PQ CA `ML-DSA-65`
@@ -4664,5 +4683,30 @@ mod tests {
 
         let _ = up_task.await;
         proxy.stop().await;
+    }
+
+    #[test]
+    fn parse_endpoint_ip_port_defaults_portless_zap_to_9999() {
+        assert_eq!(
+            parse_endpoint_ip_port("zap://10.0.0.19"),
+            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 9999))
+        );
+        assert_eq!(
+            parse_endpoint_ip_port("zap+pq://10.0.0.19"),
+            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 9999))
+        );
+        assert_eq!(
+            parse_endpoint_ip_port("zap://[fd00::1]"),
+            Some(("fd00::1".parse::<IpAddr>().unwrap(), 9999))
+        );
+        assert_eq!(
+            parse_endpoint_ip_port("zap+pq://10.0.0.19:9182"),
+            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 9182))
+        );
+        assert_eq!(
+            parse_endpoint_ip_port("zap://10.0.0.19:9653"),
+            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 9653))
+        );
+        assert_eq!(parse_endpoint_ip_port("http://10.0.0.19"), None);
     }
 }
