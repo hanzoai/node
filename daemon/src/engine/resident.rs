@@ -213,6 +213,7 @@ impl Engine {
         // Nothing starts another in its place on the way out.
         self.maintenance_paused.store(true, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.managed_pool.leave().await;
         let _lease = self.lease("leave", "hanzod").await;
         let mut child = self.child.lock().await;
         let serves = self.port().is_some()

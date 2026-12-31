@@ -10,7 +10,7 @@ use super::delivery::ClaimedActivity;
 use super::lease::Lease;
 use super::meter::Meter;
 use super::{now_secs, TasksWorker};
-use crate::memory_admission::hold_job_at;
+use crate::memory_admission::adopt_job_at;
 use crate::proc::held::save;
 use crate::research::Research;
 use serde::{Deserialize, Serialize};
@@ -191,7 +191,7 @@ impl TasksWorker {
             .ok()
             .flatten();
         let reservation = record.reserved.and_then(|bytes| {
-            hold_job_at(self.ledger_path.clone(), &wf_id, bytes)
+            adopt_job_at(self.ledger_path.clone(), &wf_id, std::process::id(), None, bytes)
                 .map_err(|e| eprintln!("hanzod tasks_worker: {wf_id} holds no memory lease: {e}"))
                 .ok()
         });

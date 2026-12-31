@@ -216,7 +216,7 @@ impl SystemExecutor {
             Err(_) => (Stdio::null(), Stdio::null()),
         };
 
-        let mut cmd = proc::lasting_tokio_cmd(bin);
+        let mut cmd = proc::detached_tokio_cmd(bin);
         cmd.args(spec.default_args)
             .envs(env_vars)
             .stdin(Stdio::null())
@@ -839,7 +839,7 @@ impl LifecycleExecutor for SystemExecutor {
                     Err(_) => (Stdio::null(), Stdio::null()),
                 };
 
-                let mut cmd = proc::lasting_tokio_cmd(bin);
+                let mut cmd = proc::detached_tokio_cmd(bin);
                 cmd.args(rest)
                     .stdin(Stdio::null())
                     .stdout(stdout_cfg)

@@ -519,7 +519,8 @@ is neither taken nor signalled. A recorded engine that never served, or does not
 started again. `POST /v1/ai/unload` and `swap` treat an engine taken back as any other.
 Host services (`hanzo-kv`, `hanzo-sql` and the rest of `lifecycle/host_service.rs`) and applications with a command are
 kept the same way (`proc/held.rs`); their names are in `<logs>/services` and `<logs>/apps`.
-A declared `engines[]` entry still ends with hanzod.
+So is each declared `engines[]` entry, in `<data>/engine/managed`: the next hanzod takes it back while its entry is
+unchanged, and stops one that is declared no more.
 
 ### A queue job does not stop with hanzod (`daemon/src/tasks_worker/resume.rs`, `research/keep.rs`)
 

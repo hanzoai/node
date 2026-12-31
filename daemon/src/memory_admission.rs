@@ -972,7 +972,7 @@ impl JobReservation {
         &self.lease_id
     }
 
-    /// What the job asked for.
+    /// What the job asked for, in bytes.
     pub fn asked(&self) -> usize {
         self.asked
     }
@@ -1100,30 +1100,6 @@ pub fn reserve_job_at(
             ),
         ));
     }
-    hold_job(ledger_path, ledger, job_id, bytes)
-}
-
-/// The share of a job that already runs: nothing is asked, what it takes is taken.
-pub fn hold_job_at(
-    ledger_path: PathBuf,
-    job_id: &str,
-    bytes: usize,
-) -> io::Result<JobReservation> {
-    let _g = FlockGuard::lock(&ledger_path)?;
-    let mut ledger = read_ledger(&ledger_path);
-    ledger
-        .leases
-        .retain(|l| is_pid_alive(l.pid, l.process_start_ticks));
-    hold_job(ledger_path, ledger, job_id, bytes)
-}
-
-/// Writes the share down. The caller holds the ledger's lock.
-fn hold_job(
-    ledger_path: PathBuf,
-    mut ledger: AdmissionLedgerFile,
-    job_id: &str,
-    bytes: usize,
-) -> io::Result<JobReservation> {
     let lease_id = format!("job-{job_id}-{}", std::process::id());
     let model_id = format!("job:{job_id}");
     ledger.leases.retain(|l| l.lease_id != lease_id);

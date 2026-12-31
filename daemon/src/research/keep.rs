@@ -129,7 +129,7 @@ impl Keep {
 
     /// The command that runs `program` in here; its arguments are yet to be added.
     pub(super) fn command(&self, program: impl AsRef<OsStr>) -> Command {
-        let mut cmd = proc::lasting_tokio_cmd("sh");
+        let mut cmd = proc::detached_tokio_cmd("sh");
         cmd.args(["-c", WRAP])
             .arg(self.dir.join("code"))
             .arg(program);

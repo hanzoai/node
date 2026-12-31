@@ -1167,7 +1167,7 @@ impl Engine {
         let active_profile = paths::data().join("profiles").join("active.json");
         let ledger_path = crate::memory_admission::default_ledger_path();
         // An engine started from a binary of the caller's own is a trial, and ends with hanzod.
-        let mut cmd = if skip_pin_check { proc::bg_tokio_cmd(&bin) } else { proc::lasting_tokio_cmd(&bin) };
+        let mut cmd = if skip_pin_check { proc::bg_tokio_cmd(&bin) } else { proc::detached_tokio_cmd(&bin) };
         cmd.args(&launch_args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or(default_path))

@@ -3,7 +3,7 @@
 
 //! A process that runs on when hanzod does not, and the next hanzod takes back.
 //!
-//! It is started with [`super::lasting_tokio_cmd`], so it has no parent-death signal, and it
+//! It is started with [`super::detached_tokio_cmd`], so it has no parent-death signal, and it
 //! writes to a file ([`private`], read back with [`Tail`]), since a pipe breaks with hanzod.
 //! hanzod writes down its [`Name`]. A process is the named one only if boot, pid and start time
 //! all match, so a pid that has been used again is never taken, and never signalled.
@@ -225,7 +225,7 @@ mod tests {
     use super::*;
 
     fn sleeper() -> Held {
-        let mut cmd = crate::proc::lasting_tokio_cmd("sleep");
+        let mut cmd = crate::proc::detached_tokio_cmd("sleep");
         cmd.arg("60").spawn().unwrap().into()
     }
 

@@ -255,16 +255,6 @@ pub fn bg_std_cmd(program: impl AsRef<OsStr>) -> std::process::Command {
 /// Build a background `tokio::process::Command` that never pops up a console window on Windows,
 /// isolates children into their own Unix process group, and sets Linux `PR_SET_PDEATHSIG`.
 pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    tokio_cmd(program, true)
-}
-
-/// [`bg_tokio_cmd`] for a process that runs on when hanzod does not.
-pub fn lasting_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    tokio_cmd(program, false)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn tokio_cmd(program: impl AsRef<OsStr>, dies_with_us: bool) -> tokio::process::Command {
     #[allow(unused_mut)]
     let mut cmd = tokio::process::Command::new(program);
     #[cfg(target_os = "windows")]
@@ -282,7 +272,7 @@ fn tokio_cmd(program: impl AsRef<OsStr>, dies_with_us: bool) -> tokio::process::
                 let _ = libc::setpgid(0, 0);
                 nofile::restore_in_child();
                 #[cfg(target_os = "linux")]
-                if dies_with_us {
+                {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                     if libc::getppid() != parent_pid {
                         libc::_exit(1);

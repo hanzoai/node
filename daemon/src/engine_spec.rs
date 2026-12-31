@@ -14,7 +14,7 @@
 use crate::engine::LogBuffer;
 use crate::paths;
 use crate::pins;
-use crate::proc;
+use crate::proc::{self, held, Held, Name, Tail};
 use crate::zap::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,10 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Child;
 use tokio::sync::Mutex;
 
 pub const ENGINE_SPEC_API_V1ALPHA1: &str = "hanzo.ai/v1alpha1";
@@ -549,7 +548,7 @@ pub struct ReconcileReport {
 struct ManagedSlot {
     spec: ManagedEngineSpec,
     spec_digest: String,
-    child: Option<Child>,
+    child: Option<Held>,
     pid: Option<u32>,
     port: Option<u16>,
     state: String,
@@ -562,7 +561,29 @@ struct ManagedSlot {
     zt_descriptor: Option<PathBuf>,
 }
 
+/// What is written down of a running engine for the next hanzod.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    name: Name,
+    port: u16,
+    spec: ManagedEngineSpec,
+}
+
 impl ManagedSlot {
+    /// Notes the engine's end, if it has ended.
+    fn look(&mut self) {
+        let Some(code) = self.child.as_mut().and_then(Held::exited) else {
+            return;
+        };
+        self.child = None;
+        self.pid = None;
+        self.started_at = None;
+        self.zt_advertised = false;
+        self.state = "stopped".into();
+        self.reason = Some(format!("exited (code={code:?})"));
+        remove_zt_descriptor(&mut self.zt_descriptor);
+    }
+
     fn status(&self, vram_bytes: u64) -> ManagedEngineStatus {
         let rss_bytes = self.pid.map(process_rss_bytes).unwrap_or(0);
         let uptime_seconds = self
@@ -597,10 +618,12 @@ impl ManagedSlot {
 }
 
 /// Supervises declarative bare-metal engine processes for a single `hanzod` host.
-/// Never touches processes it did not spawn.
+/// Never touches processes that no hanzod here spawned.
 pub struct ManagedEnginePool {
     logs: Arc<LogBuffer>,
     zt_dir: PathBuf,
+    /// Where each engine writes, and is written down.
+    dir: PathBuf,
     slots: Mutex<BTreeMap<String, ManagedSlot>>,
     last_spec: StdMutex<Option<(String, NodeEngineSpec)>>,
     last_report: StdMutex<Option<ReconcileReport>>,
@@ -608,16 +631,87 @@ pub struct ManagedEnginePool {
 
 impl ManagedEnginePool {
     pub fn new(logs: Arc<LogBuffer>) -> Self {
-        Self::with_zt_dir(logs, paths::data().join("zt").join("services"))
+        let data = paths::data();
+        let dir = data.join("engine").join("managed");
+        Self::with_dirs(logs, data.join("zt").join("services"), dir)
     }
 
-    pub fn with_zt_dir(logs: Arc<LogBuffer>, zt_dir: PathBuf) -> Self {
+    pub fn with_dirs(logs: Arc<LogBuffer>, zt_dir: PathBuf, dir: PathBuf) -> Self {
         Self {
             logs,
             zt_dir,
+            dir,
             slots: Mutex::new(BTreeMap::new()),
             last_spec: StdMutex::new(None),
             last_report: StdMutex::new(None),
+        }
+    }
+
+    /// The engines an earlier hanzod left running, as it ran them.
+    fn take_back(&self, slots: &mut BTreeMap<String, ManagedSlot>) {
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let record = std::fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok());
+            let Some(Record { name, port, spec }) = record else {
+                continue;
+            };
+            if slots.get(&spec.id).is_some_and(|s| s.child.is_some()) {
+                continue;
+            }
+            let Some(child) = name.held() else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let id = spec.id.clone();
+            self.logs.push(
+                "INFO",
+                format!("took back engine `{id}` (pid {}) on 127.0.0.1:{port}", name.pid),
+            );
+            slots.insert(id, self.running(spec, child, port, 0, Some(64 << 10)));
+        }
+    }
+
+    /// The slot of an engine that runs, its output followed from its last `back` bytes on.
+    fn running(
+        &self,
+        spec: ManagedEngineSpec,
+        child: Held,
+        port: u16,
+        restarts: u64,
+        back: Option<u64>,
+    ) -> ManagedSlot {
+        let log = self.dir.join(format!("{}.log", spec.id));
+        let logs = Arc::clone(&self.logs);
+        tokio::spawn(follow(spec.id.clone(), log, back, child.over(), logs));
+        let zt_descriptor = write_zt_descriptor(&self.zt_dir, &spec, port).ok();
+        ManagedSlot {
+            spec_digest: spec.canonical_digest(),
+            pid: Some(child.pid()),
+            child: Some(child),
+            port: Some(port),
+            state: "running".into(),
+            reason: None,
+            started_at: Some(Instant::now()),
+            last_used: Instant::now(),
+            restarts,
+            loaded_models: spec.models.iter().map(|m| m.id.clone()).collect(),
+            zt_advertised: zt_descriptor.is_some(),
+            zt_descriptor,
+            spec,
+        }
+    }
+
+    /// hanzod is going and will be back: the engines run on.
+    pub async fn leave(&self) {
+        for slot in self.slots.lock().await.values_mut() {
+            if let Some(child) = slot.child.take() {
+                child.leave();
+            }
         }
     }
 
@@ -640,29 +734,7 @@ impl ManagedEnginePool {
 
         let mut out = Vec::with_capacity(slots.len());
         for slot in slots.values_mut() {
-            if let Some(child) = slot.child.as_mut() {
-                match child.try_wait() {
-                    Ok(None) => {}
-                    Ok(Some(st)) => {
-                        slot.child = None;
-                        slot.pid = None;
-                        slot.started_at = None;
-                        slot.zt_advertised = false;
-                        slot.state = "stopped".into();
-                        slot.reason = Some(format!("exited (code={:?})", st.code()));
-                        remove_zt_descriptor(&mut slot.zt_descriptor);
-                    }
-                    Err(e) => {
-                        slot.child = None;
-                        slot.pid = None;
-                        slot.started_at = None;
-                        slot.zt_advertised = false;
-                        slot.state = "error".into();
-                        slot.reason = Some(format!("wait failed: {e}"));
-                        remove_zt_descriptor(&mut slot.zt_descriptor);
-                    }
-                }
-            }
+            slot.look();
             if slot.state == "running" {
                 if let Some(port) = slot.port {
                     if let Some(live) = probe_loopback_models(port).await {
@@ -707,6 +779,7 @@ impl ManagedEnginePool {
         let source = source.into();
         let spec_digest = spec.canonical_digest();
         let mut slots = self.slots.lock().await;
+        self.take_back(&mut slots);
 
         let desired_ids: BTreeSet<String> = spec.engines.iter().map(|e| e.id.clone()).collect();
         let mut started = Vec::new();
@@ -734,17 +807,7 @@ impl ManagedEnginePool {
         let mut reserved_budget_bytes: u64 = 0;
 
         for (id, slot) in slots.iter_mut() {
-            if let Some(child) = slot.child.as_mut() {
-                if let Ok(Some(st)) = child.try_wait() {
-                    slot.child = None;
-                    slot.pid = None;
-                    slot.started_at = None;
-                    slot.zt_advertised = false;
-                    slot.state = "stopped".into();
-                    slot.reason = Some(format!("exited (code={:?})", st.code()));
-                    remove_zt_descriptor(&mut slot.zt_descriptor);
-                }
-            }
+            slot.look();
             if let Some(want) = desired_map.get(id) {
                 let want_digest = want.canonical_digest();
                 if !want.enabled {
@@ -855,39 +918,35 @@ impl ManagedEnginePool {
             };
 
             let prev_restarts = slots.get(&want.id).map(|s| s.restarts).unwrap_or(0);
-            match spawn_managed_child(want, &bin_path, port, &self.logs) {
+            let log = self.dir.join(format!("{}.log", want.id));
+            match spawn_managed_child(want, &bin_path, port, &log) {
                 Ok(child) => {
-                    let pid = child.id();
-                    let zt_desc = write_zt_descriptor(&self.zt_dir, want, port).ok();
-                    let zt_advertised = zt_desc.is_some();
+                    let pid = child.pid();
+                    // One that cannot be written down ends with hanzod.
+                    if let Some(name) = child.name() {
+                        let record = Record {
+                            name,
+                            port,
+                            spec: want.clone(),
+                        };
+                        let path = self.dir.join(format!("{}.json", want.id));
+                        if let Err(e) = held::save(&path, &record) {
+                            let why = format!("engine `{}` not written down: {e}", want.id);
+                            self.logs.push("WARN", why);
+                        }
+                    }
                     reserved_budget_bytes = reserved_budget_bytes.saturating_add(need_bytes);
                     self.logs.push(
                         "INFO",
                         format!(
-                            "started managed bare-metal engine `{}` ({}) on 127.0.0.1:{port} -> {} (pid={pid:?})",
+                            "started managed bare-metal engine `{}` ({}) on 127.0.0.1:{port} -> {} (pid={pid})",
                             want.id,
                             want.backend.as_str(),
                             want.zt_service
                         ),
                     );
-                    slots.insert(
-                        want.id.clone(),
-                        ManagedSlot {
-                            spec: want.clone(),
-                            spec_digest: want_digest,
-                            child: Some(child),
-                            pid,
-                            port: Some(port),
-                            state: "running".into(),
-                            reason: None,
-                            started_at: Some(Instant::now()),
-                            last_used: Instant::now(),
-                            restarts: prev_restarts,
-                            loaded_models: want.models.iter().map(|m| m.id.clone()).collect(),
-                            zt_advertised,
-                            zt_descriptor: zt_desc,
-                        },
-                    );
+                    let slot = self.running(want.clone(), child, port, prev_restarts, None);
+                    slots.insert(want.id.clone(), slot);
                     started.push(want.id.clone());
                 }
                 Err(e) => {
@@ -1002,12 +1061,12 @@ fn upsert_refused_slot(
 async fn stop_slot(slot: &mut ManagedSlot, logs: &LogBuffer, why: &str) {
     remove_zt_descriptor(&mut slot.zt_descriptor);
     slot.zt_advertised = false;
-    if let Some(mut c) = slot.child.take() {
+    if let Some(c) = slot.child.take() {
         logs.push(
             "INFO",
             format!("stopping managed engine `{}` ({why})", slot.spec.id),
         );
-        proc::terminate(&mut c, Duration::from_secs(10)).await;
+        c.end(Duration::from_secs(10)).await;
     }
     slot.pid = None;
     slot.started_at = None;
@@ -1042,15 +1101,15 @@ fn spawn_managed_child(
     spec: &ManagedEngineSpec,
     bin: &Path,
     port: u16,
-    logs: &Arc<LogBuffer>,
-) -> io::Result<Child> {
+    log: &Path,
+) -> io::Result<Held> {
     let home = dirs::home_dir().unwrap_or_default();
     let default_path = format!(
         "{}:{}:/usr/local/cuda/bin:/opt/rocm/bin:/usr/local/bin:/usr/bin:/bin",
         paths::bin().display(),
         home.join(".local").join("bin").display(),
     );
-    let mut cmd = proc::bg_tokio_cmd(bin);
+    let mut cmd = proc::detached_tokio_cmd(bin);
     cmd.args(&spec.args)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or(default_path))
@@ -1097,34 +1156,41 @@ fn spawn_managed_child(
         cmd.env(k, v);
     }
 
-    let mut child = cmd
+    let out = held::private(log)?;
+    let child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .stdout(out.try_clone()?)
+        .stderr(out)
         .spawn()?;
+    Ok(child.into())
+}
 
-    let id_out = spec.id.clone();
-    if let Some(stdout) = child.stdout.take() {
-        let logs = Arc::clone(logs);
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                logs.push("ENGINE", format!("[{id_out}] {line}"));
-            }
-        });
+/// Copies what engine `id` writes to `log` into `logs` until it is `over`, from its last `back`
+/// bytes on.
+async fn follow(id: String, log: PathBuf, back: Option<u64>, over: Arc<AtomicBool>, logs: Arc<LogBuffer>) {
+    let Ok(mut file) = Tail::open(&log, back).await else {
+        return;
+    };
+    let mut rest = Vec::new();
+    loop {
+        // Asked before the read, so what it wrote last is read too.
+        let ended = over.load(Ordering::Acquire);
+        if file.more(&mut rest).await.is_err() {
+            return;
+        }
+        let whole = match rest.iter().rposition(|&b| b == b'\n') {
+            _ if ended => rest.len(),
+            Some(at) => at + 1,
+            None => 0,
+        };
+        for line in String::from_utf8_lossy(&rest.drain(..whole).collect::<Vec<_>>()).lines() {
+            logs.push("ENGINE", format!("[{id}] {line}"));
+        }
+        if ended {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let id_err = spec.id.clone();
-    if let Some(stderr) = child.stderr.take() {
-        let logs = Arc::clone(logs);
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                logs.push("ENGINE", format!("[{id_err}] {line}"));
-            }
-        });
-    }
-    Ok(child)
 }
 
 /// Write a declarative `hanzozt` loopback service descriptor so `hanzozt` advertises
@@ -1377,7 +1443,7 @@ mod tests {
         let (bin_a, sha_a) = write_sleep_script(dir.path(), "eng-a.sh");
         let (bin_b, sha_b) = write_sleep_script(dir.path(), "eng-b.sh");
         let logs = Arc::new(LogBuffer::default());
-        let pool = ManagedEnginePool::with_zt_dir(logs, dir.path().join("zt"));
+        let pool = ManagedEnginePool::with_dirs(logs, dir.path().join("zt"), dir.path().join("run"));
 
         let mut e1 = sample_engine("kai", "kai.zt", Some(bin_a.display().to_string()), sha_a.clone());
         e1.memory_budget_gb = 4;
@@ -1466,5 +1532,50 @@ mod tests {
         assert!(rep4.refused["huge"].contains("exceeds available host memory"));
 
         pool.stop_all().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_next_hanzod_takes_its_engines_back_and_stops_the_undeclared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, sha) = write_sleep_script(dir.path(), "eng.sh");
+        let engine = |id: &str| {
+            let mut e = sample_engine(id, &format!("{id}.zt"), Some(bin.display().to_string()), sha.clone());
+            e.memory_budget_gb = 1;
+            e
+        };
+        let spec = |engines| NodeEngineSpec {
+            api_version: ENGINE_SPEC_API_V1ALPHA1.into(),
+            kind: ENGINE_SPEC_KIND.into(),
+            node: "studio".into(),
+            generation: 1,
+            hardware: None,
+            engines,
+        };
+        let pool = || {
+            let logs = Arc::new(LogBuffer::default());
+            ManagedEnginePool::with_dirs(logs, dir.path().join("zt"), dir.path().join("run"))
+        };
+        let pid = |r: &ReconcileReport, id: &str| {
+            r.engines.iter().find(|e| e.id == id).unwrap().pid.unwrap()
+        };
+
+        let first = pool();
+        let both = spec(vec![engine("kai"), engine("embed")]);
+        let was = first.reconcile_with_limits(both, "t", 64 << 30, true).await.unwrap();
+        let (kai, embed) = (pid(&was, "kai"), pid(&was, "embed"));
+        first.leave().await;
+        drop(first);
+        assert!(proc::process_alive(kai) && proc::process_alive(embed));
+
+        let next = pool();
+        let one = spec(vec![engine("kai")]);
+        let now = next.reconcile_with_limits(one, "t", 64 << 30, true).await.unwrap();
+        assert_eq!(now.unchanged, vec!["kai".to_string()]);
+        assert_eq!(pid(&now, "kai"), kai);
+        assert_eq!(now.stopped, vec!["embed".to_string()]);
+        assert!(!proc::process_alive(embed));
+        next.stop_all().await;
+        assert!(!proc::process_alive(kai));
     }
 }
