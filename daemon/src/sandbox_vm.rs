@@ -725,6 +725,40 @@ impl SandboxManager {
         Ok(json!({ "ok": true, "id": id, "deleted": true }))
     }
 
+    /// Build a fail-closed async dispatcher for Pure-PQ ZAP `:9182` (`0x82` -> `0x83`)
+    /// `/v1/sandbox*` requests. Enforces the same machine/service bearer credential
+    /// verification as `Daemon::handle` (`HANZO_SANDBOX_TOKEN_FILE` constant-time
+    /// comparison or verified IAM application JWT) with zero unauthenticated fallback.
+    pub fn zap_dispatch(
+        self: &Arc<Self>,
+        verifier: Arc<crate::auth::Verifier>,
+    ) -> crate::ha::quasar_zap::SandboxRpcDispatch {
+        let mgr = Arc::clone(self);
+        Arc::new(move |req: Request| {
+            let mgr = Arc::clone(&mgr);
+            let verifier = Arc::clone(&verifier);
+            Box::pin(async move {
+                let Some(bearer) = req.bearer().map(str::to_owned) else {
+                    return refuse(401, "a bearer is required");
+                };
+                let principal =
+                    if crate::daemon::file_token_matches("HANZO_SANDBOX_TOKEN_FILE", &bearer) {
+                        service_principal()
+                    } else {
+                        let v = Arc::clone(&verifier);
+                        let b = bearer.clone();
+                        match tokio::task::spawn_blocking(move || v.verify(&b)).await {
+                            Ok(Ok(p)) => p,
+                            Ok(Err(e)) => return refuse(401, &e),
+                            Err(e) => return refuse(500, &e.to_string()),
+                        }
+                    };
+                let label = principal.label();
+                mgr.serve(&label, Standing::Token(&principal), req).await
+            })
+        })
+    }
+
     async fn serve(&self, who: &str, standing: Standing<'_>, req: Request) -> Response {
         let path = req.path().to_string();
         let method = req.method.to_ascii_uppercase();

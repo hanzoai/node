@@ -813,6 +813,81 @@ pub async fn dispatch_op_request_into(
     Ok(())
 }
 
+/// Reports whether `path` targets the `/v1/sandbox` microVM control plane.
+pub fn is_sandbox_op_path(path: &str) -> bool {
+    let base = path.split('?').next().unwrap_or(path);
+    base == "/v1/sandbox" || base.starts_with("/v1/sandbox/")
+}
+
+/// Executes a single raw `MsgTypeOpRequest (0x82)` ZAP frame against either the
+/// in-process `/v1/sandbox` dispatcher or the in-process chain RPC dispatcher,
+/// writing the encoded `MsgTypeOpResponse (0x83)` directly into `resp_msg`.
+pub async fn dispatch_op_request_with_sandbox_into(
+    raw_op_req: &[u8],
+    dispatch: Option<ChainRpcDispatch>,
+    sandbox: Option<crate::ha::quasar_zap::SandboxRpcDispatch>,
+    resp_msg: &mut Vec<u8>,
+) -> Result<(), String> {
+    let req = decode_op_request(raw_op_req)?;
+    if let Some((method, path)) = parse_op_id(req.op_id, req.payload) {
+        if is_sandbox_op_path(path) {
+            let req_headers = req.headers()?;
+            let resp = match sandbox {
+                Some(sb) => {
+                    let zap_req = crate::zap::Request {
+                        method: method.to_string(),
+                        target: path.to_string(),
+                        headers: req_headers
+                            .into_iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect(),
+                        body: req.payload.to_vec(),
+                    };
+                    sb(zap_req).await
+                }
+                None => crate::zap::Response::error(
+                    503,
+                    "sandbox subsystem not attached on this node",
+                ),
+            };
+            let mut resp_headers: Vec<(&str, &str)> = resp
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            if !resp.body.is_empty()
+                && !resp_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                resp_headers.push(("Content-Type", "application/json"));
+            }
+            encode_op_response_into(
+                resp_msg,
+                u32::from(resp.status),
+                0,
+                &resp_headers,
+                &resp.body,
+            );
+            return Ok(());
+        }
+    }
+    dispatch_op_request_into(raw_op_req, dispatch, resp_msg).await
+}
+
+/// Executes a single raw `MsgTypeOpRequest (0x82)` ZAP frame against either the
+/// in-process `/v1/sandbox` dispatcher or the in-process chain RPC dispatcher,
+/// returning the encoded `MsgTypeOpResponse (0x83)` bytes.
+pub async fn dispatch_op_request_frame_with_sandbox(
+    raw_op_req: &[u8],
+    dispatch: Option<ChainRpcDispatch>,
+    sandbox: Option<crate::ha::quasar_zap::SandboxRpcDispatch>,
+) -> Result<Vec<u8>, String> {
+    let mut resp_msg = Vec::with_capacity(512);
+    dispatch_op_request_with_sandbox_into(raw_op_req, dispatch, sandbox, &mut resp_msg).await?;
+    Ok(resp_msg)
+}
+
 /// Executes a single raw `MsgTypeOpRequest (0x82)` ZAP frame against an optional
 /// in-process chain RPC dispatcher and returns the encoded `MsgTypeOpResponse (0x83)` bytes.
 pub async fn dispatch_op_request_frame(

@@ -1985,6 +1985,49 @@ impl std::fmt::Debug for RnsRouterSlot {
     }
 }
 
+/// Async dispatcher for `/v1/sandbox` requests multiplexed onto the unified
+/// Pure-PQ ZAP listener (`:9182`, opcode `0x82` -> `0x83`).
+pub type SandboxRpcDispatch = Arc<
+    dyn Fn(
+            crate::zap::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::zap::Response> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Dynamic slot holding the optional in-process `/v1/sandbox` dispatcher multiplexed
+/// onto the unified Pure-PQ ZAP listener (`:9182`, opcode `0x82` -> `0x83`).
+#[derive(Clone, Default)]
+pub struct SandboxRpcSlot(Arc<StdRwLock<Option<SandboxRpcDispatch>>>);
+
+impl SandboxRpcSlot {
+    pub fn new(dispatch: Option<SandboxRpcDispatch>) -> Self {
+        Self(Arc::new(StdRwLock::new(dispatch)))
+    }
+
+    pub fn set(&self, dispatch: SandboxRpcDispatch) {
+        if let Ok(mut w) = self.0.write() {
+            *w = Some(dispatch);
+        }
+    }
+
+    pub fn get(&self) -> Option<SandboxRpcDispatch> {
+        self.0.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.0.read().ok().is_some_and(|g| g.is_some())
+    }
+}
+
+impl std::fmt::Debug for SandboxRpcSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxRpcSlot")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QuasarZapServerConfig {
     pub node_id: String,
@@ -2005,6 +2048,8 @@ pub struct QuasarZapServerConfig {
     pub max_outbound_frames: usize,
     /// Optional in-process Chain RPC dispatcher multiplexed onto `:9182` (`0x82`/`0x83`).
     pub chain_rpc: ChainRpcSlot,
+    /// Optional in-process `/v1/sandbox` microVM dispatcher multiplexed onto `:9182` (`0x82`/`0x83`).
+    pub sandbox_rpc: SandboxRpcSlot,
     /// Optional shared RNS cryptographic discovery router multiplexed onto `:9182` (`0x55`/`0x56`).
     pub rns_router: RnsRouterSlot,
     /// Periodic background TTL sweep interval for multi-tenant `zapdb` KV (`0x60`–`0x6F`).
@@ -2033,6 +2078,7 @@ impl Default for QuasarZapServerConfig {
             max_outbound_bytes: ZAP_DEFAULT_MAX_OUTBOUND_BYTES,
             max_outbound_frames: ZAP_DEFAULT_MAX_OUTBOUND_FRAMES,
             chain_rpc: ChainRpcSlot::default(),
+            sandbox_rpc: SandboxRpcSlot::default(),
             rns_router: RnsRouterSlot::default(),
             kv_ttl_sweep_interval: crate::ha::zapdb_kv::DEFAULT_KV_TTL_SWEEP_INTERVAL,
             embedded_kv_password: None,
@@ -2190,6 +2236,9 @@ impl QuasarZapServer {
                 let mut svcs = vec!["quasar".to_string()];
                 if cfg.chain_rpc.is_attached() {
                     svcs.push("chain".to_string());
+                }
+                if cfg.sandbox_rpc.is_attached() {
+                    svcs.push("sandbox".to_string());
                 }
                 rns_router.set(Arc::new(crate::mesh_rns::RnsRouter::new(
                     id,
@@ -2370,6 +2419,7 @@ impl QuasarZapServer {
         let server_node_id = cfg.node_id.clone();
         let tls_cfg = cfg.tls.clone();
         let chain_rpc = cfg.chain_rpc.clone();
+        let sandbox_rpc = cfg.sandbox_rpc.clone();
         let accept_rns = rns_router.clone();
         let accept_kv = Arc::clone(&kv_engine);
         let accept_embedded_kv = Arc::clone(&embedded_kv);
@@ -2393,6 +2443,7 @@ impl QuasarZapServer {
                 accept_emitted,
                 apply_gate,
                 chain_rpc,
+                sandbox_rpc,
                 accept_rns,
                 accept_kv,
                 accept_embedded_kv,
@@ -2601,6 +2652,7 @@ async fn accept_loop(
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
     apply_gate: Arc<AsyncMutex<()>>,
     chain_rpc: ChainRpcSlot,
+    sandbox_rpc: SandboxRpcSlot,
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
@@ -2651,6 +2703,7 @@ async fn accept_loop(
         let emitted = Arc::clone(&local_emitted_zxids);
         let gate = Arc::clone(&apply_gate);
         let chain_rpc_conn = chain_rpc.clone();
+        let sandbox_rpc_conn = sandbox_rpc.clone();
         let rns_router_conn = rns_router.clone();
         let kv_engine_conn = Arc::clone(&kv_engine);
         let embedded_kv_conn = Arc::clone(&embedded_kv);
@@ -2694,6 +2747,7 @@ async fn accept_loop(
                     emitted,
                     gate,
                     chain_rpc_conn,
+                    sandbox_rpc_conn,
                     rns_router_conn,
                     kv_engine_conn,
                     embedded_kv_conn,
@@ -2719,6 +2773,7 @@ async fn accept_loop(
                     emitted,
                     gate,
                     chain_rpc_conn,
+                    sandbox_rpc_conn,
                     rns_router_conn,
                     kv_engine_conn,
                     embedded_kv_conn,
@@ -2946,6 +3001,7 @@ async fn serve_direct_chain_zap<R, W>(
     mut writer: W,
     mut read_buf: Vec<u8>,
     chain_rpc: ChainRpcSlot,
+    sandbox_rpc: SandboxRpcSlot,
     write_timeout: Duration,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -2981,9 +3037,10 @@ async fn serve_direct_chain_zap<R, W>(
         }
         have_first = false;
 
-        if crate::chain_native_zap::dispatch_op_request_into(
+        if crate::chain_native_zap::dispatch_op_request_with_sandbox_into(
             &read_buf,
             chain_rpc.get(),
+            sandbox_rpc.get(),
             &mut resp_msg,
         )
         .await
@@ -3018,6 +3075,7 @@ async fn serve_connection<R, W>(
     local_emitted_zxids: Arc<StdMutex<BTreeMap<i64, ()>>>,
     apply_gate: Arc<AsyncMutex<()>>,
     chain_rpc: ChainRpcSlot,
+    sandbox_rpc: SandboxRpcSlot,
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
@@ -3131,6 +3189,7 @@ async fn serve_connection<R, W>(
                     writer,
                     read_buf,
                     chain_rpc,
+                    sandbox_rpc,
                     conn_limits.write_timeout,
                     shutdown,
                     shutdown_notify,
@@ -3626,15 +3685,17 @@ async fn serve_connection<R, W>(
         if zap_header_op(inner_zap) == Some(crate::chain_native_zap::MSG_TYPE_OP_REQUEST) {
             let raw_op_req = inner_zap.to_vec();
             let dispatch = chain_rpc.get();
+            let sb_dispatch = sandbox_rpc.get();
             let out_tx_rpc = out_tx.clone();
             let chain_sem = Arc::clone(&chain_rpc_sem);
             tokio::spawn(async move {
                 let Ok(_permit) = chain_sem.acquire_owned().await else {
                     return;
                 };
-                let resp_msg = match crate::chain_native_zap::dispatch_op_request_frame(
+                let resp_msg = match crate::chain_native_zap::dispatch_op_request_frame_with_sandbox(
                     &raw_op_req,
                     dispatch,
+                    sb_dispatch,
                 )
                 .await
                 {
@@ -7924,6 +7985,206 @@ pub(crate) mod tests {
         assert_eq!(corr_id, 1);
         assert_eq!(flag, ZAP_REQ_FLAG_RESP);
         let resp = crate::chain_native_zap::decode_op_response(inner).unwrap();
+        assert_eq!(resp.status, 503);
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unified_9182_multiplexes_sandbox_rpc_0x82_direct_and_correlated_over_pure_pq_mtls() {
+        let pki = generate_ephemeral_pure_pq_pki("unified-sandbox-9182");
+        let srv_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let cli_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem.clone()),
+            key_pem: Some(pki.client_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+
+        let sb_dispatch: SandboxRpcDispatch = Arc::new(|req: crate::zap::Request| {
+            Box::pin(async move {
+                if req.bearer() != Some("cloud-sandbox-secret") {
+                    return crate::zap::Response::error(401, "unauthorized");
+                }
+                match (req.method.as_str(), req.path()) {
+                    ("POST", "/v1/sandbox/create") => {
+                        let v: serde_json::Value =
+                            serde_json::from_slice(&req.body).unwrap_or_default();
+                        let id = v["id"].as_str().unwrap_or("sb-default");
+                        crate::zap::Response::json(
+                            201,
+                            &serde_json::json!({
+                                "ok": true,
+                                "sandbox": { "id": id, "state": "running", "transport": "zap+pq" }
+                            }),
+                        )
+                    }
+                    ("GET", "/v1/sandbox/sb-test-1") => crate::zap::Response::json(
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "sandbox": { "id": "sb-test-1", "state": "running" }
+                        }),
+                    ),
+                    _ => crate::zap::Response::error(404, "not found"),
+                }
+            })
+        });
+
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-sandbox-9182".into(),
+            tls: srv_tls,
+            sandbox_rpc: SandboxRpcSlot::new(Some(sb_dispatch)),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let addr = handle.listen_addr;
+        let connector = build_pure_pq_client_connector(&cli_tls).expect("pq client connector");
+
+        // 1. Direct Pure-PQ mTLS 1.3 binary ZAP (`[be32 len][0x82 OpRequest]`):
+        //    matches `hanzoai/cloud` `sdk/zt.PurePQZAPTransport` on `zap+pq://hanzod.zt:9182`.
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.expect("pure-pq mtls");
+            verify_negotiated_client_tls(tls.get_ref().1).expect("ML-KEM-1024 negotiated");
+            let mut wbuf = Vec::new();
+            let mut rbuf = Vec::new();
+
+            // Missing bearer must fail closed with 401.
+            let unauth_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "POST /v1/sandbox/create",
+                "",
+                "",
+                "",
+                &[("Content-Type", "application/json")],
+                br#"{"id":"sb-test-1","tenant_id":"acme"}"#,
+            );
+            crate::chain_native_zap::write_zap_frame(&mut tls, &mut wbuf, &unauth_req)
+                .await
+                .unwrap();
+            assert!(
+                crate::chain_native_zap::read_zap_frame(&mut tls, &mut rbuf)
+                    .await
+                    .unwrap()
+            );
+            let unauth_resp = crate::chain_native_zap::decode_op_response(&rbuf).unwrap();
+            assert_eq!(unauth_resp.status, 401);
+
+            // Authorized POST /v1/sandbox/create succeeds on the same persistent Pure-PQ stream.
+            let create_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "POST /v1/sandbox/create",
+                "acme",
+                "hanzo-cloud",
+                "",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", "Bearer cloud-sandbox-secret"),
+                ],
+                br#"{"id":"sb-test-1","tenant_id":"acme","persistent":false,"allow_net":false}"#,
+            );
+            crate::chain_native_zap::write_zap_frame(&mut tls, &mut wbuf, &create_req)
+                .await
+                .unwrap();
+            assert!(
+                crate::chain_native_zap::read_zap_frame(&mut tls, &mut rbuf)
+                    .await
+                    .unwrap()
+            );
+            let create_resp = crate::chain_native_zap::decode_op_response(&rbuf).unwrap();
+            assert_eq!(create_resp.status, 201);
+            let body: serde_json::Value = serde_json::from_slice(create_resp.payload).unwrap();
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["sandbox"]["id"], "sb-test-1");
+        }
+
+        // 2. Correlated multiplexed mode on `:9182` also routes `/v1/sandbox/*` to SandboxRpcSlot.
+        {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await.expect("pure-pq mtls");
+            write_le_frame(&mut tls, &encode_zap_node_id_handshake("sb-cli"))
+                .await
+                .unwrap();
+            let _ = read_le_frame(&mut tls).await.unwrap().unwrap();
+
+            let get_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "GET /v1/sandbox/sb-test-1",
+                "",
+                "",
+                "",
+                &[("Authorization", "Bearer cloud-sandbox-secret")],
+                &[],
+            );
+            write_le_frame(
+                &mut tls,
+                &wrap_zap_correlated(99, ZAP_REQ_FLAG_REQ, &get_req),
+            )
+            .await
+            .unwrap();
+            let raw = read_le_frame(&mut tls).await.unwrap().unwrap();
+            let (corr_id, flag, inner) = unwrap_zap_correlated(&raw).unwrap();
+            assert_eq!((corr_id, flag), (99, ZAP_REQ_FLAG_RESP));
+            let resp = crate::chain_native_zap::decode_op_response(inner).unwrap();
+            assert_eq!(resp.status, 200);
+            let body: serde_json::Value = serde_json::from_slice(resp.payload).unwrap();
+            assert_eq!(body["sandbox"]["state"], "running");
+        }
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unified_9182_returns_503_op_response_when_sandbox_rpc_not_attached() {
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-no-sandbox".into(),
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+
+        let mut stream = TcpStream::connect(handle.listen_addr).await.unwrap();
+        let mut wbuf = Vec::new();
+        let mut rbuf = Vec::new();
+        let op_req = crate::chain_native_zap::encode_op_request(
+            false,
+            0,
+            0,
+            "POST /v1/sandbox/create",
+            "",
+            "",
+            "",
+            &[],
+            br#"{"id":"sb-unattached"}"#,
+        );
+        crate::chain_native_zap::write_zap_frame(&mut stream, &mut wbuf, &op_req)
+            .await
+            .unwrap();
+        assert!(
+            crate::chain_native_zap::read_zap_frame(&mut stream, &mut rbuf)
+                .await
+                .unwrap()
+        );
+        let resp = crate::chain_native_zap::decode_op_response(&rbuf).unwrap();
         assert_eq!(resp.status, 503);
 
         handle.stop().await;

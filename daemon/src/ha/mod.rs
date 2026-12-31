@@ -48,8 +48,8 @@ use crate::ha::lease_coordinator::{
 use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle};
 use crate::ha::quasar_zap::{
     ChainRpcSlot, QuasarZapServer, QuasarZapServerConfig, QuasarZapServerHandle,
-    QuasarZapTlsConfig, RnsRouterSlot, CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM,
-    CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
+    QuasarZapTlsConfig, RnsRouterSlot, SandboxRpcSlot, CANONICAL_PQ_CRYPTO_SUITE,
+    CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
 use crate::ha::unified_storage::{
@@ -960,6 +960,7 @@ pub struct Ha {
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     chain_rpc_slot: ChainRpcSlot,
+    sandbox_rpc_slot: SandboxRpcSlot,
     rns_router_slot: RnsRouterSlot,
     public_state_cache: Arc<StdMutex<Option<Value>>>,
     latest_anchor_cache: Arc<StdMutex<Option<StateLedgerAnchor>>>,
@@ -1033,6 +1034,7 @@ impl Ha {
             upgrade_ref: StdMutex::new(None),
             engine_ref: StdMutex::new(None),
             chain_rpc_slot: ChainRpcSlot::default(),
+            sandbox_rpc_slot: SandboxRpcSlot::default(),
             rns_router_slot: RnsRouterSlot::default(),
             public_state_cache: Arc::new(StdMutex::new(None)),
             latest_anchor_cache: Arc::new(StdMutex::new(None)),
@@ -1051,6 +1053,12 @@ impl Ha {
     /// over one unified Pure-PQ mTLS 1.3 multiplexer.
     pub fn attach_chain_rpc(&self, dispatch: crate::chain_native_zap::ChainRpcDispatch) {
         self.chain_rpc_slot.set(dispatch);
+    }
+
+    /// Attach the in-process `/v1/sandbox` microVM dispatcher so `:9182` serves
+    /// Pure-PQ ZAP (`0x82`/`0x83`) sandbox lifecycle RPCs with zero internal HTTP.
+    pub fn attach_sandbox_rpc(&self, dispatch: crate::ha::quasar_zap::SandboxRpcDispatch) {
+        self.sandbox_rpc_slot.set(dispatch);
     }
 
     /// Attach the shared RNS cryptographic discovery router so `:9182` serves
@@ -1232,6 +1240,7 @@ impl Ha {
                 .as_ref()
                 .map(|s| s.as_bytes().to_vec()),
             chain_rpc: self.chain_rpc_slot.clone(),
+            sandbox_rpc: self.sandbox_rpc_slot.clone(),
             rns_router: self.rns_router_slot.clone(),
             embedded_kv_password: embedded_kv_password.clone(),
             ..Default::default()
@@ -1779,7 +1788,8 @@ impl Ha {
                         "sig": CANONICAL_PQ_SIG,
                         "opcodes": match (
                             self.rns_router_slot.is_attached(),
-                            self.chain_rpc_slot.is_attached(),
+                            self.chain_rpc_slot.is_attached()
+                                || self.sandbox_rpc_slot.is_attached(),
                         ) {
                             (true, true) => "0x39-0x3D,0x55-0x56,0x82-0x83",
                             (true, false) => "0x39-0x3D,0x55-0x56",
@@ -1787,6 +1797,7 @@ impl Ha {
                             (false, false) => "0x39-0x3D",
                         },
                         "chain_rpc_mux": self.chain_rpc_slot.is_attached(),
+                        "sandbox_rpc_mux": self.sandbox_rpc_slot.is_attached(),
                         "rns_mesh_mux": self.rns_router_slot.is_attached(),
                         "consensus": "quasar",
                         "tls_mtls": qz.tls_enabled,
