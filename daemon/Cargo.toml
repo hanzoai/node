@@ -40,13 +40,13 @@ dev-protocol = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a6
 dev-core = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
 dev-orchestrator = { git = "https://github.com/hanzoai/dev", rev = "9ea2907922e202a675b2b05ae2cb0515f19d84de" }
 # The /v1/chain route: embedded unified 9-chain validator (`hanzo-chain` / `lux-node`) plus `steward` custody.
-steward = { path = "../chain/steward" }
+steward = { package = "hanzo-steward", path = "../chain/steward" }
 hanzo-chain = { path = "../chain" }
 # Canonical Lux EVM PQ transaction (`0x50`) & PoAI precompile (`0x0300...0000`) types.
 lux-evm = "0.1.14"
 alloy-primitives = "1.6"
 # Proof-of-AI attestation: this validator's signer and settlement.
-poai = { path = "../chain/poai" }
+poai = { package = "hanzo-poai", path = "../chain/poai" }
 # In-process Hanzo inference engine (opt-in via `--features embedded-engine*`).
 hanzo-cli = { git = "https://github.com/hanzoai/engine", rev = "ad41347e4b985716f717edfeb20e4fa5b14473b9", optional = true }
 # Pure binary zero-copy ZAP v2 frames, router envelopes, and Binary WebSocket transport.

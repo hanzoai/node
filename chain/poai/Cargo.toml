@@ -1,11 +1,18 @@
 [package]
-name = "poai"
+name = "hanzo-poai"
 version = "0.1.0"
 edition.workspace = true
 description = "Proof-of-AI attestation: evidence, the per-validator signer and mint settlement"
 authors.workspace = true
 repository.workspace = true
+homepage = "https://hanzo.ai"
 license-file = "../../LICENSE"
+keywords = ["poai", "hanzo", "validator", "post-quantum", "attestation"]
+categories = ["cryptography", "network-programming"]
+
+[lib]
+name = "poai"
+path = "src/lib.rs"
 
 [dependencies]
 # The node's keys and RPC, and the precompile that verifies what is signed here.

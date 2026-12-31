@@ -5,6 +5,8 @@ crates:
   - kv
   - o11y
   - chain
+  - chain/poai
+  - chain/steward
 
 test:
   # All locked git dependencies are public. Do not inherit workstation
