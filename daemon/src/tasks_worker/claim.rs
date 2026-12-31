@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 //! Activity claim, admission (reader-writer GPU lease, unified-memory headroom,
-//! idle resident-engine unload/reload), deferral, and execution dispatch for `TasksWorker`.
+//! resident-model reuse), deferral, and execution dispatch for `TasksWorker`.
 
 use super::authz::FOREIGN_RETRY_SECS;
 #[cfg(test)]
@@ -21,12 +21,8 @@ use super::delivery::safe_id;
 #[cfg(test)]
 pub(super) use super::delivery::{capacity_mismatch, heartbeat_body, safe_id};
 use super::delivery::{claim_one, validate_transport_endpoint, ClaimOutcome, ClaimedActivity};
-use super::gpu_lease::{
-    self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard,
-};
-use super::{
-    is_device_id, GpuLock, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, JOBS_NS,
-};
+use super::gpu_lease::{self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard};
+use super::{is_device_id, GpuLock, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, JOBS_NS};
 #[path = "attempt.rs"]
 pub(super) mod attempt;
 use super::lease::{Keeper, Lease};
@@ -38,7 +34,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
-
 
 const PERMANENT_FORBIDDEN: u32 = u32::MAX;
 
@@ -52,7 +47,7 @@ pub(super) fn transient_forbidden_cooldown(count: u32) -> Duration {
     Duration::from_secs((30u64 << shift).min(300))
 }
 
-/// Activity types that run external subprocesses and may unload an idle resident engine.
+/// Activity types that run external subprocesses alongside any resident engine.
 fn is_subprocess_gpu_activity(act_type: &str) -> bool {
     matches!(
         act_type,
@@ -367,8 +362,8 @@ impl TasksWorker {
                     attempted_polls += 1;
                     forbidden_count += 1;
                     let lower = detail.to_ascii_lowercase();
-                    let permanent = lower.contains("not a queue name")
-                        || lower.contains("by its device id");
+                    let permanent =
+                        lower.contains("not a queue name") || lower.contains("by its device id");
                     let prev = {
                         let mut fq = self.forbidden_queues.lock().unwrap();
                         let entry = fq.entry(fkey).or_insert((0, std::time::Instant::now()));
@@ -484,8 +479,9 @@ impl TasksWorker {
         let uses_resident_gpu =
             self.hw.gpus.len() <= 1 || target_gpu_index.map_or(true, |idx| idx == 0);
         let resident_subprocess_gpu = subprocess_gpu && uses_resident_gpu;
-        // Include non-resident and device-pinned capped commands in memory admission.
-        let sized = reserved || resident_subprocess_gpu;
+        // Per-device locking is separate from the host memory budget. A command
+        // on a secondary GPU still needs the same peak reservation and headroom.
+        let sized = reserved || subprocess_gpu;
 
         // Classify GPU job: shared reader against the already-loaded resident model vs
         // exclusive writer.
