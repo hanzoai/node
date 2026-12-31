@@ -1016,18 +1016,20 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
         });
     }
 
+    let mut interrupted = false;
     #[cfg(unix)]
     {
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;
         tokio::select! {
             _ = term.recv() => {}
-            _ = int.recv() => {}
+            _ = int.recv() => interrupted = true,
         }
     }
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        interrupted = true;
     }
     me::stop_token_commands();
     if let Some(tr) = target_runner {
@@ -1056,7 +1058,12 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
     shared_zap.stop();
     chain_running.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = tokio::time::timeout(system_vm::shutdown_budget(), async {
-        engine.unload().await;
+        // A service manager's stop is most often a restart. A person's interrupt ends it all.
+        if interrupted {
+            engine.unload().await;
+        } else {
+            engine.leave().await;
+        }
         for h in ha_hooks {
             h.shutdown().await;
         }

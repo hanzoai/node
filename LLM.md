@@ -506,6 +506,19 @@ exits), a resident model hanzod wants is started at once (`engine/holders.rs`). 
 
 CLI: `hanzo model status|load|unload|swap --version V --checkpoint DIR --sha256 H --drain S --wait-memory S`.
 
+### hanzod restarts, the engine does not (`daemon/src/engine/resident.rs`)
+
+SIGTERM (a restart or an upgrade) leaves the serving engine running; the next hanzod takes the same process back,
+with the binary, model and port it had, whatever version hanzod itself now is. SIGINT (Ctrl-C) stops both. An engine
+still loading at SIGTERM is stopped. If hanzod is killed outright the engine also runs on.
+
+The unit must say `KillMode=process`, or systemd kills the engine with hanzod whatever hanzod does. The engine has no
+parent-death signal, and writes to `<data>/engine/engine-<port>.log` (0600, emptied at 64 MiB), not to a pipe.
+`<data>/engine/resident.json` names it by boot id, pid and start time, and all three must match, so a pid used again
+is neither taken nor signalled. A recorded engine that never served, or does not answer in 30 s, is stopped and
+started again. `POST /v1/ai/unload` and `swap` treat an engine taken back as any other.
+Declared `engines[]` and queue jobs still end with hanzod.
+
 ## Reading the cluster (`daemon/src/cluster/read.rs`)
 
 `GET /v1/cluster/resources?kind=K&namespace=N[&name=X]` (also under `/v1/k3s`) is `kubectl get K -o json

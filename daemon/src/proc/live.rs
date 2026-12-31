@@ -18,6 +18,8 @@ fn found(target: libc::pid_t) -> bool {
 struct Stat {
     exited: bool,
     group: libc::pid_t,
+    /// When it started: ticks since boot on Linux, microseconds since 1970 on macOS.
+    start: Option<u64>,
 }
 
 /// `None` when there is no such process; a process that cannot be read counts as running.
@@ -30,6 +32,7 @@ fn stat(pid: libc::pid_t) -> Option<Stat> {
         Err(_) => Some(Stat {
             exited: false,
             group: 0,
+            start: None,
         }),
     }
 }
@@ -43,6 +46,7 @@ fn parse(line: &str) -> Option<Stat> {
     Some(Stat {
         exited: matches!(*fields.first()?, "Z" | "X" | "x") && threads <= 1,
         group: fields.get(2)?.parse().ok()?,
+        start: fields.get(19).and_then(|f| f.parse().ok()),
     })
 }
 
@@ -69,6 +73,7 @@ fn stat(pid: libc::pid_t) -> Option<Stat> {
     Some(Stat {
         exited: n == size && info.pbi_status == libc::SZOMB,
         group: info.pbi_pgid as libc::pid_t,
+        start: (n == size).then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec),
     })
 }
 
@@ -77,6 +82,7 @@ fn stat(_: libc::pid_t) -> Option<Stat> {
     Some(Stat {
         exited: false,
         group: 0,
+        start: None,
     })
 }
 
@@ -110,6 +116,7 @@ fn members(pgid: libc::pid_t) -> Vec<Stat> {
             stat(pid).unwrap_or(Stat {
                 exited: true,
                 group: pgid,
+                start: None,
             })
         })
         .collect()
@@ -124,6 +131,11 @@ fn members(_: libc::pid_t) -> Vec<Stat> {
 pub fn process_alive(pid: u32) -> bool {
     let pid = pid as libc::pid_t;
     pid > 0 && found(pid) && stat(pid).is_some_and(|s| !s.exited)
+}
+
+/// When `pid` started. With the pid it names one process of this boot.
+pub fn process_start(pid: u32) -> Option<u64> {
+    stat(pid as libc::pid_t)?.start
 }
 
 /// Whether any process of group `pgid` still runs.
