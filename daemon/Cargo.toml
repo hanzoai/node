@@ -16,6 +16,10 @@ crate-type = ["staticlib", "rlib"]
 name = "hanzod"
 path = "src/main.rs"
 
+[[bin]]
+name = "hanzo-kv"
+path = "src/bin/hanzo_kv.rs"
+
 [features]
 default = []
 # Compile `hanzo-engine` (`hanzo-cli` / `hanzo-server-core`) directly into the single `hanzod` binary
@@ -70,7 +74,7 @@ crc32fast = "1"
 lux-consensus = "1.23.1"
 blst = "0.3"
 hex = "0.4"
-zapdb = { path = "../vendor/zapdb" }
+zapdb = { git = "https://factory.hanzo.ai/lux-rs/zapdb.git", rev = "01fee3318ab06792c98d3789d1bdc01bcdb9e922" }
 # HA writer leases verify `pg_is_in_recovery()` with an authenticated query.
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 bytes = "1"

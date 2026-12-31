@@ -11686,7 +11686,8 @@ dependencies = [
 
 [[package]]
 name = "zapdb"
-version = "3.1.15"
+version = "3.1.16"
+source = "git+https://factory.hanzo.ai/lux-rs/zapdb.git?rev=01fee3318ab06792c98d3789d1bdc01bcdb9e922#01fee3318ab06792c98d3789d1bdc01bcdb9e922"
 dependencies = [
  "byteorder-lite",
  "byteview",
