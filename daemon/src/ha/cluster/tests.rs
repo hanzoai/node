@@ -125,6 +125,63 @@ async fn a_partial_ack_does_not_earn_the_snapshot_deadline() {
 }
 
 #[tokio::test]
+async fn a_blocked_snapshot_limits_reconnects_but_not_heartbeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = open_beside(dir.path(), "n0", "127.0.0.1:2").await;
+    end_loops(&backend);
+    let tr = ZapTransport::new(Duration::from_secs(2));
+    let held = tr.sync_replies.clone().try_acquire_many_owned((MAX_SYNC_REPLIES - 1) as u32).unwrap();
+    // Only the acknowledgement fits. The transfer must keep its permit
+    // while its final frame is blocked on the first connection.
+    let (stream, mut first) = tokio::io::duplex(40);
+    let (other, mut peer) = tokio::io::duplex(1024);
+    let run = |stream| {
+        let tr = tr.clone();
+        let backend = backend.clone();
+        tokio::spawn(async move { tr.serve_frame_loop(stream, backend).await })
+    };
+    let a = run(stream);
+    let b = run(other);
+    let mut request = ZapFrame {
+        msg_type: MSG_SYNC_REQ,
+        flags: SYNC_WANT_ACK,
+        req_id: 10,
+        payload: encode_sync_req(&SyncReq { from_rev: 0, force_snapshot: true }),
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        write_frame_async(&mut first, &request).await.unwrap();
+        let (ack, _) = read_frame_async(&mut first).await.unwrap().unwrap();
+        assert_eq!(ack.flags, SYNC_ACCEPTED);
+        assert_eq!(tr.sync_replies.available_permits(), 0);
+        request.req_id += 1;
+        write_frame_async(&mut peer, &request).await.unwrap();
+        let (busy, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+        assert_eq!((busy.req_id, busy.msg_type), (11, MSG_APPEND_RESP));
+        assert!(!decode_append_resp(&busy.payload).unwrap().ok);
+        let heartbeat = ZapFrame {
+            msg_type: MSG_HEARTBEAT_REQ,
+            flags: 0,
+            req_id: 12,
+            payload: encode_heartbeat(&hello("n1", "127.0.0.1:2")),
+        };
+        write_frame_async(&mut peer, &heartbeat).await.unwrap();
+        let (alive, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+        assert_eq!((alive.req_id, alive.msg_type), (12, MSG_HEARTBEAT_RESP));
+        let (full, _) = read_frame_async(&mut first).await.unwrap().unwrap();
+        assert_eq!(full.msg_type, MSG_SYNC_RESP);
+        assert!(decode_sync_resp(&full.payload).unwrap().is_snapshot);
+        drop(held);
+        let permits = tr.sync_replies.clone().acquire_many_owned(MAX_SYNC_REPLIES as u32).await.unwrap();
+        drop(permits);
+    }).await.expect("a snapshot stalled peer admission");
+    drop((first, peer));
+    a.await.unwrap();
+    b.await.unwrap();
+    tr.close().await;
+    StorageBackend::stop(&backend).await;
+}
+
+#[tokio::test]
 async fn overlap_at_the_compaction_boundary_gets_the_snapshot_budget() {
     let dir = tempfile::tempdir().unwrap();
     let addr = "127.0.0.1:2";

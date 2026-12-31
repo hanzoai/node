@@ -666,6 +666,10 @@ impl AsyncWrite for PeerStream {
 }
 
 const MAX_CONN_IN_FLIGHT: usize = 64;
+// One transfer per follower in a three-member quorum. A reconnect creates
+// a fresh connection, so the limit has to span sockets, including old
+// replies still flushing to peers that have already given up.
+const MAX_SYNC_REPLIES: usize = 2;
 
 /// All replies on one connection share the same write lock. A partial frame
 /// makes the stream unusable. Signal the reader before releasing that lock so
@@ -892,6 +896,7 @@ type MuxPeerSlot = Arc<AsyncMutex<Option<Arc<MuxPeerConn>>>>;
 
 struct ZapTransport {
     rpc_timeout: Duration,
+    sync_replies: Arc<Semaphore>,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
     mux_peers: StdMutex<HashMap<String, MuxPeerSlot>>,
     req_seq: AtomicU32,
@@ -1003,6 +1008,7 @@ impl ZapTransport {
         };
         Ok(Arc::new(Self {
             rpc_timeout,
+            sync_replies: Arc::new(Semaphore::new(MAX_SYNC_REPLIES)),
             pools: StdMutex::new(HashMap::new()),
             mux_peers: StdMutex::new(HashMap::new()),
             req_seq: AtomicU32::new(1),
@@ -1172,12 +1178,23 @@ impl ZapTransport {
             let backend = Arc::clone(&backend);
             let writer = Arc::clone(&writer);
             let rpc_timeout = self.rpc_timeout;
+            let sync = matches!(req.msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ);
+            let transfer = sync.then(|| Arc::clone(&self.sync_replies).try_acquire_owned());
             tokio::spawn(async move {
                 let _permit = permit;
                 let node = &backend.cfg.node_id;
-                if req.flags == SYNC_WANT_ACK
-                    && matches!(req.msg_type, MSG_SYNC_REQ | MSG_BFT_SYNC_REQ)
-                {
+                // Refuse before acknowledging or materializing an oversized
+                // reply. Ordinary requests never wait behind snapshot work.
+                let _transfer = match transfer.transpose() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let mut busy = refusal("quasar: sync capacity busy");
+                        busy.req_id = req.req_id;
+                        writer.lock().await.send(&busy, rpc_timeout, node).await;
+                        return;
+                    }
+                };
+                if sync && req.flags == SYNC_WANT_ACK {
                     let ack = ZapFrame {
                         msg_type: req.msg_type,
                         flags: SYNC_ACCEPTED,
