@@ -125,9 +125,11 @@ reached and the rule already says how many are enough.
 ## Building
 
     cargo build --release
-    cargo test --release
+    cargo test --profile ci
 
 Both clean, no warnings.
+
+No CI job may run past 15 minutes. Tests use the `ci` profile: optimized as a release, linked without LTO.
 
 ## Conventions
 

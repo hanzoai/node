@@ -10,9 +10,16 @@ license-file = "LICENSE"
 
 [profile.release]
 opt-level = 3
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
+
+# Tests: optimized, and linked without LTO, which cost 8 minutes a test binary.
+[profile.ci]
+inherits = "release"
+opt-level = 2
+lto = false
+strip = false
 
 # Match hanzoai/engine's pinned hanzo-ml workspace crates when `--features embedded-engine*` is enabled.
 [patch.crates-io]
