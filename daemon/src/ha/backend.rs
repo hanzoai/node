@@ -126,6 +126,40 @@ pub struct BackendStatus {
     pub sync_failures: u64,
 }
 
+impl BackendStatus {
+    /// A follower can use its current writer despite a failed local election.
+    pub(super) fn ready(&self) -> bool {
+        self.has_quorum
+            && !self.node_id.is_empty()
+            && !self.writer_id.is_empty()
+            && (self.writer_id != self.node_id || self.last_sync_error.is_empty())
+    }
+}
+
+#[test]
+fn readiness_tracks_quorum_and_the_current_writer() {
+    let mut status = BackendStatus {
+        node_id: "a".into(),
+        ..BackendStatus::default()
+    };
+    assert!(!status.ready());
+    status.has_quorum = true;
+    assert!(!status.ready());
+    status.writer_id = "a".into();
+    assert!(status.ready(), "a new database can be at revision zero");
+    status.last_sync_error = "term not persisted".into();
+    assert!(!status.ready());
+    status.writer_id = "b".into();
+    assert!(status.ready(), "the last local failure belongs to an old election");
+    status.has_quorum = false;
+    assert!(!status.ready());
+    status.has_quorum = true;
+    status.writer_id = "a".into();
+    status.last_sync_error.clear();
+    status.sync_failures = 1;
+    assert!(status.ready(), "a historical failure does not block recovery");
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     KeyExists,
@@ -271,6 +305,10 @@ pub trait StorageBackend: Send + Sync {
     fn ledger_position(&self) -> (u64, i64) {
         let status = self.status();
         (status.term, status.current_revision)
+    }
+    /// Writer and quorum information for lease operations. Disk size is omitted.
+    fn role_status(&self) -> BackendStatus {
+        self.status()
     }
     fn status(&self) -> BackendStatus;
 }

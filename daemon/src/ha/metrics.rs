@@ -1,12 +1,12 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Native HA Prometheus `/metrics` & `/healthz` HTTP server (`:2381`) and
+//! Native HA Prometheus `/metrics`, `/healthz` and `/readyz` HTTP server (`:2381`) and
 //! transport-agnostic [`HaServerHandle`] lifecycle manager.
 //!
 //! Pure-PQ Quasar ZAP native — zero `tonic`, zero `prost`, zero gRPC/etcd dependencies.
 
-use crate::ha::backend::StorageBackend;
+use crate::ha::backend::{BackendStatus, StorageBackend};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -121,62 +121,10 @@ async fn serve_metrics_http(ln: TcpListener, backend: Arc<dyn StorageBackend>) {
                 .next()
                 .unwrap_or("");
             let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-            let b_status = Arc::clone(&b);
-            let Ok(st) = tokio::task::spawn_blocking(move || b_status.status()).await else {
+            let Ok(st) = tokio::task::spawn_blocking(move || b.status()).await else {
                 return;
             };
-            let (status_line, content_type, body) = match path {
-                "/healthz" | "/readyz" => {
-                    let code = if st.has_quorum {
-                        "200 OK"
-                    } else {
-                        "503 Service Unavailable"
-                    };
-                    let json = serde_json::json!({
-                        "ok": st.has_quorum,
-                        "backend": st.backend,
-                        "storage_engine": if st.storage_engine.is_empty() { "zapdb-3" } else { st.storage_engine.as_str() },
-                        "node_id": st.node_id,
-                        "writer_id": st.writer_id,
-                        "has_quorum": st.has_quorum,
-                        "term": st.term,
-                        "current_revision": st.current_revision,
-                        "compact_revision": st.compact_revision,
-                        "alive_peers": st.alive_peers,
-                        "db_size": st.db_size,
-                        "last_sync_error": st.last_sync_error,
-                        "sync_failures": st.sync_failures,
-                    });
-                    (code, "application/json", json.to_string())
-                }
-                "/metrics" => {
-                    let body = format!(
-                        "# TYPE hanzo_ha_current_revision gauge\n\
-hanzo_ha_current_revision {}\n\
-# TYPE hanzo_ha_compact_revision gauge\n\
-hanzo_ha_compact_revision {}\n\
-# TYPE hanzo_ha_term gauge\n\
-hanzo_ha_term {}\n\
-# TYPE hanzo_ha_quorum gauge\n\
-hanzo_ha_quorum {}\n\
-# TYPE hanzo_ha_alive_peers gauge\n\
-hanzo_ha_alive_peers {}\n\
-# TYPE hanzo_ha_db_size_bytes gauge\n\
-hanzo_ha_db_size_bytes {}\n\
-# TYPE hanzo_ha_sync_failures_total counter\n\
-hanzo_ha_sync_failures_total {}\n",
-                        st.current_revision,
-                        st.compact_revision,
-                        st.term,
-                        if st.has_quorum { 1 } else { 0 },
-                        st.alive_peers.len(),
-                        st.db_size,
-                        st.sync_failures,
-                    );
-                    ("200 OK", "text/plain; version=0.0.4", body)
-                }
-                _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
-            };
+            let (status_line, content_type, body) = response(path, &st);
             let resp = format!(
                 "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -184,4 +132,94 @@ hanzo_ha_sync_failures_total {}\n",
             let _ = stream.write_all(resp.as_bytes()).await;
         });
     }
+}
+
+fn response(path: &str, st: &BackendStatus) -> (&'static str, &'static str, String) {
+    match path {
+        "/healthz" | "/readyz" => {
+            let ok = if path == "/readyz" {
+                st.ready()
+            } else {
+                st.has_quorum
+            };
+            let code = if ok {
+                "200 OK"
+            } else {
+                "503 Service Unavailable"
+            };
+            let json = serde_json::json!({
+                "ok": ok,
+                "backend": st.backend,
+                "storage_engine": if st.storage_engine.is_empty() { "zapdb-3" } else { st.storage_engine.as_str() },
+                "node_id": st.node_id,
+                "writer_id": st.writer_id,
+                "has_quorum": st.has_quorum,
+                "term": st.term,
+                "current_revision": st.current_revision,
+                "compact_revision": st.compact_revision,
+                "alive_peers": st.alive_peers,
+                "db_size": st.db_size,
+                "last_sync_error": st.last_sync_error,
+                "sync_failures": st.sync_failures,
+            });
+            (code, "application/json", json.to_string())
+        }
+        "/metrics" => {
+            let body = format!(
+                "# TYPE hanzo_ha_current_revision gauge\n\
+hanzo_ha_current_revision {}\n\
+# TYPE hanzo_ha_compact_revision gauge\n\
+hanzo_ha_compact_revision {}\n\
+# TYPE hanzo_ha_term gauge\n\
+hanzo_ha_term {}\n\
+# TYPE hanzo_ha_quorum gauge\n\
+hanzo_ha_quorum {}\n\
+# TYPE hanzo_ha_ready gauge\n\
+hanzo_ha_ready {}\n\
+# TYPE hanzo_ha_alive_peers gauge\n\
+hanzo_ha_alive_peers {}\n\
+# TYPE hanzo_ha_db_size_bytes gauge\n\
+hanzo_ha_db_size_bytes {}\n\
+# TYPE hanzo_ha_sync_failures_total counter\n\
+hanzo_ha_sync_failures_total {}\n",
+                st.current_revision,
+                st.compact_revision,
+                st.term,
+                if st.has_quorum { 1 } else { 0 },
+                u8::from(st.ready()),
+                st.alive_peers.len(),
+                st.db_size,
+                st.sync_failures,
+            );
+            ("200 OK", "text/plain; version=0.0.4", body)
+        }
+        _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
+    }
+}
+
+#[test]
+fn writer_sync_failure_with_quorum_blocks_readiness_until_recovery() {
+    let mut st = BackendStatus {
+        has_quorum: true,
+        node_id: "a".into(),
+        writer_id: "a".into(),
+        last_sync_error: "term not persisted".into(),
+        sync_failures: 1,
+        ..BackendStatus::default()
+    };
+
+    let probe = |path, st: &BackendStatus| {
+        let (code, _, body) = response(path, st);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        (code, json["ok"].as_bool().unwrap())
+    };
+    assert_eq!(probe("/healthz", &st), ("200 OK", true));
+    assert_eq!(probe("/readyz", &st), ("503 Service Unavailable", false));
+    let metrics = response("/metrics", &st).2;
+    assert!(metrics.contains("hanzo_ha_quorum 1\n"));
+    assert!(metrics.contains("hanzo_ha_ready 0\n"));
+
+    st.last_sync_error.clear();
+    assert_eq!(probe("/readyz", &st), ("200 OK", true));
+    assert!(response("/metrics", &st).2.contains("hanzo_ha_ready 1\n"));
 }
