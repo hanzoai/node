@@ -1105,9 +1105,12 @@ impl ExternalZapDbClient {
         server_name: String,
         tls: QuasarZapTlsConfig,
     ) -> Result<Self, StorageError> {
-        if !tls.is_enabled() {
+        let has_client_cert = (tls.cert_pem.is_some() || tls.cert_path.is_some())
+            && (tls.key_pem.is_some() || tls.key_path.is_some());
+        let has_ca = tls.ca_pem.is_some() || tls.ca_path.is_some() || tls.has_federated_cas();
+        if !tls.is_enabled() || !has_client_cert || !has_ca {
             return Err(StorageError::InvalidArgument(
-                "zap+pq:// external ZapDB client requires Pure-PQ mTLS 1.3 credentials".into(),
+                "zap+pq:// external ZapDB client requires full Pure-PQ mTLS 1.3 credentials (client cert/key + CA)".into(),
             ));
         }
         ServerName::try_from(server_name.clone()).map_err(|e| {

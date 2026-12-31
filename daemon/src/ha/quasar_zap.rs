@@ -939,7 +939,9 @@ fn pure_pq_mldsa_sig_algs() -> WebPkiSupportedAlgorithms {
             .mapping
             .iter()
             .copied()
-            .filter(|(scheme, _)| matches!(*scheme, SignatureScheme::ML_DSA_65))
+            .filter(|(scheme, _)| {
+                matches!(*scheme, SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87)
+            })
             .collect();
         let mut pq_all = Vec::new();
         for (_, algs) in &pq_mapping {
@@ -1052,10 +1054,10 @@ pub(crate) fn verify_local_key_is_mldsa(
         .key_provider
         .load_private_key(key.clone_key())
         .map_err(|e| format!("quasar-zap TLS: load private key: {e}"))?;
-    let pq_schemes = [SignatureScheme::ML_DSA_65];
+    let pq_schemes = [SignatureScheme::ML_DSA_65, SignatureScheme::ML_DSA_87];
     if signing.choose_scheme(&pq_schemes).is_none() {
         return Err(
-            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65 private key (classical and non-ML-DSA-65 keys are forbidden)"
+            "quasar-zap pure-PQ TLS requires a FIPS 204 ML-DSA-65/87 private key (classical and non-ML-DSA keys are forbidden)"
                 .into(),
         );
     }
@@ -1157,7 +1159,7 @@ pub fn build_pure_pq_client_connector(
             .with_root_certificates(roots)
     };
 
-    let client_cfg = if cfg.cert_pem.is_some() || cfg.cert_path.is_some() {
+    let mut client_cfg = if cfg.cert_pem.is_some() || cfg.cert_path.is_some() {
         let cert_bytes = load_pem_bytes(&cfg.cert_pem, &cfg.cert_path, "client certificate")?;
         let key_bytes = load_pem_bytes(&cfg.key_pem, &cfg.key_path, "client private key")?;
         let certs = parse_certs_from_pem(&cert_bytes, "client")?;
@@ -1169,6 +1171,7 @@ pub fn build_pure_pq_client_connector(
     } else {
         builder.with_no_client_auth()
     };
+    client_cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
 
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
 }
@@ -1205,6 +1208,9 @@ pub(crate) fn verify_negotiated_client_tls(conn: &rustls::ClientConnection) -> R
         return Err(format!(
             "quasar-zap client TLS: forbidden key exchange group {kx:?}"
         ));
+    }
+    if conn.peer_certificates().is_none_or(|c| c.is_empty()) {
+        return Err("quasar-zap client TLS: missing verified ML-DSA server certificate".into());
     }
     Ok(())
 }
@@ -2184,7 +2190,17 @@ impl QuasarZapServer {
             .await
             .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
 
+        let sock_addr: SocketAddr = listen_addr
+            .parse()
+            .map_err(|e| format!("quasar-zap: invalid listen addr {listen_addr:?}: {e}"))?;
+
         let tls_enabled = cfg.tls.is_enabled();
+        if !sock_addr.ip().is_loopback() && (!tls_enabled || !cfg.tls.require_client_cert) {
+            return Err(format!(
+                "quasar-zap: refusing plaintext or unauthenticated listener on non-loopback {sock_addr}; \
+                 Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
+            ));
+        }
         let tls_acceptor = if tls_enabled {
             Some(build_pure_pq_server_acceptor(&cfg.tls)?)
         } else {
@@ -2205,9 +2221,6 @@ impl QuasarZapServer {
             .map(QuasarValidatorSigner::mldsa_public_key_hex)
             .unwrap_or_default();
 
-        let sock_addr: SocketAddr = listen_addr
-            .parse()
-            .map_err(|e| format!("quasar-zap: invalid listen addr {listen_addr:?}: {e}"))?;
         let socket = if sock_addr.is_ipv4() {
             TcpSocket::new_v4()
         } else {
