@@ -12,7 +12,7 @@ use super::reconciler::{
 use super::state::{
     canonical_service_name, default_service_endpoint, AppState, BackoffPolicy, LifecycleState,
     PlatformState, RuntimeComponents, RuntimeState, SandboxState, StateStore, StorePaths,
-    DEFAULT_CLOUD_IMAGE, STRICT_CLOUD_IMAGE,
+    DEFAULT_CLOUD_IMAGE, PLATFORM_SERVICES, STRICT_CLOUD_IMAGE,
 };
 use super::{Lifecycle, SystemExecutor};
 use crate::auth::Verifier;
@@ -130,6 +130,12 @@ impl LifecycleExecutor for MockExecutor {
                     },
                 );
             }
+            let mut service_processes = BTreeMap::new();
+            for name in PLATFORM_SERVICES {
+                if name != "cloud" && name != "engine" {
+                    service_processes.insert(name.to_string(), w.running_services.contains(name));
+                }
+            }
             Observation {
                 runtime_running: Some(w.runtime_up),
                 components: Some(if w.runtime_up {
@@ -144,6 +150,7 @@ impl LifecycleExecutor for MockExecutor {
                 dev_status: "Ready",
                 dev_detail: Some("native harness (hanzo-gen)".to_string()),
                 app_processes,
+                service_processes,
             }
         })
     }

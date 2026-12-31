@@ -44,6 +44,7 @@ pub struct Observation {
     pub dev_status: &'static str,
     pub dev_detail: Option<String>,
     pub app_processes: BTreeMap<String, AppProcessObs>,
+    pub service_processes: BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +184,23 @@ impl Reconciler {
                     svc.actual = "running".to_string();
                     if obs.engine_endpoint.is_some() {
                         svc.endpoint = obs.engine_endpoint;
+                    }
+                } else if svc.actual == "running" {
+                    svc.actual = "stopped".to_string();
+                    svc.endpoint = None;
+                    drifted = true;
+                }
+            }
+        }
+
+        for (name, alive) in &obs.service_processes {
+            if let Some(svc) = st.platform.services.get_mut(name) {
+                if *alive {
+                    if svc.desired == "running" {
+                        svc.actual = "running".to_string();
+                        if svc.endpoint.is_none() {
+                            svc.endpoint = default_service_endpoint(name);
+                        }
                     }
                 } else if svc.actual == "running" {
                     svc.actual = "stopped".to_string();
