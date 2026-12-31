@@ -1,0 +1,18 @@
+[package]
+name = "hanzo-kv"
+version = "0.1.0"
+edition = "2021"
+authors = ["Hanzo AI, Inc."]
+description = "Hanzo KV — Pure-PQ ZAP binary KV wire protocol (0x60-0x6F), fail-closed multi-tenant keyspace isolation, and RESP2/RESP3 framing"
+license = "BSD-3-Clause"
+repository = "https://github.com/hanzoai/node"
+homepage = "https://hanzo.ai"
+readme = "README.md"
+keywords = ["kv", "zap", "zapdb", "post-quantum", "hanzo"]
+categories = ["database-implementations", "network-programming"]
+
+[dependencies]
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+
+[workspace]

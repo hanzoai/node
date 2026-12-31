@@ -5,7 +5,10 @@ edition.workspace = true
 description = "Native Rust Pure-PQ ZAP observability client and unprivileged node collector for Hanzo O11y"
 authors.workspace = true
 repository.workspace = true
+homepage = "https://hanzo.ai"
 license = "BSD-3-Clause"
+keywords = ["observability", "o11y", "zap", "post-quantum", "hanzo"]
+categories = ["network-programming"]
 
 [dependencies]
 base64 = "0.22"
