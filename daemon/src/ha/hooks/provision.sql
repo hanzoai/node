@@ -20,7 +20,7 @@
 --   ALTER SYSTEM on three parameters   fencing writes, opening a standby, pointing it at a new writer
 --   EXECUTE on pg_promote, pg_reload_conf, pg_ls_waldir
 --   pg_read_all_settings               primary_conninfo may not be read without it
---   EXECUTE on three functions below, each of which acts as the superuser that runs this file
+--   EXECUTE on four functions below, each of which acts as the superuser that runs this file
 -- It holds no superuser and no REPLICATION (a base backup is every file of the cluster), no pg_signal_backend
 -- (it would end any non-superuser's backend, a walsender's too), no pg_monitor (it reads every session's query) and
 -- no EXECUTE on pg_read_file, which reads global/1260 (every role's SCRAM verifier) and server.key.
@@ -214,6 +214,41 @@ BEGIN
 END
 $$;
 
+-- A subscriber can receive WAL before it commits. Report the slowest
+-- durable origin and the largest observed gap. A disconnected database,
+-- parallel worker or missing origin cannot supply evidence for promotion.
+-- Return no subscription names, connection strings or per-tenant data.
+CREATE OR REPLACE FUNCTION hanzo_ha.logical_progress() RETURNS TABLE (active bigint, applied numeric, backlog numeric)
+LANGUAGE sql SECURITY DEFINER
+SET search_path = pg_catalog
+AS $$
+  WITH progress AS (
+    SELECT d.oid AS db, s.subenabled, a.pid, o.remote_lsn,
+           greatest(a.received_lsn, a.latest_end_lsn) AS received,
+           s.subenabled AND s.subslotname IS NOT NULL AND s.subskiplsn = '0/0'::pg_lsn
+             AND a.pid IS NOT NULL AND a.received_lsn IS NOT NULL
+             AND NOT EXISTS (SELECT FROM pg_catalog.pg_stat_subscription w
+                             WHERE w.subid = s.oid AND w.relid IS NOT NULL)
+             AND a.last_msg_receipt_time BETWEEN statement_timestamp() - interval '30 seconds'
+                                             AND statement_timestamp() + interval '2 seconds'
+             AND o.remote_lsn > '0/0'::pg_lsn
+             AND o.local_lsn <= pg_current_wal_flush_lsn() AS valid
+    FROM pg_catalog.pg_database d
+    LEFT JOIN pg_catalog.pg_subscription s ON s.subdbid = d.oid
+    LEFT JOIN pg_catalog.pg_stat_subscription a ON a.subid = s.oid AND a.worker_type = 'apply'
+    LEFT JOIN pg_catalog.pg_replication_origin_status o ON o.external_id = 'pg_' || s.oid::text
+    WHERE d.datallowconn AND NOT d.datistemplate
+  )
+  SELECT count(*) FILTER (WHERE subenabled OR pid IS NOT NULL),
+         CASE WHEN bool_and(valid IS TRUE) AND count(*) = count(DISTINCT db)
+              THEN min(remote_lsn) - '0/0'::pg_lsn END,
+         CASE WHEN bool_and(valid IS TRUE) AND count(*) = count(DISTINCT db)
+              THEN max(greatest(received - remote_lsn, 0)) END
+  FROM progress
+$$;
+
+ALTER FUNCTION hanzo_ha.logical_progress() OWNER TO CURRENT_USER;
+REVOKE ALL ON FUNCTION hanzo_ha.logical_progress() FROM PUBLIC;
 ALTER FUNCTION hanzo_ha.backup_label_timeline() OWNER TO CURRENT_USER;
 ALTER FUNCTION hanzo_ha.drop_writers() OWNER TO CURRENT_USER;
 ALTER FUNCTION hanzo_ha.ensure_slot(text) OWNER TO CURRENT_USER;
@@ -225,4 +260,4 @@ GRANT ALTER SYSTEM ON PARAMETER default_transaction_read_only, synchronous_stand
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_promote(boolean, integer), pg_catalog.pg_reload_conf(), pg_catalog.pg_ls_waldir() TO :"hook_role";
 GRANT pg_read_all_settings TO :"hook_role";
 GRANT USAGE ON SCHEMA hanzo_ha TO :"hook_role";
-GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text) TO :"hook_role";
+GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text), hanzo_ha.logical_progress() TO :"hook_role";

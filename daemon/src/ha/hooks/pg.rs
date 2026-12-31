@@ -29,7 +29,8 @@ const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
 const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')";
 
 /// What the hook runs to know whether the engine is a standby, and whether its role is a superuser.
-const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text, current_setting('is_superuser')";
+const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text, current_setting('is_superuser'), \
+    current_setting('default_transaction_read_only')";
 
 /// What the hook runs to drop the writers already connected. The function (`provision.sql`) ends the sessions of
 /// roles that are not superusers, the hook's own role's excepted, and no others; its role holds no right to end a session itself.
@@ -151,15 +152,15 @@ pub fn ensure_same_arch_for_physical(writer_arch: Option<&str>, local_arch: &str
     Ok(())
 }
 
-/// What the hook runs in `ReplicationMode::Logical` to inspect `pg_stat_subscription` lag/state,
-/// read-only GUC, WAL timeline, and unprivileged role check (does NOT require `pg_is_in_recovery()`).
+/// The hook can inspect aggregate durable progress without the right to
+/// read other subscriptions' private configuration.
 const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read_only'), \
-    COUNT(*) FILTER (WHERE s.pid IS NOT NULL OR sub.subenabled)::text, \
-    COALESCE((MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn))) - '0/0'::pg_lsn)::numeric::text, '0'), \
-    COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint::text, '0'), \
+    active::text, COALESCE(applied::text, '0'), COALESCE(backlog::text, ''), \
     substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8), \
-    current_setting('is_superuser') \
-    FROM pg_catalog.pg_stat_subscription s JOIN pg_catalog.pg_subscription sub ON sub.oid = s.subid";
+    current_setting('is_superuser') FROM hanzo_ha.logical_progress()";
+
+const UNKNOWN_LAG: u64 = u64::MAX;
+const HAS_SUBSCRIPTIONS: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_subscription)::text";
 
 pub struct PgBackend<S: Sql> {
     pub sql: S,
@@ -218,7 +219,7 @@ impl<S: Sql> PgBackend<S> {
             replication_slots: Vec::new(),
             arch: local_arch(),
             replication_mode: Arc::new(RwLock::new(ReplicationMode::Physical)),
-            logical_lag: Arc::new(AtomicU64::new(0)),
+            logical_lag: Arc::new(AtomicU64::new(UNKNOWN_LAG)),
             settle: Duration::from_secs(10),
         }
     }
@@ -252,6 +253,7 @@ impl<S: Sql> PgBackend<S> {
     /// Queries `pg_stat_subscription` lag/state + read-only GUC for `ReplicationMode::Logical`
     /// without requiring `pg_is_in_recovery() == true`.
     async fn logical_role_position(&self) -> Result<(Role, u64, Option<u64>, bool), HookError> {
+        self.logical_lag.store(UNKNOWN_LAG, Ordering::SeqCst);
         let r = self.sql.rows(LOGICAL_POSITION).await?;
         let row = r
             .first()
@@ -267,22 +269,21 @@ impl<S: Sql> PgBackend<S> {
             .parse::<u64>()
             .map_err(|_| HookError::Engine(format!("bad logical subscription count {:?}", row[1])))?;
         let pos = row[2]
-            .split('.')
-            .next()
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(|| HookError::Engine(format!("bad logical lsn {:?}", row[2])))?;
-        let lag = row[3]
-            .split('.')
-            .next()
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(|| HookError::Engine(format!("bad logical lag {:?}", row[3])))?;
+            .parse::<u64>()
+            .map_err(|_| HookError::Engine(format!("bad applied lsn {:?}", row[2])))?;
+        let lag = if row[3].is_empty() {
+            UNKNOWN_LAG
+        } else {
+            row[3].parse::<u64>().map_err(|_| HookError::Engine(format!("bad logical lag {:?}", row[3])))?
+        };
         let timeline = u64::from_str_radix(&row[4], 16)
             .ok()
             .filter(|t| *t > 0)
             .ok_or_else(|| HookError::Engine("invalid logical timeline".into()))?;
         self.logical_lag.store(lag, Ordering::SeqCst);
-        let role = if read_only || active_subs > 0 { Role::Replica } else { Role::Primary };
-        Ok((role, pos, Some(timeline), active_subs == 0 && lag == 0))
+        // A writable subscriber must be fenced, even when it is receiving data.
+        let role = if read_only { Role::Replica } else { Role::Primary };
+        Ok((role, pos, Some(timeline), pos > 0 && active_subs == 0 && lag == 0))
     }
 
     /// Physical streaming follow (`primary_conninfo`). Enforces the hard cross-arch guard
@@ -324,17 +325,17 @@ impl<S: Sql> PgBackend<S> {
         }
     }
 
-    /// Whether the engine is a standby, and what the session says of its role.
-    async fn state(&self) -> Result<(bool, Option<String>), HookError> {
+    /// Read the engine and session flags together, before any change.
+    async fn state(&self) -> Result<(bool, Option<String>, bool), HookError> {
         let r = self.sql.rows(IN_RECOVERY).await?;
-        let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no recovery row".into()))?;
-        Ok((in_recovery(&row[0])?, row.get(1).cloned()))
+        let row = r.first().filter(|r| r.len() == 3).ok_or_else(|| HookError::Engine("no recovery row".into()))?;
+        Ok((in_recovery(&row[0])?, row.get(1).cloned(), row[2] == "on"))
     }
 
     /// Whether the engine is a standby; and the first thing every operation that widens what the engine does
     /// asks, so a role that is a superuser changes nothing.
     async fn in_recovery(&self) -> Result<bool, HookError> {
-        let (standby, superuser) = self.state().await?;
+        let (standby, superuser, _) = self.state().await?;
         unprivileged(superuser.as_deref())?;
         Ok(standby)
     }
@@ -412,6 +413,7 @@ impl<S: Sql> Backend for PgBackend<S> {
     fn logical_lag_bytes(&self) -> Option<u64> {
         (self.current_replication_mode() == ReplicationMode::Logical)
             .then(|| self.logical_lag.load(Ordering::SeqCst))
+            .filter(|lag| *lag != UNKNOWN_LAG)
     }
 
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
@@ -505,7 +507,7 @@ impl<S: Sql> Backend for PgBackend<S> {
     /// that did not fence on a lapsed lease would leave the old writer writing beside the new one.
     fn fence_writes(&self) -> BoxFut<'_, Result<(), HookError>> {
         Box::pin(async move {
-            let (standby, superuser) = self.state().await?;
+            let (standby, superuser, _) = self.state().await?;
             if unprivileged(superuser.as_deref()).is_err() {
                 crate::proc::rate_limited_eprintln(
                     "ha.hook.pg.superuser",
@@ -587,18 +589,39 @@ impl<S: Sql> Backend for PgBackend<S> {
     ) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
             let cross_arch = is_cross_arch(writer_arch, &self.arch);
-            if cross_arch || self.current_replication_mode() == ReplicationMode::Logical {
+            // A lease without architecture cannot turn an existing logical
+            // subscriber into a physical follower after a daemon restart.
+            let logical = if cross_arch || self.current_replication_mode() == ReplicationMode::Logical {
+                true
+            } else if writer_arch.is_none_or(|a| a.trim().is_empty()) {
+                let rows = self.sql.rows(HAS_SUBSCRIPTIONS).await?;
+                match rows.first().and_then(|r| r.first()).map(String::as_str) {
+                    Some("true") => true,
+                    Some("false") => false,
+                    _ => return Err(HookError::Engine("invalid SQL subscription state".into())),
+                }
+            } else {
+                false
+            };
+            if logical {
                 // Validate writer address fail-closed even in logical mode.
                 writer_addr(addr).map_err(|e| HookError::Unsupported(format!("follow {e}")))?;
                 // HARD CROSS-ARCH GUARD: NEVER write primary_conninfo / standby.signal or run pg_rewind.
                 // Switch to ReplicationMode::Logical, enforce default_transaction_read_only=on for app
                 // roles while logical apply workers run, and inspect pg_stat_subscription lag/state.
                 self.set_replication_mode(ReplicationMode::Logical);
-                let (_standby, superuser) = self.state().await?;
+                let (standby, superuser, read_only) = self.state().await?;
                 unprivileged(superuser.as_deref())?;
-                self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-                self.sql.exec("SELECT pg_reload_conf()").await?;
-                self.settled("default_transaction_read_only", |v| v == "on").await?;
+                if standby {
+                    return Err(HookError::Unsupported("logical subscriber is still in physical recovery".into()));
+                }
+                // Demotion already fenced new sessions. A repeated follow must
+                // not rewrite the config or signal every server process again.
+                if !read_only {
+                    self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
+                    self.sql.exec("SELECT pg_reload_conf()").await?;
+                    self.settled("default_transaction_read_only", |v| v == "on").await?;
+                }
                 let _ = self.logical_role_position().await?;
                 return Ok(());
             }
@@ -712,8 +735,8 @@ pub(crate) mod tests {
         pub down: bool,
         /// Active logical replication subscriptions (pg_stat_subscription apply workers).
         pub logical_active_subs: u64,
-        /// Latest received/end LSN reported by pg_stat_subscription in logical standby mode.
-        pub logical_received_lsn: u64,
+        /// Minimum durable remote LSN across the subscriber's databases.
+        pub logical_applied_lsn: u64,
         /// Aggregate logical replication lag in bytes reported by pg_stat_subscription.
         pub logical_lag_bytes: u64,
         pub pending: Vec<(String, Option<String>)>,
@@ -805,6 +828,9 @@ pub(crate) mod tests {
                 if p.down {
                     return Err(HookError::Engine("fake: down".into()));
                 }
+                if sql == HAS_SUBSCRIPTIONS {
+                    return Ok(vec![vec![(p.logical_active_subs > 0).to_string()]]);
+                }
                 if sql == LOGICAL_POSITION {
                     let su = if is_super(&p) { "on" } else { "off" }.to_string();
                     let ro = p.live.get("default_transaction_read_only").cloned().unwrap_or_else(|| "off".into());
@@ -812,8 +838,8 @@ pub(crate) mod tests {
                     return Ok(vec![vec![
                         ro,
                         p.logical_active_subs.to_string(),
-                        p.logical_received_lsn.to_string(),
-                        lag.to_string(),
+                        p.logical_applied_lsn.to_string(),
+                        if lag == UNKNOWN_LAG { String::new() } else { lag.to_string() },
                         format!("{:08X}", p.timeline),
                         su,
                     ]]);
@@ -843,7 +869,8 @@ pub(crate) mod tests {
                     return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), b, su]]);
                 }
                 if sql == IN_RECOVERY {
-                    return Ok(vec![vec![p.recovery.to_string(), su]]);
+                    let ro = p.live.get("default_transaction_read_only").cloned().unwrap_or_default();
+                    return Ok(vec![vec![p.recovery.to_string(), su, ro]]);
                 }
                 if sql.starts_with("SELECT pg_is_in_recovery()::text,") && sql.ends_with("current_setting('is_superuser')") {
                     return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), su]]);
@@ -883,6 +910,7 @@ pub(crate) mod tests {
         for (create, bare) in [
             ("hanzo_ha.backup_label_timeline() RETURNS text", "hanzo_ha.backup_label_timeline()"),
             ("hanzo_ha.drop_writers() RETURNS integer", "hanzo_ha.drop_writers()"),
+            ("hanzo_ha.logical_progress() RETURNS TABLE", "hanzo_ha.logical_progress()"),
             ("hanzo_ha.ensure_slot(slot text) RETURNS void", "hanzo_ha.ensure_slot(text)"),
         ] {
             let at = code.find(&format!("CREATE OR REPLACE FUNCTION {create}")).unwrap_or_else(|| panic!("{create} is not created"));
@@ -911,7 +939,7 @@ pub(crate) mod tests {
                 "GRANT EXECUTE ON FUNCTION pg_catalog.pg_promote(boolean, integer), pg_catalog.pg_reload_conf(), pg_catalog.pg_ls_waldir() TO :\"hook_role\";",
                 "GRANT pg_read_all_settings TO :\"hook_role\";",
                 "GRANT USAGE ON SCHEMA hanzo_ha TO :\"hook_role\";",
-                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text) TO :\"hook_role\";",
+                "GRANT EXECUTE ON FUNCTION hanzo_ha.backup_label_timeline(), hanzo_ha.drop_writers(), hanzo_ha.ensure_slot(text), hanzo_ha.logical_progress() TO :\"hook_role\";",
             ]
         );
         for never in ["pg_monitor", "pg_signal_backend", "pg_read_server_files", "pg_write_server_files", "pg_execute_server_program", "pg_read_all_data", "pg_write_all_data"] {
@@ -1599,16 +1627,19 @@ pub(crate) mod tests {
     async fn a_logical_writer_requires_drained_apply_and_a_valid_engine_state() {
         let f = fake(false, 500);
         let b = PgBackend::new(f.clone(), "", None).with_replication_mode(ReplicationMode::Logical);
-        for (subs, lag, recovery, setting) in [
-            (1, 0, false, "on"),
-            (1, 2048, false, "on"),
-            (0, 2048, false, "on"),
-            (0, 0, true, "on"),
-            (0, 0, false, ""),
+        for (subs, applied, lag, recovery, setting) in [
+            (1, 400, 0, false, "on"),
+            (1, 400, 2048, false, "on"),
+            (0, 400, 2048, false, "on"),
+            (0, 0, 0, false, "on"),
+            (0, 400, UNKNOWN_LAG, false, "on"),
+            (0, 400, 0, true, "on"),
+            (0, 400, 0, false, ""),
         ] {
             {
                 let mut p = f.0.lock().unwrap();
                 p.logical_active_subs = subs;
+                p.logical_applied_lsn = applied;
                 p.logical_lag_bytes = lag;
                 p.recovery = recovery;
                 p.live.insert("default_transaction_read_only".into(), setting.into());
@@ -1621,6 +1652,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn existing_subscriptions_survive_a_lease_without_architecture() {
+        let f = fake(false, 500);
+        {
+            let mut p = f.0.lock().unwrap();
+            p.logical_active_subs = 1;
+            p.logical_applied_lsn = 480;
+        }
+        let b = PgBackend::new(f.clone(), "", Some(follow())).with_arch("amd64");
+        b.follow_with_arch("10.0.0.57:5432", None).await.unwrap();
+        assert_eq!(b.replication_mode(), ReplicationMode::Logical);
+        assert_eq!(b.role_position().await.unwrap().0, Role::Replica);
+        assert!(f.0.lock().unwrap().live["primary_conninfo"].is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_logical_follow_keeps_the_fence_without_reloading() {
+        let f = fake(false, 500);
+        let b = PgBackend::new(f.clone(), "", None).with_arch("amd64");
+        let addr = "10.0.0.57:5432";
+        b.fence_writes().await.unwrap();
+        let first = f.0.lock().unwrap().log.clone();
+        for _ in 0..2 {
+            b.follow_with_arch(addr, Some("arm64")).await.unwrap();
+        }
+        assert_eq!(f.0.lock().unwrap().log, first);
+        {
+            let mut p = f.0.lock().unwrap();
+            p.live.insert("default_transaction_read_only".into(), "off".into());
+            p.logical_active_subs = 2;
+            p.logical_lag_bytes = UNKNOWN_LAG;
+        }
+        assert_eq!(b.role_position().await.unwrap().0, Role::Primary);
+        assert_eq!(b.logical_lag_bytes(), None);
+        b.follow_with_arch(addr, Some("arm64")).await.unwrap();
+        assert_eq!(b.role_position().await.unwrap().0, Role::Replica);
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+        f.0.lock().unwrap().recovery = true;
+        assert!(b.follow_with_arch(addr, Some("arm64")).await.is_err());
+    }
+
+    #[tokio::test]
     async fn cross_arch_follow_refuses_physical_primary_conninfo_and_switches_to_logical_mode() {
         for (writer_arch, local_arch) in [("arm64", "amd64"), ("amd64", "arm64")] {
             // Even when pg_is_in_recovery() == false, cross-arch follow MUST refuse physical
@@ -1629,7 +1701,7 @@ pub(crate) mod tests {
             {
                 let mut p = f.0.lock().unwrap();
                 p.logical_active_subs = 2;
-                p.logical_received_lsn = 900_000;
+                p.logical_applied_lsn = 900_000;
                 p.logical_lag_bytes = 2048;
             }
             let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()))

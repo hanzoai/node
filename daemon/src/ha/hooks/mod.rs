@@ -350,7 +350,9 @@ impl<B: Backend> Hook<B> {
         } else {
             let (role, position, timeline) = self.backend.role_position().await?;
             self.observe(timeline);
-            (role, position, timeline, true)
+            let reseeded = mode != ReplicationMode::Logical
+                || (position > 0 && self.backend.logical_lag_bytes().is_some());
+            (role, position, timeline, reseeded)
         };
         let arch = self.backend.local_arch();
         Ok(Position {
@@ -1128,7 +1130,7 @@ mod tests {
         {
             let mut p = f.0.lock().unwrap();
             p.logical_active_subs = 1;
-            p.logical_received_lsn = 123_456;
+            p.logical_applied_lsn = 123_456;
             p.logical_lag_bytes = 512;
         }
         let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(pgt::follow()))
