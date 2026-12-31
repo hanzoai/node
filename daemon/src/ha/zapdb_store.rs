@@ -15,7 +15,7 @@
 //! migration and preserves the original WAL as `kine.zap.log.pre-zapdb`.
 
 use crate::ha::hardstate::DbStopped;
-use crate::ha::store::key_fits;
+use crate::ha::store::{key_fits, snapshot_fits};
 use crate::ha::wal::{ReplayStats, WAL_FILE_NAME, WAL_TMP_FILE_NAME};
 use crate::ha::zap::{
     decode_snapshot_payload, decode_wal_record, encode_wal_record, read_entry_payload, read_frame,
@@ -50,6 +50,28 @@ struct ZapdbInner {
     meta: Keyspace,
     floor: Keyspace,
     log: Keyspace,
+}
+
+pub(super) struct FloorSnapshot(zapdb::Iter);
+
+impl FloorSnapshot {
+    /// The MVCC tree and the disk floor use the same bytewise key order.
+    /// Walk once, skipping inline values without copying them into a map.
+    pub(super) fn read(&mut self, key: &str) -> io::Result<WalRecord> {
+        for item in self.0.by_ref() {
+            let (stored, value) = item.into_inner().map_err(zapdb_err)?;
+            let bytes: &[u8] = stored.as_ref();
+            match bytes.cmp(key.as_bytes()) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Equal => return decode_entry_bytes(value.as_ref()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quasar zapdb: missing snapshot floor key",
+        ))
+    }
 }
 
 pub struct ZapdbWal {
@@ -217,7 +239,12 @@ fn replace_snapshot_in(
     log: &Keyspace,
     snap: &SnapshotData,
 ) -> io::Result<()> {
-    floor_keys_fit(snap.floor_entries.iter())?;
+    if !snapshot_fits(snap) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "quasar zapdb: invalid snapshot key or log revision",
+        ));
+    }
     let kept_floor: HashSet<&[u8]> = snap
         .floor_entries
         .iter()
@@ -565,21 +592,13 @@ impl ZapdbWal {
         }
     }
 
-    /// Sequential full scan of `zapdb.floor`, returning `key -> Option<Vec<u8>>`
-    /// in one pass so snapshot hydration reads every SSTable block once instead
-    /// of O(N) point-lookup block-cache thrashing.
-    pub fn read_all_floor_values(&self) -> io::Result<std::collections::HashMap<String, Option<Vec<u8>>>> {
+    /// The iterator pins its ZAPDB sequence number until hydration finishes.
+    pub(super) fn floor_snapshot(&self) -> io::Result<FloorSnapshot> {
         let guard = self.inner.read().unwrap();
         let inner = guard
             .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar zapdb: closed"))?;
-        let mut out = std::collections::HashMap::new();
-        for item in inner.floor.iter() {
-            let val = item.value().map_err(zapdb_err)?;
-            let rec = decode_entry_bytes(val.as_ref())?;
-            out.insert(rec.key, rec.value);
-        }
-        Ok(out)
+        Ok(FloorSnapshot(inner.floor.iter()))
     }
 
     /// Bounded sequential scan of `zapdb.floor` across `[start, end_inclusive]`
@@ -654,6 +673,12 @@ impl ZapdbWal {
         let term = read_u64_be(&inner.meta, META_TERM)?.unwrap_or(0);
         let compact_revision = read_i64_be(&inner.meta, META_COMPACT_REV)?.unwrap_or(0);
         let current_revision = read_i64_be(&inner.meta, META_CURRENT_REV)?.unwrap_or(0);
+        if !(0..=current_revision).contains(&compact_revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quasar zapdb: invalid compact or current revision",
+            ));
+        }
         let mut last_entry_term = read_u64_be(&inner.meta, META_LAST_ENTRY_TERM)?.unwrap_or(0);
 
         let mut floor_entries = Vec::new();
@@ -675,9 +700,21 @@ impl ZapdbWal {
         }
 
         let mut log_entries = Vec::new();
-        for item in inner.log.iter() {
-            let val = item.value().map_err(zapdb_err)?;
+        // Ignore obsolete keys below the authoritative floor. Ordered,
+        // unique physical keys must name the revisions in their payloads.
+        for item in inner.log.range(compact_revision.to_be_bytes()..) {
+            let (key, val) = item.into_inner().map_err(zapdb_err)?;
             let rec = decode_entry_bytes(val.as_ref())?;
+            let bytes: &[u8] = key.as_ref();
+            if rec.revision <= 0
+                || rec.revision > current_revision
+                || bytes != rec.revision.to_be_bytes().as_slice()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "quasar zapdb: invalid retained log revision",
+                ));
+            }
             if rec.revision == current_revision {
                 last_entry_term = rec.term;
             }
@@ -788,8 +825,17 @@ impl ZapdbWal {
             batch.remove(&inner.floor, key.as_bytes());
         }
 
-        let end_key = compact_rev.to_be_bytes();
-        for item in inner.log.range(..end_key) {
+        // The floor belongs to this database image. A snapshot can replace it
+        // with an earlier one even at the same current revision. Seek actual
+        // keys, never manufacture a delete per revision across a gap.
+        let previous = read_i64_be(&inner.meta, META_COMPACT_REV)?.unwrap_or(0);
+        if previous < 0 || compact_rev <= previous {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "quasar zapdb: compaction must advance the current floor",
+            ));
+        }
+        for item in inner.log.range(previous.to_be_bytes()..compact_rev.to_be_bytes()) {
             let key = item.key().map_err(zapdb_err)?;
             batch.remove(&inner.log, key);
         }
@@ -963,6 +1009,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pruning_removes_only_the_obsolete_prefix_and_replay_starts_at_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        let records = [
+            log_record(1, 1, "/a", "a"),
+            log_record(1, 2, "/b", "b"),
+            log_record(1, 3, "/c", "c"),
+        ];
+        wal.append_records(&records, 1, 3, 1).unwrap();
+        wal.compact_prune(2, &records[..1], &[]).unwrap();
+        wal.compact_prune(3, &records[1..2], &[]).unwrap();
+        assert!(wal.compact_prune(2, &[], &[]).is_err());
+        {
+            // Inspect the actual keyspace before applying the replay filter.
+            let guard = wal.inner.read().unwrap();
+            let log = &guard.as_ref().unwrap().log;
+            assert_eq!(log.iter().count(), 1);
+            assert!(log.get(3_i64.to_be_bytes()).unwrap().is_some());
+        }
+        // Even a residual physical record must not revive compacted history.
+        wal.append_records(&records[..1], 1, 3, 1).unwrap();
+        wal.reopen().unwrap();
+        let (snap, _) = wal.replay().unwrap();
+        assert_eq!(snap.floor_entries.len(), 2);
+        assert_eq!(snap.log_entries.len(), 1);
+        assert_eq!(snap.log_entries[0].revision, 3);
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn replay_refuses_bad_bounds_and_mismatched_retained_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = ZapdbWal::open(dir.path(), true).unwrap();
+        assert_eq!(wal.replay().unwrap().0.current_revision, 0);
+        let a = log_record(1, 1, "/a", "a");
+        let b = log_record(1, 2, "/b", "b");
+        wal.append_records(&[&a, &b], 1, 2, 1).unwrap();
+        for (floor, current, first) in [
+            (-1_i64, 2_i64, &a),
+            (3, 2, &a),
+            (0, -1, &a),
+            (0, 1, &a),
+            (0, 2, &b),
+        ] {
+            {
+                let guard = wal.inner.read().unwrap();
+                let inner = guard.as_ref().unwrap();
+                let mut batch = inner.db.batch();
+                batch.insert(&inner.meta, META_COMPACT_REV, floor.to_be_bytes());
+                batch.insert(&inner.meta, META_CURRENT_REV, current.to_be_bytes());
+                batch.insert(&inner.log, 1_i64.to_be_bytes(), encode_entry_bytes(first));
+                batch.commit().unwrap();
+            }
+            assert!(matches!(wal.replay(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        }
+        wal.close().unwrap();
+    }
+
     fn copy_dir(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
         for item in fs::read_dir(from).unwrap() {
@@ -1008,7 +1113,7 @@ mod tests {
                 .commit_records(&[log_record(2, rev, &format!("/new/{rev}"), "new")])
                 .unwrap();
         }
-        let snap = donor.sync_payload(0, true).snapshot.unwrap();
+        let snap = donor.sync_payload(0, true).unwrap().snapshot.unwrap();
         assert!(store.install_snapshot(&snap).unwrap());
         // The store is still open: the copy is what is on disk, nothing more.
         copy_dir(live.path(), image);

@@ -4327,12 +4327,24 @@ async fn maybe_heartbeat_session(
     }
     if last_hb_ms
         .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+        .is_err()
     {
-        let _ = adapter
-            .heartbeat_session(session_id, Duration::from_millis(ttl_ms))
-            .await;
+        return;
     }
+    if adapter
+        .heartbeat_session(session_id, Duration::from_millis(ttl_ms))
+        .await
+        .is_err()
+    {
+        // Let the next request retry after one second. A late failure must
+        // never undo another request's renewal or a newly opened session.
+        retry_heartbeat(last_hb_ms, now, min_interval);
+    }
+}
+
+fn retry_heartbeat(last_hb_ms: &AtomicU64, attempt: u64, min_interval: u64) {
+    let retry = attempt.saturating_sub(min_interval.saturating_sub(1_000));
+    let _ = last_hb_ms.compare_exchange(attempt, retry, Ordering::AcqRel, Ordering::Acquire);
 }
 
 async fn execute_mutation(
@@ -6877,6 +6889,35 @@ pub(crate) mod tests {
 
         handle.stop().await;
         backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_session_does_not_record_a_successful_heartbeat() {
+        let (_dir, backend, handle) = start_local_server(QuasarZapServerConfig {
+            node_id: "heartbeat-retry".into(),
+            ..Default::default()
+        })
+        .await;
+        let last = Arc::new(AtomicU64::new(0));
+        let before = now_epoch_ms();
+        maybe_heartbeat_session(handle.tree(), 42, 60_000, &last).await;
+        let after = now_epoch_ms();
+        let due = last.load(Ordering::Acquire) + 15_000;
+        assert!((before + 1_000..=after + 1_000).contains(&due));
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[test]
+    fn a_failed_heartbeat_allows_a_bounded_retry_without_rewinding_a_newer_renewal() {
+        let attempt = 100_000;
+        let interval = 15_000;
+        let last = AtomicU64::new(attempt);
+        retry_heartbeat(&last, attempt, interval);
+        assert_eq!(last.load(Ordering::Acquire) + interval, attempt + 1_000);
+        last.store(attempt + 10, Ordering::Release);
+        retry_heartbeat(&last, attempt, interval);
+        assert_eq!(last.load(Ordering::Acquire), attempt + 10);
     }
 
     // ── Test 13: Watch-subscribed ZSESSIONEXPIRED MUST close socket (no zombie Recv-Q deadlock) ──

@@ -131,8 +131,85 @@ async fn a_znode_changed_since_the_reading_still_goes_with_its_session() {
     adapter.set("/t/gone", b"y".to_vec(), -1).await.unwrap();
     node(&adapter, "/t/late", Some(sid)).await;
     expire(&backend, sid).await;
-    let (_, paths) = adapter.destroy_session(sid, stale).await.unwrap();
+    let (_, record) = adapter.load_session(sid).await.unwrap().unwrap();
+    let (_, paths) = adapter
+        .destroy_session(sid, Some((record.mod_revision, stale.unwrap())))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(paths, vec!["/t/gone".to_string(), "/t/late".to_string()]);
+}
+
+#[tokio::test]
+async fn a_refresh_after_the_listing_preserves_the_session_and_its_znodes() {
+    let (_dir, backend, adapter) = open_test_tree().await;
+    let ttl = Duration::from_secs(60);
+    let session = adapter.create_session(ttl).await.unwrap();
+    let sid = session.session_id;
+    node(&adapter, "/t", None).await;
+    node(&adapter, "/t/live", Some(sid)).await;
+    expire(&backend, sid).await;
+    let (_, record) = adapter.load_session(sid).await.unwrap().unwrap();
+    let nodes = adapter.ephemerals().await.unwrap().remove(&sid).unwrap();
+    let guard = adapter.session_guard(sid, Some(record.mod_revision)).await.unwrap().unwrap();
+    adapter.create_session_with_id(sid, session.password, ttl).await.unwrap();
+    let (_, deleted) = backend.commit_batch(vec![guard]).await.unwrap();
+    assert!(!deleted, "the old revision cannot authorize a delete");
+    assert!(adapter.destroy_session(sid, Some((record.mod_revision, nodes))).await.unwrap().is_none());
+    assert!(adapter.is_session_alive(sid).await.unwrap());
+    assert!(there(&adapter, "/t/live").await);
+    assert_eq!(adapter.get_children("/t", false).await.unwrap().1.num_children, 1);
+    let (_, deleted) = adapter.close_session_with_paths(sid).await.unwrap();
+    assert_eq!(deleted, vec!["/t/live"]);
+    assert!(!there(&adapter, "/t/live").await);
+}
+
+#[tokio::test]
+async fn expiry_cleanup_cannot_follow_a_replacement_revision() {
+    let (_dir, backend, adapter) = open_test_tree().await;
+    let sid = adapter.create_session(Duration::from_secs(60)).await.unwrap().session_id;
+    node(&adapter, "/held", Some(sid)).await;
+    expire(&backend, sid).await;
+    let (_, record) = adapter.load_session(sid).await.unwrap().unwrap();
+    let nodes = adapter.ephemerals().await.unwrap().remove(&sid).unwrap();
+    expire(&backend, sid).await;
+    // The newer revision is also expired, but this pass has no claim on it.
+    assert!(adapter.destroy_session(sid, Some((record.mod_revision, nodes))).await.unwrap().is_none());
+    assert!(there(&adapter, "/held").await);
+    assert_eq!(adapter.reap_expired_sessions().await.unwrap(), vec![sid]);
+    assert!(!there(&adapter, "/held").await);
+}
+
+#[tokio::test]
+async fn an_orphan_cleanup_cannot_remove_nodes_of_a_reopened_session() {
+    let (_dir, backend, adapter) = open_test_tree().await;
+    let ttl = Duration::from_secs(60);
+    let session = adapter.create_session(ttl).await.unwrap();
+    let sid = session.session_id;
+    node(&adapter, "/held", Some(sid)).await;
+    let (_, record) = adapter.load_session(sid).await.unwrap().unwrap();
+    let (_, ok) = backend
+        .commit_batch(vec![BatchOp::Delete { key: record.key, expected_rev: Some(record.mod_revision) }])
+        .await
+        .unwrap();
+    assert!(ok);
+    let nodes = adapter.ephemerals().await.unwrap().remove(&sid).unwrap();
+    let guard = adapter.session_guard(sid, Some(0)).await.unwrap().unwrap();
+    adapter.create_session_with_id(sid, session.password, ttl).await.unwrap();
+    let (_, deleted) = backend
+        .commit_batch(vec![
+            guard,
+            BatchOp::Delete {
+                key: znode_key("/held"),
+                expected_rev: Some(nodes[0].revision),
+            },
+        ])
+        .await
+        .unwrap();
+    assert!(!deleted, "the session reopened before the batch committed");
+    assert!(adapter.destroy_session(sid, Some((0, nodes))).await.unwrap().is_none());
+    assert!(adapter.is_session_alive(sid).await.unwrap());
+    assert!(there(&adapter, "/held").await);
 }
 
 #[tokio::test]

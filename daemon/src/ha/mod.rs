@@ -1543,6 +1543,7 @@ impl Ha {
 
     fn status_value(&self, bstat: BackendStatus) -> Value {
         let native = self.is_native_running();
+        let coord = self.coord_ref.lock().unwrap().clone();
         let mode = if self.cfg.config_error.is_some() {
             "error".to_string()
         } else if self.cfg.disabled {
@@ -1553,8 +1554,7 @@ impl Ha {
             self.mode.lock().unwrap().clone()
         };
 
-        let coordinator = self.coord_ref.lock().unwrap().clone();
-        let (leases_ready, leases) = match coordinator {
+        let (leases_ready, leases) = match coord.as_ref() {
             Some(coordinator) => {
                 let (ready, decisions) = coordinator.status();
                 (ready, Some(decisions))
@@ -1668,6 +1668,7 @@ impl Ha {
             "last_error": self.last_error.lock().unwrap().clone(),
             "leases_ready": leases_ready,
             "leases": leases,
+            "lease_progress": coord.as_ref().map(|c| c.progress()),
             "latest_anchor": self
                 .latest_anchor_cache
                 .lock()
@@ -4446,7 +4447,7 @@ mod tests {
                 assert!(ok);
                 assert_eq!(rev, 2);
                 assert_eq!(kv.unwrap().value, b"v2");
-                let snap = backend.store().sync_payload(0, true).snapshot.unwrap();
+                let snap = backend.store().sync_payload(0, true).unwrap().snapshot.unwrap();
                 backend.store().install_snapshot_async(snap).await.unwrap();
                 backend.stop().await;
             })
