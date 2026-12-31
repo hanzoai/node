@@ -577,7 +577,7 @@ async fn service_app_prefix_sandbox_ps_doctor_reset_external_sync_and_http_probe
         }
     }
 
-    // Test `reset --all` removes ~/.hanzo/up, ~/.kube/hanzo.yaml, and ~/.hanzo/vm
+    // Test `reset --all` removes ~/.hanzo/up, ~/.hanzo/kube.yml, and ~/.hanzo/vm
     std::fs::create_dir_all(&paths.up_dir).unwrap();
     std::fs::write(paths.up_dir.join("state"), "ready").unwrap();
     std::fs::create_dir_all(paths.kubeconfig_file.parent().unwrap()).unwrap();

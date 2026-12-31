@@ -2016,6 +2016,9 @@ pub struct QuasarZapServerConfig {
     /// Optional shared embedded ZapDB KV engine (`ZAP_MSG_KV_BIN = 302`). When `None`,
     /// `QuasarZapServer::serve` creates one over `adapter.backend()` automatically.
     pub embedded_kv: Option<Arc<crate::ha::embedded_kv::EmbeddedKvEngine>>,
+    /// Optional shared 1x per-node Unified ZapDB Storage Plane (`304..=308`). When `None`,
+    /// `QuasarZapServer::serve` creates one over `adapter.backend()` automatically.
+    pub unified_storage: Option<Arc<crate::ha::unified_storage::UnifiedStorageService>>,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -2036,6 +2039,7 @@ impl Default for QuasarZapServerConfig {
             kv_ttl_sweep_interval: crate::ha::zapdb_kv::DEFAULT_KV_TTL_SWEEP_INTERVAL,
             embedded_kv_password: None,
             embedded_kv: None,
+            unified_storage: None,
         }
     }
 }
@@ -2050,6 +2054,7 @@ pub struct QuasarZapServerHandle {
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
+    unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
     watch_subs: Arc<StdMutex<HashMap<u64, OutboundSender>>>,
     active_connections: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
@@ -2075,6 +2080,11 @@ impl QuasarZapServerHandle {
 
     pub fn embedded_kv(&self) -> &Arc<crate::ha::embedded_kv::EmbeddedKvEngine> {
         &self.embedded_kv
+    }
+
+    #[allow(dead_code)]
+    pub fn unified_storage(&self) -> &Arc<crate::ha::unified_storage::UnifiedStorageService> {
+        &self.unified_storage
     }
 
     pub fn last_height(&self) -> u64 {
@@ -2344,6 +2354,13 @@ impl QuasarZapServer {
             ))
         });
 
+        // 3c. Unified 1x per-node ZapDB Storage Plane (`304..=308`) over shared Quasar backend.
+        let unified_storage = cfg.unified_storage.clone().unwrap_or_else(|| {
+            Arc::new(crate::ha::unified_storage::UnifiedStorageService::from_backend(
+                Arc::clone(adapter.backend()),
+            ))
+        });
+
         // 4. TCP + Pure-PQ mTLS 1.3 accept loop.
         let accept_adapter = Arc::clone(&adapter);
         let accept_chain = Arc::clone(&chain);
@@ -2358,6 +2375,7 @@ impl QuasarZapServer {
         let accept_rns = rns_router.clone();
         let accept_kv = Arc::clone(&kv_engine);
         let accept_embedded_kv = Arc::clone(&embedded_kv);
+        let accept_unified_storage = Arc::clone(&unified_storage);
         let max_conns = cfg.max_connections.max(1);
         let conn_limits = ConnIoLimits {
             write_timeout: cfg.write_timeout.max(Duration::from_millis(50)),
@@ -2380,6 +2398,7 @@ impl QuasarZapServer {
                 accept_rns,
                 accept_kv,
                 accept_embedded_kv,
+                accept_unified_storage,
                 accept_conns,
                 next_conn_id,
                 max_conns,
@@ -2400,6 +2419,7 @@ impl QuasarZapServer {
             rns_router,
             kv_engine,
             embedded_kv,
+            unified_storage,
             watch_subs,
             active_connections,
             shutdown,
@@ -2586,6 +2606,7 @@ async fn accept_loop(
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
+    unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
     active_connections: Arc<AtomicUsize>,
     next_conn_id: Arc<AtomicU64>,
     max_conns: usize,
@@ -2635,6 +2656,7 @@ async fn accept_loop(
         let rns_router_conn = rns_router.clone();
         let kv_engine_conn = Arc::clone(&kv_engine);
         let embedded_kv_conn = Arc::clone(&embedded_kv);
+        let unified_storage_conn = Arc::clone(&unified_storage);
         let conns = Arc::clone(&active_connections);
         let shut = Arc::clone(&shutdown);
         let shut_notify = Arc::clone(&shutdown_notify);
@@ -2677,6 +2699,7 @@ async fn accept_loop(
                     rns_router_conn,
                     kv_engine_conn,
                     embedded_kv_conn,
+                    unified_storage_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2701,6 +2724,7 @@ async fn accept_loop(
                     rns_router_conn,
                     kv_engine_conn,
                     embedded_kv_conn,
+                    unified_storage_conn,
                     conn_limits,
                     shut,
                     shut_notify,
@@ -2999,6 +3023,7 @@ async fn serve_connection<R, W>(
     rns_router: RnsRouterSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
+    unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
     conn_limits: ConnIoLimits,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -3031,15 +3056,43 @@ async fn serve_connection<R, W>(
         return;
     }
     if &len_buf == crate::ha::kv_zap::ZAP_KV_MAGIC {
-        crate::ha::embedded_kv::serve_direct_zap_kv_from_magic(
-            reader,
-            writer,
-            embedded_kv,
-            conn_limits.write_timeout,
-            shutdown,
-            shutdown_notify,
-        )
-        .await;
+        let mut hdr = [0u8; crate::ha::kv_zap::ZAP_KV_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&len_buf);
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                reader.read_exact(&mut hdr[4..crate::ha::kv_zap::ZAP_KV_HEADER_SIZE]),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+        let msg_type = u16::from_le_bytes([hdr[6], hdr[7]]);
+        if msg_type == crate::ha::kv_zap::ZAP_MSG_KV_BIN {
+            crate::ha::embedded_kv::serve_direct_zap_kv_from_header(
+                hdr,
+                reader,
+                writer,
+                embedded_kv,
+                conn_limits.write_timeout,
+                shutdown,
+                shutdown_notify,
+            )
+            .await;
+        } else if crate::ha::unified_storage::is_unified_store_op(msg_type) {
+            crate::ha::unified_storage::serve_direct_store_from_header(
+                hdr,
+                reader,
+                writer,
+                unified_storage,
+                crate::ha::unified_storage::NamespaceAcl::allow_all(),
+                conn_limits.write_timeout,
+                shutdown,
+                shutdown_notify,
+            )
+            .await;
+        }
         return;
     }
     let len_le = u32::from_le_bytes(len_buf) as usize;
@@ -3057,6 +3110,20 @@ async fn serve_connection<R, W>(
             tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut read_buf)).await,
             Ok(Ok(_))
         ) {
+            return;
+        }
+        if crate::ha::unified_storage::is_unified_store_frame(&read_buf) {
+            crate::ha::unified_storage::serve_direct_be_store(
+                reader,
+                writer,
+                read_buf,
+                unified_storage,
+                crate::ha::unified_storage::NamespaceAcl::allow_all(),
+                conn_limits.write_timeout,
+                shutdown,
+                shutdown_notify,
+            )
+            .await;
             return;
         }
         match zap_header_op(&read_buf) {
@@ -3598,6 +3665,17 @@ async fn serve_connection<R, W>(
                 inner_zap.to_vec(),
                 Arc::clone(&embedded_kv),
                 Arc::clone(&embedded_kv_session),
+                out_tx.clone(),
+            );
+            continue;
+        }
+        // Route pure binary ZAP Unified ZapDB Storage (`304..=308`) directly to
+        // `UnifiedStorageService` BEFORE `decode_zap_raw_view` (unshifted `u16` opcode).
+        if crate::ha::unified_storage::is_unified_store_frame(inner_zap) {
+            crate::ha::unified_storage::dispatch_correlated_store_frame(
+                corr_id,
+                inner_zap.to_vec(),
+                Arc::clone(&unified_storage),
                 out_tx.clone(),
             );
             continue;

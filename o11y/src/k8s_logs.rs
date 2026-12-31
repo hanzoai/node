@@ -151,7 +151,7 @@ impl K8sApiClient {
             }
         }
         if let Some(h) = home_dir {
-            for rel in [".kube/hanzo.yaml", ".kube/config"] {
+            for rel in [".hanzo/kube.yml", ".kube/hanzo.yaml", ".kube/config"] {
                 let p = h.join(rel);
                 if p.is_file() {
                     return Some(p);
