@@ -69,12 +69,19 @@ impl TasksWorker {
         let meter = job.meter.clone();
         let processes = meter.processes.clone();
         let mut stop = None;
+        let reader_changed = || {
+            job._shared_reader
+                .as_ref()
+                .is_some_and(|r| !r.current(&self.engine))
+        };
         let run = if keeper.has_stopped() {
             stop = Some(keeper.stopped().await);
             Err(String::new())
         } else if lease.expired() {
             stop = Some(Stop::Lost(lease.lost("it ran out before the job started")));
             Err(String::new())
+        } else if reader_changed() {
+            Err("resident_engine_changed".to_string())
         } else if let Some(reason) = job.invalid_config {
             Err(reason.to_owned())
         } else {
@@ -111,6 +118,12 @@ impl TasksWorker {
         }
 
         let left = processes.settle().await;
+        // Never credit a result across an engine restart, swap or model edit.
+        let run = if run.is_ok() && reader_changed() {
+            Err("resident_engine_changed".to_string())
+        } else {
+            run
+        };
         if let Some(why) = &left {
             eprintln!(
                 "hanzod tasks_worker: {}/{}: {why}; keeping its memory reservation and GPU lease",

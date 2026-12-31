@@ -21,7 +21,8 @@ use super::delivery::safe_id;
 #[cfg(test)]
 pub(super) use super::delivery::{capacity_mismatch, heartbeat_body, safe_id};
 use super::delivery::{claim_one, validate_transport_endpoint, ClaimOutcome, ClaimedActivity};
-use super::gpu_lease::{self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard};
+use super::gpu_lease::{self, ExclusiveWriterGuard, GpuJobMode};
+use super::placement::ResidentReader;
 use super::{is_device_id, GpuLock, TasksWorker, WorkerConfig, CLAIM_LEASE_SECS, JOBS_NS};
 #[path = "attempt.rs"]
 pub(super) mod attempt;
@@ -188,7 +189,7 @@ pub(super) struct Admitted {
     pub(super) shared_engine_url: Option<String>,
     pub(super) _gpu_lock: Option<GpuLock>,
     pub(super) reservation: Option<crate::memory_admission::JobReservation>,
-    pub(super) _shared_reader: Option<SharedReaderGuard>,
+    pub(super) _shared_reader: Option<ResidentReader>,
     pub(super) _exclusive_writer: Option<ExclusiveWriterGuard>,
     pub(super) _slot: Option<OwnedSemaphorePermit>,
 }
@@ -767,10 +768,10 @@ impl TasksWorker {
         let mut gpu_lock = None;
 
         if shared_reader {
-            match self.gpu_lease.try_acquire_shared(&self.engine) {
-                Ok(guard) => {
-                    shared_engine_url = Some(guard.engine_url());
-                    shared_reader_guard = Some(guard);
+            match self.acquire_reader(&act.input).await {
+                Ok(reader) => {
+                    shared_engine_url = Some(reader.guard.engine_url());
+                    shared_reader_guard = Some(reader);
                 }
                 Err(reason) => {
                     self.release_or_let_expire(
@@ -915,9 +916,15 @@ impl TasksWorker {
                 }
                 if shared_reader {
                     let pid = self.engine.child_pid().unwrap_or_else(std::process::id);
-                    let models = self.engine.loaded_model_ids();
+                    let Some(reader) = shared_reader_guard
+                        .as_ref()
+                        .filter(|r| r.current(&self.engine))
+                    else {
+                        return Some("resident_engine_changed");
+                    };
+                    let models = std::slice::from_ref(&reader.model);
                     if !crate::memory_admission::active_leases_at(&self.ledger_path).is_ok_and(
-                        |leases| gpu_lease::resident_covers(&models, pid, &leases, limit.memory_gb),
+                        |leases| gpu_lease::resident_covers(models, pid, &leases, limit.memory_gb),
                     ) {
                         return Some("resident_memory_lease_unverified");
                     }

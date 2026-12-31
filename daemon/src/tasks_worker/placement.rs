@@ -72,16 +72,117 @@ fn matches(expected: &Value, actual: &Value) -> bool {
         && (actual["adapter_sha256"].is_null() || fields.contains_key("adapter_sha256"))
 }
 
+// A launch hint may propose a shared reader. Only the pinned engine can
+// confirm the model. Keep its flight until every process has settled.
+pub(super) struct ResidentReader {
+    pub(super) guard: super::gpu_lease::SharedReaderGuard,
+    pub(super) model: String,
+    version: (Option<u16>, u64, u64),
+}
+
+impl ResidentReader {
+    pub(super) fn current(&self, engine: &crate::engine::Engine) -> bool {
+        self.version == engine.observation_version()
+    }
+}
+
+fn resident_model<'a>(
+    input: &Value,
+    loaded: &'a [Value],
+    identity: Option<&Value>,
+) -> Result<&'a str, &'static str> {
+    // Engine::loaded has already filtered out catalog entries. A named
+    // reader can select a single resident from a multi-model engine.
+    let mut name = None;
+    for field in ["shared_model", "model_id", "model"] {
+        let Some(value) = input.get(field) else {
+            continue;
+        };
+        if field == "shared_model" && value == true {
+            continue;
+        }
+        let requested = value
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or("resident_model_mismatch")?;
+        if name
+            .replace(requested)
+            .is_some_and(|previous| previous != requested)
+        {
+            return Err("resident_model_mismatch");
+        }
+    }
+    let mut selected = loaded
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .filter(|id| !id.trim().is_empty() && *id != "default" && !id.starts_with("job:"))
+        .filter(|id| name.is_none_or(|requested| requested == *id));
+    let model = selected.next().ok_or("resident_model_unavailable")?;
+    if selected.next().is_some() || (name.is_none() && loaded.len() != 1) {
+        return Err("resident_model_ambiguous");
+    }
+    if input.get("checkpoint_sha256").is_some() || input.get("required_identity").is_some() {
+        // live_identity validated the loaded set and every measured digest.
+        let raw = identity.ok_or("engine_identity_unavailable")?;
+        if loaded.len() != 1
+            || raw["model_id"] != model
+            || input.get("checkpoint_sha256").is_some_and(|sha| {
+                !digest(sha)
+                    || *sha != raw["base_model_sha256"]
+                    || (!raw["adapter_sha256"].is_null()
+                        && input.pointer("/required_identity/adapter_sha256").is_none())
+            })
+            || input
+                .get("required_identity")
+                .is_some_and(|wanted| !matches(wanted, raw))
+        {
+            return Err("checkpoint_mismatch");
+        }
+    }
+    Ok(model)
+}
+
+impl TasksWorker {
+    pub(super) async fn acquire_reader(
+        &self,
+        input: &Value,
+    ) -> Result<ResidentReader, &'static str> {
+        let guard = self.gpu_lease.try_acquire_shared(&self.engine)?;
+        let version = self.engine.observation_version();
+        if version.0 != Some(guard.port()) {
+            return Err("resident_engine_changed");
+        }
+        let loaded = self.engine.loaded().await;
+        let identity = if input.get("checkpoint_sha256").is_some()
+            || input.get("required_identity").is_some()
+        {
+            self.live_identity().await
+        } else {
+            None
+        };
+        let model = resident_model(input, &loaded, identity.as_ref())?.to_owned();
+        if self.engine.observation_version() != version {
+            return Err("resident_engine_changed");
+        }
+        Ok(ResidentReader {
+            guard,
+            model,
+            version,
+        })
+    }
+}
+
 impl TasksWorker {
     // Placement is read-only. Do not start a model to discover where a job can run.
     pub(super) async fn live_identity(&self) -> Option<Value> {
-        let generation = self.engine.generation();
-        let port = self.engine.port()?;
+        let version = self.engine.observation_version();
+        let port = version.0?;
         let auth = crate::runtimes::upstream_auth_header("hanzo-engine");
         let raw = crate::attest::engine_identity(port, auth.as_deref(), None)
             .await
             .ok()?;
-        if self.engine.generation() != generation || self.engine.port() != Some(port) {
+        if self.engine.observation_version() != version {
             return None;
         }
         measured(&raw)?;
@@ -180,6 +281,44 @@ impl TasksWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_selection_needs_a_unique_loaded_model_and_consistent_names() {
+        let any = json!({"shared_model":true});
+        let zen7 = json!({"shared_model":"zen7","model_id":"zen7"});
+        let both = [json!({"id":"zen7"}), json!({"id":"zen8"})];
+        assert_eq!(resident_model(&zen7, &both, None), Ok("zen7"));
+        assert!(resident_model(&any, &[], None).is_err());
+        assert!(resident_model(&any, &both, None).is_err());
+        assert!(resident_model(&zen7, &both[1..], None).is_err());
+        assert!(resident_model(&zen7, &[both[0].clone(), both[0].clone()], None).is_err());
+        assert!(
+            resident_model(&json!({"shared_model":"zen7","model":"zen8"}), &both, None).is_err()
+        );
+    }
+
+    #[test]
+    fn a_reader_rechecks_the_exact_checkpoint_and_adapter_after_pinning() {
+        let loaded = [json!({"id":"zen7"})];
+        let base = "ab".repeat(32);
+        let adapter = "cd".repeat(32);
+        let input = json!({"checkpoint_sha256": base});
+        let mut current = json!({"model_id":"zen7","base_model_sha256":base});
+        assert!(resident_model(&input, &loaded, None).is_err());
+        assert_eq!(resident_model(&input, &loaded, Some(&current)), Ok("zen7"));
+        current["model_id"] = json!("zen8");
+        assert!(resident_model(&input, &loaded, Some(&current)).is_err());
+        current["model_id"] = json!("zen7");
+        current["adapter_sha256"] = json!(adapter);
+        assert!(resident_model(&input, &loaded, Some(&current)).is_err());
+        let pinned =
+            json!({"required_identity":{"base_model_sha256":base,"adapter_sha256":adapter}});
+        assert_eq!(resident_model(&pinned, &loaded, Some(&current)), Ok("zen7"));
+        current["adapter_sha256"] = json!("ef".repeat(32));
+        assert!(resident_model(&pinned, &loaded, Some(&current)).is_err());
+        current["base_model_sha256"] = json!("12".repeat(32));
+        assert!(resident_model(&input, &loaded, Some(&current)).is_err());
+    }
 
     #[test]
     fn identity_is_measured_and_exact() {

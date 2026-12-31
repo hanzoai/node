@@ -332,7 +332,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path == "/health":
             body = b"ok"
         elif self.path == "/v1/models":
-            body = json.dumps({{"data": [{{"id": "zen7-test"}}]}}).encode()
+            body = json.dumps({{"data": [{{"id": "zen7-test", "status": "loaded"}}]}}).encode()
         elif self.path == "/v1/learning/identity":
             body = json.dumps({{
                 "model_id": "zen7-test",
