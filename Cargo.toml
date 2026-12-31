@@ -8,8 +8,6 @@ members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap", "ven
 lux-evm = { path = "vendor/lux-evm" }
 [patch."https://github.com/lux-rs/evm.git"]
 lux-evm = { path = "vendor/lux-evm" }
-[patch."https://github.com/lux-rs/zapdb.git"]
-zapdb = { path = "vendor/zapdb" }
 
 [workspace.package]
 edition = "2021"
