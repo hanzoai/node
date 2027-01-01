@@ -3824,7 +3824,7 @@ async fn serve_connection<R, W>(
                         let mut watch_payloads = Vec::<Vec<u8>>::new();
                         let mut last_zxid = adapter_c.last_committed_index();
                         let mut batch_err: Option<String> = None;
-                        let mut saw_expired = false;
+                        let mut close_session = false;
 
                         for raw_item in &items {
                             match execute_mutation(
@@ -3837,16 +3837,20 @@ async fn serve_connection<R, W>(
                             )
                             .await
                             {
-                                Ok((resp_bytes, zxid, is_expired)) => {
-                                    if is_expired {
-                                        saw_expired = true;
-                                    }
+                                Ok((resp_bytes, zxid, terminal)) => {
                                     last_zxid = last_zxid.max(zxid);
                                     record_local_zxid(&emitted_c, zxid);
                                     results.push(QuasarResult {
                                         data: resp_bytes,
                                         err: String::new(),
                                     });
+                                    if terminal {
+                                        close_session = true;
+                                        if results.len() < items.len() {
+                                            batch_err = Some("session ended during batch".into());
+                                        }
+                                        break;
+                                    }
                                 }
                                 Err(e) => {
                                     batch_err = Some(e);
@@ -3890,9 +3894,8 @@ async fn serve_connection<R, W>(
                                 &subs_c,
                             );
                         }
-                        if saw_expired {
-                            // Close connection cleanly so QuasarClient detects ZSESSIONEXPIRED
-                            // and opens a fresh session instead of wedging on a reaped session.
+                        if close_session {
+                            // Deliver the terminal result before the client reconnects.
                             sess_expired_c.store(true, Ordering::Release);
                             closed_c.store(true, Ordering::Release);
                             dead_notify_c.notify_waiters();
@@ -4805,6 +4808,29 @@ async fn execute_lease_cas(adapter: &Arc<QuasarTree>, payload: &[u8]) -> LeaseZa
 
 // ── QuasarTree Mutation & Read Execution ────────────────────────────────────────
 
+// Creation charges the session TTL before replication and the read barrier.
+// A duplicate create may refresh it later, so check the committed session if
+// the entire interval elapsed. The ordinary path needs no additional read.
+async fn record_session_start(
+    tree: &QuasarTree,
+    session_id: i64,
+    ttl_ms: u64,
+    started_ms: u64,
+    last_hb_ms: &AtomicU64,
+) -> i32 {
+    if now_epoch_ms().saturating_sub(started_ms) >= ttl_ms {
+        // The create already committed. Keep its zxid in the reply even
+        // if the subsequent read cannot confirm the session.
+        match tree.is_session_alive(session_id).await {
+            Ok(true) => {}
+            Ok(false) => return ZSESSIONEXPIRED,
+            Err(err) => return tree_err_to_code(&err),
+        }
+    }
+    last_hb_ms.store(started_ms, Ordering::Release);
+    ZOK
+}
+
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4860,22 +4886,30 @@ async fn execute_mutation(
             } else {
                 30_000
             };
+            let started_ms = now_epoch_ms();
             let zxid = adapter
                 .create_session_with_id(mut_req.session_id, pass, Duration::from_millis(ttl_ms))
                 .await
                 .map_err(|e| e.to_string())?;
-            if mut_req.session_id > 0 {
-                conn_session_id.store(mut_req.session_id as u64, Ordering::Release);
+            let code = record_session_start(
+                adapter,
+                mut_req.session_id,
+                ttl_ms,
+                started_ms,
+                conn_last_hb_ms,
+            )
+            .await;
+            if code == ZOK {
                 conn_session_ttl_ms.store(ttl_ms, Ordering::Release);
-                conn_last_hb_ms.store(now_epoch_ms(), Ordering::Release);
+                conn_session_id.store(mut_req.session_id as u64, Ordering::Release);
             }
             let resp = WireTreeResp {
                 Zxid: zxid,
-                Err: ZOK,
+                Err: code,
                 ..Default::default()
             };
             let raw = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
-            Ok((raw, zxid, false))
+            Ok((raw, zxid, code != ZOK))
         }
         // Kind 3: MutSessionExpire
         3 => {
@@ -6496,6 +6530,44 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_terminal_session_result_stops_the_batch() {
+        let (_dir, backend, handle) = start_local_server(QuasarZapServerConfig {
+            node_id: "session-end".into(),
+            ..Default::default()
+        })
+        .await;
+        let mut c = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "session-writer",
+        )
+        .await;
+        assert!(c.create_session(777, 30_000).await.ok);
+        handle.tree().close_session(777).await.unwrap();
+
+        let expired = serde_json::json!({
+            "kind": 1, "session_id": 777,
+            "request": {"op": OP_CREATE, "xid": 1, "path": "/expired"}
+        })
+        .to_string()
+        .into_bytes();
+        let next = serde_json::json!({
+            "kind": 2, "session_id": 778, "timeout_ms": 30_000
+        })
+        .to_string()
+        .into_bytes();
+        let reply = c.apply_batch(vec![expired, next], false).await;
+        assert!(!reply.ok);
+        assert!(reply.err.contains(OUTCOME_UNKNOWN));
+        assert_eq!(reply.results.len(), 1);
+        let item: WireTreeResp = serde_json::from_slice(&reply.results[0].data).unwrap();
+        assert_eq!(item.Err, ZSESSIONEXPIRED);
+        assert!(!handle.tree().is_session_alive(778).await.unwrap());
+
+        handle.stop().await;
+        backend.stop().await;
+    }
+
+    #[tokio::test]
     async fn three_node_quasar_quorum_and_failover() {
         let mut ports = Vec::new();
         for _ in 0..3 {
@@ -8068,6 +8140,50 @@ pub(crate) mod tests {
         let pki = generate_ephemeral_pure_pq_pki("provider-check");
         let pq_key = PrivateKeyDer::from_pem_slice(pki.server_key_pem.as_bytes()).unwrap();
         assert!(verify_local_key_is_mldsa(&provider, &pq_key).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_slow_session_create_allows_the_first_request_to_renew() {
+        let (_dir, backend, handle) = start_local_server(QuasarZapServerConfig {
+            node_id: "session-start".into(),
+            ..Default::default()
+        })
+        .await;
+        let tree = handle.tree();
+        let sid = 7712;
+        tree.create_session_with_id(sid, [1; SESSION_PASSWORD_LEN], Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        // Model 24s spent waiting for a 30s session to commit. Only 6s
+        // remain, less than a fresh heartbeat interval of 7.5s.
+        let last = Arc::new(AtomicU64::new(0));
+        let start = now_epoch_ms() - 24_000;
+        assert_eq!(
+            record_session_start(tree, sid, 30_000, start, &last).await,
+            ZOK
+        );
+        assert_eq!(last.load(Ordering::Acquire), start);
+        let before = tree.last_committed_index();
+        maybe_heartbeat_session(tree, sid, 30_000, &last).await;
+        assert!(tree.last_committed_index() > before);
+
+        // A late refresh can still be live. A reaped session cannot be
+        // accepted or replace the connection's heartbeat.
+        let late = now_epoch_ms() - 31_000;
+        assert_eq!(
+            record_session_start(tree, sid, 30_000, late, &last).await,
+            ZOK
+        );
+        tree.close_session(sid).await.unwrap();
+        assert_eq!(
+            record_session_start(tree, sid, 30_000, late - 1, &last).await,
+            ZSESSIONEXPIRED
+        );
+        assert_eq!(last.load(Ordering::Acquire), late);
+
+        handle.stop().await;
+        backend.stop().await;
     }
 
     #[tokio::test]
