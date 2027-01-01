@@ -73,7 +73,7 @@ const DATA_PORTS: &str = "5432, 6380, 6381, 8080, 8888, 9333, 18080, 18888, 1933
 /// Ports only the LAN and the pods may reach.
 const CONTROL_PORTS: &str = "6443, 10250";
 /// Ports no pod may reach on the LAN: the declared control-plane guard.
-const PLANE_PORTS: &str = "22, 2379, 2380, 3690, 6443, 36900";
+const PLANE_PORTS: &str = "22, 2379, 3690, 6443, 36900";
 /// k3s's pod network.
 const PODS: &str = "10.42.0.0/16";
 
@@ -649,10 +649,11 @@ pub(crate) mod tests {
              table inet hanzo_pod_cp_guard {\n\
              \tchain prerouting {\n\
              \t\ttype filter hook prerouting priority -300; policy accept;\n\
-             \t\tip saddr 10.42.0.0/16 ip daddr { 192.0.2.0/24 } tcp dport { 22, 2379, 2380, 3690, 6443, 36900 } counter drop\n\
+             \t\tip saddr 10.42.0.0/16 ip daddr { 192.0.2.0/24 } tcp dport { 22, 2379, 3690, 6443, 36900 } counter drop\n\
              \t}\n\
              }\n"
         );
+        assert!(!got.contains("2380"), "retired :2380 must not appear in guest guard rules");
         // A cable network answers the control ports and a chosen LAN replaces the default.
         cfg.guard.extra = vec!["198.51.100.0/24".parse().unwrap()];
         cfg.guard.lan = Some(vec![
@@ -661,7 +662,7 @@ pub(crate) mod tests {
         ]);
         let more = guard_rules(&cfg);
         assert!(more.contains("\t\tip saddr { 192.0.2.0/24, 203.0.113.0/24 } accept\n\t\tip saddr 10.42.0.0/16 accept\n\t\tip saddr { 198.51.100.0/24 } accept\n\t\tcounter drop\n"));
-        assert!(more.contains("ip daddr { 192.0.2.0/24, 203.0.113.0/24 } tcp dport { 22, 2379, 2380, 3690, 6443, 36900 } counter drop"));
+        assert!(more.contains("ip daddr { 192.0.2.0/24, 203.0.113.0/24 } tcp dport { 22, 2379, 3690, 6443, 36900 } counter drop"));
     }
 
     #[test]
@@ -818,7 +819,7 @@ pub(crate) mod tests {
         let mut cfg = config(d.path());
         // Simulate a single-node configured datastore; HA peers supply all 3 consensus nodes.
         cfg.datastore = vec!["zap+pq://192.0.2.19:9999".into()];
-        let ha_peers = "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380,bad@127.0.0.1:2380";
+        let ha_peers = "dgx@192.0.2.19:9999,evo@192.0.2.57:9999,van@192.0.2.235,bad@127.0.0.1:9999";
         let merged = cluster_datastore_endpoints(&cfg.datastore, Some(ha_peers), 9999);
         assert_eq!(
             merged,

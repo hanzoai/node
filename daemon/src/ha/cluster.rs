@@ -1,7 +1,7 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Pure native Rust Quasar+ZAP TCP peer mesh (`:2380`) and `QuasarBackend`.
+//! Pure native Rust Quasar+ZAP peer consensus (`:9999` Pure-PQ mTLS 1.3) and `QuasarBackend`.
 //! Wire-compatible with `pkg/drivers/quasar/{config,transport,cluster,quasar}.go`.
 
 use crate::ha::backend::{
@@ -15,7 +15,7 @@ use crate::ha::quasar_bft::{
 };
 use crate::ha::quasar_zap::{
     build_pure_pq_client_connector, build_pure_pq_server_acceptor, verify_negotiated_client_tls,
-    verify_negotiated_server_tls, QuasarZapTlsConfig,
+    verify_negotiated_server_tls, QuasarZapTlsConfig, DEFAULT_QUASAR_ZAP_PORT,
 };
 use crate::ha::store::{
     records_fit, snapshot_fits, GroupOp, GroupOut, GroupResult, LogCheck, MvccStore,
@@ -167,7 +167,7 @@ const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_WANT_ACK: u16 = 0x4000;
 const SYNC_ACCEPTED: u16 = 0x8000;
 const MAX_POOL_IDLE: Duration = Duration::from_secs(300);
-// Bound idle pooled `:2380` peer sockets to 4 per peer for multi-MB snapshot /
+// Bound idle pooled `:9999` peer sockets to 4 per peer for multi-MB snapshot /
 // sync transfers (`MSG_SYNC_REQ`, `MSG_BFT_SYNC_REQ`, `MSG_SNAPSHOT`).
 // Memory-answered control/read RPCs (`MSG_HEARTBEAT_REQ`, `MSG_READ_INDEX_REQ`)
 // share one persistent `MuxPeerConn` per peer (`MuxLane::Control`), and write /
@@ -197,7 +197,7 @@ impl Default for PeerLimits {
     }
 }
 
-/// Refresh interval for the `:2380` peer source-IP allowlist (loopback is always
+/// Refresh interval for the peer source-IP allowlist (loopback is always
 /// allowed without cache lookup).
 const PEER_SOURCE_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -239,8 +239,8 @@ impl Membership {
 }
 
 /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65/87/44`) settings
-/// for the `:2380` Quasar consensus peer mesh. When enabled, BOTH inbound
-/// `:2380` listeners and outbound peer dials enforce Pure-PQ mTLS 1.3 with
+/// for the `:9999` Quasar consensus peer mesh. When enabled, BOTH inbound
+/// listeners and outbound peer dials enforce Pure-PQ mTLS 1.3 with
 /// mandatory peer client certificates and zero plaintext fallback.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuasarPeerTlsConfig {
@@ -272,7 +272,7 @@ pub struct QuasarConfig {
     /// When `Some`, enforces `MIN_BFT_COMMITTEE = 4`, BLS `QuorumCert::verify_weighted`,
     /// `PersistMode::SyncAll` before signing, and `PersistMode::SyncData` before commit ack.
     pub bft: Option<QuasarBftConfig>,
-    /// Optional fail-closed Pure-PQ mTLS 1.3 transport configuration for `:2380`
+    /// Optional fail-closed Pure-PQ mTLS 1.3 transport configuration for `:9999`
     /// peer RPCs. When `Some(cfg)` with `cfg.is_enabled()`, plaintext peer traffic
     /// and non-PQ / unauthenticated handshakes are refused fail-closed.
     pub peer_tls: Option<QuasarPeerTlsConfig>,
@@ -343,6 +343,58 @@ fn effective_heartbeat_interval(heartbeat: Duration, lease_timeout: Duration) ->
     heartbeat.max(safe_floor)
 }
 
+/// Normalizes a Quasar peer address (`host`, `host.zt`, `host:port`, `[v6]`,
+/// or `zap+pq://host`) by defaulting bare hosts without an explicit port to
+/// canonical Pure-PQ ZAP port `:9999` (`DEFAULT_QUASAR_ZAP_PORT`).
+pub fn normalize_quasar_peer_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail = crate::zap_ws::strip_zap_scheme(trimmed).unwrap_or(trimmed);
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return String::new();
+    }
+    if authority.parse::<SocketAddr>().is_ok() {
+        return authority.to_string();
+    }
+    if let Some(inner) = authority.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return format!("[{inner}]:{DEFAULT_QUASAR_ZAP_PORT}");
+    }
+    if let Ok(ip) = authority.parse::<IpAddr>() {
+        return SocketAddr::new(ip, DEFAULT_QUASAR_ZAP_PORT).to_string();
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && port_str.parse::<u16>().is_ok() {
+            return authority.to_string();
+        }
+    }
+    format!("{authority}:{DEFAULT_QUASAR_ZAP_PORT}")
+}
+
+fn is_retired_peer_port_2380(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|sa| sa.port() == 2380)
+        .unwrap_or_else(|| trimmed.ends_with(":2380"))
+}
+
+fn is_loopback_peer_addr(addr: &str) -> bool {
+    let Some(host) = peer_addr_host(addr) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Parses a `quasar:///path/to/dir?node-id=...&listen=...&advertise=...&peers=...` DSN.
 pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
     let rest = dsn
@@ -376,7 +428,16 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         .unwrap_or_else(|| "node-1".to_string());
 
     let listen_addr = params.get("listen").cloned().unwrap_or_default();
-    let mut advertise_addr = params.get("advertise").cloned().unwrap_or_default();
+    if is_retired_peer_port_2380(&listen_addr) {
+        return Err(
+            "quasar: retired plaintext peer port :2380 is forbidden; multiplex peer consensus on canonical Pure-PQ mTLS 1.3 port :9999"
+                .into(),
+        );
+    }
+    let mut advertise_addr = params
+        .get("advertise")
+        .map(|a| normalize_quasar_peer_addr(a))
+        .unwrap_or_default();
 
     let mut peer_map: HashMap<String, String> = HashMap::new();
     if let Some(raw_peers) = params.get("peers") {
@@ -387,15 +448,15 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
             }
             let Some((id, addr)) = item.split_once('@') else {
                 return Err(format!(
-                    "quasar: invalid peer entry {item:?} (expected id@host:port)"
+                    "quasar: invalid peer entry {item:?} (expected id@host or id@host:port)"
                 ));
             };
             let id = id.trim();
-            let addr = addr.trim();
+            let addr = normalize_quasar_peer_addr(addr);
             if id.is_empty() || addr.is_empty() {
                 return Err(format!("quasar: invalid peer entry {item:?}"));
             }
-            peer_map.insert(id.to_string(), addr.to_string());
+            peer_map.insert(id.to_string(), addr);
         }
     }
 
@@ -936,11 +997,9 @@ fn peer_addr_host(addr: &str) -> Option<String> {
     }
 }
 
-/// `:2380` carries no transport authentication: only loopback and configured
-/// Quasar member/local addresses may open peer RPC connections. All peer frames
-/// (`MSG_APPEND`, `MSG_SNAPSHOT`, `MSG_FORWARD_WRITE`, `MSG_SYNC`, votes) share
-/// this one listener, so gating at connection admission protects every frame
-/// without changing the wire protocol during rolling upgrades.
+/// Defense-in-depth source-IP allowlist for standalone loopback peer listeners:
+/// only loopback and configured Quasar member/local addresses may open peer RPC
+/// connections. Production `:9999` peer consensus enforces Pure-PQ mTLS 1.3.
 fn is_allowed_peer_source(ip: &IpAddr, allowed: &HashSet<IpAddr>) -> bool {
     ip.is_loopback() || allowed.contains(ip)
 }
@@ -985,7 +1044,7 @@ impl ZapTransport {
         let (tls_acceptor, tls_connector, tls_server_name) = match peer_tls {
             Some(pt) if pt.is_enabled() => {
                 let mut tls = pt.tls.clone();
-                // Mutual authentication is mandatory on `:2380` whenever peer TLS is enabled.
+                // Mutual authentication is mandatory on `:9999` whenever peer TLS is enabled.
                 tls.enabled = true;
                 tls.require_client_cert = true;
                 if tls.cert_pem.is_none() && tls.cert_path.is_none() {
@@ -994,7 +1053,7 @@ impl ZapTransport {
                 if tls.key_pem.is_none() && tls.key_path.is_none() {
                     return Err("quasar peer Pure-PQ mTLS requires a private key".into());
                 }
-                if tls.ca_pem.is_none() && tls.ca_path.is_none() {
+                if tls.ca_pem.is_none() && tls.ca_path.is_none() && !tls.has_federated_cas() {
                     return Err("quasar peer Pure-PQ mTLS requires a CA bundle".into());
                 }
                 let acceptor = build_pure_pq_server_acceptor(&tls)?;
@@ -1072,8 +1131,28 @@ impl ZapTransport {
         listen_addr: &str,
         backend: Arc<QuasarBackend>,
     ) -> io::Result<SocketAddr> {
+        if is_retired_peer_port_2380(listen_addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "quasar: refusing retired plaintext peer port :2380; multiplex peer consensus on canonical Pure-PQ mTLS 1.3 port :9999",
+            ));
+        }
         let ln = bind_reuseaddr_listener(listen_addr).await?;
         let local = ln.local_addr()?;
+        if local.port() == 2380 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "quasar: refusing retired plaintext peer port :2380; multiplex peer consensus on canonical Pure-PQ mTLS 1.3 port :9999",
+            ));
+        }
+        if !local.ip().is_loopback() && !self.tls_enabled() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "quasar: refusing plaintext peer listener on non-loopback {local}; Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
+                ),
+            ));
+        }
         *self.bound_addr.lock().unwrap() = Some(local);
         let tr = Arc::clone(self);
         let handle = tokio::spawn(async move {
@@ -1170,12 +1249,31 @@ impl ZapTransport {
         backend: Arc<QuasarBackend>,
     ) {
         let (rh, wh) = tokio::io::split(stream);
+        self.serve_frame_loop_parts(rh, wh, backend, None).await;
+    }
+
+    async fn serve_frame_loop_parts<R, W>(
+        &self,
+        rh: R,
+        wh: W,
+        backend: Arc<QuasarBackend>,
+        ext_shutdown: Option<(Arc<AtomicBool>, Arc<Notify>)>,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let mut br = BufReader::with_capacity(32 * 1024, rh);
         let (replies, mut failed) = Replies::new(wh);
         let writer = Arc::new(AsyncMutex::new(replies));
         let sem = Arc::new(Semaphore::new(MAX_CONN_IN_FLIGHT));
 
         while !self.closed.load(Ordering::Acquire) {
+            if ext_shutdown
+                .as_ref()
+                .is_some_and(|(s, _)| s.load(Ordering::Acquire))
+            {
+                return;
+            }
             let next = async {
                 let read = tokio::time::timeout(SERVER_IDLE_TIMEOUT, read_frame_async(&mut br));
                 let Ok(Ok(Some((frame, _)))) = read.await else {
@@ -1184,14 +1282,25 @@ impl ZapTransport {
                 let permit = sem.clone().acquire_owned().await.ok()?;
                 Some((frame, permit))
             };
+            let ext_notify = async {
+                match &ext_shutdown {
+                    Some((_, n)) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            };
             let Some((req, permit)) = (tokio::select! {
                 biased;
                 _ = &mut failed => return,
+                _ = ext_notify => return,
                 pair = next => pair,
             }) else {
                 return;
             };
-            if self.closed.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire)
+                || ext_shutdown
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.load(Ordering::Acquire))
+            {
                 return;
             }
             let backend = Arc::clone(&backend);
@@ -1334,6 +1443,14 @@ impl ZapTransport {
     }
 
     async fn dial_peer_stream(&self, addr: &str, timeout: Duration) -> io::Result<PeerStream> {
+        if self.tls_connector.is_none() && !is_loopback_peer_addr(addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "quasar peer dial to non-loopback {addr} refused without Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87)"
+                ),
+            ));
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         let s = match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
             Ok(Ok(s)) => s,
@@ -1495,7 +1612,7 @@ impl ZapTransport {
             _ => timeout,
         };
         // Control/read RPCs share `MuxLane::Control` and write/BFT RPCs share a
-        // separate `MuxLane::Write` so write bursts never thrash the `:2380`
+        // separate `MuxLane::Write` so write bursts never thrash the `:9999`
         // pool or head-of-line block heartbeats. Multi-MB snapshot/sync RPCs
         // stay on dedicated pooled connections below.
         if let Some(lane) = mux_lane_for(msg_type) {
@@ -2219,6 +2336,45 @@ impl QuasarBackend {
 
     pub fn bound_peer_addr(&self) -> Option<SocketAddr> {
         *self.transport.bound_addr.lock().unwrap()
+    }
+
+    pub(crate) fn set_bound_peer_addr(&self, addr: SocketAddr) {
+        *self.transport.bound_addr.lock().unwrap() = Some(addr);
+        let mut st = self.state.write().unwrap();
+        if let Some(me) = st.alive.get_mut(&self.cfg.node_id) {
+            if me.addr.is_empty() {
+                me.addr = addr.to_string();
+            }
+        }
+    }
+
+    pub(crate) async fn handle_peer_frame(self: &Arc<Self>, req: ZapFrame) -> ZapFrame {
+        self.handle_frame(req).await
+    }
+
+    /// Serves a `ZAP1` Quasar peer consensus stream multiplexed onto the unified
+    /// `:9999` Pure-PQ mTLS 1.3 ZAP listener, prepending the already-read 4-byte
+    /// `ZAP1` magic prefix.
+    pub(crate) async fn serve_multiplexed_peer_stream<R, W>(
+        self: &Arc<Self>,
+        prefix: [u8; 4],
+        reader: R,
+        writer: W,
+        shutdown: Arc<AtomicBool>,
+        shutdown_notify: Arc<Notify>,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let prefixed = AsyncReadExt::chain(std::io::Cursor::new(prefix), reader);
+        self.transport
+            .serve_frame_loop_parts(
+                prefixed,
+                writer,
+                Arc::clone(self),
+                Some((shutdown, shutdown_notify)),
+            )
+            .await;
     }
 
     pub fn peer_tls_enabled(&self) -> bool {
@@ -6679,7 +6835,7 @@ impl StorageBackend for Arc<QuasarBackend> {
         let mut new_peers = Vec::with_capacity(raw_peers.len());
         for (raw_id, raw_addr) in raw_peers {
             let id = raw_id.trim().to_string();
-            let addr = raw_addr.trim().to_string();
+            let addr = normalize_quasar_peer_addr(&raw_addr);
             if id.is_empty() || addr.is_empty() {
                 return Err(BackendError::Internal(
                     "quasar: every member requires non-empty id and addr".into(),

@@ -420,7 +420,7 @@ fn headroom_matches_shared_admission_policy() {
 fn host_ports_are_loopback_service_free_and_never_privileged() {
     assert!(*HOST_PORTS.start() >= 1024);
     for known in [
-        22u16, 80, 443, 2379, 2380, 3690, 6443, 8080, 10250, 10255, 36930,
+        22u16, 80, 443, 2379, 3690, 6443, 8080, 9999, 10250, 10255, 36930,
     ] {
         assert!(!HOST_PORTS.contains(&known), "{known} is a service port");
     }

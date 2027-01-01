@@ -2338,7 +2338,7 @@ pub(crate) mod tests {
         env.insert("HANZO_HA_NODE_ID".into(), "evo".into());
         env.insert(
             "HANZO_HA_PEERS".into(),
-            "dgx@10.0.0.1:2380,evo@10.0.0.2:2380,van@10.0.0.3:2380".into(),
+            "dgx@10.0.0.1:9999,evo@10.0.0.2:9999,van@10.0.0.3:9999".into(),
         );
         let ha_cfg = crate::ha::HaConfig::from_sources(&Value::Null, &env);
         let ha = crate::ha::Ha::with_config(ledger, ha_cfg);

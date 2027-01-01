@@ -1702,7 +1702,7 @@ mod bench_tests {
         );
         wal.close().unwrap();
 
-        // Quasar :2380 peer RPC roundtrip (2-node live peer mesh heartbeat)
+        // Quasar :9999 peer RPC roundtrip (2-node live peer mesh heartbeat)
         let dir1 = tempfile::tempdir().unwrap();
         let dir2 = tempfile::tempdir().unwrap();
         let p1 = crate::proc::free_port().unwrap();
@@ -1746,7 +1746,7 @@ mod bench_tests {
         let rpc_s = t_rpc.elapsed().as_secs_f64();
         let (p50, p95, p99) = summarize_us(&mut rpc_ns);
         eprintln!(
-            "BENCH_QUASAR_2380_LINEARIZABLE_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            "BENCH_QUASAR_9999_LINEARIZABLE_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
             rpc_iters,
             p50,
             p95,

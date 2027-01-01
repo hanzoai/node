@@ -2464,7 +2464,7 @@ mod tests {
         sync.attach_ha(Ha::with_config(ledger.clone(), standalone));
         assert!(!sync.ha_blocks_direct_hanzod_reload());
 
-        let peers = "a@192.0.2.1:2380,b@192.0.2.2:2380,c@192.0.2.3:2380";
+        let peers = "a@192.0.2.1:9999,b@192.0.2.2:9999,c@192.0.2.3:9999";
         env.insert("HANZO_HA_NODE_ID".into(), "a".into());
         env.insert("HANZO_HA_PEERS".into(), peers.into());
         let cfg = crate::ha::HaConfig::from_sources(&serde_json::Value::Null, &env);

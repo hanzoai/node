@@ -951,22 +951,26 @@ impl QuasarTree {
         auth_config: QuasarTreeAuthConfig,
     ) -> Result<Arc<Self>, QuasarTreeError> {
         const BOOT_READ_TIMEOUT: Duration = Duration::from_secs(2);
-        let cur_rev = match tokio::time::timeout(BOOT_READ_TIMEOUT, backend.current_revision()).await
-        {
-            Ok(Ok(rev)) => rev,
-            Ok(Err(e)) => {
-                let local_rev = backend.status().current_revision;
-                eprintln!(
-                    "hanzod ha quasar_tree: initial linearizable revision read deferred on follower boot (using local rev={local_rev}): {e}"
-                );
-                local_rev
-            }
-            Err(_) => {
-                let local_rev = backend.status().current_revision;
-                eprintln!(
-                    "hanzod ha quasar_tree: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9999 binds promptly"
-                );
-                local_rev
+        let initial_has_quorum = backend.status().has_quorum;
+        let cur_rev = if !initial_has_quorum {
+            backend.status().current_revision
+        } else {
+            match tokio::time::timeout(BOOT_READ_TIMEOUT, backend.current_revision()).await {
+                Ok(Ok(rev)) => rev,
+                Ok(Err(e)) => {
+                    let local_rev = backend.status().current_revision;
+                    eprintln!(
+                        "hanzod ha quasar_tree: initial linearizable revision read deferred on follower boot (using local rev={local_rev}): {e}"
+                    );
+                    local_rev
+                }
+                Err(_) => {
+                    let local_rev = backend.status().current_revision;
+                    eprintln!(
+                        "hanzod ha quasar_tree: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9999 binds promptly"
+                    );
+                    local_rev
+                }
             }
         };
         let watches = Arc::new(Mutex::new(WatchRegistry::new()));
@@ -990,21 +994,25 @@ impl QuasarTree {
         });
 
         let mut root_err = None;
-        for attempt in 0..2 {
-            match tokio::time::timeout(BOOT_READ_TIMEOUT, adapter.ensure_root_initialized()).await {
-                Ok(Ok(())) => {
-                    root_err = None;
-                    break;
+        if !initial_has_quorum {
+            root_err = Some("waiting for cluster quorum on :9999".to_string());
+        } else {
+            for attempt in 0..2 {
+                match tokio::time::timeout(BOOT_READ_TIMEOUT, adapter.ensure_root_initialized()).await {
+                    Ok(Ok(())) => {
+                        root_err = None;
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        root_err = Some(e.to_string());
+                    }
+                    Err(_) => {
+                        root_err = Some("timed out after 2s".to_string());
+                    }
                 }
-                Ok(Err(e)) => {
-                    root_err = Some(e.to_string());
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                Err(_) => {
-                    root_err = Some("timed out after 2s".to_string());
-                }
-            }
-            if attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
         if let Some(e) = root_err {
@@ -1014,7 +1022,7 @@ impl QuasarTree {
             let adapter_bg = Arc::clone(&adapter);
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     if adapter_bg.ensure_root_initialized().await.is_ok() {
                         break;
                     }
@@ -1297,7 +1305,7 @@ impl QuasarTree {
         barrier_notify.notify_waiters();
     }
 
-    async fn ensure_root_initialized(&self) -> Result<(), QuasarTreeError> {
+    pub(crate) async fn ensure_root_initialized(&self) -> Result<(), QuasarTreeError> {
         let (_, existing) = self.backend.get(&znode_key("/"), 0, false).await?;
         if existing.is_some() {
             return Ok(());

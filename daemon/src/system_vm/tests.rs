@@ -919,7 +919,7 @@ fn the_guest_is_given_the_members_hanzod_json_lists_its_own_hosts_first() {
     let file = json!({ "ha": {
         "node_id": "evo",
         "zap_addr": "0.0.0.0:9999",
-        "peers": "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380",
+        "peers": "dgx@192.0.2.19:9999,evo@192.0.2.57:9999,van@192.0.2.235:9999",
     }});
     let none = Default::default();
     let (peers, port) = stdio::store(&crate::ha::HaConfig::from_sources(&file, &none)).unwrap();
@@ -944,7 +944,7 @@ fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio()
         ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9999"),
         (
             "HANZO_HA_PEERS",
-            "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380",
+            "dgx@10.0.0.19:9999,evo@10.0.0.57:9999,van@10.0.0.235:9999",
         ),
     ]));
     assert!(cfg.detach, "from_lookup defaults detach=true for zero-downtime reloads");

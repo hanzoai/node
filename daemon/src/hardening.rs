@@ -39,8 +39,7 @@ pub const POD_CIDR: &str = "10.42.0.0/16";
 pub const VM_CIDR: &str = "10.44.0.0/16";
 pub const CLUSTER_CIDR: &str = "10.0.0.0/8";
 pub const ZAP_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
-pub const QUASAR_PEER_PORT: u16 = 2380;
-pub const POD_BLOCKED_HOST_PORTS: &[u16] = &[22, 2379, 2380, 9731, 9732];
+pub const POD_BLOCKED_HOST_PORTS: &[u16] = &[22, 2379, 9731, 9732];
 pub const IMDS_CIDR: &str = "169.254.0.0/16";
 pub const IAM_CA_PATH: &str = "/etc/ssh/hanzo-iam-ca.pub";
 pub const SSHD_DROPIN_PATH: &str = "/etc/ssh/sshd_config.d/99-hanzo-pq-hardening.conf";
@@ -137,7 +136,7 @@ impl HostContext {
 /// Invariants:
 /// 1. Explicitly permits Pure-PQ mTLS Quasar ZAP (`:9999`) FIRST so SQL, KV, Datastore, S3,
 ///    and Cloud pods reach `hanzod` cleanly (port `:9999` enforces ML-DSA-65 client certs).
-/// 2. Drops ONLY host ports no pod should touch (`{22, 2379, 2380, 9731, 9732}`) + IMDS (`169.254.0.0/16`).
+/// 2. Drops ONLY host ports no pod should touch (`{22, 2379, 9731, 9732}`) + IMDS (`169.254.0.0/16`).
 /// 3. Never drops general RFC1918/private addresses (tenant isolation lives in K8s NetworkPolicies).
 pub fn render_pod_quorum_guard_rules() -> String {
     let blocked = POD_BLOCKED_HOST_PORTS
@@ -224,7 +223,7 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  tcp dport 22 ct state new counter drop comment \"drop excessive SSH attempts\"\n\
                  tcp dport {{ 443, 3022, 3023, 10080 }} accept comment \"Hanzo ZT TCP\"\n\
                  udp dport {{ 443, 3022, 51820 }} accept comment \"Hanzo ZT UDP\"\n\
-                 ip saddr {CLUSTER_CIDR} tcp dport {{ {QUASAR_PEER_PORT}, {ZAP_PORT}, 19630, 19640-19648 }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
+                 ip saddr {CLUSTER_CIDR} tcp dport {{ {ZAP_PORT}, 19630, 19640-19648 }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
                  ip saddr {CLUSTER_CIDR} tcp dport {{ 6443, 10250 }} accept comment \"inter-node k3s API & kubelet\"\n\
                  ip saddr {CLUSTER_CIDR} udp dport 8472 accept comment \"inter-node Flannel VXLAN\"\n\
                  {nfs_rules}\
@@ -597,13 +596,14 @@ mod tests {
             .expect("must drop blocked ports");
         assert!(allow_idx < drop_idx, ":9999 accept must precede blocked-port drop");
         assert!(!rules.contains("9182"), "retired :9182 must not be accepted");
+        assert!(!rules.contains("2380"), "retired :2380 must not appear in pod guard rules");
         assert!(rules.contains("169.254.0.0/16"));
         assert!(!rules.contains("10.0.0.0/8"));
         assert!(!rules.contains("192.168.0.0/16"));
     }
 
     #[test]
-    fn host_firewall_allows_tap_9999_quasar_2380_and_preserves_nfs_with_zero_2379_or_9182() {
+    fn host_firewall_allows_tap_9999_and_preserves_nfs_with_zero_2379_2380_or_9182() {
         let ctx = HostContext {
             pq_kex: vec!["mlkem768x25519-sha256".into()],
             nfs_active: true,
@@ -625,11 +625,12 @@ mod tests {
         assert!(tap_allow < tap_pod_drop, "TAP :9999 must precede pod CIDR drop");
         assert!(tap_rpc_allow < tap_pod_drop, "TAP :19630 must precede pod CIDR drop");
         assert!(!rules.contains("2379"), "retired :2379 must never be accepted");
+        assert!(!rules.contains("2380"), "retired :2380 must never be accepted (peer consensus uses :9999)");
         assert!(!rules.contains("9182"), "retired :9182 must never be accepted");
         assert!(!rules.contains("19653"), "retired :19653 must never be accepted (chain ZAP uses :9999)");
         assert!(
-            rules.contains("2380, 9999, 19630, 19640-19648"),
-            "Quasar :2380 & :9999 peer mesh must remain allowed"
+            rules.contains("9999, 19630, 19640-19648"),
+            "Quasar :9999 unified peer mesh & ZAP must remain allowed"
         );
         assert!(rules.contains("111, 2049, 36803, 54321"));
         assert!(rules.contains("111, 2049, 42281"));

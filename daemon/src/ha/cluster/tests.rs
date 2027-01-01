@@ -1348,7 +1348,7 @@ async fn a_forged_heartbeat_cannot_take_the_writer_or_forge_a_quorum() {
     let b = open_node(dir.path(), "n1").await;
     let (quorum_before, ..) = b.cluster_role();
     for id in ["!evil", "!evil2", ""] {
-        b.handle_heartbeat(&encode_heartbeat(&hello(id, "198.51.100.9:2380")))
+        b.handle_heartbeat(&encode_heartbeat(&hello(id, "198.51.100.9:9999")))
             .await;
     }
     let (quorum, writer, _, _, alive) = b.cluster_role();
@@ -1364,7 +1364,7 @@ async fn a_forged_heartbeat_cannot_take_the_writer_or_forge_a_quorum() {
 async fn a_configured_member_is_found_at_its_configured_address() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n1").await;
-    b.handle_heartbeat(&encode_heartbeat(&hello("n0", "198.51.100.9:2380")))
+    b.handle_heartbeat(&encode_heartbeat(&hello("n0", "198.51.100.9:9999")))
         .await;
     let st = b.state.read().unwrap();
     let addr = st.alive.get("n0").map(|p| p.addr.clone());
@@ -2926,10 +2926,11 @@ async fn a_single_member_write_whose_append_failed_reports_an_unknown_outcome() 
 
 #[test]
 fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
-    let five = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380,ra@10.0.0.42:2380,isis@10.0.0.31:2380";
+    let five = "quasar:///tmp/q?node-id=dgx&advertise=10.0.0.19:9999&peers=dgx@10.0.0.19:9999,evo@10.0.0.57:9999,van@10.0.0.235:9999,ra@10.0.0.42:9999,isis@10.0.0.31:9999";
     let parsed = parse_quasar_dsn(five).unwrap();
     assert_eq!(parsed.peers.len(), 5);
     assert_eq!(parsed.quorum, 3); // 3/5 = 60% > 51%
+    assert!(parsed.listen_addr.is_empty(), "default listen_addr must be empty (no :2380)");
 
     let auto = parse_quasar_dsn(&format!("{five}&quorum=majority")).unwrap();
     assert_eq!(auto.quorum, 3);
@@ -2938,9 +2939,18 @@ fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
     let err = parse_quasar_dsn(&format!("{five}&quorum=2")).unwrap_err();
     assert!(err.contains("below strict >50% majority"), "{err}");
 
-    let three = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=auto";
+    let three = "quasar:///tmp/q?node-id=dgx&advertise=dgx.zt&peers=dgx@dgx.zt,evo@evo.zt,van@van.zt&quorum=auto";
     let parsed3 = parse_quasar_dsn(three).unwrap();
     assert_eq!(parsed3.quorum, 2); // 2/3 = 67% > 51%
+    assert_eq!(parsed3.advertise_addr, "dgx.zt:9999");
+    assert_eq!(parsed3.peer_addr("dgx").as_deref(), Some("dgx.zt:9999"));
+    assert_eq!(parsed3.peer_addr("evo").as_deref(), Some("evo.zt:9999"));
+    assert_eq!(parsed3.peer_addr("van").as_deref(), Some("van.zt:9999"));
+
+    // Retired plaintext :2380 listen port must fail closed in DSN parsing.
+    let retired = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&peers=dgx@10.0.0.19:9999";
+    let rerr = parse_quasar_dsn(retired).unwrap_err();
+    assert!(rerr.contains(":2380") && rerr.contains(":9999"), "{rerr}");
 }
 
 #[tokio::test]
@@ -2952,12 +2962,12 @@ async fn dynamic_membership_scales_smoothly_3_to_5_and_back_to_3_with_majority_q
     c.listen_addr = String::new();
     let b = QuasarBackend::open(c).await.unwrap();
 
-    // Scale 1 -> 3 (quorum = 2/3)
+    // Scale 1 -> 3 (quorum = 2/3); bare host defaults cleanly to :9999.
     let (m3, q3) = b
         .reconfigure_members(vec![
-            ("dgx".into(), "10.0.0.19:2380".into()),
-            ("evo".into(), "10.0.0.57:2380".into()),
-            ("van".into(), "10.0.0.235:2380".into()),
+            ("dgx".into(), "10.0.0.19:9999".into()),
+            ("evo".into(), "10.0.0.57".into()),
+            ("van".into(), "van.zt".into()),
         ])
         .await
         .unwrap();
@@ -2965,15 +2975,17 @@ async fn dynamic_membership_scales_smoothly_3_to_5_and_back_to_3_with_majority_q
     assert_eq!(q3, 2);
     assert_eq!(b.status().quorum, 2);
     assert_eq!(b.members(), vec!["dgx", "evo", "van"]);
+    assert_eq!(b.peer_addr("evo").as_deref(), Some("10.0.0.57:9999"));
+    assert_eq!(b.peer_addr("van").as_deref(), Some("van.zt:9999"));
 
     // Verify apply_membership_local smoothly scales 3 -> 5 (quorum = 3/5) and 5 -> 3 (quorum = 2/3)
     let (m5, q5) = b.apply_membership_local(
         vec![
-            peer("dgx", "10.0.0.19:2380"),
-            peer("evo", "10.0.0.57:2380"),
-            peer("isis", "10.0.0.31:2380"),
-            peer("ra", "10.0.0.42:2380"),
-            peer("van", "10.0.0.235:2380"),
+            peer("dgx", "10.0.0.19:9999"),
+            peer("evo", "10.0.0.57:9999"),
+            peer("isis", "10.0.0.31:9999"),
+            peer("ra", "10.0.0.42:9999"),
+            peer("van", "10.0.0.235:9999"),
         ],
         10,
     );
@@ -2983,9 +2995,9 @@ async fn dynamic_membership_scales_smoothly_3_to_5_and_back_to_3_with_majority_q
 
     let (m3_down, q3_down) = b.apply_membership_local(
         vec![
-            peer("dgx", "10.0.0.19:2380"),
-            peer("evo", "10.0.0.57:2380"),
-            peer("van", "10.0.0.235:2380"),
+            peer("dgx", "10.0.0.19:9999"),
+            peer("evo", "10.0.0.57:9999"),
+            peer("van", "10.0.0.235:9999"),
         ],
         11,
     );
@@ -3000,36 +3012,36 @@ async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = cfg(dir.path(), "isis");
     c.peers = vec![
-        peer("dgx", "10.0.0.19:2380"),
-        peer("evo", "10.0.0.57:2380"),
-        peer("isis", "127.0.0.1:2380"),
-        peer("ra", "10.0.0.42:2380"),
-        peer("van", "10.0.0.235:2380"),
+        peer("dgx", "10.0.0.19:9999"),
+        peer("evo", "10.0.0.57:9999"),
+        peer("isis", "127.0.0.1:9999"),
+        peer("ra", "10.0.0.42:9999"),
+        peer("van", "10.0.0.235:9999"),
     ];
     c.quorum = 3;
     c.listen_addr = String::new();
     let overrides = parse_peer_addr_overrides(
-        "evo@127.0.0.1:22380,dgx@127.0.0.1:22381,van@127.0.0.1:22382,ra@127.0.0.1:22384",
+        "evo@127.0.0.1:29180,dgx@127.0.0.1:29181,van@127.0.0.1:29182,ra@127.0.0.1:29184",
     );
     let b = QuasarBackend::open_with_overrides(c, overrides)
         .await
         .unwrap();
 
-    assert_eq!(b.peer_addr("evo").as_deref(), Some("127.0.0.1:22380"));
-    assert_eq!(b.peer_addr("dgx").as_deref(), Some("127.0.0.1:22381"));
-    assert_eq!(b.peer_addr("van").as_deref(), Some("127.0.0.1:22382"));
-    assert_eq!(b.peer_addr("ra").as_deref(), Some("127.0.0.1:22384"));
+    assert_eq!(b.peer_addr("evo").as_deref(), Some("127.0.0.1:29180"));
+    assert_eq!(b.peer_addr("dgx").as_deref(), Some("127.0.0.1:29181"));
+    assert_eq!(b.peer_addr("van").as_deref(), Some("127.0.0.1:29182"));
+    assert_eq!(b.peer_addr("ra").as_deref(), Some("127.0.0.1:29184"));
     // Self keeps its own configured address.
-    assert_eq!(b.peer_addr("isis").as_deref(), Some("127.0.0.1:2380"));
+    assert_eq!(b.peer_addr("isis").as_deref(), Some("127.0.0.1:9999"));
 
     // Replicated membership update carrying LAN IPs still resolves through local ZT loopback proxies.
     b.apply_membership_local(
         vec![
-            peer("dgx", "10.0.0.19:2380"),
-            peer("evo", "10.0.0.57:2380"),
-            peer("isis", "127.0.0.1:2380"),
-            peer("ra", "10.0.0.42:2380"),
-            peer("van", "10.0.0.235:2380"),
+            peer("dgx", "10.0.0.19:9999"),
+            peer("evo", "10.0.0.57:9999"),
+            peer("isis", "127.0.0.1:9999"),
+            peer("ra", "10.0.0.42:9999"),
+            peer("van", "10.0.0.235:9999"),
         ],
         42,
     );
@@ -3040,19 +3052,19 @@ async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
         .collect();
     assert_eq!(
         remotes.get("evo").map(String::as_str),
-        Some("127.0.0.1:22380")
+        Some("127.0.0.1:29180")
     );
     assert_eq!(
         remotes.get("dgx").map(String::as_str),
-        Some("127.0.0.1:22381")
+        Some("127.0.0.1:29181")
     );
     assert_eq!(
         remotes.get("van").map(String::as_str),
-        Some("127.0.0.1:22382")
+        Some("127.0.0.1:29182")
     );
     assert_eq!(
         remotes.get("ra").map(String::as_str),
-        Some("127.0.0.1:22384")
+        Some("127.0.0.1:29184")
     );
     StorageBackend::stop(&b).await;
 }
@@ -3060,20 +3072,31 @@ async fn zt_peer_overrides_route_remote_dials_over_loopback_across_reconfig() {
 #[test]
 fn peer_addr_host_parses_socket_scheme_and_bare_forms() {
     let cases = [
-        ("10.0.0.19:2380", Some("10.0.0.19")),
+        ("10.0.0.19:9999", Some("10.0.0.19")),
         ("10.0.0.19", Some("10.0.0.19")),
-        ("http://10.0.0.19:2380", Some("10.0.0.19")),
-        ("https://node1.lan:2380/path", Some("node1.lan")),
-        ("[fd00::19]:2380", Some("fd00::19")),
+        ("zap+pq://10.0.0.19:9999", Some("10.0.0.19")),
+        ("zap://node1.zt:9999/path", Some("node1.zt")),
+        ("[fd00::19]:9999", Some("fd00::19")),
         ("fd00::19", Some("fd00::19")),
-        ("0.0.0.0:2380", None),
-        ("[::]:2380", None),
+        ("0.0.0.0:9999", None),
+        ("[::]:9999", None),
         ("", None),
         ("   ", None),
     ];
     for (input, want) in cases {
         assert_eq!(peer_addr_host(input).as_deref(), want, "input {input:?}");
     }
+    assert_eq!(normalize_quasar_peer_addr("dgx.zt"), "dgx.zt:9999");
+    assert_eq!(normalize_quasar_peer_addr("10.0.0.19"), "10.0.0.19:9999");
+    assert_eq!(
+        normalize_quasar_peer_addr("zap+pq://evo.zt"),
+        "evo.zt:9999"
+    );
+    assert_eq!(normalize_quasar_peer_addr("[fd00::19]"), "[fd00::19]:9999");
+    assert_eq!(
+        normalize_quasar_peer_addr("127.0.0.1:45678"),
+        "127.0.0.1:45678"
+    );
 }
 
 #[test]
@@ -3118,11 +3141,11 @@ fn peer_source_allowlist_admits_only_loopback_and_configured_peers() {
 #[tokio::test]
 async fn resolve_peer_sources_resolves_members_without_opening_peer_sockets() {
     let peers = vec![
-        peer("n0", "10.0.0.19:2380"),
-        peer("n1", "10.0.0.57:2380"),
-        peer("n2", "10.0.0.235:2380"),
+        peer("n0", "10.0.0.19:9999"),
+        peer("n1", "10.0.0.57:9999"),
+        peer("n2", "10.0.0.235:9999"),
     ];
-    let ips = resolve_peer_source_ips("0.0.0.0:2380", "", &peers).await;
+    let ips = resolve_peer_source_ips("0.0.0.0:9999", "", &peers).await;
     for ip in ["10.0.0.19", "10.0.0.57", "10.0.0.235"] {
         assert!(
             is_allowed_peer_source(&ip.parse().unwrap(), &ips),
@@ -3188,9 +3211,18 @@ async fn loopback_peer_listener_serves_read_index_over_tcp() {
 }
 
 #[tokio::test]
-async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext_and_classical() {
+async fn quasar_peer_mesh_9999_pure_pq_mtls_1_3_replicates_and_rejects_plaintext_and_classical() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("peer2380");
+    let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("peer9999");
+
+    // 0. Plaintext outbound dial to non-loopback peer MUST fail closed without Pure-PQ mTLS.
+    let plain_tr = ZapTransport::new(Duration::from_secs(1));
+    let dial_err = plain_tr
+        .dial_peer_stream("192.0.2.19:9999", Duration::from_secs(1))
+        .await
+        .err()
+        .expect("non-loopback plaintext peer dial must fail closed");
+    assert_eq!(dial_err.kind(), io::ErrorKind::PermissionDenied);
 
     // 1. Classical P-256 cert/key is rejected fail-closed at QuasarBackend::open.
     let p256 = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -3282,15 +3314,15 @@ async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext
     }
     let widx = writer_idx.expect("Pure-PQ mTLS 3-node cluster must elect a writer");
 
-    // Replicate a write through encrypted Pure-PQ mTLS `:2380` peer RPCs.
+    // Replicate a write through encrypted Pure-PQ mTLS `:9999` peer RPCs.
     let rev = nodes[widx]
-        .create("/pq/peer/key", b"quantum-safe-2380".to_vec(), 0)
+        .create("/pq/peer/key", b"quantum-safe-9999".to_vec(), 0)
         .await
         .expect("replicated create over Pure-PQ mTLS");
     assert!(rev > 0);
     for n in &nodes {
         let (_, kv) = n.get("/pq/peer/key", 0, false).await.unwrap();
-        assert_eq!(kv.expect("replicated kv").value, b"quantum-safe-2380");
+        assert_eq!(kv.expect("replicated kv").value, b"quantum-safe-9999");
     }
 
     let target_addr = nodes[0].bound_peer_addr().unwrap();
@@ -3336,7 +3368,7 @@ async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext
             .connect(sni.clone(), tcp_classical)
             .await
             .is_err(),
-        "classical SECP256R1 TLS client must fail handshake against Pure-PQ mTLS :2380"
+        "classical SECP256R1 TLS client must fail handshake against Pure-PQ mTLS :9999"
     );
 
     // 5. Unauthenticated Pure-PQ TLS client (no client cert) MUST be rejected fail-closed.
@@ -3378,7 +3410,7 @@ async fn quasar_peer_mesh_2380_pure_pq_mtls_1_3_replicates_and_rejects_plaintext
 
 #[test]
 fn parse_quasar_dsn_supports_peer_tls_params() {
-    let dsn = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&advertise=10.0.0.19:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&tls=true&tls-cert=/etc/ha/cert.pem&tls-key=/etc/ha/key.pem&tls-ca=/etc/ha/ca.pem&tls-server-name=quasar.hanzo.internal";
+    let dsn = "quasar:///tmp/q?node-id=dgx&advertise=10.0.0.19:9999&peers=dgx@10.0.0.19:9999,evo@10.0.0.57:9999,van@10.0.0.235:9999&tls=true&tls-cert=/etc/ha/cert.pem&tls-key=/etc/ha/key.pem&tls-ca=/etc/ha/ca.pem&tls-server-name=quasar.hanzo.internal";
     let c = parse_quasar_dsn(dsn).expect("parse dsn with peer tls");
     let pt = c.peer_tls.expect("peer_tls present");
     assert!(pt.is_enabled());

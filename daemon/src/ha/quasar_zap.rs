@@ -56,6 +56,11 @@ pub const ZAP_OP_LEASE_CREATE_RESP: u16 = 0x43;
 pub const ZAP_OP_LEASE_CAS: u16 = 0x44;
 pub const ZAP_OP_LEASE_CAS_RESP: u16 = 0x45;
 
+// Quasar peer-to-peer consensus RPCs multiplexed onto `:9999` Pure-PQ mTLS 1.3
+// (replaces retired `:2380` plaintext peer listener; direct `ZAP1` streams also demux here).
+pub const ZAP_OP_QUASAR_PEER_RPC: u16 = 0x50;
+pub const ZAP_OP_QUASAR_PEER_RPC_RESP: u16 = 0x51;
+
 // RNS-inspired Pure-PQ cryptographic discovery & `.zt` / `.rns.zt` resolution (`0x55`–`0x56`).
 pub const ZAP_OP_MESH_ANNOUNCE: u16 = 0x55;
 pub const ZAP_OP_MESH_RESOLVE: u16 = 0x56;
@@ -2042,6 +2047,46 @@ impl std::fmt::Debug for SandboxRpcSlot {
     }
 }
 
+/// Dynamic slot holding the node's [`crate::ha::cluster::QuasarBackend`] multiplexed
+/// onto the unified Pure-PQ ZAP listener (`:9999`, direct `ZAP1` peer streams and
+/// correlated opcodes `0x50` -> `0x51`).
+#[derive(Clone, Default)]
+pub struct QuasarPeerRpcSlot(Arc<StdRwLock<Option<Arc<crate::ha::cluster::QuasarBackend>>>>);
+
+impl QuasarPeerRpcSlot {
+    pub fn new(backend: Option<Arc<crate::ha::cluster::QuasarBackend>>) -> Self {
+        Self(Arc::new(StdRwLock::new(backend)))
+    }
+
+    pub fn set(&self, backend: Arc<crate::ha::cluster::QuasarBackend>) {
+        if let Ok(mut w) = self.0.write() {
+            *w = Some(backend);
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut w) = self.0.write() {
+            *w = None;
+        }
+    }
+
+    pub fn get(&self) -> Option<Arc<crate::ha::cluster::QuasarBackend>> {
+        self.0.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.0.read().ok().is_some_and(|g| g.is_some())
+    }
+}
+
+impl std::fmt::Debug for QuasarPeerRpcSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuasarPeerRpcSlot")
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QuasarZapServerConfig {
     pub node_id: String,
@@ -2066,6 +2111,8 @@ pub struct QuasarZapServerConfig {
     pub sandbox_rpc: SandboxRpcSlot,
     /// Optional shared RNS cryptographic discovery router multiplexed onto `:9999` (`0x55`/`0x56`).
     pub rns_router: RnsRouterSlot,
+    /// Optional in-process Quasar consensus backend multiplexed onto `:9999` (`ZAP1` + `0x50`/`0x51`).
+    pub peer_rpc: QuasarPeerRpcSlot,
     /// Periodic background TTL sweep interval for multi-tenant `zapdb` KV (`0x60`–`0x6F`).
     pub kv_ttl_sweep_interval: Duration,
     /// Optional password enforced by the embedded unified ZapDB KV (`ZAP_MSG_KV_BIN = 302`).
@@ -2098,6 +2145,7 @@ impl Default for QuasarZapServerConfig {
             chain_rpc: ChainRpcSlot::default(),
             sandbox_rpc: SandboxRpcSlot::default(),
             rns_router: RnsRouterSlot::default(),
+            peer_rpc: QuasarPeerRpcSlot::default(),
             kv_ttl_sweep_interval: crate::ha::zapdb_kv::DEFAULT_KV_TTL_SWEEP_INTERVAL,
             embedded_kv_password: None,
             embedded_kv: None,
@@ -2275,6 +2323,7 @@ pub struct QuasarZapServerHandle {
     reaper_task: JoinHandle<()>,
     watch_bridge_task: JoinHandle<()>,
     kv_sweeper_task: JoinHandle<()>,
+    system_nodes_task: Option<JoinHandle<()>>,
 }
 
 impl QuasarZapServerHandle {
@@ -2335,6 +2384,9 @@ impl QuasarZapServerHandle {
         self.reaper_task.abort();
         self.watch_bridge_task.abort();
         self.kv_sweeper_task.abort();
+        if let Some(ref h) = self.system_nodes_task {
+            h.abort();
+        }
         let _ = self.accept_task.await;
         #[cfg(unix)]
         if let Some(h) = self.uds_accept_task {
@@ -2343,6 +2395,9 @@ impl QuasarZapServerHandle {
         let _ = self.reaper_task.await;
         let _ = self.watch_bridge_task.await;
         let _ = self.kv_sweeper_task.await;
+        if let Some(h) = self.system_nodes_task {
+            let _ = h.await;
+        }
     }
 }
 
@@ -2375,16 +2430,19 @@ impl QuasarZapServer {
         listen_addr: &str,
         cfg: QuasarZapServerConfig,
     ) -> Result<QuasarZapServerHandle, String> {
-        adapter
-            .ensure_system_nodes()
-            .await
-            .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
+        let initial_has_quorum = adapter.backend_status().has_quorum;
+        if initial_has_quorum {
+            adapter
+                .ensure_system_nodes()
+                .await
+                .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
+        }
 
         let sock_addr: SocketAddr = listen_addr
             .parse()
             .map_err(|e| format!("quasar-zap: invalid listen addr {listen_addr:?}: {e}"))?;
 
-        if matches!(sock_addr.port(), 9181 | 9182 | 2379) {
+        if matches!(sock_addr.port(), 9181 | 9182 | 2379 | 2380) {
             return Err(format!(
                 "quasar-zap: refusing retired port :{} on {sock_addr}; use canonical Pure-PQ ZAP port :{DEFAULT_QUASAR_ZAP_PORT}",
                 sock_addr.port()
@@ -2638,6 +2696,7 @@ impl QuasarZapServer {
         let chain_rpc = cfg.chain_rpc.clone();
         let sandbox_rpc = cfg.sandbox_rpc.clone();
         let accept_rns = rns_router.clone();
+        let peer_rpc = cfg.peer_rpc.clone();
         let accept_kv = Arc::clone(&kv_engine);
         let accept_embedded_kv = Arc::clone(&embedded_kv);
         let accept_unified_storage = Arc::clone(&unified_storage);
@@ -2660,6 +2719,7 @@ impl QuasarZapServer {
                 let uds_chain_rpc = chain_rpc.clone();
                 let uds_sandbox_rpc = sandbox_rpc.clone();
                 let uds_rns = rns_router.clone();
+                let uds_peer_rpc = peer_rpc.clone();
                 let uds_kv = Arc::clone(&kv_engine);
                 let uds_embedded_kv = Arc::clone(&embedded_kv);
                 let uds_unified_storage = Arc::clone(&unified_storage);
@@ -2680,6 +2740,7 @@ impl QuasarZapServer {
                         uds_chain_rpc,
                         uds_sandbox_rpc,
                         uds_rns,
+                        uds_peer_rpc,
                         uds_kv,
                         uds_embedded_kv,
                         uds_unified_storage,
@@ -2711,6 +2772,7 @@ impl QuasarZapServer {
                 chain_rpc,
                 sandbox_rpc,
                 accept_rns,
+                peer_rpc,
                 accept_kv,
                 accept_embedded_kv,
                 accept_unified_storage,
@@ -2723,6 +2785,31 @@ impl QuasarZapServer {
             )
             .await;
         });
+
+        let system_nodes_task = if !initial_has_quorum {
+            let sys_adapter = Arc::clone(&adapter);
+            let sys_shutdown = Arc::clone(&shutdown);
+            let sys_notify = Arc::clone(&shutdown_notify);
+            Some(tokio::spawn(async move {
+                loop {
+                    if sys_shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if sys_adapter.backend_status().has_quorum
+                        && sys_adapter.ensure_root_initialized().await.is_ok()
+                        && sys_adapter.ensure_system_nodes().await.is_ok()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = sys_notify.notified() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         Ok(QuasarZapServerHandle {
             listen_addr: bound_addr,
@@ -2748,6 +2835,7 @@ impl QuasarZapServer {
             reaper_task,
             watch_bridge_task,
             kv_sweeper_task,
+            system_nodes_task,
         })
     }
 }
@@ -2925,6 +3013,7 @@ async fn accept_loop(
     chain_rpc: ChainRpcSlot,
     sandbox_rpc: SandboxRpcSlot,
     rns_router: RnsRouterSlot,
+    peer_rpc: QuasarPeerRpcSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
     unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
@@ -2976,6 +3065,7 @@ async fn accept_loop(
         let chain_rpc_conn = chain_rpc.clone();
         let sandbox_rpc_conn = sandbox_rpc.clone();
         let rns_router_conn = rns_router.clone();
+        let peer_rpc_conn = peer_rpc.clone();
         let kv_engine_conn = Arc::clone(&kv_engine);
         let embedded_kv_conn = Arc::clone(&embedded_kv);
         let unified_storage_conn = Arc::clone(&unified_storage);
@@ -3020,6 +3110,7 @@ async fn accept_loop(
                     chain_rpc_conn,
                     sandbox_rpc_conn,
                     rns_router_conn,
+                    peer_rpc_conn,
                     kv_engine_conn,
                     embedded_kv_conn,
                     unified_storage_conn,
@@ -3046,6 +3137,7 @@ async fn accept_loop(
                     chain_rpc_conn,
                     sandbox_rpc_conn,
                     rns_router_conn,
+                    peer_rpc_conn,
                     kv_engine_conn,
                     embedded_kv_conn,
                     unified_storage_conn,
@@ -3079,6 +3171,7 @@ async fn uds_accept_loop(
     chain_rpc: ChainRpcSlot,
     sandbox_rpc: SandboxRpcSlot,
     rns_router: RnsRouterSlot,
+    peer_rpc: QuasarPeerRpcSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
     unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
@@ -3131,6 +3224,7 @@ async fn uds_accept_loop(
         let chain_rpc_conn = chain_rpc.clone();
         let sandbox_rpc_conn = sandbox_rpc.clone();
         let rns_router_conn = rns_router.clone();
+        let peer_rpc_conn = peer_rpc.clone();
         let kv_engine_conn = Arc::clone(&kv_engine);
         let embedded_kv_conn = Arc::clone(&embedded_kv);
         let unified_storage_conn = Arc::clone(&unified_storage);
@@ -3161,6 +3255,7 @@ async fn uds_accept_loop(
                 chain_rpc_conn,
                 sandbox_rpc_conn,
                 rns_router_conn,
+                peer_rpc_conn,
                 kv_engine_conn,
                 embedded_kv_conn,
                 unified_storage_conn,
@@ -3456,6 +3551,7 @@ async fn serve_connection<R, W>(
     chain_rpc: ChainRpcSlot,
     sandbox_rpc: SandboxRpcSlot,
     rns_router: RnsRouterSlot,
+    peer_rpc: QuasarPeerRpcSlot,
     kv_engine: Arc<crate::ha::zapdb_kv::ZapdbKvEngine>,
     embedded_kv: Arc<crate::ha::embedded_kv::EmbeddedKvEngine>,
     unified_storage: Arc<crate::ha::unified_storage::UnifiedStorageService>,
@@ -3471,9 +3567,11 @@ async fn serve_connection<R, W>(
     let mut reader = BufReader::with_capacity(16 * 1024, raw_reader);
     let mut read_buf = Vec::<u8>::with_capacity(4096);
 
-    // 1. Auto-detect framing on the first 4-byte length prefix:
+    // 1. Auto-detect framing on the first 4-byte length prefix / magic:
+    //    - Direct Quasar Peer consensus ZAP1 (`b"ZAP1"`),
+    //    - Direct binary ZAP KV / Unified Storage (`b"ZAP\0"`),
     //    - Standard Quasar ZAP v2 NodeID Handshake (`[4B LE len=80][80B ZAP handshake]`), or
-    //    - Direct `:19653`-compatible Chain Native ZAP (`[4B BE len][ZAP\0 0x82 OpRequest]`).
+    //    - Direct Chain Native ZAP / ZapDB KV (`[4B BE len][ZAP\0 ...]`).
     let mut len_buf = [0u8; 4];
     let first_hdr = tokio::time::timeout(Duration::from_secs(10), async {
         let mut got = 0usize;
@@ -3488,6 +3586,20 @@ async fn serve_connection<R, W>(
     })
     .await;
     if !matches!(first_hdr, Ok(Ok(true))) {
+        return;
+    }
+    if len_buf == crate::ha::zap::ZAP_MAGIC {
+        if let Some(peer_backend) = peer_rpc.get() {
+            peer_backend
+                .serve_multiplexed_peer_stream(
+                    len_buf,
+                    reader,
+                    writer,
+                    shutdown,
+                    shutdown_notify,
+                )
+                .await;
+        }
         return;
     }
     if &len_buf == crate::ha::kv_zap::ZAP_KV_MAGIC {
@@ -4309,6 +4421,39 @@ async fn serve_connection<R, W>(
                     out_tx.clone(),
                     Arc::clone(&kv_state),
                 );
+            }
+            ZAP_OP_QUASAR_PEER_RPC => {
+                let raw_peer_frame = payload.to_vec();
+                let peer_backend = peer_rpc.get();
+                let out_tx_peer = out_tx.clone();
+                let peer_sem = Arc::clone(&chain_rpc_sem);
+                tokio::spawn(async move {
+                    let Ok(_permit) = peer_sem.acquire_owned().await else {
+                        return;
+                    };
+                    let resp_bytes = match peer_backend {
+                        Some(backend) => {
+                            let mut cursor = std::io::Cursor::new(&raw_peer_frame[..]);
+                            match crate::ha::zap::read_frame(&mut cursor) {
+                                Ok(Some((req_frame, _))) => {
+                                    let req_id = req_frame.req_id;
+                                    let mut resp_frame = backend.handle_peer_frame(req_frame).await;
+                                    resp_frame.req_id = req_id;
+                                    crate::ha::zap::encode_frame(&resp_frame).unwrap_or_default()
+                                }
+                                _ => Vec::new(),
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    let frame = encode_correlated_zap_raw(
+                        corr_id,
+                        ZAP_REQ_FLAG_RESP,
+                        ZAP_OP_QUASAR_PEER_RPC_RESP,
+                        &resp_bytes,
+                    );
+                    let _ = out_tx_peer.send(frame);
+                });
             }
             ZAP_OP_MESH_ANNOUNCE => {
                 let ack = match rns_router.get() {
@@ -8771,8 +8916,13 @@ pub(crate) mod tests {
         };
         let (_dir, backend, handle) = start_local_server(cfg).await;
 
-        // Retired ports (:9181, :9182, :2379) MUST fail closed directly in QuasarZapServer::serve.
-        for retired_addr in ["127.0.0.1:9181", "127.0.0.1:9182", "127.0.0.1:2379"] {
+        // Retired ports (:9181, :9182, :2379, :2380) MUST fail closed directly in QuasarZapServer::serve.
+        for retired_addr in [
+            "127.0.0.1:9181",
+            "127.0.0.1:9182",
+            "127.0.0.1:2379",
+            "127.0.0.1:2380",
+        ] {
             let err = QuasarZapServer::serve(
                 Arc::clone(handle.tree()),
                 retired_addr,
@@ -8975,5 +9125,196 @@ pub(crate) mod tests {
         drop(client_b);
         handle.stop().await;
         backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn two_node_quasar_peer_consensus_multiplexed_on_9999_pure_pq_mtls_and_rejects_plaintext()
+    {
+        use crate::ha::cluster::{PeerInfo, QuasarBackend, QuasarConfig, QuasarPeerTlsConfig};
+        use crate::ha::zap::{
+            encode_frame, read_frame, read_frame_async, write_frame_async, ZapFrame,
+            MSG_READ_INDEX_REQ, MSG_READ_INDEX_RESP,
+        };
+        use tokio::net::TcpStream;
+
+        let pki = generate_ephemeral_pure_pq_pki("peer-mux-9999");
+        let tls_cfg = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let peer_tls = QuasarPeerTlsConfig {
+            tls: tls_cfg.clone(),
+            server_name: Some("localhost".into()),
+        };
+
+        // Reserve two ephemeral loopback addresses representing each node's sole `:9999` ZAP listener.
+        let p1 = crate::proc::free_port().unwrap();
+        let p2 = crate::proc::free_port().unwrap();
+        let addr1 = format!("127.0.0.1:{p1}");
+        let addr2 = format!("127.0.0.1:{p2}");
+        let peers = vec![
+            PeerInfo {
+                id: "n1".into(),
+                addr: addr1.clone(),
+            },
+            PeerInfo {
+                id: "n2".into(),
+                addr: addr2.clone(),
+            },
+        ];
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+
+        // Both nodes set `listen_addr = ""` (ZERO legacy `:2380` peer listener).
+        let qcfg = |dir: &std::path::Path, id: &str, adv: &str| QuasarConfig {
+            data_dir: dir.to_path_buf(),
+            node_id: id.into(),
+            listen_addr: String::new(),
+            advertise_addr: adv.into(),
+            peers: peers.clone(),
+            quorum: 2,
+            heartbeat_interval: Duration::from_millis(80),
+            lease_timeout: Duration::from_millis(800),
+            rpc_timeout: Duration::from_secs(3),
+            sync_writes: false,
+            bft: None,
+            peer_tls: Some(peer_tls.clone()),
+        };
+
+        let b1 = QuasarBackend::open(qcfg(dir1.path(), "n1", &addr1))
+            .await
+            .expect("open n1 without legacy :2380 listener");
+        let b2 = QuasarBackend::open(qcfg(dir2.path(), "n2", &addr2))
+            .await
+            .expect("open n2 without legacy :2380 listener");
+        assert!(
+            b1.bound_peer_addr().is_none() && b2.bound_peer_addr().is_none(),
+            "QuasarBackend must not bind a separate :2380 listener when multiplexed on :9999"
+        );
+        assert!(b1.peer_tls_enabled() && b2.peer_tls_enabled());
+
+        let sb1: Arc<dyn crate::ha::backend::StorageBackend> = Arc::new(Arc::clone(&b1));
+        let sb2: Arc<dyn crate::ha::backend::StorageBackend> = Arc::new(Arc::clone(&b2));
+        let tree1 = QuasarTree::start(Arc::clone(&sb1)).await.unwrap();
+        let tree2 = QuasarTree::start(Arc::clone(&sb2)).await.unwrap();
+
+        let h1 = QuasarZapServer::serve(
+            tree1,
+            &addr1,
+            QuasarZapServerConfig {
+                node_id: "n1".into(),
+                tls: tls_cfg.clone(),
+                peer_rpc: QuasarPeerRpcSlot::new(Some(Arc::clone(&b1))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("serve unified Pure-PQ mTLS ZAP on n1");
+        b1.set_bound_peer_addr(h1.listen_addr);
+
+        let h2 = QuasarZapServer::serve(
+            tree2,
+            &addr2,
+            QuasarZapServerConfig {
+                node_id: "n2".into(),
+                tls: tls_cfg.clone(),
+                peer_rpc: QuasarPeerRpcSlot::new(Some(Arc::clone(&b2))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("serve unified Pure-PQ mTLS ZAP on n2");
+        b2.set_bound_peer_addr(h2.listen_addr);
+
+        // Wait for 2-node quorum purely over the unified Pure-PQ mTLS `:9999` ZAP listener.
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if sb1.status().has_quorum && sb2.status().has_quorum {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            sb1.status().has_quorum && sb2.status().has_quorum,
+            "2-node cluster must reach quorum over multiplexed Pure-PQ mTLS :9999"
+        );
+
+        // Replicate a write through multiplexed Pure-PQ mTLS `:9999` peer RPCs.
+        let rev = sb1
+            .create("/pq/mux-9999/key", b"unified-9999-mtls".to_vec(), 0)
+            .await
+            .expect("replicated create over unified Pure-PQ mTLS :9999");
+        assert!(rev > 0);
+        for sb in [&sb1, &sb2] {
+            let (_, kv) = sb.get("/pq/mux-9999/key", 0, false).await.unwrap();
+            assert_eq!(kv.expect("replicated kv").value, b"unified-9999-mtls");
+        }
+
+        // Correlated ZAP_OP_QUASAR_PEER_RPC (0x50 -> 0x51) AND LeaseGet (0x40 -> 0x41)
+        // multiplex concurrently on the same Pure-PQ mTLS `:9999` listener.
+        let connector = build_pure_pq_client_connector(&tls_cfg).expect("pq client connector");
+        let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector
+            .connect(sni, TcpStream::connect(h1.listen_addr).await.unwrap())
+            .await
+            .expect("pure-pq mtls connect to unified :9999");
+        verify_negotiated_client_tls(tls.get_ref().1).expect("ML-KEM-1024 negotiated");
+        write_le_frame(&mut tls, &encode_zap_node_id_handshake("peer-rpc-probe"))
+            .await
+            .unwrap();
+        let _ = read_le_frame(&mut tls).await.unwrap().unwrap();
+
+        let peer_req = encode_frame(&ZapFrame {
+            msg_type: MSG_READ_INDEX_REQ,
+            flags: 0,
+            req_id: 777,
+            payload: Vec::new(),
+        })
+        .unwrap();
+        write_le_frame(
+            &mut tls,
+            &encode_correlated_zap_raw(50, ZAP_REQ_FLAG_REQ, ZAP_OP_QUASAR_PEER_RPC, &peer_req),
+        )
+        .await
+        .unwrap();
+        let peer_raw = read_le_frame(&mut tls).await.unwrap().unwrap();
+        let (cid, flag, inner) = unwrap_zap_correlated(&peer_raw).unwrap();
+        assert_eq!((cid, flag), (50, ZAP_REQ_FLAG_RESP));
+        let (op, resp_payload) = decode_zap_raw_view(inner).unwrap();
+        assert_eq!(op, ZAP_OP_QUASAR_PEER_RPC_RESP);
+        let mut cur = std::io::Cursor::new(resp_payload);
+        let (zresp, _) = read_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(zresp.msg_type, MSG_READ_INDEX_RESP);
+        assert_eq!(zresp.req_id, 777);
+
+        // Plaintext TCP peer ZAP1 connection MUST be rejected fail-closed.
+        let mut plain = TcpStream::connect(h1.listen_addr).await.unwrap();
+        let _ = write_frame_async(
+            &mut plain,
+            &ZapFrame {
+                msg_type: MSG_READ_INDEX_REQ,
+                flags: 0,
+                req_id: 999,
+                payload: Vec::new(),
+            },
+        )
+        .await;
+        let plain_resp =
+            tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut plain)).await;
+        assert!(
+            !matches!(plain_resp, Ok(Ok(Some(_)))),
+            "plaintext TCP peer ZAP1 frame must be rejected fail-closed on Pure-PQ mTLS :9999"
+        );
+
+        drop(tls);
+        h1.stop().await;
+        h2.stop().await;
+        sb1.stop().await;
+        sb2.stop().await;
     }
 }

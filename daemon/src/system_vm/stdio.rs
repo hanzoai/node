@@ -44,7 +44,7 @@ pub(super) fn valid_datastore_endpoint(ep: &str) -> bool {
 }
 
 /// Derive all non-loopback cluster Quasar ZAP endpoints (`zap+pq://<ip>:<zap_port>`)
-/// from `HANZO_HA_PEERS` (`id@ip:2380,...`), so a running `k3s-node` VM fails over
+/// from `HANZO_HA_PEERS` (`id@ip:9999,...`), so a running `k3s-node` VM fails over
 /// seamlessly to peer Quasar consensus nodes while the local `hanzod` restarts.
 pub fn resolve_ha_quasar_endpoints(ha_peers: &str, zap_port: u16) -> Vec<String> {
     let port = if zap_port == 0 {

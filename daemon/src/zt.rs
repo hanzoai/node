@@ -15,8 +15,9 @@
 //!   and token command (`HANZOD_ZT_TOKEN_COMMAND`, `HANZO_TOKEN_COMMAND`, or
 //!   executable `~/.hanzo/link/token`).
 //! - Optional `HANZOD_ZT_CONSENSUS_PEERS=evo,dgx,van,isis,ra` expands deterministic
-//!   loopback proxy bindings (`127.0.0.1`) for Quasar HA (`:22380+s`), Quasar ZAP
-//!   (`:29180+s`), 9-chain RPC (`:29630+s`), and 9-chain mesh (`:29640+s*10+k`).
+//!   loopback proxy bindings (`127.0.0.1`) for unified Pure-PQ Quasar ZAP & peer
+//!   consensus (`:29180+s` -> `:9999`), 9-chain RPC (`:29630+s`), and 9-chain mesh
+//!   (`:29640+s*10+k`).
 
 use crate::paths;
 use crate::pins::Pins;
@@ -35,7 +36,6 @@ pub const DEFAULT_CONTROLLER: &str = "https://api.hanzo.ai/v1/zt";
 pub const DEFAULT_ZT_ORG: &str = "hanzo";
 pub const DEFAULT_SOCKS_ADDR: &str = "127.0.0.1:1085";
 pub const DEFAULT_GIT_PROXY: &str = "git.hanzo:2224";
-pub const QUASAR_PEER_PORT_BASE: u16 = 22380;
 pub const QUASAR_ZAP_PORT_BASE: u16 = 29180;
 pub const CHAIN_RPC_PORT_BASE: u16 = 29630;
 pub const CHAIN_MESH_PORT_BASE: u16 = 29640;
@@ -428,8 +428,7 @@ pub fn parse_consensus_peers(env_peers: Option<&str>, cfg_peers: Option<&[String
 
 /// Expand deterministic ZT loopback proxy specifications (`<service>:<port>`)
 /// for every remote consensus seat in `peers`:
-/// - Quasar HA peer (`:2380`): `quasar-<name>.<org>:(22380 + seat)`
-/// - Quasar Pure-PQ ZAP (`:9999`): `quasar-zap-<name>.<org>:(29180 + seat)`
+/// - Unified Pure-PQ Quasar ZAP & peer consensus (`:9999`): `quasar-zap-<name>.<org>:(29180 + seat)`
 /// - 9-chain RPC (`:19630`): `chain-rpc-<name>.<org>:(29630 + seat)`
 /// - 9-chain mesh (`slot 0..9`): `chain-<name>-<slot>.<org>:(29640 + seat*10 + slot)`
 pub fn consensus_proxies(peers: &[String], self_node: Option<&str>, org: &str) -> Vec<String> {
@@ -446,9 +445,6 @@ pub fn consensus_proxies(peers: &[String], self_node: Option<&str>, org: &str) -
         };
         if self_norm.as_deref() == Some(name.as_str()) {
             continue;
-        }
-        if let Some(port) = QUASAR_PEER_PORT_BASE.checked_add(seat) {
-            out.push(format!("quasar-{name}.{org}:{port}"));
         }
         if let Some(port) = QUASAR_ZAP_PORT_BASE.checked_add(seat) {
             out.push(format!("quasar-zap-{name}.{org}:{port}"));
@@ -470,8 +466,8 @@ pub fn consensus_proxies(peers: &[String], self_node: Option<&str>, org: &str) -
     out
 }
 
-/// Deterministic Quasar HA peer dial overrides (`(node_id, 127.0.0.1:<port>)`)
-/// matching [`consensus_proxies`].
+/// Deterministic Quasar consensus peer dial overrides (`(node_id, 127.0.0.1:<port>)`)
+/// matching [`consensus_proxies`] (unified onto each peer's Pure-PQ ZAP `:9999` service).
 pub fn consensus_quasar_overrides(
     peers: &[String],
     self_node: Option<&str>,
@@ -487,7 +483,7 @@ pub fn consensus_quasar_overrides(
         if self_norm.as_deref() == Some(name.as_str()) {
             continue;
         }
-        if let Some(port) = QUASAR_PEER_PORT_BASE.checked_add(seat) {
+        if let Some(port) = QUASAR_ZAP_PORT_BASE.checked_add(seat) {
             out.push((name.clone(), format!("127.0.0.1:{port}")));
         }
     }
@@ -1209,13 +1205,14 @@ mod tests {
         assert!(resolved.dial_only);
         assert_eq!(resolved.socks_addr.as_deref(), Some(DEFAULT_SOCKS_ADDR));
         assert_eq!(resolved.consensus_peers, vec!["evo", "dgx", "van", "isis", "ra"]);
-        // 4 remote peers x (1 quasar + 1 quasar-zap + 1 chain-rpc + 9 chain slots) + default git.hanzo:2224 = 49 proxies.
-        assert_eq!(resolved.proxies.len(), 49);
+        // 4 remote peers x (1 unified quasar-zap :9999 + 1 chain-rpc + 9 chain slots) + default git.hanzo:2224 = 45 proxies.
+        assert_eq!(resolved.proxies.len(), 45);
         assert!(resolved.proxies.contains(&DEFAULT_GIT_PROXY.to_string()));
-        assert!(resolved.proxies.contains(&"quasar-evo.hanzo:22380".to_string()));
-        assert!(resolved.proxies.contains(&"quasar-dgx.hanzo:22381".to_string()));
-        assert!(resolved.proxies.contains(&"quasar-van.hanzo:22382".to_string()));
-        assert!(resolved.proxies.contains(&"quasar-ra.hanzo:22384".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-zap-evo.hanzo:29180".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-zap-dgx.hanzo:29181".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-zap-van.hanzo:29182".to_string()));
+        assert!(resolved.proxies.contains(&"quasar-zap-ra.hanzo:29184".to_string()));
+        assert!(!resolved.proxies.iter().any(|p| p.contains("22380") || p.starts_with("quasar-evo.")));
         assert!(resolved.proxies.contains(&"chain-evo-0.hanzo:29640".to_string()));
         assert!(resolved.proxies.contains(&"chain-dgx-0.hanzo:29650".to_string()));
         assert!(resolved.proxies.contains(&"chain-ra-8.hanzo:29688".to_string()));
@@ -1233,10 +1230,10 @@ mod tests {
         assert_eq!(
             overrides,
             vec![
-                ("evo".into(), "127.0.0.1:22380".into()),
-                ("dgx".into(), "127.0.0.1:22381".into()),
-                ("van".into(), "127.0.0.1:22382".into()),
-                ("ra".into(), "127.0.0.1:22384".into()),
+                ("evo".into(), "127.0.0.1:29180".into()),
+                ("dgx".into(), "127.0.0.1:29181".into()),
+                ("van".into(), "127.0.0.1:29182".into()),
+                ("ra".into(), "127.0.0.1:29184".into()),
             ]
         );
 
@@ -1274,7 +1271,7 @@ mod tests {
         set_status(|s| {
             s.status = "running".into();
             s.socks_addr = Some(DEFAULT_SOCKS_ADDR.into());
-            s.proxies = vec![DEFAULT_GIT_PROXY.into(), "quasar-evo.hanzo:22380".into()];
+            s.proxies = vec![DEFAULT_GIT_PROXY.into(), "quasar-zap-evo.hanzo:29180".into()];
             s.pid = Some(4242);
             s.last_error = None;
         });
