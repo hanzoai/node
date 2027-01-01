@@ -1968,6 +1968,7 @@ async fn supervise_loop(
         } else {
             proc::bg_tokio_cmd(&vm_bin)
         };
+        proc::reset_child_scheduling_priority(&mut cmd);
         cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
         cmd.args(&args)
             .stdin(Stdio::piped())
