@@ -142,6 +142,7 @@ pub fn local_origin(o: &str) -> bool {
 
 fn status_line(s: u16) -> &'static str {
     match s {
+        101 => "101 Switching Protocols",
         200 => "200 OK",
         201 => "201 Created",
         202 => "202 Accepted",
@@ -169,7 +170,7 @@ fn status_line(s: u16) -> &'static str {
     }
 }
 
-async fn respond(c: &mut TcpStream, r: &Response, origin: Option<&str>) -> io::Result<()> {
+pub(crate) async fn respond(c: &mut TcpStream, r: &Response, origin: Option<&str>) -> io::Result<()> {
     let mut out = format!("HTTP/1.1 {}\r\nConnection: close\r\nContent-Length: {}\r\n", status_line(r.status), r.body.len());
     let mut has_cors = false;
     let mut has_pna = false;
@@ -223,7 +224,7 @@ fn cors_preflight_for(origin: Option<&str>) -> Response {
     headers.push(("Access-Control-Allow-Methods".into(), "GET, POST, PUT, DELETE, OPTIONS".into()));
     headers.push((
         "Access-Control-Allow-Headers".into(),
-        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, Accept, Cache-Control, Last-Event-ID, X-Hanzo-Guard, X-Hanzo-Guard-Mode, X-Hanzo-Approval-Token".into(),
+        "Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta, OpenAI-Beta, Accept, Cache-Control, Last-Event-ID, X-Hanzo-Guard, X-Hanzo-Guard-Mode, X-Hanzo-Approval-Token".into(),
     ));
     headers.push(("Access-Control-Allow-Private-Network".into(), "true".into()));
     headers.push(("Access-Control-Max-Age".into(), "86400".into()));
@@ -288,6 +289,19 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     if head.method.eq_ignore_ascii_case("OPTIONS") {
         return respond(&mut c, &cors_preflight_for(origin.as_deref()), origin.as_deref()).await;
     }
+    let path = head.target.split('?').next().unwrap_or("");
+    if crate::realtime_proxy::is_realtime_ws_upgrade(&head.method, path, &head.headers) {
+        let peer_is_loopback = c.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+        return crate::realtime_proxy::proxy_upgrade(
+            c,
+            peer_is_loopback,
+            &head.target,
+            &head.headers,
+            &head.rest,
+            &d,
+        )
+        .await;
+    }
     if header(&head.headers, "transfer-encoding").is_some() {
         return respond(&mut c, &Response::error(400, "send a Content-Length body"), origin.as_deref()).await;
     }
@@ -308,7 +322,6 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     }
     body.truncate(want);
 
-    let path = head.target.split('?').next().unwrap_or("");
     if head.method.eq_ignore_ascii_case("GET")
         && matches!(path, "/v1/ws" | "/v1/zap")
         && header(&head.headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
@@ -352,15 +365,20 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
     }
 
     // Streamed inference endpoints (OpenAI chat/completions, completions, responses,
-    // Anthropic /v1/messages, and their /v1/engine/* equivalents).
+    // audio/speech PCM16 streaming, Anthropic /v1/messages, and their /v1/ai/* / /v1/engine/* equivalents).
     if crate::engine::is_streamed_inference(&head.method, path) {
-        let model_hint = crate::engine::extract_model_from_body(&body);
+        let is_audio_speech = path.ends_with("/audio/speech");
+        let model_hint = if is_audio_speech {
+            None
+        } else {
+            crate::engine::extract_model_from_body(&body)
+        };
         return match d.engine.resolve_inference_target(model_hint.as_deref()).await {
             // `_flight` is held until the reply, a stream included, has been sent.
             Ok(crate::engine::Target { port, runtime, flight: _flight }) => {
                 let auth = runtimes::upstream_auth_header(&runtime);
                 let plan = crate::attest::plan_of(|k| header(&head.headers, k), &body);
-                let out_body = if runtime == "hanzo-engine" {
+                let out_body = if !is_audio_speech && runtime == "hanzo-engine" {
                     d.engine.normalize_body_for_active(body)
                 } else {
                     body
@@ -371,7 +389,7 @@ async fn connection(mut c: TcpStream, d: Arc<Daemon>) -> io::Result<()> {
                     .filter(|(k, _)| !crate::attest::is_nonce_header(k))
                     .collect();
                 let (status, tail) = proxy(c, head.method, head.target, headers, out_body, port, auth.as_deref(), origin.as_deref(), &[]).await?;
-                if status < 400 {
+                if status < 400 && !is_audio_speech {
                     let who = crate::engine::local_principal();
                     let _ = d
                         .engine
@@ -431,7 +449,9 @@ async fn proxy(
     origin: Option<&str>,
     extra_resp_headers: &[(String, String)],
 ) -> io::Result<(u16, Vec<u8>)> {
+    let _ = c.set_nodelay(true);
     let mut up = TcpStream::connect(("127.0.0.1", port)).await?;
+    let _ = up.set_nodelay(true);
     let mut out = format!(
         "{method} {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
         crate::engine::upstream(&target),
