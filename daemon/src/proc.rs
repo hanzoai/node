@@ -283,10 +283,18 @@ pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     cmd
 }
 
+#[cfg(target_os = "linux")]
+const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+/// Best effort, level 4 of 0..=7 (`ioprio_set(2)`).
+#[cfg(target_os = "linux")]
+const IOPRIO_DEFAULT: libc::c_int = (2 << 13) | 4;
+
 /// Build a detached `tokio::process::Command` that outlives `hanzod` restarts and
 /// binary upgrades: starts its own Unix session/process group (`setsid`) and
 /// explicitly clears Linux `PR_SET_PDEATHSIG` to `0` so parent exit never sends
-/// `SIGTERM` or `SIGHUP` to a running `k3s-node` VM.
+/// `SIGTERM` or `SIGHUP` to a running `k3s-node` VM. On Linux it takes the default
+/// disk priority: `hanzod` runs in the realtime class so that consensus writes go
+/// first, and a child that inherited the class would compete with them.
 pub fn detached_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     #[allow(unused_mut)]
     let mut cmd = tokio::process::Command::new(program);
@@ -304,6 +312,9 @@ pub fn detached_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, 0);
+                    // Lowering the class needs no privilege.
+                    let _ =
+                        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_DEFAULT);
                 }
                 Ok(())
             });
