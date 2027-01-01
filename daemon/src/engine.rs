@@ -663,6 +663,12 @@ impl Engine {
         *self.port.lock().unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_port_for_test(&self, port: Option<u16>) {
+        *self.port.lock().unwrap() = port;
+        *self.active_model.lock().unwrap() = port.map(|_| "zen7".to_string());
+    }
+
     /// True when this `hanzod` binary was compiled with `--features embedded-engine*`.
     pub fn is_embedded_build() -> bool {
         cfg!(feature = "embedded-engine")
@@ -3512,6 +3518,11 @@ pub fn top_level_aliases(engine: &Arc<Engine>) -> Vec<Arc<dyn Subsystem>> {
             engine.clone(),
         )),
         Arc::new(EngineAlias::new(
+            "chat-prefill",
+            "/v1/chat/prefill",
+            engine.clone(),
+        )),
+        Arc::new(EngineAlias::new(
             "completions",
             "/v1/completions",
             engine.clone(),
@@ -3527,6 +3538,14 @@ pub fn top_level_aliases(engine: &Arc<Engine>) -> Vec<Arc<dyn Subsystem>> {
             engine.clone(),
         )),
         Arc::new(EngineAlias::new("messages", "/v1/messages", engine.clone())),
+        Arc::new(EngineAlias::new("realtime", "/v1/realtime", engine.clone())),
+        Arc::new(EngineAlias::new("voice", "/v1/voice", engine.clone())),
+        Arc::new(EngineAlias::new("audio", "/v1/audio", engine.clone())),
+        Arc::new(EngineAlias::new(
+            "vision-sessions",
+            "/v1/vision/sessions",
+            engine.clone(),
+        )),
     ]
 }
 
@@ -3536,7 +3555,8 @@ pub fn top_level_aliases(engine: &Arc<Engine>) -> Vec<Arc<dyn Subsystem>> {
 pub fn upstream(target: &str) -> String {
     let rest = target
         .strip_prefix("/v1/ai")
-        .or_else(|| target.strip_prefix("/v1/engine"));
+        .or_else(|| target.strip_prefix("/v1/engine"))
+        .filter(|r| r.is_empty() || r.starts_with('/') || r.starts_with('?'));
     match rest {
         Some("/health") => "/health".to_string(),
         Some(r) => format!("/v1{r}"),
@@ -3554,15 +3574,23 @@ pub fn proxied(path: &str) -> bool {
     is_ai || is_legacy_engine
 }
 
-/// Whether `path` is a top-level OpenAI/Anthropic inference path routed to local [`Engine`].
+/// Whether `path` is a top-level OpenAI/Anthropic/Audio/Realtime/Vision inference path routed to local [`Engine`].
 pub fn is_top_level_inference_path(path: &str) -> bool {
     path == "/v1/models"
         || path == "/v1/chat/completions"
+        || path == "/v1/chat/prefill"
+        || path.starts_with("/v1/chat/prefill/")
         || path == "/v1/completions"
         || path == "/v1/embeddings"
         || path == "/v1/responses"
         || path == "/v1/messages"
         || path.starts_with("/v1/messages/")
+        || path == "/v1/realtime"
+        || path == "/v1/voice"
+        || path == "/v1/audio"
+        || path.starts_with("/v1/audio/")
+        || path == "/v1/vision/sessions"
+        || path.starts_with("/v1/vision/sessions/")
 }
 
 /// The loaded entries of an engine's model list, each with what it accepts and, where the
@@ -3766,14 +3794,17 @@ pub fn is_streamed_inference(method: &str, path: &str) -> bool {
             | "/v1/ai/completions"
             | "/v1/ai/messages"
             | "/v1/ai/responses"
+            | "/v1/ai/audio/speech"
             | "/v1/engine/chat/completions"
             | "/v1/engine/completions"
             | "/v1/engine/messages"
             | "/v1/engine/responses"
+            | "/v1/engine/audio/speech"
             | "/v1/chat/completions"
             | "/v1/completions"
             | "/v1/messages"
             | "/v1/responses"
+            | "/v1/audio/speech"
     )
 }
 
@@ -4146,10 +4177,135 @@ mod tests {
         assert!(is_streamed_inference("POST", "/v1/messages"));
         assert!(is_streamed_inference("POST", "/v1/engine/chat/completions"));
         assert!(is_streamed_inference("POST", "/v1/engine/messages"));
+        assert!(is_streamed_inference("POST", "/v1/audio/speech"));
+        assert!(is_streamed_inference("POST", "/v1/ai/audio/speech"));
+        assert!(is_streamed_inference("POST", "/v1/engine/audio/speech"));
+        assert!(!is_streamed_inference("GET", "/v1/audio/speech"));
         assert!(!is_streamed_inference("GET", "/v1/engine/status"));
         assert!(!is_streamed_inference("GET", "/v1/engine/models"));
         assert!(!is_streamed_inference("GET", "/v1/models"));
         assert!(!is_streamed_inference("POST", "/v1/engine/unload"));
+    }
+
+    #[test]
+    fn realtime_audio_prefill_and_vision_routes_classify_and_rewrite_cleanly() {
+        let eng = Arc::new(Engine::new(Arc::new(Pins::of("{}", "{}"))));
+        let alias_prefixes: Vec<&str> = top_level_aliases(&eng)
+            .into_iter()
+            .map(|s| s.prefix())
+            .collect();
+        for required in [
+            "/v1/realtime",
+            "/v1/voice",
+            "/v1/audio",
+            "/v1/chat/prefill",
+            "/v1/vision/sessions",
+        ] {
+            assert!(
+                alias_prefixes.contains(&required),
+                "missing top-level alias {required}"
+            );
+        }
+
+        for top_level in [
+            "/v1/realtime",
+            "/v1/voice",
+            "/v1/audio/speech",
+            "/v1/audio/transcriptions",
+            "/v1/audio/catalog",
+            "/v1/audio/voices",
+            "/v1/audio/voices/clone",
+            "/v1/audio/voices/v_123",
+            "/v1/chat/prefill",
+            "/v1/chat/prefill/pf_42",
+            "/v1/vision/sessions",
+            "/v1/vision/sessions/vs_99",
+        ] {
+            assert!(
+                is_top_level_inference_path(top_level),
+                "expected top-level inference path: {top_level}"
+            );
+            assert!(
+                is_local_inference_path(top_level),
+                "expected local inference path: {top_level}"
+            );
+        }
+
+        for prefixed in [
+            "/v1/ai/realtime",
+            "/v1/ai/voice",
+            "/v1/ai/audio/speech",
+            "/v1/ai/audio/voices/clone",
+            "/v1/ai/chat/prefill/pf_42",
+            "/v1/ai/vision/sessions/vs_99",
+            "/v1/engine/realtime",
+            "/v1/engine/voice",
+            "/v1/engine/audio/speech",
+            "/v1/engine/chat/prefill",
+            "/v1/engine/vision/sessions",
+        ] {
+            assert!(
+                is_local_inference_path(prefixed),
+                "expected local inference path: {prefixed}"
+            );
+            assert!(!is_engine_lifecycle_admin_path(prefixed));
+            assert!(!is_engine_mutating_admin_request("POST", prefixed));
+        }
+
+        // Prefix boundary safety: sibling paths must not match.
+        for non_inference in [
+            "/v1/audiobook",
+            "/v1/chat/prefill2",
+            "/v1/vision/sessions2",
+            "/v1/realtime2",
+            "/v1/voice2",
+        ] {
+            assert!(!is_top_level_inference_path(non_inference));
+            assert!(!is_local_inference_path(non_inference));
+        }
+
+        // Upstream rewrites preserve full query strings verbatim.
+        assert_eq!(
+            upstream("/v1/realtime?model=zen7&voice=clone:abc"),
+            "/v1/realtime?model=zen7&voice=clone:abc"
+        );
+        assert_eq!(
+            upstream("/v1/ai/realtime?model=zen7&voice=clone:abc"),
+            "/v1/realtime?model=zen7&voice=clone:abc"
+        );
+        assert_eq!(
+            upstream("/v1/engine/voice?model=zen7&voice=clone:abc"),
+            "/v1/voice?model=zen7&voice=clone:abc"
+        );
+        assert_eq!(upstream("/v1/ai/audio/speech"), "/v1/audio/speech");
+        assert_eq!(
+            upstream("/v1/engine/chat/prefill/pf_1"),
+            "/v1/chat/prefill/pf_1"
+        );
+        assert_eq!(
+            upstream("/v1/ai/vision/sessions/vs_1"),
+            "/v1/vision/sessions/vs_1"
+        );
+
+        // Zero regression on mutating lifecycle admin gates.
+        for admin in [
+            "/v1/ai/load",
+            "/v1/ai/unload",
+            "/v1/ai/reload",
+            "/v1/ai/restart",
+            "/v1/ai/spec",
+            "/v1/ai/swap",
+            "/v1/engine/load",
+            "/v1/engine/unload",
+            "/v1/engine/reload",
+            "/v1/engine/restart",
+            "/v1/engine/spec",
+            "/v1/engine/swap",
+        ] {
+            assert!(is_engine_lifecycle_admin_path(admin));
+            assert!(is_engine_mutating_admin_request("POST", admin));
+            assert!(!is_local_inference_path(admin));
+        }
     }
 
     #[tokio::test]
