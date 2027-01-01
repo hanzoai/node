@@ -61,7 +61,7 @@ pub struct EmbeddedMultiConfig {
     pub pq_finality_heights: BTreeMap<String, u64>,
     pub strict_sealed: bool,
     /// When `HANZO_ZAP_ONLY=1`, skips binding the legacy plaintext HTTP `:19630`
-    /// listener and serves chain RPCs exclusively over Pure-PQ binary ZAP (`:9999` / `:19653`).
+    /// listener and serves chain RPCs exclusively over Pure-PQ binary ZAP (`:9999`).
     pub zap_only: bool,
 }
 

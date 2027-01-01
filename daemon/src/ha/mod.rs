@@ -61,7 +61,7 @@ use crate::ha::unified_storage::{
 use crate::ha::unified_storage::{NamespaceAcl, UnifiedStorageUnixHandle};
 use crate::ha::upgrade::{
     ClusterUpgradeConfig, ClusterUpgradeCoordinator, ClusterUpgradeHandle, ClusterUpgradePlan,
-    DefaultUpgradeInstallOps,
+    DefaultUpgradeInstallOps, StandaloneUpgradeManager,
 };
 use crate::ledger::Ledger;
 use crate::paths;
@@ -1067,8 +1067,10 @@ pub struct Ha {
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
     embedded_kv_ref: StdMutex<Option<SocketAddr>>,
     unified_storage_ref: StdMutex<Option<(String, Option<String>)>>,
-    coord_ref: StdMutex<Option<Arc<LeaseCoordinatorHandle>>>,
+    coord_ref: Arc<StdMutex<Option<Arc<LeaseCoordinatorHandle>>>>,
     upgrade_ref: StdMutex<Option<Arc<ClusterUpgradeHandle>>>,
+    system_vm_ref: Arc<StdMutex<Option<Arc<crate::system_vm::SystemVm>>>>,
+    standalone_upgrade: Arc<StandaloneUpgradeManager>,
     engine_ref: StdMutex<Option<Arc<crate::engine::Engine>>>,
     chain_rpc_slot: ChainRpcSlot,
     sandbox_rpc_slot: SandboxRpcSlot,
@@ -1129,6 +1131,14 @@ impl Ha {
             "idle"
         };
         let config_error = cfg.config_error.clone();
+        let coord_ref = Arc::new(StdMutex::new(None));
+        let system_vm_ref = Arc::new(StdMutex::new(None));
+        let standalone_ops = Arc::new(DefaultUpgradeInstallOps::new(
+            Arc::clone(&system_vm_ref),
+            Arc::clone(&coord_ref),
+        ));
+        let standalone_upgrade =
+            StandaloneUpgradeManager::new(cfg.node_id.clone(), standalone_ops);
         Arc::new(Self {
             ledger,
             cfg,
@@ -1144,8 +1154,10 @@ impl Ha {
             lease_tls_ref: StdMutex::new(None),
             embedded_kv_ref: StdMutex::new(None),
             unified_storage_ref: StdMutex::new(None),
-            coord_ref: StdMutex::new(None),
+            coord_ref,
             upgrade_ref: StdMutex::new(None),
+            system_vm_ref,
+            standalone_upgrade,
             engine_ref: StdMutex::new(None),
             chain_rpc_slot: ChainRpcSlot::default(),
             sandbox_rpc_slot: SandboxRpcSlot::default(),
@@ -1160,6 +1172,35 @@ impl Ha {
     /// `PUT /v1/ha/config/engines/<node>` updates reconcile immediately on matching nodes.
     pub fn attach_engine(&self, engine: Arc<crate::engine::Engine>) {
         *self.engine_ref.lock().unwrap() = Some(engine);
+    }
+
+    /// Attach the local [`crate::system_vm::SystemVm`] (`k3s-node`) supervisor so the
+    /// rolling-upgrade coordinator verifies VM readiness and orchestrates `hanzo-vm`
+    /// upgrades cleanly one node at a time.
+    pub(crate) fn attach_system_vm(&self, vm: Arc<crate::system_vm::SystemVm>) {
+        *self.system_vm_ref.lock().unwrap() = Some(vm);
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.cfg.disabled
+    }
+
+    pub fn has_quorum(&self) -> bool {
+        self.backend_ref
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|b| b.status().has_quorum)
+    }
+
+    pub fn notify_upgrade_coordinator(&self) {
+        if let Some(coord) = self.upgrade_ref.lock().unwrap().clone() {
+            coord.notify();
+        }
+    }
+
+    fn is_standalone_upgrade_host(&self) -> bool {
+        self.cfg.disabled && self.cfg.peers.trim().is_empty()
     }
 
     /// Attach the in-process embedded chain RPC dispatcher so `:9999` serves
@@ -1655,10 +1696,15 @@ impl Ha {
             &self.cfg.peers,
             self.cfg.quorum,
         );
-        let upgrade_coord = Some(Arc::new(ClusterUpgradeHandle::start(
+        let upgrade_ops = Arc::new(DefaultUpgradeInstallOps::new(
+            Arc::clone(&self.system_vm_ref),
+            Arc::clone(&self.coord_ref),
+        ));
+        let upgrade_coord = Some(Arc::new(ClusterUpgradeHandle::start_with_ops(
             upgrade_cfg,
             Arc::clone(&backend),
             &ha_handle,
+            upgrade_ops,
         )));
         *self.upgrade_ref.lock().unwrap() = upgrade_coord.clone();
 
@@ -3001,6 +3047,9 @@ impl Ha {
     async fn upgrade_get_response(&self) -> Response {
         let backend = self.backend_ref.lock().unwrap().clone();
         let Some(backend) = backend else {
+            if self.is_standalone_upgrade_host() {
+                return Response::json(200, &json!(self.standalone_upgrade.status_snapshot()));
+            }
             return Response::error(503, "HA storage backend is not running");
         };
         let cfg = ClusterUpgradeConfig::from_ha(
@@ -3008,7 +3057,10 @@ impl Ha {
             &self.cfg.peers,
             self.cfg.quorum,
         );
-        let ops = DefaultUpgradeInstallOps;
+        let ops = DefaultUpgradeInstallOps::new(
+            Arc::clone(&self.system_vm_ref),
+            Arc::clone(&self.coord_ref),
+        );
         match ClusterUpgradeCoordinator::status_snapshot(
             &backend,
             &cfg.node_id,
@@ -3034,6 +3086,31 @@ impl Ha {
         };
         let backend = self.backend_ref.lock().unwrap().clone();
         let Some(backend) = backend else {
+            if self.is_standalone_upgrade_host() {
+                let (rev, stored) = self.standalone_upgrade.submit_plan(plan);
+                self.ledger.record(
+                    who,
+                    "ha.upgrade.plan",
+                    &format!(
+                        "standalone=true id={} version={} targets={} vm_targets={} tools={} paused={} cancelled={}",
+                        stored.id,
+                        stored.version,
+                        stored.artifacts.len(),
+                        stored.vm_artifacts.len(),
+                        stored.tool_artifacts.len(),
+                        stored.paused,
+                        stored.cancelled
+                    ),
+                );
+                return Response::json(
+                    200,
+                    &json!({
+                        "ok": true,
+                        "mod_rev": rev,
+                        "plan": stored,
+                    }),
+                );
+            }
             return Response::error(503, "HA storage backend is not running");
         };
         let rev = match ClusterUpgradeCoordinator::write_plan(&backend, &plan).await {
@@ -3047,10 +3124,12 @@ impl Ha {
             who,
             "ha.upgrade.plan",
             &format!(
-                "id={} version={} targets={} paused={} cancelled={}",
+                "id={} version={} targets={} vm_targets={} tools={} paused={} cancelled={}",
                 plan.id,
                 plan.version,
                 plan.artifacts.len(),
+                plan.vm_artifacts.len(),
+                plan.tool_artifacts.len(),
                 plan.paused,
                 plan.cancelled
             ),
@@ -3068,6 +3147,26 @@ impl Ha {
     async fn upgrade_delete_response(&self, who: &str) -> Response {
         let backend = self.backend_ref.lock().unwrap().clone();
         let Some(backend) = backend else {
+            if self.is_standalone_upgrade_host() {
+                return match self.standalone_upgrade.cancel_plan() {
+                    Some(plan) => {
+                        self.ledger.record(
+                            who,
+                            "ha.upgrade.cancel",
+                            &format!("standalone=true id={} version={}", plan.id, plan.version),
+                        );
+                        Response::json(
+                            200,
+                            &json!({
+                                "ok": true,
+                                "cancelled": true,
+                                "plan": plan,
+                            }),
+                        )
+                    }
+                    None => Response::error(404, "no active cluster upgrade plan"),
+                };
+            }
             return Response::error(503, "HA storage backend is not running");
         };
         match ClusterUpgradeCoordinator::cancel_plan(&backend, who).await {

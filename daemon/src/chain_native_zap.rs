@@ -1,7 +1,11 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! 100% Pure Native Zero-Copy Binary Post-Quantum ZAP Chain RPC Listener (`:19653`).
+//! 100% Pure Native Zero-Copy Binary Post-Quantum ZAP Chain RPC Listener.
+//!
+//! Multiplexed by default onto the single canonical Pure-PQ ZAP port (`:9999`)
+//! via `ha_sub.attach_chain_rpc(...)`. Standalone listener binding is disabled
+//! unless `HANZO_CHAIN_ZAP_LISTEN=<addr>` is explicitly set.
 //!
 //! Wire protocol is byte-for-byte identical to:
 //! - `lux.network/zap` binary message format (`zap.go` / `builder.go`),
@@ -32,12 +36,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
-
-/// Default TCP port for the Pure-PQ native binary ZAP chain RPC listener.
-pub const DEFAULT_CHAIN_ZAP_PORT: u16 = 19653;
-
-/// Default bind address when `HANZO_CHAIN_MULTI=1` and Pure-PQ mTLS certs are present.
-pub const DEFAULT_CHAIN_ZAP_LISTEN: &str = "0.0.0.0:19653";
 
 /// ZAP binary message magic (`"ZAP\0"`).
 pub const ZAP_MAGIC: [u8; 4] = *b"ZAP\0";
@@ -643,11 +641,10 @@ impl ChainNativeZapConfig {
     /// Pure parser for deterministic unit testing without mutating process env.
     ///
     /// Behaviour:
-    /// - `HANZO_CHAIN_ZAP_LISTEN=0|false|off|none`: explicitly disabled (`Ok(None)`).
+    /// - Unset `HANZO_CHAIN_ZAP_LISTEN` or `0|false|no|off|none`: disabled (`Ok(None)`),
+    ///   since Chain Native ZAP (`0x82 OpRequest`) is multiplexed directly onto `:9999`.
     /// - Explicit `HANZO_CHAIN_ZAP_LISTEN=<addr>`: binds `<addr>` and fails closed if
     ///   Pure-PQ mTLS certs are missing.
-    /// - Unset `HANZO_CHAIN_ZAP_LISTEN`: defaults to `0.0.0.0:19653` when Pure-PQ mTLS
-    ///   certs are present, otherwise returns `Ok(None)` (never falls back to plaintext).
     pub fn from_map(
         env: &HashMap<String, String>,
         home: Option<&Path>,
@@ -657,7 +654,8 @@ impl ChainNativeZapConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
-        let (listen, explicit) = match raw_listen {
+        let listen = match raw_listen {
+            None => return Ok(None),
             Some(ref v)
                 if matches!(
                     v.to_ascii_lowercase().as_str(),
@@ -666,27 +664,16 @@ impl ChainNativeZapConfig {
             {
                 return Ok(None);
             }
-            Some(v) => (
-                v.parse::<SocketAddr>()
-                    .map_err(|e| format!("invalid HANZO_CHAIN_ZAP_LISTEN {v:?}: {e}"))?,
-                true,
-            ),
-            None => (
-                DEFAULT_CHAIN_ZAP_LISTEN
-                    .parse::<SocketAddr>()
-                    .expect("valid default chain zap listen addr"),
-                false,
-            ),
+            Some(v) => v
+                .parse::<SocketAddr>()
+                .map_err(|e| format!("invalid HANZO_CHAIN_ZAP_LISTEN {v:?}: {e}"))?,
         };
 
         let Some(tls) = discover_pq_tls_bundle(env, home) else {
-            if explicit {
-                return Err(
-                    "HANZO_CHAIN_ZAP_LISTEN requires Pure-PQ mTLS certificates (set HANZO_PQ_TLS_DIR or HANZO_HA_QUASAR_ZAP_TLS_{CERT,KEY,CA})"
-                        .into(),
-                );
-            }
-            return Ok(None);
+            return Err(
+                "HANZO_CHAIN_ZAP_LISTEN requires Pure-PQ mTLS certificates (set HANZO_PQ_TLS_DIR or HANZO_HA_QUASAR_ZAP_TLS_{CERT,KEY,CA})"
+                    .into(),
+            );
         };
 
         Ok(Some(Self { listen, tls }))
@@ -958,7 +945,7 @@ impl Drop for ChainNativeZapHandle {
     }
 }
 
-/// Native Pure-PQ binary ZAP chain RPC server (`:19653`).
+/// Native Pure-PQ binary ZAP chain RPC server (explicit opt-in; multiplexed on `:9999` by default).
 pub struct ChainNativeZapServer;
 
 impl ChainNativeZapServer {
@@ -1313,12 +1300,12 @@ mod tests {
     }
 
     #[test]
-    fn config_discovery_defaults_to_19653_with_pq_tls_dir_and_fails_closed_when_explicit() {
+    fn config_discovery_disabled_by_default_and_fails_closed_when_explicit() {
         let dir = tempfile::tempdir().unwrap();
         let tls_dir = dir.path().join("pq-tls");
         std::fs::create_dir_all(&tls_dir).unwrap();
 
-        // No certs & unset HANZO_CHAIN_ZAP_LISTEN -> skipped cleanly (no plaintext fallback).
+        // No certs & unset HANZO_CHAIN_ZAP_LISTEN -> skipped cleanly (multiplexed onto :9999).
         let empty_env = HashMap::new();
         assert_eq!(
             ChainNativeZapConfig::from_map(&empty_env, Some(dir.path())).unwrap(),
@@ -1327,10 +1314,10 @@ mod tests {
 
         // Explicit HANZO_CHAIN_ZAP_LISTEN without certs -> fail closed.
         let mut explicit_no_certs = HashMap::new();
-        explicit_no_certs.insert("HANZO_CHAIN_ZAP_LISTEN".into(), "127.0.0.1:19653".into());
+        explicit_no_certs.insert("HANZO_CHAIN_ZAP_LISTEN".into(), "127.0.0.1:9999".into());
         assert!(ChainNativeZapConfig::from_map(&explicit_no_certs, Some(dir.path())).is_err());
 
-        // Populate certs in HANZO_PQ_TLS_DIR -> auto-enables default 0.0.0.0:19653.
+        // Populated certs alone do NOT bind a second standalone listener (sole :9999 multiplex).
         std::fs::write(tls_dir.join("tls.crt"), "dummy-cert").unwrap();
         std::fs::write(tls_dir.join("tls.key"), "dummy-key").unwrap();
         std::fs::write(tls_dir.join("ca.crt"), "dummy-ca").unwrap();
@@ -1340,10 +1327,17 @@ mod tests {
             "HANZO_PQ_TLS_DIR".into(),
             tls_dir.to_string_lossy().into_owned(),
         );
+        assert_eq!(
+            ChainNativeZapConfig::from_map(&env_dir, Some(dir.path())).unwrap(),
+            None
+        );
+
+        // Explicit HANZO_CHAIN_ZAP_LISTEN with certs binds cleanly.
+        env_dir.insert("HANZO_CHAIN_ZAP_LISTEN".into(), "127.0.0.1:19999".into());
         let cfg = ChainNativeZapConfig::from_map(&env_dir, Some(dir.path()))
             .unwrap()
-            .expect("enabled with HANZO_PQ_TLS_DIR");
-        assert_eq!(cfg.listen, "0.0.0.0:19653".parse::<SocketAddr>().unwrap());
+            .expect("enabled with explicit HANZO_CHAIN_ZAP_LISTEN + HANZO_PQ_TLS_DIR");
+        assert_eq!(cfg.listen, "127.0.0.1:19999".parse::<SocketAddr>().unwrap());
         assert!(cfg.tls.require_client_cert);
         assert_eq!(cfg.tls.cert_path, Some(tls_dir.join("tls.crt")));
         assert_eq!(cfg.tls.key_path, Some(tls_dir.join("tls.key")));

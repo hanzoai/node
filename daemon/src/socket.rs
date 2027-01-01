@@ -248,6 +248,33 @@ pub async fn serve(l: impl Into<BoundListener>, d: Arc<Daemon>) {
     }
 }
 
+/// Perform a local binary ZAP RPC call over a Unix domain socket
+/// (`<data>/hanzo/hanzod.zap.sock`, `0600`), preferring UDS over loopback TCP.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub async fn local_zap_call_at(
+    sock_path: &Path,
+    req: &zap::Request,
+    timeout: std::time::Duration,
+) -> io::Result<zap::Response> {
+    tokio::time::timeout(timeout, async {
+        let stream = Stream::connect(sock_path).await?;
+        zap::ws_call_stream(stream, "localhost", req).await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local UDS ZAP request timed out"))?
+}
+
+/// Perform a local binary ZAP RPC call over the default daemon UDS socket (`paths::socket()`).
+#[cfg(unix)]
+#[allow(dead_code)]
+pub async fn local_zap_call(
+    req: &zap::Request,
+    timeout: std::time::Duration,
+) -> io::Result<zap::Response> {
+    local_zap_call_at(&paths::socket(), req, timeout).await
+}
+
 async fn connection(mut conn: Stream, d: Arc<Daemon>) -> io::Result<()> {
     let mut p4 = [0u8; 4];
     match conn.read_exact(&mut p4).await {

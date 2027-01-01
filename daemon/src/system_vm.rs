@@ -864,6 +864,18 @@ impl SystemVm {
         (self.host.vmm)().is_some()
     }
 
+    pub fn vmm_binary_path(&self) -> Option<PathBuf> {
+        (self.host.vmm)()
+    }
+
+    pub fn ready_timeout(&self) -> Duration {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .ready_timeout
+    }
+
     pub fn is_ready(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).phase == SystemVmPhase::Ready
     }
@@ -1044,6 +1056,33 @@ impl SystemVm {
             .record(who, "system_vm.rolling_upgrade", &name);
         let _ = self.stop(who).await;
         self.start(who).await.map_err(|e| (500, e))
+    }
+
+    /// Poll until this `SystemVm` reaches `Ready` or `timeout` elapses.
+    pub async fn wait_until_ready(&self, timeout: Duration) -> Result<SystemVmStatus, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let st = self.status();
+            if st.ready {
+                return Ok(st);
+            }
+            if st.state == "stopped" {
+                return Err(format!(
+                    "system_vm {} stopped before becoming ready (last_error={:?})",
+                    st.name, st.last_error
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "system_vm {} did not become ready within {}s (state={}, last_error={:?})",
+                    st.name,
+                    timeout.as_secs(),
+                    st.state,
+                    st.last_error
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 

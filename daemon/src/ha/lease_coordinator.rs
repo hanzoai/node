@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -897,6 +897,9 @@ pub struct Elector {
     /// Highest epoch observed and last ledgered transition; held across a whole
     /// step so a reconcile and a grant on this node never interleave.
     state: AsyncMutex<ElectorState>,
+    /// Unix-ms deadline until which local reconciliation yields authority during
+    /// a coordinated rolling upgrade handoff.
+    yield_until_ms: AtomicU64,
 }
 
 enum Read {
@@ -939,6 +942,7 @@ impl Elector {
                 last_recorded: None,
                 blind_since: None,
             }),
+            yield_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -1300,6 +1304,17 @@ impl Elector {
                 Outcome::Disabled,
                 None,
                 "coordination disabled by dynamic HA policy".into(),
+            );
+        }
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if now_ms < self.yield_until_ms.load(Ordering::Acquire) {
+            return self.decide(
+                Outcome::Withheld,
+                None,
+                "yielding writer lease for rolling upgrade".into(),
             );
         }
         let start = Instant::now();
@@ -1951,6 +1966,61 @@ impl Elector {
             .await
             .status_at(clock())
     }
+
+    /// Cleanly yield an active lease held by this node before a rolling upgrade
+    /// so a healthy standby can take over seamlessly at `epoch + 1`.
+    pub async fn step_down_for_upgrade(
+        &self,
+        backend: &Arc<dyn StorageBackend>,
+        yield_for: Duration,
+    ) -> Result<bool, String> {
+        let now = SystemTime::now();
+        let (_st, current) = self
+            .read_locked(backend)
+            .await
+            .map_err(|e| format!("lease read before step-down: {e}"))?;
+        let Read::Valid(rev, mut lease) = current else {
+            return Ok(false);
+        };
+        if lease.node != self.node_id || lease.is_expired(now) {
+            return Ok(false);
+        }
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let deadline_ms = now_ms.saturating_add(yield_for.as_millis() as u64);
+        self.yield_until_ms.store(deadline_ms, Ordering::Release);
+
+        if let Some(hook) = self.hook() {
+            if let Err(e) = hook
+                .demote(self.service.name, lease.epoch, &self.node_id, self.service.key, None)
+                .await
+            {
+                self.yield_until_ms.store(0, Ordering::Release);
+                return Err(format!(
+                    "demote hook for {} failed before rolling upgrade: {e}",
+                    self.service.name
+                ));
+            }
+        }
+
+        let expired_at = now.checked_sub(Duration::from_secs(1)).unwrap_or(UNIX_EPOCH);
+        lease.expires_at = system_time_to_rfc3339(expired_at);
+        lease.updated_at = system_time_to_rfc3339(now);
+        let payload = serde_json::to_vec(&lease)
+            .map_err(|e| format!("marshal stepped-down lease for {}: {e}", self.service.name))?;
+        match backend.update(self.service.key, payload, rev, 0).await {
+            Ok((_, _, _)) => Ok(true),
+            Err(e) => {
+                self.yield_until_ms.store(0, Ordering::Release);
+                Err(format!(
+                    "lease CAS step-down for {} failed: {e}",
+                    self.service.name
+                ))
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2100,6 +2170,25 @@ impl LeaseCoordinatorHandle {
         Some(elector.grant(&self.backend, SystemTime::now()).await)
     }
 
+    /// Cleanly step down a locally managed writer lease before rolling upgrade.
+    /// Returns `Ok(true)` if this node held and stepped down the lease, `Ok(false)`
+    /// if this coordinator does not manage or does not currently hold `service`.
+    pub async fn step_down_for_upgrade(
+        &self,
+        service: &str,
+        yield_for: Duration,
+    ) -> Result<bool, String> {
+        let want = canonical_service_name(service);
+        let Some(elector) = self
+            .electors
+            .iter()
+            .find(|e| e.service().name == service || canonical_service_name(e.service().name) == want)
+        else {
+            return Ok(false);
+        };
+        elector.step_down_for_upgrade(&self.backend, yield_for).await
+    }
+
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.notify.notify_waiters();
@@ -2192,7 +2281,7 @@ impl HaWriterLease {
     }
 }
 
-fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_rfc3339_utc(s: &str) -> Option<SystemTime> {
     let s = s.trim().strip_suffix('Z')?;
     let base = s.get(..19)?.as_bytes();
     for (i, &b) in base.iter().enumerate() {

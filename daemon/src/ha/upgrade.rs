@@ -28,19 +28,25 @@
 //!    over seamlessly.
 
 use crate::ha::backend::{BackendError, BackendStatus, StorageBackend};
+use crate::ha::lease_coordinator::{
+    parse_rfc3339_utc, system_time_to_rfc3339, HaWriterLease, LeaseCoordinatorHandle,
+};
+use crate::ha::promoter::PositionRecord;
 use crate::ha::state_ledger::now_timestamp_ms;
 use crate::pins;
 use crate::sync::{
-    atomic_swap_binary, download_and_verify_to_staging, resolve_bearer_token,
-    sanity_check_executable, schedule_self_reload, ReleaseArtifact,
+    atomic_swap_binary, component_bin_path, default_bin_dir, download_and_verify_to_staging,
+    resolve_bearer_token, restore_rollback_binary, rollback_path_for, sanity_check_executable,
+    schedule_self_reload, ReleaseArtifact,
 };
+use crate::system_vm::SystemVm;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
-use tokio::sync::Notify;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 /// Canonical Quasar key storing the cluster-wide [`ClusterUpgradePlan`].
@@ -51,6 +57,17 @@ pub const UPGRADE_LOCK_KEY: &str = "/hanzo/ha/upgrade/lock";
 pub const UPGRADE_NODES_PREFIX: &str = "/hanzo/ha/upgrade/nodes/";
 /// Exclusive range end for listing `/hanzo/ha/upgrade/nodes/*`.
 pub const UPGRADE_NODES_END: &str = "/hanzo/ha/upgrade/nodes0";
+/// Prefix / exclusive end for scanning active HA service leases under `/hanzo/ha/`.
+const HA_LEASES_SCAN_PREFIX: &str = "/hanzo/ha/";
+const HA_LEASES_SCAN_END: &str = "/hanzo/ha0";
+
+/// Maximum boot attempts for a newly swapped binary before automatic rollback
+/// restores `.hanzo-rollback/<name>.prev`.
+pub const MAX_POST_RELOAD_BOOT_ATTEMPTS: u32 = 1;
+/// Duration a stepped-down local lease coordinator yields while handing off to a standby.
+const LEASE_STEP_DOWN_YIELD: Duration = Duration::from_secs(20);
+/// Brief pause after stepping down held service leases so standbys observe expiry cleanly.
+const LEASE_STEP_DOWN_SETTLE: Duration = Duration::from_millis(250);
 
 /// Default TTL (seconds) on `/hanzo/ha/upgrade/lock` so a crashed node never
 /// deadlocks cluster rolling upgrades indefinitely.
@@ -83,6 +100,18 @@ pub fn is_valid_target_key(target: &str) -> bool {
 pub fn is_valid_sha256(raw: &str) -> bool {
     let s = raw.trim();
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates an auxiliary tool binary name for `tool_artifacts` (e.g. `hanzo`, `hanzo-engine`).
+/// Rejects `hanzod` and `hanzo-vm` since they have dedicated canonical top-level fields.
+pub fn is_valid_tool_name(raw: &str) -> bool {
+    let name = raw.trim();
+    !name.is_empty()
+        && name.len() <= 64
+        && !matches!(name, "hanzod" | "hanzo-vm")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
 /// Target-specific downloadable artifact for a [`ClusterUpgradePlan`].
@@ -122,9 +151,15 @@ pub struct ClusterUpgradePlan {
     #[serde(default)]
     pub id: String,
     pub version: String,
-    /// Map keyed by `<os>-<arch>` (e.g. `linux-amd64`, `linux-arm64`, `darwin-arm64`).
+    /// Map keyed by `<os>-<arch>` (e.g. `linux-amd64`, `linux-arm64`, `darwin-arm64`) for `hanzod`.
     #[serde(default)]
     pub artifacts: BTreeMap<String, UpgradeArtifact>,
+    /// Optional map keyed by `<os>-<arch>` for `hanzo-vm` rolling upgrades.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vm_artifacts: BTreeMap<String, UpgradeArtifact>,
+    /// Optional map of auxiliary tool binaries (`"hanzo"`, etc.) -> `<os>-<arch>` -> artifact.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_artifacts: BTreeMap<String, BTreeMap<String, UpgradeArtifact>>,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default)]
@@ -136,6 +171,12 @@ pub struct ClusterUpgradePlan {
 }
 
 impl ClusterUpgradePlan {
+    pub fn has_any_artifacts(&self) -> bool {
+        !self.artifacts.is_empty()
+            || !self.vm_artifacts.is_empty()
+            || !self.tool_artifacts.is_empty()
+    }
+
     /// Normalize fields (filling defaults for `id`, `created_at_ms`, `created_by`,
     /// lowercasing target keys and SHA-256 digests) and validate strictly.
     pub fn normalize_and_validate(mut self, actor: &str) -> Result<Self, String> {
@@ -164,8 +205,11 @@ impl ClusterUpgradePlan {
         } else {
             self.created_by = self.created_by.trim().to_string();
         }
-        if self.artifacts.is_empty() && !self.cancelled {
-            return Err("upgrade plan 'artifacts' map must contain at least one <os>-<arch> entry".into());
+        if !self.has_any_artifacts() && !self.cancelled {
+            return Err(
+                "upgrade plan must contain at least one <os>-<arch> entry in 'artifacts', 'vm_artifacts', or 'tool_artifacts'"
+                    .into(),
+            );
         }
         let mut normalized = BTreeMap::new();
         for (raw_target, art) in self.artifacts {
@@ -179,6 +223,48 @@ impl ClusterUpgradePlan {
             normalized.insert(target, art.normalized());
         }
         self.artifacts = normalized;
+
+        let mut normalized_vm = BTreeMap::new();
+        for (raw_target, art) in self.vm_artifacts {
+            let target = raw_target.trim().to_ascii_lowercase();
+            if !is_valid_target_key(&target) {
+                return Err(format!(
+                    "invalid vm_artifact target key {raw_target:?}; expected <os>-<arch> (e.g. linux-amd64)"
+                ));
+            }
+            art.validate(&target)?;
+            normalized_vm.insert(target, art.normalized());
+        }
+        self.vm_artifacts = normalized_vm;
+
+        let mut normalized_tools = BTreeMap::new();
+        for (raw_tool, targets) in self.tool_artifacts {
+            let tool = raw_tool.trim().to_ascii_lowercase();
+            if !is_valid_tool_name(&tool) {
+                return Err(format!(
+                    "invalid tool_artifacts name {raw_tool:?}; expected 1..=64 [a-z0-9_-] (excluding hanzod/hanzo-vm)"
+                ));
+            }
+            if targets.is_empty() {
+                return Err(format!(
+                    "tool_artifacts[{tool:?}] must contain at least one <os>-<arch> entry"
+                ));
+            }
+            let mut norm_targets = BTreeMap::new();
+            for (raw_target, art) in targets {
+                let target = raw_target.trim().to_ascii_lowercase();
+                if !is_valid_target_key(&target) {
+                    return Err(format!(
+                        "invalid tool_artifacts[{tool:?}] target key {raw_target:?}; expected <os>-<arch>"
+                    ));
+                }
+                art.validate(&target)?;
+                norm_targets.insert(target, art.normalized());
+            }
+            normalized_tools.insert(tool, norm_targets);
+        }
+        self.tool_artifacts = normalized_tools;
+
         self.validate()?;
         Ok(self)
     }
@@ -190,14 +276,39 @@ impl ClusterUpgradePlan {
         if self.version.trim().is_empty() {
             return Err("upgrade plan 'version' must not be empty".into());
         }
-        if self.artifacts.is_empty() && !self.cancelled {
-            return Err("upgrade plan 'artifacts' must not be empty".into());
+        if !self.has_any_artifacts() && !self.cancelled {
+            return Err(
+                "upgrade plan must contain at least one entry in 'artifacts', 'vm_artifacts', or 'tool_artifacts'"
+                    .into(),
+            );
         }
         for (target, art) in &self.artifacts {
             if !is_valid_target_key(target) {
                 return Err(format!("invalid artifact target key {target:?}"));
             }
             art.validate(target)?;
+        }
+        for (target, art) in &self.vm_artifacts {
+            if !is_valid_target_key(target) {
+                return Err(format!("invalid vm_artifact target key {target:?}"));
+            }
+            art.validate(target)?;
+        }
+        for (tool, targets) in &self.tool_artifacts {
+            if !is_valid_tool_name(tool) {
+                return Err(format!("invalid tool_artifacts name {tool:?}"));
+            }
+            if targets.is_empty() {
+                return Err(format!("tool_artifacts[{tool:?}] must not be empty"));
+            }
+            for (target, art) in targets {
+                if !is_valid_target_key(target) {
+                    return Err(format!(
+                        "invalid tool_artifacts[{tool:?}] target key {target:?}"
+                    ));
+                }
+                art.validate(target)?;
+            }
         }
         Ok(())
     }
@@ -210,6 +321,39 @@ pub struct UpgradeLock {
     pub plan_id: String,
     pub acquired_at_ms: u64,
     pub lease_id: i64,
+}
+
+/// Active HA service lease observed under `/hanzo/ha/<service>/{writer,master,leader}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveServiceLease {
+    pub key: String,
+    pub service: String,
+    pub holder: String,
+    pub epoch: u64,
+    #[serde(default, skip_serializing)]
+    pub mod_revision: i64,
+    pub has_healthy_standby: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby_nodes: Vec<String>,
+}
+
+/// Local `SystemVm` (`k3s-node`) health snapshot for pre-flight gating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalVmHealth {
+    pub enabled: bool,
+    pub active: bool,
+    pub ready: bool,
+    pub phase: String,
+    pub vm_binary_sha256: Option<String>,
+}
+
+/// Workload & multi-component pre-flight inputs passed to [`evaluate_upgrade_turn_with_preflight`].
+#[derive(Debug, Clone, Default)]
+pub struct UpgradePreflightContext {
+    pub local_vm_binary_sha256: Option<String>,
+    pub local_vm_health: Option<LocalVmHealth>,
+    pub local_tool_sha256s: BTreeMap<String, String>,
+    pub active_leases: Vec<ActiveServiceLease>,
 }
 
 /// Per-node reported upgrade status stored at `/hanzo/ha/upgrade/nodes/<node_id>`.
@@ -227,9 +371,13 @@ pub struct NodeUpgradeStatus {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_ready: Option<bool>,
 }
 
-/// Pure decision returned by [`evaluate_upgrade_turn`].
+/// Pure decision returned by [`evaluate_upgrade_turn`] / [`evaluate_upgrade_turn_with_preflight`].
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UpgradeTurnDecision {
@@ -241,6 +389,9 @@ pub enum UpgradeTurnDecision {
     },
     AlreadyUpToDate,
     QuorumDegraded {
+        reason: String,
+    },
+    ServiceDegraded {
         reason: String,
     },
     LockHeldByOther {
@@ -256,7 +407,12 @@ pub enum UpgradeTurnDecision {
         roll_order: Vec<String>,
     },
     Proceed {
-        artifact: UpgradeArtifact,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        artifact: Option<UpgradeArtifact>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vm_artifact: Option<UpgradeArtifact>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        tool_artifacts: BTreeMap<String, UpgradeArtifact>,
         is_leader: bool,
         roll_order: Vec<String>,
     },
@@ -313,21 +469,38 @@ fn peer_ready(
     if st.node_id != id
         || st.plan_id.as_deref() != Some(plan.id.as_str())
         || st.last_error.is_some()
+        || st.vm_ready == Some(false)
         || !is_valid_sha256(&st.binary_sha256)
     {
         return false;
     }
-    let Some(artifact) = st
-        .target
-        .as_ref()
-        .and_then(|t| plan.artifacts.get(&t.trim().to_ascii_lowercase()))
-    else {
+    let Some(target) = st.target.as_ref().map(|t| t.trim().to_ascii_lowercase()) else {
         return false;
     };
+    let hanzod_art = plan.artifacts.get(&target);
+    let vm_art = plan.vm_artifacts.get(&target);
+    let has_tool_art = plan.tool_artifacts.values().any(|m| m.contains_key(&target));
+    if hanzod_art.is_none() && vm_art.is_none() && !has_tool_art {
+        return false;
+    }
     match st.phase.as_str() {
-        "complete" => artifact
-            .sha256
-            .eq_ignore_ascii_case(st.binary_sha256.trim()),
+        "complete" => {
+            if let Some(art) = hanzod_art {
+                if !art.sha256.eq_ignore_ascii_case(st.binary_sha256.trim()) {
+                    return false;
+                }
+            }
+            if let Some(vm) = vm_art {
+                let matches_vm = st
+                    .vm_binary_sha256
+                    .as_deref()
+                    .is_some_and(|sha| vm.sha256.eq_ignore_ascii_case(sha.trim()));
+                if !matches_vm {
+                    return false;
+                }
+            }
+            true
+        }
         "waiting" => !must_complete,
         _ => false,
     }
@@ -346,6 +519,35 @@ pub fn evaluate_upgrade_turn(
     node_statuses: &BTreeMap<String, NodeUpgradeStatus>,
     active_lock: Option<&UpgradeLock>,
 ) -> UpgradeTurnDecision {
+    evaluate_upgrade_turn_with_preflight(
+        plan,
+        local_node_id,
+        local_target,
+        local_binary_sha256,
+        status,
+        expected_members,
+        quorum_size,
+        node_statuses,
+        active_lock,
+        &UpgradePreflightContext::default(),
+    )
+}
+
+/// Pure, deterministic quorum- and service-health-gated turn evaluator supporting
+/// `hanzod`, `hanzo-vm`, auxiliary tools, active HA service leases, and `SystemVm` readiness.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_upgrade_turn_with_preflight(
+    plan: &ClusterUpgradePlan,
+    local_node_id: &str,
+    local_target: &str,
+    local_binary_sha256: &str,
+    status: &BackendStatus,
+    expected_members: &[String],
+    quorum_size: usize,
+    node_statuses: &BTreeMap<String, NodeUpgradeStatus>,
+    active_lock: Option<&UpgradeLock>,
+    preflight: &UpgradePreflightContext,
+) -> UpgradeTurnDecision {
     if plan.cancelled {
         return UpgradeTurnDecision::Cancelled;
     }
@@ -353,14 +555,47 @@ pub fn evaluate_upgrade_turn(
         return UpgradeTurnDecision::Paused;
     }
     let target_key = local_target.trim().to_ascii_lowercase();
-    let Some(artifact) = plan.artifacts.get(&target_key) else {
+    let hanzod_art = plan.artifacts.get(&target_key);
+    let vm_art = plan.vm_artifacts.get(&target_key);
+    let mut matching_tools = BTreeMap::new();
+    for (tool, targets) in &plan.tool_artifacts {
+        if let Some(art) = targets.get(&target_key) {
+            matching_tools.insert(tool.clone(), art.clone());
+        }
+    }
+    if hanzod_art.is_none() && vm_art.is_none() && matching_tools.is_empty() {
         return UpgradeTurnDecision::NoArtifactForTarget { target: target_key };
-    };
-    if !local_binary_sha256.trim().is_empty()
-        && local_binary_sha256
-            .trim()
-            .eq_ignore_ascii_case(artifact.sha256.trim())
-    {
+    }
+
+    let pending_hanzod = hanzod_art
+        .filter(|art| {
+            local_binary_sha256.trim().is_empty()
+                || !local_binary_sha256
+                    .trim()
+                    .eq_ignore_ascii_case(art.sha256.trim())
+        })
+        .cloned();
+    let pending_vm = vm_art
+        .filter(|art| {
+            let cur = preflight
+                .local_vm_binary_sha256
+                .as_deref()
+                .unwrap_or("")
+                .trim();
+            cur.is_empty() || !cur.eq_ignore_ascii_case(art.sha256.trim())
+        })
+        .cloned();
+    let mut pending_tools = BTreeMap::new();
+    for (tool, art) in matching_tools {
+        let up_to_date = preflight
+            .local_tool_sha256s
+            .get(&tool)
+            .is_some_and(|sha| !sha.trim().is_empty() && sha.trim().eq_ignore_ascii_case(art.sha256.trim()));
+        if !up_to_date {
+            pending_tools.insert(tool, art);
+        }
+    }
+    if pending_hanzod.is_none() && pending_vm.is_none() && pending_tools.is_empty() {
         return UpgradeTurnDecision::AlreadyUpToDate;
     }
 
@@ -439,8 +674,50 @@ pub fn evaluate_upgrade_turn(
             }
         };
     }
+
+    // 4. Workload / service health pre-flight gate (runs once it is this node's turn).
+    if let Some(vm) = &preflight.local_vm_health {
+        if vm.enabled && vm.active && !vm.ready {
+            return UpgradeTurnDecision::ServiceDegraded {
+                reason: format!(
+                    "local system_vm (k3s-node) is not ready (phase={})",
+                    vm.phase
+                ),
+            };
+        }
+    }
+    if total_members > 1 {
+        for (peer_id, st) in node_statuses {
+            if peer_id != local_node_id && st.vm_ready == Some(false) {
+                return UpgradeTurnDecision::ServiceDegraded {
+                    reason: format!("peer {peer_id} reports system_vm (k3s-node) not ready"),
+                };
+            }
+        }
+        for lease in &preflight.active_leases {
+            if !alive_set.contains(lease.holder.as_str()) {
+                return UpgradeTurnDecision::ServiceDegraded {
+                    reason: format!(
+                        "active service lease {} ({}) is held by unreachable node {}",
+                        lease.key, lease.service, lease.holder
+                    ),
+                };
+            }
+            if lease.holder == local_node_id && !lease.has_healthy_standby {
+                return UpgradeTurnDecision::ServiceDegraded {
+                    reason: format!(
+                        "active service lease {} ({}) held by {} has no healthy standby peer",
+                        lease.key, lease.service, local_node_id
+                    ),
+                };
+            }
+        }
+    }
+
     UpgradeTurnDecision::Proceed {
-        artifact: artifact.clone(),
+        artifact: pending_hanzod,
+        vm_artifact: pending_vm,
+        tool_artifacts: pending_tools,
         is_leader,
         roll_order,
     }
@@ -454,20 +731,152 @@ pub struct UpgradeStatusSnapshot {
     pub target: String,
     pub local_version: String,
     pub local_binary_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_vm_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_vm_ready: Option<bool>,
+    pub standalone: bool,
     pub has_quorum: bool,
     pub writer_id: String,
     pub alive_peers: Vec<String>,
     pub required_quorum: usize,
     pub roll_order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_leases: Vec<ActiveServiceLease>,
     pub plan: Option<ClusterUpgradePlan>,
     pub lock: Option<UpgradeLock>,
     pub nodes: BTreeMap<String, NodeUpgradeStatus>,
     pub local_decision: UpgradeTurnDecision,
 }
 
-/// Pluggable local binary inspection, download/verify/swap, and reload hooks so
-/// tests can verify the entire rolling upgrade workflow without terminating the
-/// test runner process.
+/// Marker persisted beside `.hanzo-rollback/<name>.prev` right after swapping `hanzod`.
+/// Checked on startup so a broken binary that crashes or fails readiness restores
+/// the previous known-good binary automatically instead of bricking the host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingUpgradeMarker {
+    pub plan_id: String,
+    pub target_version: String,
+    pub target_sha256: String,
+    pub previous_sha256: String,
+    pub swapped_at_ms: u64,
+    #[serde(default)]
+    pub boot_attempts: u32,
+}
+
+/// Boot-time outcome of inspecting [`PendingUpgradeMarker`] on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostReloadBootAction {
+    /// No upgrade verification pending.
+    None,
+    /// First boot of newly swapped binary; verify readiness then call [`confirm_post_reload_healthy`].
+    Verify(PendingUpgradeMarker),
+    /// Newly swapped binary failed previous boot(s) before becoming ready;
+    /// previous binary was atomically restored from `.hanzo-rollback/`.
+    RolledBack {
+        marker: PendingUpgradeMarker,
+        reason: String,
+    },
+    /// Rollback was needed but could not restore the backup binary.
+    RollbackFailed {
+        marker: PendingUpgradeMarker,
+        error: String,
+    },
+}
+
+/// Path to the hidden post-reload verification marker for `dest`.
+pub fn pending_marker_path_for(dest: &Path) -> PathBuf {
+    let rb = rollback_path_for(dest);
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("binary");
+    rb.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{name}.pending.json"))
+}
+
+/// Atomically persist `marker` under `.hanzo-rollback/<name>.pending.json` (`0600` on Unix).
+pub fn write_pending_upgrade_marker(
+    dest: &Path,
+    marker: &PendingUpgradeMarker,
+) -> Result<PathBuf, String> {
+    let path = pending_marker_path_for(dest);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(marker)
+        .map_err(|e| format!("marshal pending upgrade marker: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("installing {}: {e}", path.display())
+    })?;
+    Ok(path)
+}
+
+/// Read an active [`PendingUpgradeMarker`] for `dest`, if present and valid.
+pub fn read_pending_upgrade_marker(dest: &Path) -> Option<PendingUpgradeMarker> {
+    let bytes = std::fs::read(pending_marker_path_for(dest)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Mark a post-reload upgrade verified and remove its pending marker.
+pub fn confirm_post_reload_healthy(dest: &Path) {
+    let _ = std::fs::remove_file(pending_marker_path_for(dest));
+}
+
+/// Atomically restore `dest` from `.hanzo-rollback/<name>.prev` and clear the pending marker.
+pub fn rollback_pending_upgrade(dest: &Path, _reason: &str) -> Result<PathBuf, String> {
+    let backup = restore_rollback_binary(dest)?;
+    let _ = std::fs::remove_file(pending_marker_path_for(dest));
+    Ok(backup)
+}
+
+/// Evaluate a pending upgrade marker at daemon startup.
+/// - On first boot (`boot_attempts == 0`), increments to `1` and returns `Verify(marker)`.
+/// - On subsequent crash-loop boot (`boot_attempts >= MAX_POST_RELOAD_BOOT_ATTEMPTS`),
+///   atomically restores `.hanzo-rollback/<name>.prev` and returns `RolledBack`.
+pub fn begin_post_reload_check(dest: &Path) -> PostReloadBootAction {
+    let Some(mut marker) = read_pending_upgrade_marker(dest) else {
+        return PostReloadBootAction::None;
+    };
+    let current_sha = pins::sha256_file(dest).unwrap_or_default();
+    if current_sha.is_empty() || !current_sha.eq_ignore_ascii_case(marker.target_sha256.trim()) {
+        confirm_post_reload_healthy(dest);
+        return PostReloadBootAction::None;
+    }
+    marker.boot_attempts = marker.boot_attempts.saturating_add(1);
+    if marker.boot_attempts > MAX_POST_RELOAD_BOOT_ATTEMPTS {
+        let reason = format!(
+            "upgraded binary {} failed to reach ready state in {} previous boot attempt(s)",
+            marker.target_version,
+            marker.boot_attempts.saturating_sub(1)
+        );
+        return match rollback_pending_upgrade(dest, &reason) {
+            Ok(_) => PostReloadBootAction::RolledBack { marker, reason },
+            Err(error) => PostReloadBootAction::RollbackFailed { marker, error },
+        };
+    }
+    let _ = write_pending_upgrade_marker(dest, &marker);
+    PostReloadBootAction::Verify(marker)
+}
+
+/// Pluggable local binary inspection, download/verify/swap, VM restart, lease
+/// step-down, and reload hooks so tests can verify the entire rolling upgrade
+/// workflow without terminating the test runner process.
+#[async_trait::async_trait]
 pub trait UpgradeInstallOps: Send + Sync {
     fn target(&self) -> String;
     fn current_version(&self) -> String;
@@ -478,11 +887,95 @@ pub trait UpgradeInstallOps: Send + Sync {
         artifact: &UpgradeArtifact,
     ) -> Result<String, String>;
     fn schedule_self_reload(&self) -> bool;
+
+    /// Current `hanzo-vm` binary SHA-256 (running VM manifest SHA if active, else on-disk SHA).
+    fn current_vm_binary_sha256(&self) -> Option<String> {
+        None
+    }
+
+    /// Local `SystemVm` (`k3s-node`) health snapshot if configured on this host.
+    fn local_vm_health(&self) -> Option<LocalVmHealth> {
+        None
+    }
+
+    /// Current SHA-256 of an auxiliary tool binary (`"hanzo"`, etc.) if installed.
+    fn current_tool_sha256(&self, _tool: &str) -> Option<String> {
+        None
+    }
+
+    /// Download, verify SHA-256 + `--version`, and atomically swap `hanzo-vm`.
+    fn download_verify_and_swap_vm(
+        &self,
+        _plan: &ClusterUpgradePlan,
+        _artifact: &UpgradeArtifact,
+    ) -> Result<String, String> {
+        Err("hanzo-vm upgrade not supported by this ops provider".into())
+    }
+
+    /// Restore `hanzo-vm` from `.hanzo-rollback/hanzo-vm.prev`.
+    fn rollback_vm_binary(&self) -> Result<(), String> {
+        Err("hanzo-vm rollback not supported by this ops provider".into())
+    }
+
+    /// Cleanly restart the host's `k3s-node` `SystemVm` and wait until it rejoins `Ready`.
+    async fn restart_and_verify_vm(&self, _local_node_id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Download, verify SHA-256 + `--version`, and atomically swap an auxiliary tool binary.
+    fn download_verify_and_swap_tool(
+        &self,
+        _plan: &ClusterUpgradePlan,
+        _tool: &str,
+        _artifact: &UpgradeArtifact,
+    ) -> Result<String, String> {
+        Err("tool upgrade not supported by this ops provider".into())
+    }
+
+    /// Cleanly step down a locally coordinated service lease before swapping/reloading.
+    async fn step_down_local_service(&self, _service: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Persist [`PendingUpgradeMarker`] immediately after swapping `hanzod`.
+    fn record_pending_reload(&self, _marker: &PendingUpgradeMarker) -> Result<(), String> {
+        Ok(())
+    }
 }
 
-/// Production [`UpgradeInstallOps`] using `sync.rs` atomic staging/SHA-256/sanity-check/swap.
-pub struct DefaultUpgradeInstallOps;
+/// Production [`UpgradeInstallOps`] using `sync.rs` atomic staging/SHA-256/sanity-check/swap,
+/// optional `SystemVm` rolling restart, and optional `LeaseCoordinatorHandle` lease step-down.
+#[derive(Clone, Default)]
+pub struct DefaultUpgradeInstallOps {
+    system_vm: Arc<StdMutex<Option<Arc<SystemVm>>>>,
+    lease_coord: Arc<StdMutex<Option<Arc<LeaseCoordinatorHandle>>>>,
+}
 
+impl DefaultUpgradeInstallOps {
+    pub(crate) fn new(
+        system_vm: Arc<StdMutex<Option<Arc<SystemVm>>>>,
+        lease_coord: Arc<StdMutex<Option<Arc<LeaseCoordinatorHandle>>>>,
+    ) -> Self {
+        Self {
+            system_vm,
+            lease_coord,
+        }
+    }
+
+    fn resolve_vm_binary_path(&self) -> PathBuf {
+        let from_vm = self
+            .system_vm
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|vm| vm.vmm_binary_path());
+        from_vm
+            .or_else(crate::research::discover_hanzo_vm)
+            .unwrap_or_else(|| component_bin_path(&default_bin_dir(), "hanzo-vm"))
+    }
+}
+
+#[async_trait::async_trait]
 impl UpgradeInstallOps for DefaultUpgradeInstallOps {
     fn target(&self) -> String {
         pins::target()
@@ -506,25 +999,138 @@ impl UpgradeInstallOps for DefaultUpgradeInstallOps {
     ) -> Result<String, String> {
         let exe = std::env::current_exe()
             .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
-        download_verify_sanity_check_and_swap_path(plan, artifact, &exe, resolve_bearer_token().as_deref())
+        download_verify_sanity_check_and_swap_path(
+            plan,
+            artifact,
+            &exe,
+            resolve_bearer_token().as_deref(),
+        )
     }
 
     fn schedule_self_reload(&self) -> bool {
         schedule_self_reload()
     }
+
+    fn current_vm_binary_sha256(&self) -> Option<String> {
+        if let Some(vm) = self.system_vm.lock().unwrap().clone() {
+            if vm.is_active() {
+                if let Some(sha) = vm.status().vm_binary_sha256.filter(|s| !s.trim().is_empty()) {
+                    return Some(sha);
+                }
+            }
+        }
+        let path = self.resolve_vm_binary_path();
+        if path.is_file() {
+            pins::sha256_file(&path).ok()
+        } else {
+            None
+        }
+    }
+
+    fn local_vm_health(&self) -> Option<LocalVmHealth> {
+        let vm = self.system_vm.lock().unwrap().clone()?;
+        if !vm.is_enabled() && !vm.is_active() {
+            return None;
+        }
+        let st = vm.status();
+        Some(LocalVmHealth {
+            enabled: st.enabled,
+            active: vm.is_active(),
+            ready: st.ready,
+            phase: st.state.to_string(),
+            vm_binary_sha256: st.vm_binary_sha256,
+        })
+    }
+
+    fn current_tool_sha256(&self, tool: &str) -> Option<String> {
+        let path = component_bin_path(&default_bin_dir(), tool);
+        if path.is_file() {
+            pins::sha256_file(&path).ok()
+        } else {
+            None
+        }
+    }
+
+    fn download_verify_and_swap_vm(
+        &self,
+        plan: &ClusterUpgradePlan,
+        artifact: &UpgradeArtifact,
+    ) -> Result<String, String> {
+        let dest = self.resolve_vm_binary_path();
+        download_verify_sanity_check_and_swap_named(
+            "hanzo-vm",
+            plan,
+            artifact,
+            &dest,
+            resolve_bearer_token().as_deref(),
+        )
+    }
+
+    fn rollback_vm_binary(&self) -> Result<(), String> {
+        let dest = self.resolve_vm_binary_path();
+        restore_rollback_binary(&dest).map(|_| ())
+    }
+
+    async fn restart_and_verify_vm(&self, local_node_id: &str) -> Result<bool, String> {
+        let vm = { self.system_vm.lock().unwrap().clone() };
+        let Some(vm) = vm else {
+            return Ok(false);
+        };
+        if !vm.is_enabled() && !vm.is_active() {
+            return Ok(false);
+        }
+        vm.rolling_upgrade("ha.upgrade", true, Some(local_node_id), local_node_id)
+            .await
+            .map_err(|(_, msg)| msg)?;
+        let timeout = vm.ready_timeout().max(Duration::from_secs(30));
+        vm.wait_until_ready(timeout).await?;
+        Ok(true)
+    }
+
+    fn download_verify_and_swap_tool(
+        &self,
+        plan: &ClusterUpgradePlan,
+        tool: &str,
+        artifact: &UpgradeArtifact,
+    ) -> Result<String, String> {
+        let dest = component_bin_path(&default_bin_dir(), tool);
+        download_verify_sanity_check_and_swap_named(
+            tool,
+            plan,
+            artifact,
+            &dest,
+            resolve_bearer_token().as_deref(),
+        )
+    }
+
+    async fn step_down_local_service(&self, service: &str) -> Result<bool, String> {
+        let lc = { self.lease_coord.lock().unwrap().clone() };
+        let Some(lc) = lc else {
+            return Ok(false);
+        };
+        lc.step_down_for_upgrade(service, LEASE_STEP_DOWN_YIELD)
+            .await
+    }
+
+    fn record_pending_reload(&self, marker: &PendingUpgradeMarker) -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("resolving current hanzod executable: {e}"))?;
+        write_pending_upgrade_marker(&exe, marker).map(|_| ())
+    }
 }
 
-/// Downloads `artifact`, verifies exact SHA-256 (fail-closed), verifies the
-/// staged binary is executable and passes `--version`, and atomically swaps it
+/// Downloads `artifact` for `name`, verifies exact SHA-256 (fail-closed), verifies
+/// the staged binary is executable and passes `--version`, and atomically swaps it
 /// into `dest` while preserving a rollback copy under `.hanzo-rollback/`.
-pub fn download_verify_sanity_check_and_swap_path(
+pub fn download_verify_sanity_check_and_swap_named(
+    name: &str,
     plan: &ClusterUpgradePlan,
     artifact: &UpgradeArtifact,
     dest: &Path,
     bearer: Option<&str>,
 ) -> Result<String, String> {
     let release_art = ReleaseArtifact {
-        name: "hanzod".into(),
+        name: name.into(),
         version: plan.version.clone(),
         revision: plan.id.clone(),
         url: artifact.url.clone(),
@@ -534,10 +1140,22 @@ pub fn download_verify_sanity_check_and_swap_path(
     let (staged, verified_sha) = download_and_verify_to_staging(&release_art, dest, bearer)?;
     if let Err(e) = sanity_check_executable(&staged) {
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("sanity check failed for staged hanzod binary: {e}"));
+        return Err(format!("sanity check failed for staged {name} binary: {e}"));
     }
     atomic_swap_binary(&staged, dest, true)?;
     Ok(verified_sha)
+}
+
+/// Downloads `artifact` for `hanzod`, verifies exact SHA-256 (fail-closed), verifies
+/// the staged binary is executable and passes `--version`, and atomically swaps it
+/// into `dest` while preserving a rollback copy under `.hanzo-rollback/`.
+pub fn download_verify_sanity_check_and_swap_path(
+    plan: &ClusterUpgradePlan,
+    artifact: &UpgradeArtifact,
+    dest: &Path,
+    bearer: Option<&str>,
+) -> Result<String, String> {
+    download_verify_sanity_check_and_swap_named("hanzod", plan, artifact, dest, bearer)
 }
 
 /// Configuration for [`ClusterUpgradeCoordinator`].
@@ -710,25 +1328,47 @@ impl ClusterUpgradeCoordinator {
         let target = ops.target();
         let local_version = ops.current_version();
         let local_sha = ops.current_binary_sha256();
-        let (revision, plan) = Self::read_plan(backend).await?
+        let local_vm_sha = ops.current_vm_binary_sha256();
+        let local_vm_health = ops.local_vm_health();
+        let local_vm_ready = local_vm_health.as_ref().map(|v| v.ready);
+        let (revision, plan) = Self::read_plan(backend)
+            .await?
             .map_or((0, None), |(revision, plan)| (revision, Some(plan)));
         let lock = Self::read_lock(backend).await?.map(|(_, l)| l);
         let nodes = Self::nodes_since(backend, revision).await?;
-        let (all_members, required_quorum) = rollout_voters(&bstat, expected_members, quorum_size, &node_id);
+        let (all_members, required_quorum) =
+            rollout_voters(&bstat, expected_members, quorum_size, &node_id);
         let roll_order = compute_roll_order(&all_members, bstat.writer_id.trim());
+        let active_leases =
+            scan_active_service_leases(backend, &all_members, &bstat.alive_peers, &nodes).await;
 
         let local_decision = match &plan {
-            Some(p) => evaluate_upgrade_turn(
-                p,
-                &node_id,
-                &target,
-                &local_sha,
-                &bstat,
-                expected_members,
-                quorum_size,
-                &nodes,
-                lock.as_ref(),
-            ),
+            Some(p) => {
+                let mut local_tool_sha256s = BTreeMap::new();
+                for tool in p.tool_artifacts.keys() {
+                    if let Some(sha) = ops.current_tool_sha256(tool) {
+                        local_tool_sha256s.insert(tool.clone(), sha);
+                    }
+                }
+                let preflight = UpgradePreflightContext {
+                    local_vm_binary_sha256: local_vm_sha.clone(),
+                    local_vm_health,
+                    local_tool_sha256s,
+                    active_leases: active_leases.clone(),
+                };
+                evaluate_upgrade_turn_with_preflight(
+                    p,
+                    &node_id,
+                    &target,
+                    &local_sha,
+                    &bstat,
+                    expected_members,
+                    quorum_size,
+                    &nodes,
+                    lock.as_ref(),
+                    &preflight,
+                )
+            }
             None => UpgradeTurnDecision::NoPlan,
         };
 
@@ -738,11 +1378,15 @@ impl ClusterUpgradeCoordinator {
             target,
             local_version,
             local_binary_sha256: local_sha,
+            local_vm_binary_sha256: local_vm_sha,
+            local_vm_ready,
+            standalone: false,
             has_quorum: bstat.has_quorum,
             writer_id: bstat.writer_id,
             alive_peers: bstat.alive_peers,
             required_quorum,
             roll_order,
+            active_leases,
             plan,
             lock,
             nodes,
@@ -770,6 +1414,8 @@ impl ClusterUpgradeCoordinator {
             last_error,
             target: Some(self.ops.target()),
             plan_id: plan_id.map(str::to_string),
+            vm_binary_sha256: self.ops.current_vm_binary_sha256(),
+            vm_ready: self.ops.local_vm_health().map(|v| v.ready),
         };
         let should_write = force || {
             let prev = self.last_reported.lock().unwrap();
@@ -782,6 +1428,8 @@ impl ClusterUpgradeCoordinator {
                         || p.is_leader != st.is_leader
                         || p.last_error != st.last_error
                         || p.plan_id != st.plan_id
+                        || p.vm_binary_sha256 != st.vm_binary_sha256
+                        || p.vm_ready != st.vm_ready
                         || now.saturating_sub(p.updated_at_ms) >= STATUS_HEARTBEAT_INTERVAL_MS
                 }
             }
@@ -816,9 +1464,32 @@ impl ClusterUpgradeCoordinator {
         let local_sha = self.ops.current_binary_sha256();
 
         let lock = Self::read_lock(&self.backend).await.ok().flatten();
-        let nodes = Self::nodes_since(&self.backend, revision).await.unwrap_or_default();
+        let nodes = Self::nodes_since(&self.backend, revision)
+            .await
+            .unwrap_or_default();
+        let (all_members, _) = rollout_voters(
+            &bstat,
+            &self.cfg.expected_members,
+            self.cfg.quorum_size,
+            &node_id,
+        );
+        let active_leases =
+            scan_active_service_leases(&self.backend, &all_members, &bstat.alive_peers, &nodes)
+                .await;
+        let mut local_tool_sha256s = BTreeMap::new();
+        for tool in plan.tool_artifacts.keys() {
+            if let Some(sha) = self.ops.current_tool_sha256(tool) {
+                local_tool_sha256s.insert(tool.clone(), sha);
+            }
+        }
+        let preflight = UpgradePreflightContext {
+            local_vm_binary_sha256: self.ops.current_vm_binary_sha256(),
+            local_vm_health: self.ops.local_vm_health(),
+            local_tool_sha256s,
+            active_leases: active_leases.clone(),
+        };
 
-        let decision = evaluate_upgrade_turn(
+        let decision = evaluate_upgrade_turn_with_preflight(
             &plan,
             &node_id,
             &target,
@@ -828,13 +1499,21 @@ impl ClusterUpgradeCoordinator {
             self.cfg.quorum_size,
             &nodes,
             lock.as_ref().map(|(_, l)| l),
+            &preflight,
         );
 
         match &decision {
             UpgradeTurnDecision::AlreadyUpToDate => {
                 *self.failed_attempt.lock().unwrap() = None;
-                self.report_node_status(&node_id, is_leader, "complete", Some(&plan.id), None, false)
-                    .await;
+                self.report_node_status(
+                    &node_id,
+                    is_leader,
+                    "complete",
+                    Some(&plan.id),
+                    None,
+                    false,
+                )
+                .await;
                 return decision;
             }
             UpgradeTurnDecision::Cancelled => {
@@ -842,9 +1521,21 @@ impl ClusterUpgradeCoordinator {
                     .await;
                 return decision;
             }
+            UpgradeTurnDecision::QuorumDegraded { reason }
+            | UpgradeTurnDecision::ServiceDegraded { reason } => {
+                self.report_node_status(
+                    &node_id,
+                    is_leader,
+                    "blocked",
+                    Some(&plan.id),
+                    Some(reason.clone()),
+                    false,
+                )
+                .await;
+                return decision;
+            }
             UpgradeTurnDecision::Paused
             | UpgradeTurnDecision::NoArtifactForTarget { .. }
-            | UpgradeTurnDecision::QuorumDegraded { .. }
             | UpgradeTurnDecision::LockHeldByOther { .. }
             | UpgradeTurnDecision::WaitingForPeer { .. }
             | UpgradeTurnDecision::WaitingForPeersBeforeLeader { .. } => {
@@ -858,23 +1549,39 @@ impl ClusterUpgradeCoordinator {
                     },
                 );
                 let phase = if prev_err.is_some() { "error" } else { "waiting" };
-                self.report_node_status(&node_id, is_leader, phase, Some(&plan.id), prev_err, false)
-                    .await;
+                self.report_node_status(
+                    &node_id,
+                    is_leader,
+                    phase,
+                    Some(&plan.id),
+                    prev_err,
+                    false,
+                )
+                .await;
                 return decision;
             }
             UpgradeTurnDecision::NoPlan => return decision,
             UpgradeTurnDecision::Proceed {
                 artifact,
+                vm_artifact,
+                tool_artifacts,
                 is_leader: proceed_is_leader,
-                ..
+                roll_order,
             } => {
-                // If this exact (plan_id, artifact.sha256) already failed locally, do not
+                let leader_flag = *proceed_is_leader;
+                let multi_node = roll_order.len() > 1;
+                let fingerprint = attempt_fingerprint(
+                    artifact.as_ref(),
+                    vm_artifact.as_ref(),
+                    tool_artifacts,
+                );
+                // If this exact (plan_id, component-set) already failed locally, do not
                 // spin-loop hammering the download URL or lock; wait for operator to update
                 // or cancel the plan.
                 let already_failed = {
                     let g = self.failed_attempt.lock().unwrap();
                     g.as_ref()
-                        .is_some_and(|(pid, sha, _)| pid == &plan.id && sha == &artifact.sha256)
+                        .is_some_and(|(pid, fp, _)| pid == &plan.id && fp == &fingerprint)
                 };
                 if already_failed {
                     return decision;
@@ -903,7 +1610,7 @@ impl ClusterUpgradeCoordinator {
                     Err(BackendError::KeyExists) => {
                         self.report_node_status(
                             &node_id,
-                            *proceed_is_leader,
+                            leader_flag,
                             "waiting",
                             Some(&plan.id),
                             None,
@@ -922,9 +1629,57 @@ impl ClusterUpgradeCoordinator {
                 };
 
                 self.holds_lock.store(true, Ordering::Release);
+
+                // Multi-node: cleanly step down / release any active data or service leases
+                // held by this node before swapping binaries or restarting VMs.
+                let held_leases: Vec<ActiveServiceLease> = if multi_node {
+                    active_leases
+                        .into_iter()
+                        .filter(|l| l.holder == node_id)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !held_leases.is_empty() {
+                    self.report_node_status(
+                        &node_id,
+                        leader_flag,
+                        "draining",
+                        Some(&plan.id),
+                        None,
+                        true,
+                    )
+                    .await;
+                    if let Err(err) = step_down_held_leases(
+                        &self.backend,
+                        self.ops.as_ref(),
+                        &node_id,
+                        &held_leases,
+                    )
+                    .await
+                    {
+                        crate::proc::rate_limited_eprintln(
+                            "ha.upgrade.drain",
+                            &format!("hanzod ha upgrade[{node_id}]: lease drain failed closed: {err}"),
+                        );
+                        self.report_node_status(
+                            &node_id,
+                            leader_flag,
+                            "blocked",
+                            Some(&plan.id),
+                            Some(err),
+                            true,
+                        )
+                        .await;
+                        let _ = self.backend.delete(UPGRADE_LOCK_KEY, lock_rev).await;
+                        self.holds_lock.store(false, Ordering::Release);
+                        return decision;
+                    }
+                }
+
                 self.report_node_status(
                     &node_id,
-                    *proceed_is_leader,
+                    leader_flag,
                     "downloading",
                     Some(&plan.id),
                     None,
@@ -932,55 +1687,87 @@ impl ClusterUpgradeCoordinator {
                 )
                 .await;
 
-                // Perform blocking download + SHA-256 verification + executable --version
-                // sanity check + zero-gap atomic swap (rollback stored under .hanzo-rollback/).
-                let ops = Arc::clone(&self.ops);
-                let plan_clone = plan.clone();
-                let art_clone = artifact.clone();
-                let install_res = tokio::task::spawn_blocking(move || {
-                    ops.download_verify_and_swap(&plan_clone, &art_clone)
-                })
-                .await
-                .map_err(|e| format!("upgrade install task join: {e}"))
-                .and_then(|r| r);
-
-                match install_res {
-                    Ok(_verified_sha) => {
+                let node_id_ref = node_id.as_str();
+                let plan_id_ref = plan.id.as_str();
+                let install_res = execute_upgrade_components(
+                    &self.ops,
+                    &plan,
+                    node_id_ref,
+                    artifact.as_ref(),
+                    vm_artifact.as_ref(),
+                    tool_artifacts,
+                    |phase: &'static str| async move {
                         self.report_node_status(
-                            &node_id,
-                            *proceed_is_leader,
-                            "reloading",
-                            Some(&plan.id),
+                            node_id_ref,
+                            leader_flag,
+                            phase,
+                            Some(plan_id_ref),
                             None,
                             true,
                         )
                         .await;
-                        // Release rolling upgrade lock cleanly before reload.
-                        let _ = self.backend.delete(UPGRADE_LOCK_KEY, lock_rev).await;
-                        self.holds_lock.store(false, Ordering::Release);
+                    },
+                )
+                .await;
 
-                        // If leader, yield leadership cleanly before reloading so a healthy
-                        // upgraded follower assumes writer duties immediately.
-                        if *proceed_is_leader {
-                            let _ = self.backend.step_down().await;
-                            if !self.cfg.leader_step_down_settle.is_zero() {
-                                tokio::time::sleep(self.cfg.leader_step_down_settle).await;
+                match install_res {
+                    Ok(outcome) => {
+                        if outcome.needs_reload {
+                            self.report_node_status(
+                                &node_id,
+                                leader_flag,
+                                "reloading",
+                                Some(&plan.id),
+                                None,
+                                true,
+                            )
+                            .await;
+                            // Release rolling upgrade lock cleanly before reload.
+                            let _ = self.backend.delete(UPGRADE_LOCK_KEY, lock_rev).await;
+                            self.holds_lock.store(false, Ordering::Release);
+
+                            // If Quasar leader in a multi-node cluster, yield leadership cleanly
+                            // before reloading so a healthy upgraded follower assumes writer duties.
+                            if leader_flag && multi_node {
+                                let _ = self.backend.step_down().await;
+                                if !self.cfg.leader_step_down_settle.is_zero() {
+                                    tokio::time::sleep(self.cfg.leader_step_down_settle).await;
+                                }
                             }
-                        }
 
-                        self.reload_triggered.store(true, Ordering::Release);
-                        let _ = self.ops.schedule_self_reload();
+                            self.reload_triggered.store(true, Ordering::Release);
+                            let _ = self.ops.schedule_self_reload();
+                        } else {
+                            // VM-only or tool-only upgrade: verified healthy in-place with zero
+                            // hanzod reload; report complete before releasing the rolling lock.
+                            {
+                                *self.failed_attempt.lock().unwrap() = None;
+                            }
+                            self.report_node_status(
+                                &node_id,
+                                leader_flag,
+                                "complete",
+                                Some(&plan.id),
+                                None,
+                                true,
+                            )
+                            .await;
+                            let _ = self.backend.delete(UPGRADE_LOCK_KEY, lock_rev).await;
+                            self.holds_lock.store(false, Ordering::Release);
+                        }
                     }
                     Err(err) => {
                         crate::proc::rate_limited_eprintln(
                             "ha.upgrade.install",
                             &format!("hanzod ha upgrade[{node_id}]: failed closed: {err}"),
                         );
-                        *self.failed_attempt.lock().unwrap() =
-                            Some((plan.id.clone(), artifact.sha256.clone(), err.clone()));
+                        {
+                            *self.failed_attempt.lock().unwrap() =
+                                Some((plan.id.clone(), fingerprint, err.clone()));
+                        }
                         self.report_node_status(
                             &node_id,
-                            *proceed_is_leader,
+                            leader_flag,
                             "error",
                             Some(&plan.id),
                             Some(err),
@@ -993,6 +1780,546 @@ impl ClusterUpgradeCoordinator {
                 }
                 decision
             }
+        }
+    }
+}
+
+fn attempt_fingerprint(
+    artifact: Option<&UpgradeArtifact>,
+    vm_artifact: Option<&UpgradeArtifact>,
+    tool_artifacts: &BTreeMap<String, UpgradeArtifact>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(a) = artifact {
+        parts.push(format!("hanzod:{}", a.sha256));
+    }
+    if let Some(v) = vm_artifact {
+        parts.push(format!("hanzo-vm:{}", v.sha256));
+    }
+    for (tool, a) in tool_artifacts {
+        parts.push(format!("{tool}:{}", a.sha256));
+    }
+    parts.join("|")
+}
+
+struct InstallOutcome {
+    needs_reload: bool,
+}
+
+async fn execute_upgrade_components<F, Fut>(
+    ops: &Arc<dyn UpgradeInstallOps>,
+    plan: &ClusterUpgradePlan,
+    node_id: &str,
+    artifact: Option<&UpgradeArtifact>,
+    vm_artifact: Option<&UpgradeArtifact>,
+    tool_artifacts: &BTreeMap<String, UpgradeArtifact>,
+    report_phase: F,
+) -> Result<InstallOutcome, String>
+where
+    F: Fn(&'static str) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // 1. Auxiliary tool binaries (no daemon restart required).
+    for (tool, tool_art) in tool_artifacts {
+        let ops_c = Arc::clone(ops);
+        let plan_c = plan.clone();
+        let tool_c = tool.clone();
+        let art_c = tool_art.clone();
+        tokio::task::spawn_blocking(move || {
+            ops_c.download_verify_and_swap_tool(&plan_c, &tool_c, &art_c)
+        })
+        .await
+        .map_err(|e| format!("tool upgrade task join ({tool}): {e}"))??;
+    }
+
+    // 2. `hanzo-vm` binary + controlled `k3s-node` VM restart & health verification
+    //    (with automatic rollback to `.hanzo-rollback/hanzo-vm.prev` if the new VM fails).
+    if let Some(vm_art) = vm_artifact {
+        let ops_c = Arc::clone(ops);
+        let plan_c = plan.clone();
+        let art_c = vm_art.clone();
+        tokio::task::spawn_blocking(move || ops_c.download_verify_and_swap_vm(&plan_c, &art_c))
+            .await
+            .map_err(|e| format!("vm upgrade task join: {e}"))??;
+
+        report_phase("restarting_vm").await;
+        if let Err(vm_err) = ops.restart_and_verify_vm(node_id).await {
+            let ops_rb = Arc::clone(ops);
+            let rb_res = tokio::task::spawn_blocking(move || ops_rb.rollback_vm_binary())
+                .await
+                .map_err(|e| format!("vm rollback task join: {e}"))
+                .and_then(|r| r);
+            if rb_res.is_ok() {
+                let _ = ops.restart_and_verify_vm(node_id).await;
+                return Err(format!(
+                    "hanzo-vm restart failed ({vm_err}); restored previous hanzo-vm from .hanzo-rollback"
+                ));
+            }
+            return Err(format!(
+                "hanzo-vm restart failed ({vm_err}); rollback also failed ({})",
+                rb_res.unwrap_err()
+            ));
+        }
+    }
+
+    // 3. `hanzod` binary swap + pending post-reload verification marker.
+    if let Some(hanzod_art) = artifact {
+        let prev_sha = ops.current_binary_sha256();
+        let ops_c = Arc::clone(ops);
+        let plan_c = plan.clone();
+        let art_c = hanzod_art.clone();
+        let verified_sha =
+            tokio::task::spawn_blocking(move || ops_c.download_verify_and_swap(&plan_c, &art_c))
+                .await
+                .map_err(|e| format!("upgrade install task join: {e}"))??;
+
+        let marker = PendingUpgradeMarker {
+            plan_id: plan.id.clone(),
+            target_version: plan.version.clone(),
+            target_sha256: verified_sha,
+            previous_sha256: prev_sha,
+            swapped_at_ms: now_timestamp_ms(),
+            boot_attempts: 0,
+        };
+        ops.record_pending_reload(&marker)?;
+        return Ok(InstallOutcome { needs_reload: true });
+    }
+
+    Ok(InstallOutcome {
+        needs_reload: false,
+    })
+}
+
+/// Scan Quasar for active HA service leases (`/hanzo/ha/<service>/{writer,master,leader}`)
+/// and evaluate whether each lease has at least one healthy standby peer.
+pub async fn scan_active_service_leases(
+    backend: &Arc<dyn StorageBackend>,
+    all_members: &[String],
+    alive_peers: &[String],
+    node_statuses: &BTreeMap<String, NodeUpgradeStatus>,
+) -> Vec<ActiveServiceLease> {
+    let Ok((_, kvs)) = backend
+        .list(HA_LEASES_SCAN_PREFIX, HA_LEASES_SCAN_END, 0, 0, false)
+        .await
+    else {
+        return Vec::new();
+    };
+    let now = SystemTime::now();
+    let alive_set: BTreeSet<&str> = alive_peers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut raw_leases: Vec<(String, String, i64, HaWriterLease)> = Vec::new();
+    let mut positions_by_service: BTreeMap<String, Vec<PositionRecord>> = BTreeMap::new();
+
+    for kv in kvs {
+        let Some(rest) = kv.key.strip_prefix(HA_LEASES_SCAN_PREFIX) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        match parts.as_slice() {
+            [service, role]
+                if matches!(*role, "writer" | "master" | "leader")
+                    && !matches!(*service, "upgrade" | "config" | "engines" | "ledger") =>
+            {
+                if let Ok(lease) = serde_json::from_slice::<HaWriterLease>(&kv.value) {
+                    if !lease.node.trim().is_empty() && !lease.is_expired(now) {
+                        raw_leases.push((
+                            kv.key.clone(),
+                            (*service).to_ascii_lowercase(),
+                            kv.mod_revision,
+                            lease,
+                        ));
+                    }
+                }
+            }
+            [service, "position", _node]
+                if !matches!(*service, "upgrade" | "config" | "engines" | "ledger") =>
+            {
+                if let Ok(rec) = serde_json::from_slice::<PositionRecord>(&kv.value) {
+                    positions_by_service
+                        .entry((*service).to_ascii_lowercase())
+                        .or_default()
+                        .push(rec);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_leases.len());
+    for (key, service, mod_revision, lease) in raw_leases {
+        let holder = lease.node.trim().to_string();
+        let other_alive: Vec<String> = all_members
+            .iter()
+            .filter(|m| m.as_str() != holder && alive_set.contains(m.as_str()))
+            .cloned()
+            .collect();
+
+        let standby_nodes: Vec<String> = if let Some(recs) = positions_by_service.get(&service) {
+            let max_age = Duration::from_secs(lease.ttl_seconds.saturating_mul(2).max(60));
+            other_alive
+                .into_iter()
+                .filter(|peer| {
+                    recs.iter().any(|r| {
+                        r.node == *peer
+                            && r.ready
+                            && r.reseeded != Some(false)
+                            && !(r.role == "primary" && r.fenced_epoch < lease.epoch)
+                            && parse_rfc3339_utc(&r.updated_at).is_some_and(|t| {
+                                now.duration_since(t).unwrap_or_default() <= max_age
+                            })
+                    })
+                })
+                .collect()
+        } else {
+            other_alive
+                .into_iter()
+                .filter(|peer| {
+                    node_statuses.get(peer).map_or(true, |st| {
+                        st.phase != "error"
+                            && st.last_error.is_none()
+                            && st.vm_ready != Some(false)
+                    })
+                })
+                .collect()
+        };
+
+        let has_healthy_standby = !standby_nodes.is_empty();
+        out.push(ActiveServiceLease {
+            key,
+            service,
+            holder,
+            epoch: lease.epoch,
+            mod_revision,
+            has_healthy_standby,
+            standby_nodes,
+        });
+    }
+    out
+}
+
+async fn expire_external_lease(
+    backend: &Arc<dyn StorageBackend>,
+    lease_info: &ActiveServiceLease,
+    local_node_id: &str,
+) -> Result<(), String> {
+    let (_, current) = backend
+        .get(&lease_info.key, 0, false)
+        .await
+        .map_err(|e| format!("reading {} for step-down: {e}", lease_info.key))?;
+    let Some(kv) = current else {
+        return Ok(());
+    };
+    let mut lease: HaWriterLease = serde_json::from_slice(&kv.value)
+        .map_err(|e| format!("parsing {} for step-down: {e}", lease_info.key))?;
+    if lease.node.trim() != local_node_id {
+        return Ok(());
+    }
+    let now = SystemTime::now();
+    let expired_at = now
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or(UNIX_EPOCH);
+    lease.expires_at = system_time_to_rfc3339(expired_at);
+    lease.updated_at = system_time_to_rfc3339(now);
+    let payload = serde_json::to_vec(&lease)
+        .map_err(|e| format!("marshal {} for step-down: {e}", lease_info.key))?;
+    backend
+        .update(&lease_info.key, payload, kv.mod_revision, 0)
+        .await
+        .map_err(|e| format!("CAS step-down for {}: {e}", lease_info.key))?;
+    Ok(())
+}
+
+async fn step_down_held_leases(
+    backend: &Arc<dyn StorageBackend>,
+    ops: &dyn UpgradeInstallOps,
+    local_node_id: &str,
+    held_leases: &[ActiveServiceLease],
+) -> Result<(), String> {
+    for lease in held_leases {
+        let handled = ops.step_down_local_service(&lease.service).await?;
+        if !handled {
+            expire_external_lease(backend, lease, local_node_id).await?;
+        }
+    }
+    if !held_leases.is_empty() {
+        tokio::time::sleep(LEASE_STEP_DOWN_SETTLE).await;
+    }
+    Ok(())
+}
+
+struct StandaloneUpgradeState {
+    mod_rev: i64,
+    plan: Option<ClusterUpgradePlan>,
+    lock: Option<UpgradeLock>,
+    node_status: Option<NodeUpgradeStatus>,
+    failed_attempt: Option<(String, String, String)>,
+}
+
+/// Safe single-node `/v1/ha/upgrade` manager for standalone hosts where clustered
+/// HA is disabled (`peers.is_empty()` / `quorum == 1`). Reuses the exact same
+/// `ClusterUpgradePlan`, SHA-256 + `--version` verification, `.hanzo-rollback/`,
+/// `hanzo-vm` restart/rollback, and post-reload verification marker pipeline.
+pub struct StandaloneUpgradeManager {
+    node_id: String,
+    ops: Arc<dyn UpgradeInstallOps>,
+    state: StdMutex<StandaloneUpgradeState>,
+    exec_lock: AsyncMutex<()>,
+}
+
+impl StandaloneUpgradeManager {
+    pub fn new(node_id: String, ops: Arc<dyn UpgradeInstallOps>) -> Arc<Self> {
+        Arc::new(Self {
+            node_id,
+            ops,
+            state: StdMutex::new(StandaloneUpgradeState {
+                mod_rev: 0,
+                plan: None,
+                lock: None,
+                node_status: None,
+                failed_attempt: None,
+            }),
+            exec_lock: AsyncMutex::new(()),
+        })
+    }
+
+    fn synthetic_status(&self) -> BackendStatus {
+        BackendStatus {
+            backend: "standalone".into(),
+            storage_engine: "local".into(),
+            node_id: self.node_id.clone(),
+            writer_id: self.node_id.clone(),
+            has_quorum: true,
+            term: 1,
+            current_revision: self.state.lock().unwrap().mod_rev,
+            compact_revision: 0,
+            alive_peers: vec![self.node_id.clone()],
+            members: vec![self.node_id.clone()],
+            quorum: 1,
+            db_size: 0,
+            last_sync_error: String::new(),
+            sync_failures: 0,
+        }
+    }
+
+    fn set_phase(&self, phase: &str, plan_id: Option<&str>, last_error: Option<String>) {
+        let st = NodeUpgradeStatus {
+            node_id: self.node_id.clone(),
+            version: self.ops.current_version(),
+            binary_sha256: self.ops.current_binary_sha256(),
+            is_leader: true,
+            phase: phase.to_string(),
+            updated_at_ms: now_timestamp_ms(),
+            last_error,
+            target: Some(self.ops.target()),
+            plan_id: plan_id.map(str::to_string),
+            vm_binary_sha256: self.ops.current_vm_binary_sha256(),
+            vm_ready: self.ops.local_vm_health().map(|v| v.ready),
+        };
+        self.state.lock().unwrap().node_status = Some(st);
+    }
+
+    pub fn status_snapshot(&self) -> UpgradeStatusSnapshot {
+        let bstat = self.synthetic_status();
+        let target = self.ops.target();
+        let local_version = self.ops.current_version();
+        let local_sha = self.ops.current_binary_sha256();
+        let local_vm_sha = self.ops.current_vm_binary_sha256();
+        let local_vm_health = self.ops.local_vm_health();
+        let local_vm_ready = local_vm_health.as_ref().map(|v| v.ready);
+
+        let (plan, lock, nodes) = {
+            let st = self.state.lock().unwrap();
+            let mut nodes = BTreeMap::new();
+            if let Some(ns) = st.node_status.clone() {
+                nodes.insert(ns.node_id.clone(), ns);
+            }
+            (st.plan.clone(), st.lock.clone(), nodes)
+        };
+
+        let local_decision = match &plan {
+            Some(p) => {
+                let mut local_tool_sha256s = BTreeMap::new();
+                for tool in p.tool_artifacts.keys() {
+                    if let Some(sha) = self.ops.current_tool_sha256(tool) {
+                        local_tool_sha256s.insert(tool.clone(), sha);
+                    }
+                }
+                let preflight = UpgradePreflightContext {
+                    local_vm_binary_sha256: local_vm_sha.clone(),
+                    local_vm_health,
+                    local_tool_sha256s,
+                    active_leases: Vec::new(),
+                };
+                evaluate_upgrade_turn_with_preflight(
+                    p,
+                    &self.node_id,
+                    &target,
+                    &local_sha,
+                    &bstat,
+                    &[],
+                    1,
+                    &nodes,
+                    lock.as_ref(),
+                    &preflight,
+                )
+            }
+            None => UpgradeTurnDecision::NoPlan,
+        };
+
+        UpgradeStatusSnapshot {
+            ok: true,
+            node_id: self.node_id.clone(),
+            target,
+            local_version,
+            local_binary_sha256: local_sha,
+            local_vm_binary_sha256: local_vm_sha,
+            local_vm_ready,
+            standalone: true,
+            has_quorum: true,
+            writer_id: self.node_id.clone(),
+            alive_peers: vec![self.node_id.clone()],
+            required_quorum: 1,
+            roll_order: vec![self.node_id.clone()],
+            active_leases: Vec::new(),
+            plan,
+            lock,
+            nodes,
+            local_decision,
+        }
+    }
+
+    pub fn submit_plan(self: &Arc<Self>, plan: ClusterUpgradePlan) -> (i64, ClusterUpgradePlan) {
+        let rev = {
+            let mut st = self.state.lock().unwrap();
+            st.mod_rev += 1;
+            st.plan = Some(plan.clone());
+            st.failed_attempt = None;
+            st.mod_rev
+        };
+        let phase = if plan.cancelled { "idle" } else { "waiting" };
+        self.set_phase(phase, Some(&plan.id), None);
+        if !plan.paused && !plan.cancelled {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = mgr.execute_once().await;
+            });
+        }
+        (rev, plan)
+    }
+
+    pub fn cancel_plan(&self) -> Option<ClusterUpgradePlan> {
+        let mut st = self.state.lock().unwrap();
+        let plan = st.plan.as_mut()?;
+        plan.cancelled = true;
+        plan.paused = false;
+        st.mod_rev += 1;
+        let out = plan.clone();
+        drop(st);
+        self.set_phase("idle", Some(&out.id), None);
+        Some(out)
+    }
+
+    /// Execute one standalone upgrade evaluation & install step. Callable directly in tests.
+    pub async fn execute_once(&self) -> UpgradeTurnDecision {
+        let _guard = self.exec_lock.lock().await;
+        let plan = { self.state.lock().unwrap().plan.clone() };
+        let Some(plan) = plan else {
+            return UpgradeTurnDecision::NoPlan;
+        };
+        let snap = self.status_snapshot();
+        let decision = snap.local_decision;
+        match &decision {
+            UpgradeTurnDecision::AlreadyUpToDate => {
+                {
+                    self.state.lock().unwrap().failed_attempt = None;
+                }
+                self.set_phase("complete", Some(&plan.id), None);
+                decision
+            }
+            UpgradeTurnDecision::Cancelled => {
+                self.set_phase("idle", Some(&plan.id), None);
+                decision
+            }
+            UpgradeTurnDecision::QuorumDegraded { reason }
+            | UpgradeTurnDecision::ServiceDegraded { reason } => {
+                self.set_phase("blocked", Some(&plan.id), Some(reason.clone()));
+                decision
+            }
+            UpgradeTurnDecision::Proceed {
+                artifact,
+                vm_artifact,
+                tool_artifacts,
+                ..
+            } => {
+                let fp = attempt_fingerprint(
+                    artifact.as_ref(),
+                    vm_artifact.as_ref(),
+                    tool_artifacts,
+                );
+                let already_failed = {
+                    let st = self.state.lock().unwrap();
+                    st.failed_attempt
+                        .as_ref()
+                        .is_some_and(|(pid, f, _)| pid == &plan.id && f == &fp)
+                };
+                if already_failed {
+                    return decision;
+                }
+                let acquired_at_ms = now_timestamp_ms();
+                {
+                    self.state.lock().unwrap().lock = Some(UpgradeLock {
+                        node_id: self.node_id.clone(),
+                        plan_id: plan.id.clone(),
+                        acquired_at_ms,
+                        lease_id: (acquired_at_ms as i64).max(1),
+                    });
+                }
+                self.set_phase("downloading", Some(&plan.id), None);
+
+                let plan_id_ref = plan.id.as_str();
+                let install_res = execute_upgrade_components(
+                    &self.ops,
+                    &plan,
+                    &self.node_id,
+                    artifact.as_ref(),
+                    vm_artifact.as_ref(),
+                    tool_artifacts,
+                    |phase: &'static str| async move {
+                        self.set_phase(phase, Some(plan_id_ref), None);
+                    },
+                )
+                .await;
+
+                {
+                    self.state.lock().unwrap().lock = None;
+                }
+                match install_res {
+                    Ok(outcome) => {
+                        if outcome.needs_reload {
+                            self.set_phase("reloading", Some(&plan.id), None);
+                            let _ = self.ops.schedule_self_reload();
+                        } else {
+                            {
+                                self.state.lock().unwrap().failed_attempt = None;
+                            }
+                            self.set_phase("complete", Some(&plan.id), None);
+                        }
+                    }
+                    Err(err) => {
+                        {
+                            self.state.lock().unwrap().failed_attempt =
+                                Some((plan.id.clone(), fp, err.clone()));
+                        }
+                        self.set_phase("error", Some(&plan.id), Some(err));
+                    }
+                }
+                decision
+            }
+            _ => decision,
         }
     }
 }
@@ -1011,7 +2338,12 @@ impl ClusterUpgradeHandle {
         backend: Arc<dyn StorageBackend>,
         rt_handle: &tokio::runtime::Handle,
     ) -> Self {
-        Self::start_with_ops(cfg, backend, rt_handle, Arc::new(DefaultUpgradeInstallOps))
+        Self::start_with_ops(
+            cfg,
+            backend,
+            rt_handle,
+            Arc::new(DefaultUpgradeInstallOps::default()),
+        )
     }
 
     pub fn start_with_ops(
@@ -1148,7 +2480,7 @@ mod tests {
         let coordinator = ClusterUpgradeCoordinator::new(
             ClusterUpgradeConfig::from_ha("a".into(), peers, 2),
             Arc::new(backend),
-            Arc::new(DefaultUpgradeInstallOps),
+            Arc::new(DefaultUpgradeInstallOps::default()),
         );
         *ha.upgrade_ref.lock().unwrap() = Some(Arc::new(ClusterUpgradeHandle {
             coordinator: coordinator.clone(),
@@ -1189,6 +2521,8 @@ mod tests {
             id: id.into(),
             version: version.into(),
             artifacts,
+            vm_artifacts: BTreeMap::new(),
+            tool_artifacts: BTreeMap::new(),
             created_at_ms: 1_700_000_000_000,
             created_by: "admin".into(),
             paused: false,
@@ -1238,6 +2572,8 @@ mod tests {
             last_error: err.map(str::to_string),
             target: Some(target.into()),
             plan_id: Some("upg-1".into()),
+            vm_binary_sha256: None,
+            vm_ready: None,
         }
     }
 
@@ -1627,6 +2963,7 @@ mod tests {
         reloads: Arc<AtomicUsize>,
     }
 
+    #[async_trait::async_trait]
     impl UpgradeInstallOps for TempExeOps {
         fn target(&self) -> String {
             self.target.clone()
@@ -1654,6 +2991,9 @@ mod tests {
         fn schedule_self_reload(&self) -> bool {
             self.reloads.fetch_add(1, Ordering::SeqCst);
             true
+        }
+        fn record_pending_reload(&self, marker: &PendingUpgradeMarker) -> Result<(), String> {
+            write_pending_upgrade_marker(&self.exe_path, marker).map(|_| ())
         }
     }
 
@@ -1711,6 +3051,8 @@ mod tests {
             id: "upg-roll-3".into(),
             version: "0.6.21".into(),
             artifacts,
+            vm_artifacts: BTreeMap::new(),
+            tool_artifacts: BTreeMap::new(),
             created_at_ms: now_timestamp_ms(),
             created_by: "admin".into(),
             paused: false,
@@ -1931,6 +3273,8 @@ mod tests {
             id: "upg-bad-sha".into(),
             version: "0.6.21".into(),
             artifacts: arts1,
+            vm_artifacts: BTreeMap::new(),
+            tool_artifacts: BTreeMap::new(),
             created_at_ms: now_timestamp_ms(),
             created_by: "admin".into(),
             paused: false,
@@ -1967,6 +3311,8 @@ mod tests {
             id: "upg-bad-bin".into(),
             version: "0.6.22".into(),
             artifacts: arts2,
+            vm_artifacts: BTreeMap::new(),
+            tool_artifacts: BTreeMap::new(),
             created_at_ms: now_timestamp_ms(),
             created_by: "admin".into(),
             paused: false,
@@ -2149,5 +3495,641 @@ mod tests {
         assert!(deleted);
 
         backend.stop().await;
+    }
+
+    #[cfg(unix)]
+    struct MultiComponentOps {
+        target: String,
+        exe_path: PathBuf,
+        vm_path: PathBuf,
+        tool_dir: PathBuf,
+        version: StdMutex<String>,
+        reloads: Arc<AtomicUsize>,
+        vm_restarts: Arc<AtomicUsize>,
+        fail_first_vm_restart: Arc<AtomicBool>,
+        vm_health: StdMutex<Option<LocalVmHealth>>,
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl UpgradeInstallOps for MultiComponentOps {
+        fn target(&self) -> String {
+            self.target.clone()
+        }
+        fn current_version(&self) -> String {
+            self.version.lock().unwrap().clone()
+        }
+        fn current_binary_sha256(&self) -> String {
+            pins::sha256_file(&self.exe_path).unwrap_or_default()
+        }
+        fn download_verify_and_swap(
+            &self,
+            plan: &ClusterUpgradePlan,
+            artifact: &UpgradeArtifact,
+        ) -> Result<String, String> {
+            let sha =
+                download_verify_sanity_check_and_swap_path(plan, artifact, &self.exe_path, None)?;
+            *self.version.lock().unwrap() = plan.version.clone();
+            Ok(sha)
+        }
+        fn schedule_self_reload(&self) -> bool {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        fn current_vm_binary_sha256(&self) -> Option<String> {
+            pins::sha256_file(&self.vm_path).ok()
+        }
+        fn local_vm_health(&self) -> Option<LocalVmHealth> {
+            self.vm_health.lock().unwrap().clone()
+        }
+        fn current_tool_sha256(&self, tool: &str) -> Option<String> {
+            pins::sha256_file(&self.tool_dir.join(tool)).ok()
+        }
+        fn download_verify_and_swap_vm(
+            &self,
+            plan: &ClusterUpgradePlan,
+            artifact: &UpgradeArtifact,
+        ) -> Result<String, String> {
+            download_verify_sanity_check_and_swap_named(
+                "hanzo-vm",
+                plan,
+                artifact,
+                &self.vm_path,
+                None,
+            )
+        }
+        fn rollback_vm_binary(&self) -> Result<(), String> {
+            restore_rollback_binary(&self.vm_path).map(|_| ())
+        }
+        async fn restart_and_verify_vm(&self, _local_node_id: &str) -> Result<bool, String> {
+            self.vm_restarts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first_vm_restart.swap(false, Ordering::SeqCst) {
+                return Err("simulated k3s-node VM failed to reach ready".into());
+            }
+            Ok(true)
+        }
+        fn download_verify_and_swap_tool(
+            &self,
+            plan: &ClusterUpgradePlan,
+            tool: &str,
+            artifact: &UpgradeArtifact,
+        ) -> Result<String, String> {
+            download_verify_sanity_check_and_swap_named(
+                tool,
+                plan,
+                artifact,
+                &self.tool_dir.join(tool),
+                None,
+            )
+        }
+        fn record_pending_reload(&self, marker: &PendingUpgradeMarker) -> Result<(), String> {
+            write_pending_upgrade_marker(&self.exe_path, marker).map(|_| ())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn service_preflight_refuses_without_healthy_standby_and_steps_down_when_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=shared&sync=false",
+            dir.path().join("db").display()
+        );
+        let qcfg = parse_quasar_dsn(&dsn).unwrap();
+        let shared_backend: Arc<dyn StorageBackend> =
+            Arc::new(QuasarBackend::open(qcfg).await.unwrap());
+        shared_backend.start().await.unwrap();
+
+        let new_bin = b"#!/bin/sh\necho 'hanzod 0.6.25'\n".to_vec();
+        let old_bin = b"#!/bin/sh\necho 'hanzod 0.6.24'\n".to_vec();
+        let new_sha = sha256_hex(&new_bin);
+        let (url, srv) = spawn_artifact_server(new_bin.clone(), 1);
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "linux-amd64".into(),
+            UpgradeArtifact {
+                url: url.clone(),
+                sha256: new_sha.clone(),
+            },
+        );
+        artifacts.insert(
+            "linux-arm64".into(),
+            UpgradeArtifact {
+                url,
+                sha256: new_sha.clone(),
+            },
+        );
+        let plan = ClusterUpgradePlan {
+            id: "upg-svc-gate".into(),
+            version: "0.6.25".into(),
+            artifacts,
+            vm_artifacts: BTreeMap::new(),
+            tool_artifacts: BTreeMap::new(),
+            created_at_ms: now_timestamp_ms(),
+            created_by: "admin".into(),
+            paused: false,
+            cancelled: false,
+        };
+        ClusterUpgradeCoordinator::write_plan(&shared_backend, &plan)
+            .await
+            .unwrap();
+
+        // Both followers already completed; now it is leader `dgx`'s turn.
+        for peer in ["evo", "van"] {
+            let mut st = node_st(peer, &new_sha, "linux-amd64", false, "complete", None);
+            st.plan_id = Some(plan.id.clone());
+            ClusterUpgradeCoordinator::write_node_status(&shared_backend, &st)
+                .await
+                .unwrap();
+        }
+
+        // Write an active PG writer lease held by `dgx` AND a lagging (not ready) standby on `evo`.
+        let now = SystemTime::now();
+        let pg_lease = HaWriterLease {
+            key: "/hanzo/ha/pg/writer".into(),
+            node: "dgx".into(),
+            addr: "10.0.0.1:5432".into(),
+            ip: "10.0.0.1".into(),
+            arch: "arm64".into(),
+            epoch: 7,
+            ttl_seconds: 60,
+            expires_at: system_time_to_rfc3339(now + Duration::from_secs(60)),
+            updated_at: system_time_to_rfc3339(now),
+        };
+        upsert_key(
+            &shared_backend,
+            "/hanzo/ha/pg/writer",
+            serde_json::to_vec(&pg_lease).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let lagging_pos = PositionRecord {
+            node: "evo".into(),
+            role: "replica".into(),
+            position: 100,
+            timeline: Some(1),
+            fenced_epoch: 7,
+            ready: false,
+            reseeded: Some(true),
+            physical_arch: Some("arm64".into()),
+            updated_at: system_time_to_rfc3339(now),
+        };
+        upsert_key(
+            &shared_backend,
+            "/hanzo/ha/pg/position/evo",
+            serde_json::to_vec(&lagging_pos).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let writer_id = Arc::new(StdMutex::new("dgx".to_string()));
+        let alive_peers = Arc::new(StdMutex::new(vec![
+            "dgx".to_string(),
+            "evo".to_string(),
+            "van".to_string(),
+        ]));
+        let step_down_calls = Arc::new(AtomicUsize::new(0));
+        let exe = dir.path().join("hanzod-dgx");
+        std::fs::write(&exe, &old_bin).unwrap();
+        let reloads = Arc::new(AtomicUsize::new(0));
+
+        let dgx = ClusterUpgradeCoordinator::new(
+            ClusterUpgradeConfig {
+                node_id: "dgx".into(),
+                expected_members: vec!["dgx".into(), "evo".into(), "van".into()],
+                quorum_size: 2,
+                lock_ttl_secs: 60,
+                poll_interval: Duration::from_secs(5),
+                leader_step_down_settle: Duration::from_millis(5),
+            },
+            Arc::new(NodeBackendView {
+                inner: Arc::clone(&shared_backend),
+                node_id: "dgx".into(),
+                writer_id: Arc::clone(&writer_id),
+                alive_peers: Arc::clone(&alive_peers),
+                step_down_calls: Arc::clone(&step_down_calls),
+            }),
+            Arc::new(TempExeOps {
+                target: "linux-arm64".into(),
+                exe_path: exe.clone(),
+                version: StdMutex::new("0.6.24".into()),
+                reloads: Arc::clone(&reloads),
+            }),
+        );
+
+        // 1. No healthy standby -> MUST refuse fail-closed with concrete reason in NodeUpgradeStatus!
+        let dec1 = dgx.tick_once().await;
+        assert!(
+            matches!(dec1, UpgradeTurnDecision::ServiceDegraded { ref reason } if reason.contains("/hanzo/ha/pg/writer")),
+            "expected ServiceDegraded for pg lease, got {dec1:?}"
+        );
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        let nodes = ClusterUpgradeCoordinator::list_nodes(&shared_backend)
+            .await
+            .unwrap();
+        assert_eq!(nodes["dgx"].phase, "blocked");
+        assert!(nodes["dgx"]
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no healthy standby"));
+
+        // 2. Standby `evo` catches up (`ready=true`) -> `dgx` cleanly steps down `/hanzo/ha/pg/writer`,
+        //    swaps binary, records PendingUpgradeMarker, yields Quasar leadership, and reloads!
+        let ready_pos = PositionRecord {
+            ready: true,
+            ..lagging_pos
+        };
+        upsert_key(
+            &shared_backend,
+            "/hanzo/ha/pg/position/evo",
+            serde_json::to_vec(&ready_pos).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let dec2 = dgx.tick_once().await;
+        assert!(
+            matches!(dec2, UpgradeTurnDecision::Proceed { is_leader: true, .. }),
+            "expected Proceed once standby ready, got {dec2:?}"
+        );
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(step_down_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&exe).unwrap(), new_bin);
+        assert!(read_pending_upgrade_marker(&exe).is_some());
+
+        // Verify `/hanzo/ha/pg/writer` was cleanly expired/stepped down in Quasar before reload!
+        let (_, pg_after_kv) = shared_backend
+            .get("/hanzo/ha/pg/writer", 0, false)
+            .await
+            .unwrap();
+        let pg_after: HaWriterLease =
+            serde_json::from_slice(&pg_after_kv.unwrap().value).unwrap();
+        assert!(
+            pg_after.is_expired(SystemTime::now()),
+            "held pg lease must be expired/stepped down before upgrade reload"
+        );
+
+        let _ = srv.join();
+        shared_backend.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vm_artifacts_validation_vm_only_upgrade_and_auto_rollback_on_failed_vm_restart() {
+        // 1. Plan validation accepts vm_artifacts-only and rejects invalid tool names.
+        let good_sha = "a".repeat(64);
+        let mut vm_only = ClusterUpgradePlan {
+            id: String::new(),
+            version: "0.7.0".into(),
+            artifacts: BTreeMap::new(),
+            vm_artifacts: BTreeMap::from([(
+                "LINUX-AMD64".into(),
+                UpgradeArtifact {
+                    url: "https://hanzo.sh/hanzo-vm-linux-amd64".into(),
+                    sha256: good_sha.to_uppercase(),
+                },
+            )]),
+            tool_artifacts: BTreeMap::new(),
+            created_at_ms: 0,
+            created_by: String::new(),
+            paused: false,
+            cancelled: false,
+        };
+        let norm = vm_only.clone().normalize_and_validate("admin").unwrap();
+        assert!(norm.artifacts.is_empty());
+        assert_eq!(norm.vm_artifacts["linux-amd64"].sha256, good_sha);
+
+        // Reject reserved tool names inside tool_artifacts.
+        vm_only.tool_artifacts.insert(
+            "hanzod".into(),
+            BTreeMap::from([(
+                "linux-amd64".into(),
+                UpgradeArtifact {
+                    url: "https://hanzo.sh/hanzod".into(),
+                    sha256: good_sha.clone(),
+                },
+            )]),
+        );
+        assert!(vm_only.normalize_and_validate("admin").is_err());
+
+        // 2. VM-only upgrade on single-node Quasar: swaps hanzo-vm, restarts k3s-node, zero hanzod reload;
+        //    on failed VM restart, auto-rolls back hanzo-vm from .hanzo-rollback/!
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "quasar://{}?node-id=solo&sync=false",
+            dir.path().join("db").display()
+        );
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap());
+        backend.start().await.unwrap();
+
+        let old_vm = b"#!/bin/sh\necho 'hanzo-vm 0.6.9'\n".to_vec();
+        let new_vm = b"#!/bin/sh\necho 'hanzo-vm 0.7.0'\n".to_vec();
+        let new_vm_sha = sha256_hex(&new_vm);
+        let (vm_url, srv) = spawn_artifact_server(new_vm.clone(), 2);
+
+        let exe_path = dir.path().join("hanzod");
+        let vm_path = dir.path().join("hanzo-vm");
+        std::fs::write(&exe_path, b"#!/bin/sh\necho 'hanzod 0.6.25'\n").unwrap();
+        std::fs::write(&vm_path, &old_vm).unwrap();
+
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let vm_restarts = Arc::new(AtomicUsize::new(0));
+        let fail_first_vm_restart = Arc::new(AtomicBool::new(true));
+        let ops = Arc::new(MultiComponentOps {
+            target: "linux-amd64".into(),
+            exe_path: exe_path.clone(),
+            vm_path: vm_path.clone(),
+            tool_dir: dir.path().to_path_buf(),
+            version: StdMutex::new("0.6.25".into()),
+            reloads: Arc::clone(&reloads),
+            vm_restarts: Arc::clone(&vm_restarts),
+            fail_first_vm_restart: Arc::clone(&fail_first_vm_restart),
+            vm_health: StdMutex::new(Some(LocalVmHealth {
+                enabled: true,
+                active: true,
+                ready: true,
+                phase: "ready".into(),
+                vm_binary_sha256: Some(sha256_hex(&old_vm)),
+            })),
+        });
+        let coord = ClusterUpgradeCoordinator::new(
+            ClusterUpgradeConfig {
+                node_id: "solo".into(),
+                expected_members: vec!["solo".into()],
+                quorum_size: 1,
+                lock_ttl_secs: 60,
+                poll_interval: Duration::from_secs(5),
+                leader_step_down_settle: Duration::ZERO,
+            },
+            Arc::clone(&backend),
+            ops,
+        );
+
+        // First attempt: VM restart fails -> MUST auto-rollback hanzo-vm to old_vm, zero hanzod reload, release lock!
+        let fail_plan = ClusterUpgradePlan {
+            id: "upg-vm-fail".into(),
+            version: "0.7.0".into(),
+            artifacts: BTreeMap::new(),
+            vm_artifacts: BTreeMap::from([(
+                "linux-amd64".into(),
+                UpgradeArtifact {
+                    url: vm_url.clone(),
+                    sha256: new_vm_sha.clone(),
+                },
+            )]),
+            tool_artifacts: BTreeMap::new(),
+            created_at_ms: now_timestamp_ms(),
+            created_by: "admin".into(),
+            paused: false,
+            cancelled: false,
+        };
+        ClusterUpgradeCoordinator::write_plan(&backend, &fail_plan)
+            .await
+            .unwrap();
+        let _ = coord.tick_once().await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(vm_restarts.load(Ordering::SeqCst), 2, "failed restart + recovery restart on rolled-back binary");
+        assert_eq!(
+            std::fs::read(&vm_path).unwrap(),
+            old_vm,
+            "hanzo-vm must be restored from .hanzo-rollback on failed VM restart"
+        );
+        assert!(ClusterUpgradeCoordinator::read_lock(&backend)
+            .await
+            .unwrap()
+            .is_none());
+        let nodes = ClusterUpgradeCoordinator::list_nodes(&backend).await.unwrap();
+        assert_eq!(nodes["solo"].phase, "error");
+        assert!(nodes["solo"]
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("restored previous hanzo-vm"));
+
+        // Second attempt (new plan id): VM restart succeeds -> hanzo-vm upgraded, complete, zero hanzod reload!
+        let ok_plan = ClusterUpgradePlan {
+            id: "upg-vm-ok".into(),
+            ..fail_plan
+        };
+        ClusterUpgradeCoordinator::write_plan(&backend, &ok_plan)
+            .await
+            .unwrap();
+        let _ = coord.tick_once().await;
+        assert_eq!(reloads.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&vm_path).unwrap(), new_vm);
+        assert_eq!(
+            std::fs::read(rollback_path_for(&vm_path)).unwrap(),
+            old_vm
+        );
+        assert!(ClusterUpgradeCoordinator::read_lock(&backend)
+            .await
+            .unwrap()
+            .is_none());
+        let nodes2 = ClusterUpgradeCoordinator::list_nodes(&backend).await.unwrap();
+        assert_eq!(nodes2["solo"].phase, "complete");
+        assert_eq!(
+            nodes2["solo"].vm_binary_sha256.as_deref(),
+            Some(new_vm_sha.as_str())
+        );
+
+        let _ = srv.join();
+        backend.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_single_node_upgrade_manager_and_http_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_bin = b"#!/bin/sh\necho 'hanzod 0.6.24'\n".to_vec();
+        let new_bin = b"#!/bin/sh\necho 'hanzod 0.6.25'\n".to_vec();
+        let new_sha = sha256_hex(&new_bin);
+        let (url, srv) = spawn_artifact_server(new_bin.clone(), 1);
+
+        let exe_path = dir.path().join("hanzod-standalone");
+        std::fs::write(&exe_path, &old_bin).unwrap();
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let ops = Arc::new(TempExeOps {
+            target: "linux-amd64".into(),
+            exe_path: exe_path.clone(),
+            version: StdMutex::new("0.6.24".into()),
+            reloads: Arc::clone(&reloads),
+        });
+        let mgr = StandaloneUpgradeManager::new("laptop".into(), ops);
+
+        let snap0 = mgr.status_snapshot();
+        assert!(snap0.standalone);
+        assert!(snap0.has_quorum);
+        assert_eq!(snap0.required_quorum, 1);
+        assert_eq!(snap0.local_decision, UpgradeTurnDecision::NoPlan);
+
+        let plan = ClusterUpgradePlan {
+            id: "upg-solo-1".into(),
+            version: "0.6.25".into(),
+            artifacts: BTreeMap::from([(
+                "linux-amd64".into(),
+                UpgradeArtifact {
+                    url,
+                    sha256: new_sha.clone(),
+                },
+            )]),
+            vm_artifacts: BTreeMap::new(),
+            tool_artifacts: BTreeMap::new(),
+            created_at_ms: now_timestamp_ms(),
+            created_by: "admin".into(),
+            paused: true,
+            cancelled: false,
+        };
+        let (rev, _) = mgr.submit_plan(plan.clone());
+        assert_eq!(rev, 1);
+        assert_eq!(
+            mgr.status_snapshot().local_decision,
+            UpgradeTurnDecision::Paused
+        );
+
+        // Unpause and execute directly -> atomic swap + rollback backup + pending marker + reload.
+        {
+            let mut st = mgr.state.lock().unwrap();
+            st.plan.as_mut().unwrap().paused = false;
+        }
+        let dec = mgr.execute_once().await;
+        assert!(matches!(
+            dec,
+            UpgradeTurnDecision::Proceed {
+                is_leader: true,
+                ..
+            }
+        ));
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&exe_path).unwrap(), new_bin);
+        assert_eq!(std::fs::read(rollback_path_for(&exe_path)).unwrap(), old_bin);
+        let marker = read_pending_upgrade_marker(&exe_path).expect("pending marker written");
+        assert_eq!(marker.plan_id, "upg-solo-1");
+        assert_eq!(marker.target_sha256, new_sha);
+
+        // Verify standalone Ha (HA disabled, no peers) serves GET/POST/DELETE /v1/ha/upgrade!
+        let ledger = Arc::new(Ledger::open(dir.path().join("standalone-ledger")));
+        let empty_env = std::collections::HashMap::new();
+        let cfg = crate::ha::HaConfig::from_sources(&serde_json::Value::Null, &empty_env);
+        assert!(cfg.disabled);
+        let ha = Ha::with_config(ledger, cfg);
+        let mk_req = |method: &str, target: &str, body: Vec<u8>| Request {
+            method: method.into(),
+            target: target.into(),
+            headers: Vec::new(),
+            body,
+        };
+        let get_reply = ha
+            .frame_for("local", Standing::Socket, mk_req("GET", "/v1/ha/upgrade", Vec::new()))
+            .await
+            .unwrap();
+        let get_resp = match get_reply {
+            crate::table::Reply::Whole(r) => r,
+            _ => panic!("expected whole reply"),
+        };
+        assert_eq!(get_resp.status, 200);
+        let get_json: serde_json::Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(get_json["standalone"], true);
+        assert_eq!(get_json["has_quorum"], true);
+        assert_eq!(get_json["required_quorum"], 1);
+
+        let post_reply = ha
+            .frame_for(
+                "admin",
+                Standing::Socket,
+                mk_req(
+                    "POST",
+                    "/v1/ha/upgrade",
+                    serde_json::to_vec(&serde_json::json!({
+                        "id": "upg-standalone-http",
+                        "version": "0.6.25",
+                        "paused": true,
+                        "artifacts": {
+                            "linux-amd64": {
+                                "url": "https://hanzo.sh/hanzod-linux-amd64",
+                                "sha256": "b".repeat(64)
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        let post_resp = match post_reply {
+            crate::table::Reply::Whole(r) => r,
+            _ => panic!("expected whole reply"),
+        };
+        assert_eq!(post_resp.status, 200);
+
+        let del_reply = ha
+            .frame_for("admin", Standing::Socket, mk_req("DELETE", "/v1/ha/upgrade", Vec::new()))
+            .await
+            .unwrap();
+        let del_resp = match del_reply {
+            crate::table::Reply::Whole(r) => r,
+            _ => panic!("expected whole reply"),
+        };
+        assert_eq!(del_resp.status, 200);
+        let del_json: serde_json::Value = serde_json::from_slice(&del_resp.body).unwrap();
+        assert_eq!(del_json["cancelled"], true);
+
+        let _ = srv.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_reload_marker_verifies_healthy_boot_and_auto_rollbacks_on_crash_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("hanzod");
+        let old_bin = b"#!/bin/sh\necho 'hanzod 0.6.24'\n";
+        let new_bin = b"#!/bin/sh\necho 'hanzod 0.6.25'\n";
+        std::fs::write(&dest, old_bin).unwrap();
+        let staged = dir.path().join(".hanzod.staging");
+        std::fs::write(&staged, new_bin).unwrap();
+        atomic_swap_binary(&staged, &dest, true).unwrap();
+
+        let marker = PendingUpgradeMarker {
+            plan_id: "upg-rb-1".into(),
+            target_version: "0.6.25".into(),
+            target_sha256: sha256_hex(new_bin),
+            previous_sha256: sha256_hex(old_bin),
+            swapped_at_ms: now_timestamp_ms(),
+            boot_attempts: 0,
+        };
+        write_pending_upgrade_marker(&dest, &marker).unwrap();
+
+        // Boot 1: begins verification (increments boot_attempts to 1).
+        match begin_post_reload_check(&dest) {
+            PostReloadBootAction::Verify(m) => assert_eq!(m.boot_attempts, 1),
+            other => panic!("expected Verify on first boot, got {other:?}"),
+        }
+
+        // Simulate crash before confirm_post_reload_healthy -> Boot 2 auto-rollbacks!
+        match begin_post_reload_check(&dest) {
+            PostReloadBootAction::RolledBack { marker: m, reason } => {
+                assert_eq!(m.plan_id, "upg-rb-1");
+                assert!(reason.contains("failed to reach ready"));
+            }
+            other => panic!("expected RolledBack on crash-loop boot, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), old_bin);
+        assert!(read_pending_upgrade_marker(&dest).is_none());
+
+        // Healthy boot flow: swap again, Verify, confirm_post_reload_healthy -> next boot is None!
+        let staged2 = dir.path().join(".hanzod.staging2");
+        std::fs::write(&staged2, new_bin).unwrap();
+        atomic_swap_binary(&staged2, &dest, true).unwrap();
+        write_pending_upgrade_marker(&dest, &marker).unwrap();
+        assert!(matches!(
+            begin_post_reload_check(&dest),
+            PostReloadBootAction::Verify(_)
+        ));
+        confirm_post_reload_healthy(&dest);
+        assert_eq!(begin_post_reload_check(&dest), PostReloadBootAction::None);
+        assert_eq!(std::fs::read(&dest).unwrap(), new_bin);
     }
 }

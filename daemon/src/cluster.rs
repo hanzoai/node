@@ -108,6 +108,12 @@ impl ClusterCore {
         *self.ha.lock().unwrap_or_else(|e| e.into_inner()) = Some(ha);
     }
 
+    /// Expose the managed [`SystemVm`] supervisor so the HA rolling-upgrade coordinator
+    /// can inspect VM readiness and coordinate single-node `hanzo-vm` upgrades.
+    pub fn system_vm(&self) -> Arc<SystemVm> {
+        Arc::clone(&self.system_vm)
+    }
+
     /// Configure whether daemon shutdown (`SIGTERM`/`SIGINT`) terminates running
     /// `SystemVm` instances (`true` only for explicit `hanzod --stop-vms` / full node
     /// shutdown; default `false` keeps `k3s-node` alive across `hanzod` live-reloads).

@@ -472,6 +472,10 @@ fn main() -> ExitCode {
         CliAction::HaServe => {
             // Standalone HA-only runner: Pure-PQ Quasar ZAP consensus (:9999).
             // No engine supervisors, mesh, tray, or chain; ideal for dedicated voters and shadow runs.
+            let pending_upgrade = match check_post_reload_boot(&args) {
+                Ok(p) => p,
+                Err(code) => return code,
+            };
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -482,9 +486,12 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            return match rt.block_on(ha_serve_only()) {
+            return match rt.block_on(ha_serve_only(pending_upgrade.clone())) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
+                    if let Some((ref exe, ref marker)) = pending_upgrade {
+                        trigger_startup_rollback(exe, marker, &args, &format!("ha-serve startup failed: {e}"));
+                    }
                     eprintln!("hanzod ha-serve: {e}");
                     ExitCode::from(1)
                 }
@@ -497,6 +504,33 @@ fn main() -> ExitCode {
             return ExitCode::from(service::run_uninstall(&rest) as u8);
         }
         CliAction::Status => {
+            #[cfg(unix)]
+            {
+                let sock = paths::socket();
+                if sock.exists() {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        let req = zap::Request {
+                            method: "GET".into(),
+                            target: "/v1/node".into(),
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        };
+                        if let Ok(resp) = rt.block_on(socket::local_zap_call_at(
+                            &sock,
+                            &req,
+                            std::time::Duration::from_secs(2),
+                        )) {
+                            if resp.status < 400 {
+                                println!("{}", String::from_utf8_lossy(&resp.body));
+                                return ExitCode::SUCCESS;
+                            }
+                        }
+                    }
+                }
+            }
             let addr = paths::resolve_http_addr(&config());
             match ureq::get(&format!("http://{addr}/v1/node"))
                 .timeout(std::time::Duration::from_secs(2))
@@ -514,6 +548,11 @@ fn main() -> ExitCode {
         }
         CliAction::RunDaemon | CliAction::RunDaemonStopVms => {}
     }
+
+    let pending_upgrade = match check_post_reload_boot(&args) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
 
     let stop_vms = matches!(action, CliAction::RunDaemonStopVms)
         || matches!(
@@ -536,13 +575,74 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("runtime");
-    let res = rt.block_on(run(stop_vms));
+    let res = rt.block_on(run(stop_vms, pending_upgrade.clone()));
     rt.shutdown_timeout(std::time::Duration::from_secs(3));
     if let Err(e) = res {
+        if let Some((ref exe, ref marker)) = pending_upgrade {
+            trigger_startup_rollback(exe, marker, &args, &format!("startup failed: {e}"));
+        }
         eprintln!("hanzod: {e}");
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+/// Evaluate `.hanzo-rollback/hanzod.pending.json` on startup so a newly upgraded
+/// binary that crash-looped before reporting ready is automatically restored.
+fn check_post_reload_boot(
+    args: &[String],
+) -> Result<Option<(std::path::PathBuf, ha::upgrade::PendingUpgradeMarker)>, ExitCode> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Ok(None);
+    };
+    match ha::upgrade::begin_post_reload_check(&exe) {
+        ha::upgrade::PostReloadBootAction::None => Ok(None),
+        ha::upgrade::PostReloadBootAction::Verify(marker) => Ok(Some((exe, marker))),
+        ha::upgrade::PostReloadBootAction::RolledBack { marker, reason } => {
+            eprintln!(
+                "hanzod upgrade: rolled back {} ({}) to previous binary: {reason}",
+                marker.target_version, marker.plan_id
+            );
+            if std::env::var_os("INVOCATION_ID").is_none() {
+                let _ = proc::bg_std_cmd(&exe).args(args).spawn();
+            }
+            Err(ExitCode::from(1))
+        }
+        ha::upgrade::PostReloadBootAction::RollbackFailed { marker, error } => {
+            eprintln!(
+                "hanzod upgrade: rollback for {} ({}) failed: {error}",
+                marker.target_version, marker.plan_id
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn trigger_startup_rollback(
+    exe: &std::path::Path,
+    marker: &ha::upgrade::PendingUpgradeMarker,
+    args: &[String],
+    reason: &str,
+) {
+    match ha::upgrade::rollback_pending_upgrade(exe, reason) {
+        Ok(backup) => {
+            eprintln!(
+                "hanzod upgrade: rolled back {} ({}) from {} after {reason}",
+                marker.target_version,
+                marker.plan_id,
+                backup.display()
+            );
+            if std::env::var_os("INVOCATION_ID").is_none() {
+                let _ = proc::bg_std_cmd(exe).args(args).spawn();
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "hanzod upgrade: failed to rollback {} ({}) after {reason}: {e}",
+                marker.target_version, marker.plan_id
+            );
+        }
+    }
 }
 
 /// Cap Tokio async workers for minimum idle CPU/RAM footprint across small and large hosts.
@@ -623,7 +723,9 @@ async fn queue_worker() -> std::io::Result<()> {
     Ok(())
 }
 
-async fn ha_serve_only() -> std::io::Result<()> {
+async fn ha_serve_only(
+    pending_upgrade: Option<(std::path::PathBuf, ha::upgrade::PendingUpgradeMarker)>,
+) -> std::io::Result<()> {
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
     let ha_hooks = ha::hooks::spawn_from_env(&|k| std::env::var(k).ok())
         .await
@@ -662,6 +764,10 @@ async fn ha_serve_only() -> std::io::Result<()> {
         ));
     }
     let _sup = ha_sub.spawn_supervisor();
+    if let Some((exe, _marker)) = pending_upgrade {
+        ha::upgrade::confirm_post_reload_healthy(&exe);
+        ha_sub.notify_upgrade_coordinator();
+    }
     #[cfg(unix)]
     {
         let mut term = signal(SignalKind::terminate())?;
@@ -685,7 +791,10 @@ async fn ha_serve_only() -> std::io::Result<()> {
     Ok(())
 }
 
-async fn run(stop_vms: bool) -> std::io::Result<()> {
+async fn run(
+    stop_vms: bool,
+    pending_upgrade: Option<(std::path::PathBuf, ha::upgrade::PendingUpgradeMarker)>,
+) -> std::io::Result<()> {
     let sock = socket::bind().await?;
     let pins = Arc::new(pins::Pins::load(&paths::data().join("pins.json")));
     let ledger = Arc::new(ledger::Ledger::open(paths::data().join("ledger")));
@@ -738,6 +847,7 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
     engine.attach_ha(ha_sub.clone());
     let cluster_core = cluster::ClusterCore::new(ledger.clone(), upstream.clone());
     cluster_core.attach_ha(ha_sub.clone());
+    ha_sub.attach_system_vm(cluster_core.system_vm());
     cluster_core.set_stop_vms_on_shutdown(stop_vms);
     let coding_core = coding::CodingCore::new(dev_sub.clone(), ledger.clone());
     let lifecycle_sub = Arc::new(lifecycle::Lifecycle::new(
@@ -1017,6 +1127,16 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
         });
     }
 
+    let upgrade_watchdog = pending_upgrade.map(|(exe, marker)| {
+        let http_addr = http.clone();
+        let ha_w = ha_sub.clone();
+        let cluster_w = cluster_core.clone();
+        let ledger_w = ledger.clone();
+        tokio::spawn(async move {
+            verify_post_reload_or_rollback(exe, marker, http_addr, ha_w, cluster_w, ledger_w).await;
+        })
+    });
+
     let mut interrupted = false;
     #[cfg(unix)]
     {
@@ -1031,6 +1151,9 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
     {
         let _ = tokio::signal::ctrl_c().await;
         interrupted = true;
+    }
+    if let Some(wd) = upgrade_watchdog {
+        wd.abort();
     }
     if !interrupted {
         tasks_worker.leave();
@@ -1086,6 +1209,98 @@ async fn run(stop_vms: bool) -> std::io::Result<()> {
     }
     let _ = std::fs::remove_file(pidfile);
     Ok(())
+}
+
+/// Post-reload readiness watchdog: verifies local UDS ZAP (`/v1/node`), HA quorum
+/// (when HA is enabled), and active `SystemVm` readiness within 45 seconds.
+/// Clears the pending marker on success or atomically restores `.hanzo-rollback/`
+/// and reloads on timeout.
+async fn verify_post_reload_or_rollback(
+    exe: std::path::PathBuf,
+    marker: ha::upgrade::PendingUpgradeMarker,
+    http_addr: String,
+    ha_sub: Arc<ha::Ha>,
+    cluster_core: Arc<cluster::ClusterCore>,
+    ledger: Arc<ledger::Ledger>,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    let mut last_reason = String::from("readiness check did not complete");
+    loop {
+        let local_ok = probe_local_node_ready(&http_addr).await;
+        let ha_ok = ha_sub.is_disabled() || (ha_sub.is_native_running() && ha_sub.has_quorum());
+        let sys_vm = cluster_core.system_vm();
+        let vm_ok = !(sys_vm.is_enabled() && sys_vm.is_active()) || cluster_core.is_ready();
+
+        if local_ok && ha_ok && vm_ok {
+            ha::upgrade::confirm_post_reload_healthy(&exe);
+            ledger.record(
+                "hanzod",
+                "ha.upgrade.verified",
+                &format!("plan={} version={}", marker.plan_id, marker.target_version),
+            );
+            ha_sub.notify_upgrade_coordinator();
+            return;
+        }
+        last_reason = format!("local_ok={local_ok} ha_ok={ha_ok} vm_ok={vm_ok}");
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    match ha::upgrade::rollback_pending_upgrade(&exe, &last_reason) {
+        Ok(backup) => {
+            eprintln!(
+                "hanzod upgrade: post-reload readiness failed ({last_reason}); restored {} from {} and reloading",
+                exe.display(),
+                backup.display()
+            );
+            ledger.record(
+                "hanzod",
+                "ha.upgrade.rollback",
+                &format!(
+                    "plan={} version={} reason={last_reason}",
+                    marker.plan_id, marker.target_version
+                ),
+            );
+            let _ = sync::schedule_self_reload();
+        }
+        Err(e) => {
+            eprintln!(
+                "hanzod upgrade: post-reload readiness failed ({last_reason}) and rollback failed: {e}"
+            );
+        }
+    }
+}
+
+/// Probe local daemon health preferring local UDS ZAP (`paths::socket()`, `0600`)
+/// before falling back to loopback HTTP (`http://<http_addr>/v1/node`).
+async fn probe_local_node_ready(http_addr: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let req = zap::Request {
+            method: "GET".into(),
+            target: "/v1/node".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        if let Ok(resp) =
+            socket::local_zap_call(&req, std::time::Duration::from_secs(2)).await
+        {
+            if resp.status < 400 {
+                return true;
+            }
+        }
+    }
+    let url = format!("http://{http_addr}/v1/node");
+    tokio::task::spawn_blocking(move || {
+        ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(2))
+            .call()
+            .is_ok_and(|r| r.status() < 400)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[cfg(test)]

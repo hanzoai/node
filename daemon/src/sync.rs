@@ -1144,7 +1144,7 @@ impl Subsystem for SyncSub {
     }
 }
 
-fn default_bin_dir() -> PathBuf {
+pub(crate) fn default_bin_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             return parent.to_path_buf();
@@ -1153,7 +1153,7 @@ fn default_bin_dir() -> PathBuf {
     paths::bin()
 }
 
-fn component_bin_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn component_bin_path(dir: &Path, name: &str) -> PathBuf {
     let exe = if cfg!(windows) && !name.ends_with(".exe") {
         format!("{name}.exe")
     } else {
@@ -1481,6 +1481,46 @@ pub fn atomic_swap_binary(
             Ok(None)
         }
     }
+}
+
+/// Atomically restore `dest` from its hidden rollback snapshot
+/// (`.hanzo-rollback/<name>.prev`) with zero `ENOENT` window.
+pub fn restore_rollback_binary(dest: &Path) -> Result<PathBuf, String> {
+    let backup = rollback_path_for(dest);
+    let meta = std::fs::metadata(&backup)
+        .map_err(|e| format!("rollback snapshot {} unavailable: {e}", backup.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!(
+            "rollback snapshot {} is missing or empty",
+            backup.display()
+        ));
+    }
+    let staged = staging_path_for(dest);
+    let _ = std::fs::remove_file(&staged);
+    #[cfg(unix)]
+    {
+        if std::fs::hard_link(&backup, &staged).is_err() {
+            std::fs::copy(&backup, &staged)
+                .map_err(|e| format!("copying rollback {}: {e}", backup.display()))?;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", staged.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::copy(&backup, &staged)
+            .map_err(|e| format!("copying rollback {}: {e}", backup.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&staged, dest) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!(
+            "restoring {} from {}: {e}",
+            dest.display(),
+            backup.display()
+        ));
+    }
+    Ok(backup)
 }
 
 /// Download `artifact.url` to a hidden same-FS staging file, verify its SHA-256
@@ -2283,6 +2323,11 @@ pub(crate) mod tests {
             .filter(|n| !n.starts_with('.'))
             .collect();
         assert_eq!(visible, vec!["hanzod".to_string()]);
+
+        // Atomic rollback restores the previous binary cleanly with zero visible clutter.
+        let restored = restore_rollback_binary(&dest).unwrap();
+        assert_eq!(restored, backup);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"#!/bin/sh\necho old\n");
     }
 
     #[test]
