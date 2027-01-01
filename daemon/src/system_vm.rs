@@ -393,7 +393,13 @@ impl SystemVmConfig {
         #[cfg(not(target_os = "linux"))]
         let auto_linux_vm = false;
 
-        let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
+        // The store's members are in `hanzod.json` as often as in the environment.
+        let store = stdio::store(&crate::ha::HaConfig::load());
+        let mut cfg = Self::from_lookup(|k| match (k, &store) {
+            ("HANZO_HA_PEERS", Some((peers, _))) => Some(peers.clone()),
+            ("HANZO_HA_QUASAR_ZAP_PORT", Some((_, port))) => Some(port.clone()),
+            _ => std::env::var(k).ok(),
+        });
         if !explicit_disable
             && (cfg.enabled || cfg.has_explicit_config() || has_sizing_override || auto_linux_vm)
         {

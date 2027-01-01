@@ -125,9 +125,11 @@ reached and the rule already says how many are enough.
 ## Building
 
     cargo build --release
-    cargo test --release
+    cargo test --profile ci
 
 Both clean, no warnings.
+
+No CI job may run past 15 minutes. Tests use the `ci` profile: optimized as a release, linked without LTO.
 
 ## Conventions
 
@@ -505,6 +507,41 @@ exits), a resident model hanzod wants is started at once (`engine/holders.rs`). 
 `/v1/ha/public-state`, the engine's own); none waits on a local cloud host or its pin (`daemon::read_door`).
 
 CLI: `hanzo model status|load|unload|swap --version V --checkpoint DIR --sha256 H --drain S --wait-memory S`.
+
+### hanzod restarts, the engine does not (`daemon/src/engine/resident.rs`)
+
+SIGTERM (a restart or an upgrade) leaves the serving engine running; the next hanzod takes the same process back,
+with the binary, model and port it had, whatever version hanzod itself now is. SIGINT (Ctrl-C) stops both. An engine
+still loading at SIGTERM is stopped. If hanzod is killed outright the engine also runs on.
+
+The unit must say `KillMode=process`, or systemd kills the engine with hanzod whatever hanzod does. The engine has no
+parent-death signal, and writes to `<data>/engine/engine-<port>.log` (0600, emptied at 64 MiB), not to a pipe.
+`<data>/engine/resident.json` names it by boot id, pid and start time, and all three must match, so a pid used again
+is neither taken nor signalled. A recorded engine that never served, or does not answer in 30 s, is stopped and
+started again. `POST /v1/ai/unload` and `swap` treat an engine taken back as any other.
+Host services (`hanzo-kv`, `hanzo-sql` and the rest of `lifecycle/host_service.rs`) and applications with a command are
+kept the same way (`proc/held.rs`); their names are in `<logs>/services` and `<logs>/apps`.
+So is each declared `engines[]` entry, in `<data>/engine/managed`: the next hanzod takes it back while its entry is
+unchanged, and stops one that is declared no more.
+
+### A queue job does not stop with hanzod (`daemon/src/tasks_worker/resume.rs`, `research/keep.rs`)
+
+On SIGTERM the command of a running `hanzod.run`, `research.bench`, `research.tick` or `fn.run` job runs on. The next
+hanzod beats its lease at once, holds its slot, GPU lock and memory again, reads its output and exit code, and reports
+the result. A lease runs 60 s from its last beat unless the job names a `heartbeatTimeout`: hanzod back later than that
+finds the job may be another worker's, and stops the command when a beat is refused. SIGINT stops the jobs. Other job types end
+with hanzod.
+
+A command writes `out`, `err` and then `code` in `<data>/research/running/<run id>`; its claim, lease token included,
+is `<data>/research/claims/<run id>.json` (0600). Both go when the job ends. A command that ended with neither a process nor a
+`code` (a reboot, a kill) is saved as `interrupted`, and the queue offers the job again when the lease runs out.
+
+### The store does not stop with one hanzod
+
+Two of three members keep the quorum, so while one hanzod restarts its clients use the others. hanzod gives the
+cluster VM it starts every member of `ha.peers` as `K3S_DATASTORE_ENDPOINT`, this host's first (`system_vm/stdio.rs`
+`store`); k3s moves to the next on a broken connection. A boot script must pass that variable on to
+`--datastore-endpoint`: one that names a single address stops its node with that hanzod.
 
 ## Reading the cluster (`daemon/src/cluster/read.rs`)
 

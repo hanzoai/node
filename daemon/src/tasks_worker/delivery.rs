@@ -5,7 +5,7 @@
 
 use super::{rfc3339_now, ENGINE_API, JOBS_NS};
 use crate::capacity::Capacity;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ pub(super) fn sse_data_matches_job_namespace(raw: &str) -> bool {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct ClaimedActivity {
     pub(super) execution: ExecutionRef,
     pub(super) r#type: TypeRef,
@@ -57,7 +57,7 @@ pub(super) struct ClaimedActivity {
     pub(super) vouched: Option<Vouched>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Vouched {
     #[serde(default)]
     pub(super) submitter: String,
@@ -109,7 +109,7 @@ impl ClaimedActivity {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct ExecutionRef {
     #[serde(rename = "workflowId")]
     pub(super) workflow_id: String,
@@ -117,7 +117,7 @@ pub(super) struct ExecutionRef {
     pub(super) run_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct TypeRef {
     pub(super) name: String,
 }

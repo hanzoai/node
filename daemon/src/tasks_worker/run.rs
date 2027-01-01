@@ -60,6 +60,7 @@ impl TasksWorker {
     }
 
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
+        let claim = self.note(&job);
         let token = job.token.clone();
         let mut keeper = job.keeper;
         let lease = keeper.lease().clone();
@@ -245,6 +246,9 @@ impl TasksWorker {
                 "hanzod tasks_worker: terminal result delivery failed (leaving lease recoverable): {e}"
             );
             return Err(e);
+        }
+        if let Some(claim) = &claim {
+            claim.done();
         }
         if succeeded {
             self.metrics.jobs_completed.fetch_add(1, Ordering::Relaxed);

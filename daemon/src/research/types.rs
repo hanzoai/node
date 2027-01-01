@@ -178,6 +178,10 @@ pub struct ExecuteResearchReq {
     /// The commit the command runs on, set by the task worker.
     #[serde(skip)]
     pub checkout: Option<super::checkout::Checkout>,
+    /// The command outlives hanzod, and the same request made of the next one follows it.
+    /// Set by the task worker.
+    #[serde(skip)]
+    pub lasting: bool,
 }
 
 /// The most of a transcript's end carried with a result.

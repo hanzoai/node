@@ -915,6 +915,27 @@ fn k3s_heap_bounds_and_leader_election_hardening_in_effective_boot_cmd() {
 }
 
 #[test]
+fn the_guest_is_given_the_members_hanzod_json_lists_its_own_hosts_first() {
+    let file = json!({ "ha": {
+        "node_id": "evo",
+        "quasar_zap_listen": "0.0.0.0:9182",
+        "peers": "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380",
+    }});
+    let none = Default::default();
+    let (peers, port) = stdio::store(&crate::ha::HaConfig::from_sources(&file, &none)).unwrap();
+    assert_eq!(
+        stdio::resolve_ha_quasar_endpoints(&peers, port.parse().unwrap()),
+        [
+            "zap+pq://192.0.2.57:9182",
+            "zap+pq://192.0.2.19:9182",
+            "zap+pq://192.0.2.235:9182",
+        ]
+    );
+    let alone = crate::ha::HaConfig::from_sources(&json!({}), &none);
+    assert!(stdio::store(&alone).is_none());
+}
+
+#[test]
 fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio() {
     let cfg = SystemVmConfig::from_lookup(lookup_map(&[
         ("HANZO_K3S_VM", "1"),

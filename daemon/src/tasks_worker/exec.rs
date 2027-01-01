@@ -246,6 +246,7 @@ impl TasksWorker {
                         Gpu::None
                     },
                     checkout,
+                    lasting: true,
                 };
                 let _own = Own::hold(&self.own_research);
                 let mut run = self
