@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
 # Zero-privilege Linux host provisioning for empty nodes only.
-# Run interactively with: sudo bash lockdown-linux-host.sh
+# Run once from an initial bare-metal provisioning shell (zero `sudo` at runtime;
+# never invoked by `hanzod`).
 #
 # Guarantees after cutover:
-#   - Exactly 1 system service runs: /etc/systemd/system/hanzo.service
+#   - Only `hanzod` runs on the host: /etc/systemd/system/hanzo.service as user `hanzo`
+#   - Never separate `hanzo-nic` or `hanzo-vm-runtime` root services
 #   - Zero --user services for hanzo, zt, git-dial, or standalone engines/VMs
 #   - Runs as unprivileged OS user `hanzo` jailed in /home/hanzo (0 Linux capabilities,
 #     NoNewPrivileges, ProtectHome=tmpfs, ProtectSystem=strict, ProtectProc=invisible,
 #     RestrictNamespaces=true, seccomp @system-service, DevicePolicy=closed)
 #   - New storage uses /var/lib/hanzo and /etc/hanzo. Existing trees are preserved.
 #   - Human home /home/$HUMAN locked to 0700; zero /home/$HUMAN symlinks in /usr/local/bin
-#   - Zero sudoers access ever needed or granted to `hanzo`
+#   - Zero `sudo` at runtime; zero sudoers access ever needed or granted to `hanzo`
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
-  echo "Run with sudo: sudo bash $0" >&2
+  echo "This one-time host provisioning script must be run from an initial root provisioning shell (never via hanzod)." >&2
   exit 1
 fi
 
-HUMAN="${SUDO_USER:-z}"
+HUMAN="${HANZO_HUMAN_USER:-${LOGNAME:-}}"
+if [[ -z "$HUMAN" || "$HUMAN" == "root" || "$HUMAN" == "hanzo" ]]; then
+  HUMAN="$(awk -F: '$3 >= 1000 && $3 < 65534 && $1 != "hanzo" && $1 != "nobody" {print $1; exit}' /etc/passwd)"
+fi
+if [[ -z "$HUMAN" ]]; then
+  echo "Set HANZO_HUMAN_USER=<operator-user> to identify the operator account to migrate." >&2
+  exit 1
+fi
 HUMAN_HOME="$(getent passwd "$HUMAN" | cut -d: -f6)"
 HUMAN_UID="$(id -u "$HUMAN")"
 HOST="$(hostname -s)"
@@ -72,6 +81,7 @@ echo "=== 4. Remove dead/legacy root unit files (preserving kernel nftables guar
 for dead in \
   dvenue.service egress.service grid.service grid.service.lan \
   hanzo-cloud.service hanzo-cloud.service.bak hanzo-id.service \
+  hanzo-nic.service hanzo-vm-runtime.service \
   hanzo-evo-route.service hanzo-link-guard.service hanzo-link-host.service hanzo-link-route.service \
   hanzo-s3-filer.service hanzo-s3-gateway.service hanzo-s3-master.service hanzo-s3-volume.service \
   hanzod.service luxd.service winvm-dm.service lux-archive-import@.service \
@@ -97,7 +107,7 @@ echo "=== 5. Stop ALL user-level hanzo / standalone services cleanly ==="
 for u in \
   hanzo.service hanzo-zt-host.service hanzo-git-dial.service hanzo-vm-k3s.service \
   evo-tb-v4-resume.service zen7-evo-parallel.service zen8-sei-arm-a-vs-b-v2.service; do
-  sudo -u "$HUMAN" XDG_RUNTIME_DIR="/run/user/$HUMAN_UID" \
+  runuser -u "$HUMAN" -- env XDG_RUNTIME_DIR="/run/user/$HUMAN_UID" \
     systemctl --user disable --now "$u" 2>/dev/null || true
 done
 
@@ -286,7 +296,7 @@ rm -rf \
   "$HUMAN_HOME/.config/systemd/user/hanzo-git-dial.service" \
   "$HUMAN_HOME/.config/systemd/user/hanzo-vm-k3s.service" \
   "$HUMAN_HOME/.config/systemd/user/hanzo-vm-k3s.service.d"
-sudo -u "$HUMAN" XDG_RUNTIME_DIR="/run/user/$HUMAN_UID" systemctl --user daemon-reload || true
+runuser -u "$HUMAN" -- env XDG_RUNTIME_DIR="/run/user/$HUMAN_UID" systemctl --user daemon-reload || true
 
 systemctl daemon-reload
 systemctl enable --now hanzo.service
@@ -296,4 +306,4 @@ systemctl status hanzo.service --no-pager -l | head -n 22
 systemctl show -p User,Group,CapabilityBoundingSet,AmbientCapabilities,NoNewPrivileges,ProtectHome,ProtectSystem,ProtectProc,RestrictNamespaces,DevicePolicy hanzo.service
 systemd-analyze security hanzo.service | tail -n 5
 echo "=== Proof: hanzo user cannot read $HUMAN_HOME ==="
-sudo -u hanzo ls "$HUMAN_HOME" 2>&1 || true
+runuser -u hanzo -- ls "$HUMAN_HOME" 2>&1 || true

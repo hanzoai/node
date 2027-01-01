@@ -538,40 +538,10 @@ impl LifecycleExecutor for SystemExecutor {
                 });
             }
 
-            #[cfg(unix)]
-            let is_root = unsafe { libc::geteuid() == 0 };
-            #[cfg(not(unix))]
-            let is_root = false;
-
-            if runtime.backend == "native-linux" && is_root {
-                if let Some(k3s_bin) = Self::find_host_bin("k3s") {
-                    if proc::owned_by_us_alone(&k3s_bin).is_ok() {
-                        let k3s_dir = crate::paths::data().join("k3s");
-                        let _ = std::fs::create_dir_all(&k3s_dir);
-                        if let Some(parent) = self.paths.kubeconfig_file.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = proc::bg_tokio_cmd(&k3s_bin)
-                            .args([
-                                "server",
-                                "--data-dir",
-                                &k3s_dir.display().to_string(),
-                                "--write-kubeconfig",
-                                &self.paths.kubeconfig_file.display().to_string(),
-                                "--https-listen-port",
-                                "6443",
-                            ])
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .spawn();
-                    }
-                }
-            }
-
-            let recheck = self.paths.inspect_external();
-            let containerd_up = Self::containerd_socket_present() || recheck.k3s_tcp_reachable;
-            let k3s_ready = recheck.k3s_tcp_reachable && recheck.kubeconfig_exists;
+            // hanzod runs exclusively as unprivileged user `hanzo` and never spawns host k3s;
+            // k3s runs exclusively inside `hanzo-vm`.
+            let containerd_up = Self::containerd_socket_present() || ext.k3s_tcp_reachable;
+            let k3s_ready = ext.k3s_tcp_reachable && ext.kubeconfig_exists;
 
             Ok(BootOutcome {
                 actual: if k3s_ready || containerd_up {
@@ -581,7 +551,7 @@ impl LifecycleExecutor for SystemExecutor {
                 },
                 components: RuntimeComponents {
                     vm: if runtime.backend == "managed-vm" {
-                        if recheck.vm_alive {
+                        if ext.vm_alive {
                             "running".to_string()
                         } else {
                             "stopped".to_string()

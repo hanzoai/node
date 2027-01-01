@@ -192,7 +192,9 @@ fn systemd_quote_arg(arg: &str) -> String {
 pub fn render_linux_vm_systemd_unit(cfg: &LinuxVmUnitConfig) -> String {
     let home_str = cfg.home.display();
     let path_env = if cfg.system {
-        "/usr/local/bin:/usr/bin:/bin".to_string()
+        format!(
+            "{LINUX_SERVICE_HOME}/.hanzo/bin:{LINUX_SERVICE_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+        )
     } else {
         format!(
             "{home_str}/.hanzo/bin:{home_str}/.local/bin:{home_str}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
@@ -202,6 +204,26 @@ pub fn render_linux_vm_systemd_unit(cfg: &LinuxVmUnitConfig) -> String {
         "multi-user.target"
     } else {
         "default.target"
+    };
+    let sandbox_block = if cfg.system {
+        format!(
+            "User={LINUX_SERVICE_USER}\n\
+Group={LINUX_SERVICE_USER}\n\
+SupplementaryGroups=kvm render video\n\
+WorkingDirectory={LINUX_SERVICE_HOME}\n\
+Environment=\"HOME={LINUX_SERVICE_HOME}\"\n\
+UMask=0027\n\
+CapabilityBoundingSet=\n\
+AmbientCapabilities=\n\
+NoNewPrivileges=true\n\
+PrivateTmp=true\n\
+ProtectSystem=strict\n\
+ProtectHome=tmpfs\n\
+BindPaths={LINUX_SERVICE_HOME}\n\
+InaccessiblePaths=/root /boot\n"
+        )
+    } else {
+        String::new()
     };
     let mut exec_parts = vec![systemd_quote_arg(&cfg.vm_exe.display().to_string())];
     for a in &cfg.args {
@@ -222,6 +244,7 @@ Wants=network-online.target\n\
 [Service]\n\
 Type=simple\n\
 KillMode=mixed\n\
+{sandbox_block}\
 Environment=\"PATH={path_env}\"\n\
 {env_file_line}\
 ExecStart={exec_start}\n\
@@ -510,8 +533,15 @@ fn ensure_linux_service_user() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, String> {
+/// Validates that Linux service installation never targets `root` or `/root`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn validate_linux_install_paths(exe: &Path, home: &Path, system: bool) -> Result<(), String> {
+    if exe == Path::new("/root") || exe.starts_with("/root") {
+        return Err(format!(
+            "refusing install for binary under /root ({}); copy hanzod to /usr/local/bin/hanzod or {LINUX_SERVICE_HOME}/.local/bin/hanzod first",
+            exe.display()
+        ));
+    }
     if system {
         let exe_s = exe.display().to_string();
         if exe_s.starts_with("/home/") && !exe_s.starts_with(&format!("{LINUX_SERVICE_HOME}/")) {
@@ -519,6 +549,25 @@ fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, Str
                 "refusing system install for binary inside human home directory ({exe_s}); copy hanzod to /usr/local/bin/hanzod or {LINUX_SERVICE_HOME}/.local/bin/hanzod first"
             ));
         }
+    } else if home == Path::new("/root") || home.starts_with("/root") {
+        return Err(
+            "refusing user-service install for /root; hanzod must run as unprivileged user hanzo"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, String> {
+    validate_linux_install_paths(exe, home, system)?;
+    if !system && unsafe { libc::geteuid() } == 0 {
+        return Err(
+            "refusing user-service install as root; run as unprivileged user hanzo or pass --system to install the jailed hanzo.service"
+                .into(),
+        );
+    }
+    if system {
         ensure_linux_service_user()?;
     }
     let unit_dir = if system {
@@ -651,6 +700,22 @@ fn ensure_macos_service_user() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn install_platform(exe: &Path, home: &Path, system: bool) -> Result<String, String> {
+    if exe.starts_with("/var/root") || exe.starts_with("/root") {
+        return Err(format!(
+            "refusing install for binary under root home ({}); copy hanzod to /usr/local/bin/hanzod or {MACOS_SERVICE_HOME}/.local/bin/hanzod first",
+            exe.display()
+        ));
+    }
+    if !system
+        && (home.starts_with("/var/root")
+            || home.starts_with("/root")
+            || unsafe { libc::geteuid() } == 0)
+    {
+        return Err(
+            "refusing user-service install as root; run as unprivileged user hanzo or pass --system to install the jailed LaunchDaemon"
+                .into(),
+        );
+    }
     if system {
         let exe_s = exe.display().to_string();
         if exe_s.starts_with("/Users/") && !exe_s.starts_with(&format!("{MACOS_SERVICE_HOME}/")) {
@@ -895,8 +960,54 @@ mod tests {
         sys_cfg.args = vec!["run".into(), "--mount".into(), "/data/k3s with space:/var/lib/hanzo/k3s:rw".into()];
         let sys_u = render_linux_vm_systemd_unit(&sys_cfg);
         assert!(sys_u.contains("WantedBy=multi-user.target"));
+        assert!(sys_u.contains("User=hanzo"));
+        assert!(sys_u.contains("Group=hanzo"));
+        assert!(sys_u.contains("NoNewPrivileges=true"));
+        assert!(sys_u.contains("CapabilityBoundingSet=\n"));
+        assert!(sys_u.contains("InaccessiblePaths=/root /boot"));
+        assert!(!sys_u.contains("HOME=/root"));
         assert!(!sys_u.contains("EnvironmentFile="));
         assert!(sys_u.contains("\"/data/k3s with space:/var/lib/hanzo/k3s:rw\""));
+    }
+
+    #[test]
+    fn linux_install_rejects_root_paths() {
+        assert!(validate_linux_install_paths(
+            Path::new("/root/.local/bin/hanzod"),
+            Path::new("/home/hanzo"),
+            true,
+        )
+        .is_err());
+        assert!(validate_linux_install_paths(
+            Path::new("/root/.local/bin/hanzod"),
+            Path::new("/home/hanzo"),
+            false,
+        )
+        .is_err());
+        assert!(validate_linux_install_paths(
+            Path::new("/usr/local/bin/hanzod"),
+            Path::new("/root"),
+            false,
+        )
+        .is_err());
+        assert!(validate_linux_install_paths(
+            Path::new("/home/alice/.local/bin/hanzod"),
+            Path::new("/home/hanzo"),
+            true,
+        )
+        .is_err());
+        assert!(validate_linux_install_paths(
+            Path::new("/usr/local/bin/hanzod"),
+            Path::new("/home/hanzo"),
+            true,
+        )
+        .is_ok());
+        assert!(validate_linux_install_paths(
+            Path::new("/home/hanzo/.local/bin/hanzod"),
+            Path::new("/home/hanzo"),
+            false,
+        )
+        .is_ok());
     }
 
     #[test]

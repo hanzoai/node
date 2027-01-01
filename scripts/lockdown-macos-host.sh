@@ -1,22 +1,29 @@
 #!/usr/bin/env bash
 # Unified zero-privilege macOS host lockdown for Hanzo lab Macs (isis, ra).
-# Run interactively with: sudo bash lockdown-macos-host.sh
+# Run once from an initial provisioning shell (zero `sudo` at runtime; never
+# invoked by `hanzod`).
 #
 # Guarantees after cutover:
-#   - Exactly 1 system LaunchDaemon runs: /Library/LaunchDaemons/ai.hanzo.hanzod.plist
+#   - Only `hanzod` runs on the host: /Library/LaunchDaemons/ai.hanzo.hanzod.plist as user `hanzo`
+#   - Never separate `hanzo-nic` or `hanzo-vm-runtime` root services
 #   - Zero user LaunchAgents (~/Library/LaunchAgents/ai.hanzo.*)
 #   - Runs as dedicated unprivileged OS user `hanzo` jailed in /Users/hanzo
 #     (UserShell=/usr/bin/false, IsHidden=1, Umask=0027, zero admin/wheel/sudo)
 #   - Human home /Users/$HUMAN locked to 0700 (kernel-enforced EACCES for `hanzo`)
 #   - Zero /Users/$HUMAN symlinks in /usr/local/bin
+#   - Zero `sudo` at runtime
 set -euo pipefail
 
 if [[ $EUID -ne 0 ]]; then
-  echo "Run with sudo: sudo bash $0" >&2
+  echo "This one-time host provisioning script must be run from an initial root provisioning shell (never via hanzod)." >&2
   exit 1
 fi
 
-HUMAN="${SUDO_USER:-$(stat -f%Su /dev/console)}"
+HUMAN="${HANZO_HUMAN_USER:-$(stat -f%Su /dev/console)}"
+if [[ -z "$HUMAN" || "$HUMAN" == "root" || "$HUMAN" == "hanzo" ]]; then
+  echo "Set HANZO_HUMAN_USER=<operator-user> to identify the operator account to migrate." >&2
+  exit 1
+fi
 HUMAN_HOME="/Users/$HUMAN"
 HUMAN_UID="$(id -u "$HUMAN")"
 HOST="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
@@ -151,4 +158,4 @@ echo "=== 6. Verify jailed LaunchDaemon ==="
 sleep 2
 ps -eo user,group,pid,ppid,comm,args | grep -E "hanzod|hanzo-engine" | grep -v grep || true
 echo "=== Proof: hanzo user cannot read $HUMAN_HOME ==="
-sudo -u hanzo ls "$HUMAN_HOME" 2>&1 || true
+launchctl asuser "$(id -u hanzo)" /bin/ls "$HUMAN_HOME" 2>&1 || true

@@ -405,7 +405,7 @@ pub fn run_harden(args: &[String]) -> i32 {
 
 /// CLI entrypoint: `hanzod posture [--json]`
 pub fn run_posture(args: &[String]) -> i32 {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/root"));
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/home/hanzo"));
     let report = PostureReport::evaluate(&home);
     if args.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
@@ -424,6 +424,13 @@ pub fn run_posture(args: &[String]) -> i32 {
     if report.ok { 0 } else { 1 }
 }
 
+fn resolve_tap_owner(env_val: Option<&str>) -> String {
+    match env_val.map(str::trim) {
+        Some(u) if !u.is_empty() && u != "root" => u.to_string(),
+        _ => "hanzo".into(),
+    }
+}
+
 /// CLI entrypoint: `hanzod tap-up [--dry-run | --apply]`
 pub fn run_tap_up(args: &[String]) -> i32 {
     let apply = matches!(args.first().map(String::as_str), Some("--apply"));
@@ -432,7 +439,7 @@ pub fn run_tap_up(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&spec).unwrap_or_default());
         return 0;
     }
-    let user = std::env::var("SUDO_USER").unwrap_or_else(|_| "z".into());
+    let user = resolve_tap_owner(std::env::var("HANZO_USER").ok().as_deref());
     let steps: Vec<(&str, Vec<String>)> = vec![
         ("ip", vec!["tuntap".into(), "add".into(), "dev".into(), spec.tap_iface.clone(), "mode".into(), "tap".into(), "user".into(), user]),
         ("ip", vec!["addr".into(), "replace".into(), spec.tap_cidr.clone(), "dev".into(), spec.tap_iface.clone()]),
@@ -684,5 +691,15 @@ mod tests {
         assert!(!has_active_nfs_exports(&p));
         std::fs::write(&p, "# comment\n/data/archive 10.0.0.42(rw)\n").unwrap();
         assert!(has_active_nfs_exports(&p));
+    }
+
+    #[test]
+    fn tap_owner_defaults_to_hanzo_and_rejects_root() {
+        assert_eq!(resolve_tap_owner(None), "hanzo");
+        assert_eq!(resolve_tap_owner(Some("")), "hanzo");
+        assert_eq!(resolve_tap_owner(Some("   ")), "hanzo");
+        assert_eq!(resolve_tap_owner(Some("root")), "hanzo");
+        assert_eq!(resolve_tap_owner(Some("hanzo")), "hanzo");
+        assert_eq!(resolve_tap_owner(Some("worker")), "worker");
     }
 }
