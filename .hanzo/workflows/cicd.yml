@@ -95,6 +95,7 @@ jobs:
   # native legs above ran the tests.
   build-darwin:
     needs: gate
+    if: github.event_name != 'pull_request'
     name: build darwin-${{ matrix.arch }}
     runs-on: [linux-amd64]
     timeout-minutes: 15
@@ -150,6 +151,7 @@ jobs:
   # FileExt/OpenOptionsExt/DirBuilderExt) so Linux + macOS releases never stall.
   build-windows:
     needs: gate
+    if: github.event_name != 'pull_request'
     name: build windows-amd64
     runs-on: [linux-amd64]
     timeout-minutes: 15
