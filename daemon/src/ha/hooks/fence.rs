@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FenceRecord {
@@ -23,6 +24,28 @@ pub struct FenceRecord {
     /// used to verify `pg_rewind` `START TIME` on the restored volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fenced_at_unix: Option<u64>,
+}
+
+/// Until when the engine may write, kept beside the fence so that a hook which
+/// restarts inside its lease finds it. It outlives the process and not the boot.
+#[derive(Debug, Serialize, Deserialize)]
+struct LeaseRecord {
+    epoch: u64,
+    boot: String,
+    /// Time since boot, which no change of the wall clock moves.
+    until_uptime_ms: u64,
+}
+
+fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
+fn uptime_ms() -> Option<u64> {
+    let up = fs::read_to_string("/proc/uptime").ok()?;
+    let secs = up.split_whitespace().next()?.parse().ok()?;
+    let up = Duration::try_from_secs_f64(secs).ok()?;
+    u64::try_from(up.as_millis()).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +89,41 @@ impl Fence {
             fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
+    }
+
+    /// Records that the holder of `epoch` may write for `left` more. A record
+    /// that cannot be written is removed: the next start then fences.
+    pub fn lease(&self, epoch: u64, left: Duration) {
+        let write = || -> Option<()> {
+            let left = u64::try_from(left.as_millis()).ok()?;
+            let rec = LeaseRecord {
+                epoch,
+                boot: boot_id()?,
+                until_uptime_ms: uptime_ms()?.checked_add(left)?,
+            };
+            let tmp = self.path.with_extension("lease.tmp");
+            fs::write(&tmp, serde_json::to_vec(&rec).ok()?).ok()?;
+            fs::rename(&tmp, self.path.with_extension("lease")).ok()
+        };
+        if write().is_none() {
+            self.release();
+        }
+    }
+
+    /// Forgets the lease: the engine is fenced, or is about to be.
+    pub fn release(&self) {
+        let _ = fs::remove_file(self.path.with_extension("lease"));
+    }
+
+    /// What is left of the lease on `epoch` recorded in this boot, if any.
+    pub fn leased(&self, epoch: u64) -> Option<Duration> {
+        let raw = fs::read(self.path.with_extension("lease")).ok()?;
+        let rec: LeaseRecord = serde_json::from_slice(&raw).ok()?;
+        if rec.epoch != epoch || rec.boot != boot_id()? {
+            return None;
+        }
+        let left = rec.until_uptime_ms.checked_sub(uptime_ms()?)?;
+        (left > 0).then(|| Duration::from_millis(left))
     }
 }
 

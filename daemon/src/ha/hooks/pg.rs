@@ -129,13 +129,14 @@ impl FollowTemplate {
     }
 }
 
-/// HARD CROSS-ARCH PHYSICAL GUARD:
-/// Refuses physical PostgreSQL replication (`primary_conninfo` / `standby.signal` / `pg_rewind`)
-/// whenever `writer_arch` and `local_arch` are both known and differ (`arm64` <-> `amd64`).
+/// Physical streaming requires positive evidence of a matching architecture.
 pub fn ensure_same_arch_for_physical(writer_arch: Option<&str>, local_arch: &str) -> Result<(), HookError> {
-    if is_cross_arch(writer_arch, local_arch) {
-        let w = writer_arch.map(normalize_arch).unwrap_or_default();
-        let l = normalize_arch(local_arch);
+    let w = writer_arch.map(normalize_arch).unwrap_or_default();
+    let l = normalize_arch(local_arch);
+    if !matches!(w.as_str(), "arm64" | "amd64") || !matches!(l.as_str(), "arm64" | "amd64") {
+        return Err(HookError::Unsupported("physical replication requires known writer and local architectures".into()));
+    }
+    if w != l {
         return Err(HookError::Unsupported(format!(
             "cross-architecture physical replication refused (writer arch {w:?} != local arch {l:?}): physical primary_conninfo/standby.signal/pg_rewind corrupts PostgreSQL across architectures; use logical replication"
         )));
@@ -149,7 +150,7 @@ const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read
     COALESCE(COUNT(*) FILTER (WHERE pid IS NOT NULL), 0)::text, \
     COALESCE((MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn))) - '0/0'::pg_lsn)::numeric::text, '0'), \
     COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint::text, '0'), \
-    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8), \
     current_setting('is_superuser') \
     FROM pg_stat_subscription WHERE relid IS NULL";
 
@@ -273,6 +274,7 @@ impl<S: Sql> PgBackend<S> {
     /// Physical streaming follow (`primary_conninfo`). Enforces the hard cross-arch guard
     /// first so physical replication can NEVER be configured across CPU architectures.
     pub async fn follow_physical(&self, addr: &str, writer_arch: Option<&str>) -> Result<(), HookError> {
+        self.current_replication_mode().require_physical()?;
         ensure_same_arch_for_physical(writer_arch, &self.arch)?;
         let tpl = self
             .follow_conninfo
@@ -339,7 +341,9 @@ pub(crate) fn quote_lit(s: &str) -> String {
 /// in a single round trip (reducing PQ TLS handshakes and PG session count when `reseed_above` is set).
 const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-    (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+    CASE WHEN pg_is_in_recovery() \
+    THEN (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$') \
+    ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
     hanzo_ha.backup_label_timeline(), \
     current_setting('is_superuser')";
 
@@ -403,14 +407,18 @@ impl<S: Sql> Backend for PgBackend<S> {
                 let (role, pos, timeline, _lag) = self.logical_role_position().await?;
                 return Ok((role, pos, timeline));
             }
-            // The timeline is the newest one any WAL segment on disk carries: the
-            // segment name leads with it, in hex. A checkpoint's timeline lags on a standby.
+            // The timeline leads a WAL segment's name, in hex. A primary names the segment it
+            // writes, which costs the same however many are on disk; a standby takes the newest
+            // on disk, since its checkpoint's timeline lags. Listing pg_wal stats every file, and
+            // on a busy disk that outlasts HOOK_TIMEOUT and fences a healthy writer.
             let r = self
                 .sql
                 .rows(
                     "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
                      THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-                     (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'), \
+                     CASE WHEN pg_is_in_recovery() \
+                     THEN (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$') \
+                     ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
                      current_setting('is_superuser')",
                 )
                 .await?;
@@ -520,19 +528,12 @@ impl<S: Sql> Backend for PgBackend<S> {
 
     fn make_writable<'a>(&'a self, _call: &'a Call) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async move {
-            let logical = self.current_replication_mode() == ReplicationMode::Logical;
-            if logical {
-                // Logical standbys run with pg_is_in_recovery() == false; verify unprivileged
-                // role without requiring physical recovery or invoking pg_promote().
-                let (_standby, superuser) = self.state().await?;
-                unprivileged(superuser.as_deref())?;
-            } else {
-                if self.in_recovery().await? {
-                    self.sql.exec("SELECT pg_promote(true, 60)").await?;
-                }
-                if self.in_recovery().await? {
-                    return Err(HookError::Engine("still in recovery after pg_promote".into()));
-                }
+            self.current_replication_mode().require_physical()?;
+            if self.in_recovery().await? {
+                self.sql.exec("SELECT pg_promote(true, 60)").await?;
+            }
+            if self.in_recovery().await? {
+                return Err(HookError::Engine("still in recovery after pg_promote".into()));
             }
             self.sql.exec("ALTER SYSTEM RESET default_transaction_read_only").await?;
             self.sql
@@ -545,9 +546,6 @@ impl<S: Sql> Backend for PgBackend<S> {
             self.settled("transaction_read_only", |v| v == "off").await?;
             for slot in &self.replication_slots {
                 self.sql.exec(&format!("SELECT hanzo_ha.ensure_slot({})", quote_lit(slot))).await?;
-            }
-            if logical {
-                self.logical_lag.store(0, Ordering::SeqCst);
             }
             Ok(())
         })
@@ -981,7 +979,7 @@ pub(crate) mod tests {
                 b.role_position().await.map(|_| ()),
                 b.restored_from().await.map(|_| ()),
                 b.make_writable(&promotion()).await,
-                b.follow("10.0.0.57:5432").await,
+                b.follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await,
             ];
             for (i, e) in errors.into_iter().enumerate() {
                 let e = e.unwrap_err();
@@ -1022,13 +1020,13 @@ pub(crate) mod tests {
         assert!(f.0.lock().unwrap().log.len() >= 5);
         assert!(f.0.lock().unwrap().unchecked.is_empty(), "{:?}", f.0.lock().unwrap().unchecked);
         let f = fake(true, 100);
-        PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).follow("10.0.0.57:5432").await.unwrap();
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await.unwrap();
         assert!(f.0.lock().unwrap().unchecked.is_empty());
 
         // The role becomes a superuser between statements (the conninfo was re-rendered): each statement says again.
         let f = fake(true, 100);
         f.0.lock().unwrap().su_after = Some(1);
-        let err = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).follow("10.0.0.57:5432").await.unwrap_err();
+        let err = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await.unwrap_err();
         assert!(err.message().contains("must not be a superuser"), "{}", err.message());
         let log = f.0.lock().unwrap().log.clone();
         assert_eq!(log.len(), 1, "the reload was refused on its own session: {log:?}");
@@ -1080,7 +1078,7 @@ pub(crate) mod tests {
                 let f = fake(true, 100);
                 f.0.lock().unwrap().su_after = Some(flip);
                 let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(follow())).with_replication_slots(vec!["sql_0".into()]);
-                let r = if what == "promote" { b.make_writable(&promotion()).await } else { b.follow("10.0.0.57:5432").await };
+                let r = if what == "promote" { b.make_writable(&promotion()).await } else { b.follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await };
                 let s = f.0.lock().unwrap();
                 if flip >= total {
                     assert!(r.is_ok(), "{what}, role flips after {flip}: {r:?}");
@@ -1152,7 +1150,7 @@ pub(crate) mod tests {
         sent.extend(f.0.lock().unwrap().log.clone());
 
         let f = fake(true, 100);
-        PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(hostile)).follow("10.0.0.57:5432").await.unwrap();
+        PgBackend::new(f.clone(), "ANY 1 (sql_0)", Some(hostile)).follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();
         assert!(log[0].contains("DROP TABLE t"), "the hostile option reached the statement: {log:?}");
         sent.extend(log);
@@ -1362,14 +1360,14 @@ pub(crate) mod tests {
     async fn a_demoted_primary_stays_fenced_and_a_standby_follows_by_conninfo() {
         let f = fake(false, 500);
         let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
-        let err = b.follow("10.0.0.57:5432").await.unwrap_err();
+        let err = b.follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await.unwrap_err();
         assert_eq!(err.status(), 501);
         assert!(err.message().contains("re-seeded"));
         assert!(f.0.lock().unwrap().log.is_empty(), "a primary is not reconfigured in place");
 
         let f = fake(true, 500);
         let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()));
-        b.follow("10.0.0.57:5432").await.unwrap();
+        b.follow_with_arch("10.0.0.57:5432", Some(&local_arch())).await.unwrap();
         let log = f.0.lock().unwrap().log.clone();
         assert_eq!(log[0], format!("ALTER SYSTEM SET primary_conninfo = '{}'", FOLLOWING.replace('\'', "''")), "{log:?}");
     }
@@ -1400,7 +1398,7 @@ pub(crate) mod tests {
             "224.0.0.1:5432",
             "",
         ] {
-            let err = b.follow(addr).await.unwrap_err();
+            let err = b.follow_with_arch(addr, Some(&local_arch())).await.unwrap_err();
             assert_eq!(err.status(), 501, "{addr:?}");
         }
         assert!(f.0.lock().unwrap().log.is_empty(), "nothing reached the engine");
@@ -1411,7 +1409,7 @@ pub(crate) mod tests {
         for (addr, ip) in [("10.0.0.57:5432", "10.0.0.57"), ("[2001:db8::1]:6432", "2001:db8::1")] {
             let f = fake(true, 500);
             let b = PgBackend::new(f.clone(), "ANY 1 (*)", Some(follow()));
-            b.follow(addr).await.unwrap();
+            b.follow_with_arch(addr, Some(&local_arch())).await.unwrap();
             let want = FOLLOWING.replace("10.0.0.57", ip).replace("'5432'", &format!("'{}'", addr.rsplit(':').next().unwrap()));
             assert_eq!(f.0.lock().unwrap().live["primary_conninfo"], want);
             let back = pairs(&want).unwrap();
@@ -1553,7 +1551,10 @@ pub(crate) mod tests {
         // Same-arch (including Rust/Go aliases) allowed for physical replication.
         assert!(ensure_same_arch_for_physical(Some("aarch64"), "arm64").is_ok());
         assert!(ensure_same_arch_for_physical(Some("x86_64"), "amd64").is_ok());
-        assert!(ensure_same_arch_for_physical(None, "arm64").is_ok());
+        assert!(ensure_same_arch_for_physical(None, "arm64").is_err());
+        assert!(ensure_same_arch_for_physical(Some(""), "arm64").is_err());
+        assert!(ensure_same_arch_for_physical(Some("amd64"), "").is_err());
+        assert!(ensure_same_arch_for_physical(Some("unknown"), "unknown").is_err());
 
         // Cross-arch MUST be refused with 501 Unsupported.
         for (writer, local) in [("arm64", "amd64"), ("aarch64", "x86_64"), ("amd64", "arm64"), ("x86_64", "aarch64")] {
@@ -1578,6 +1579,7 @@ pub(crate) mod tests {
             let b = PgBackend::new(f.clone(), "ANY 1 (evo_standby, van_standby)", Some(follow()))
                 .with_arch(local_arch);
 
+            assert_eq!(b.follow("10.0.0.57:5432").await.unwrap_err().status(), 501);
             // Direct physical follow MUST fail closed and touch zero settings.
             let err = b.follow_physical("10.0.0.57:5432", Some(writer_arch)).await.unwrap_err();
             assert_eq!(err.status(), 501);
@@ -1604,21 +1606,17 @@ pub(crate) mod tests {
             assert_eq!((role, pos, tl), (Role::Replica, 900_000, Some(1)));
             assert_eq!(b.logical_lag_bytes(), Some(2048));
 
-            // Clean logical-standby promotion does NOT require pg_is_in_recovery() == true and does NOT call pg_promote!
-            f.0.lock().unwrap().logical_active_subs = 0;
-            b.make_writable(&promotion()).await.unwrap();
-            {
-                let s = f.0.lock().unwrap();
-                assert_eq!(s.live["default_transaction_read_only"], "off");
-                assert!(
-                    !s.log.iter().any(|q| q.contains("pg_promote")),
-                    "logical standby promotion must not require pg_promote: {:?}",
-                    s.log
-                );
+            // Neither a connected subscriber nor stopped workers prove replay.
+            let before = f.0.lock().unwrap().log.len();
+            for workers in [2, 0] {
+                f.0.lock().unwrap().logical_active_subs = workers;
+                assert_eq!(b.make_writable(&promotion()).await.unwrap_err().status(), 501);
+                assert_eq!(b.logical_lag_bytes(), Some(2048));
             }
-            let (role_after, _, _) = b.role_position().await.unwrap();
-            assert_eq!(role_after, Role::Primary);
-            assert_eq!(b.logical_lag_bytes(), Some(0));
+            assert!(b.follow_physical("10.0.0.57:5432", Some(local_arch)).await.is_err());
+            let s = f.0.lock().unwrap();
+            assert_eq!(s.live["default_transaction_read_only"], "on");
+            assert_eq!(s.log.len(), before, "refusal must precede all engine writes");
         }
     }
 

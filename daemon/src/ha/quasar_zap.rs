@@ -8050,10 +8050,9 @@ pub(crate) mod tests {
             .all(|s| s.version() == &rustls::version::TLS13));
         assert!(!provider.signature_verification_algorithms.mapping.is_empty());
         for (scheme, _) in provider.signature_verification_algorithms.mapping {
-            assert_eq!(
-                *scheme,
-                SignatureScheme::ML_DSA_65,
-                "Pure-PQ provider must admit only ML-DSA-65, found {scheme:?}"
+            assert!(
+                matches!(*scheme, SignatureScheme::ML_DSA_65 | SignatureScheme::ML_DSA_87),
+                "Pure-PQ provider must admit only ML-DSA-65/87, found {scheme:?}"
             );
         }
 

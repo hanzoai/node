@@ -1541,7 +1541,8 @@ async fn supervise_loop(
                     let exit_loop = loop {
                         tokio::select! {
                             _ = stop_rx.changed() => {
-                                match *stop_rx.borrow() {
+                                let action = *stop_rx.borrow();
+                                match action {
                                     StopAction::Detach => {
                                         if let Some(r) = reservation.take() {
                                             r.detach();
@@ -1891,7 +1892,8 @@ async fn supervise_loop(
             let exit_loop = loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        match *stop_rx.borrow() {
+                        let action = *stop_rx.borrow();
+                        match action {
                             StopAction::Detach => {
                                 // Drop Child with kill_on_drop(false): detached VM stays alive!
                                 if let Some(r) = reservation.take() {
@@ -2181,7 +2183,8 @@ async fn supervise_loop(
                     let pid = zap_boot_pid.expect("checked above");
                     tokio::select! {
                         _ = stop_rx.changed() => {
-                            match *stop_rx.borrow() {
+                            let action = *stop_rx.borrow();
+                            match action {
                                 StopAction::Detach => {
                                     if let Some(r) = reservation.take() {
                                         r.detach();
@@ -2282,7 +2285,8 @@ async fn supervise_loop(
             } else {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        match *stop_rx.borrow() {
+                        let action = *stop_rx.borrow();
+                        match action {
                             StopAction::Detach => {
                                 if let Some(r) = reservation.take() {
                                     r.detach();
