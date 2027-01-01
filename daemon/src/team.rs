@@ -725,10 +725,11 @@ fn dispatch_board_task(
 ) -> Result<String, String> {
     let act_id = format!("team-{}", task.id);
     let body = json!({
-        "activityId": act_id,
-        "activityType": { "name": "team.task" },
-        "taskQueue": queue,
-        "heartbeatTimeout": "60s",
+        "id": act_id,
+        "type": "team.task",
+        "gpu": "shared",
+        "task_queue": queue,
+        "heartbeat_timeout": "60s",
         "input": {
             "task_id": task.id,
             "space_id": task.space_id,
@@ -738,10 +739,10 @@ fn dispatch_board_task(
             "description": task.description,
             "bot_id": task.bot_id.clone().unwrap_or_else(|| "hanzo".into()),
         },
-        "requestId": format!("{}-{}", task.id, task.updated_at),
+        "idempotency_key": format!("{}-{}", task.id, task.updated_at),
     });
     crate::zap_client::shared_http_agent()
-        .post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
+        .post(&format!("{cloud_api}/v1/gpus/runs"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")

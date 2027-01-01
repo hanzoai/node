@@ -232,7 +232,9 @@ async fn a_refused_heartbeat_stops_the_command_and_fails_the_job() {
         "{cause}"
     );
     let reports = srv.reports.lock().unwrap();
-    assert_eq!(reports[0].1["leaseToken"], "lease-leased");
+    assert_eq!(reports[0].0, "/v1/gpus/runs/leased/complete");
+    assert_eq!(reports[0].1["status"], "failed");
+    assert_eq!(reports[0].1["fencing_token"], 1);
 }
 
 #[cfg(unix)]
@@ -323,9 +325,9 @@ async fn a_command_that_exits_zero_after_the_lease_is_lost_has_not_succeeded() {
         assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
         let reports = srv.reports.lock().unwrap();
         assert_eq!(reports.len(), 1, "{reports:?}");
-        assert!(reports[0].0.ends_with("/fail"));
-        assert!(reports[0].1.get("result").is_none());
-        let cause = reports[0].1["cause"].as_str().unwrap();
+        assert!(reports[0].0.ends_with("/complete"));
+        assert_eq!(reports[0].1["status"], "failed");
+        let cause = reports[0].1["error_message"].as_str().unwrap();
         assert!(
             cause.starts_with(expected) && !cause.contains("HANZO_RESULT"),
             "{cause}"
@@ -617,7 +619,7 @@ async fn a_job_is_told_its_lease_which_stays_on_hanzods_pid() {
 #[test]
 fn heartbeat_403_identity_required_is_transient_not_lease_refusal() {
     let transient = Err(
-        r#"HTTP 403 on /v1/workflow/namespaces/gpu/activities/wf/run/heartbeat: {"error":"identity required","code":403}"#
+        r#"HTTP 403 on /v1/gpus/runs/wf/renew: {"error":"identity required","code":403}"#
             .to_string(),
     );
     assert!(
@@ -626,17 +628,130 @@ fn heartbeat_403_identity_required_is_transient_not_lease_refusal() {
     );
 
     let expired = Err(
-        r#"HTTP 403 on /v1/workflow/namespaces/gpu/activities/wf/run/heartbeat: {"error":"token expired","code":403}"#
-            .to_string(),
+        r#"HTTP 403 on /v1/gpus/runs/wf/renew: {"error":"token expired","code":403}"#.to_string(),
     );
     assert!(matches!(lease::judge(expired), Beat::Failed(_)));
 
-    let genuine = Err(
-        r#"HTTP 403 on /v1/workflow/namespaces/gpu/activities/wf/run/heartbeat: {"error":"forbidden","code":403}"#
-            .to_string(),
-    );
+    let genuine =
+        Err(r#"HTTP 403 on /v1/gpus/runs/wf/renew: {"error":"forbidden","code":403}"#.to_string());
     assert!(
         matches!(lease::judge(genuine), Beat::Refused(_)),
         "genuine HTTP 403 forbidden envelope must remain Beat::Refused"
+    );
+
+    // Canonical /v1/gpus/runs/{id}/renew 409 conflict envelopes (with or without `code`).
+    for err_body in [
+        r#"{"error":"stale_fencing_token"}"#,
+        r#"{"error":"lease_expired"}"#,
+    ] {
+        let res = Err(format!("HTTP 409 on /v1/gpus/runs/wf/renew: {err_body}"));
+        assert!(
+            matches!(lease::judge(res), Beat::Refused(_)),
+            "409 {err_body} must fail-closed as Beat::Refused"
+        );
+    }
+    let terminal = Err(r#"HTTP 409 on /v1/gpus/runs/wf/renew: {"error":"job_terminal"}"#.into());
+    assert!(matches!(lease::judge(terminal), Beat::Terminal));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn renew_strictly_advances_fencing_token_through_complete() {
+    let srv = MockTasksServer::start();
+    let dir = tempfile::tempdir().unwrap();
+    // 4s lease -> renew ticks every 1s; command sleeps 2.5s so >= 2 renewals fire before complete.
+    srv.queued.lock().unwrap().push((
+        GPU.into(),
+        json!({
+            "job_id": "fenced-1",
+            "run_id": "r-fenced-1",
+            "type": "hanzod.run",
+            "task_queue": GPU,
+            "fencing_token": 10,
+            "expires_at": "2026-01-01T00:00:04Z",
+            "claimed_at": "2026-01-01T00:00:00Z",
+            "input": { "command": "sleep 2.5" }
+        }),
+    ));
+    let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
+    assert!(worker
+        .poll_and_execute_once("test-jwt-token", 0)
+        .await
+        .unwrap());
+    assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
+
+    let rtoks = srv.renew_tokens.lock().unwrap().clone();
+    assert!(
+        rtoks.len() >= 2,
+        "expected >= 2 renewals advancing fencing_token, got {rtoks:?}"
+    );
+    assert_eq!(rtoks[0], 10);
+    for w in rtoks.windows(2) {
+        assert!(w[1] > w[0], "fencing_token must strictly advance: {rtoks:?}");
+    }
+    let reports = srv.reports.lock().unwrap();
+    let (path, complete_body) = reports
+        .iter()
+        .find(|(p, _)| p == "/v1/gpus/runs/fenced-1/complete")
+        .expect("complete report");
+    assert_eq!(path, "/v1/gpus/runs/fenced-1/complete");
+    assert_eq!(complete_body["status"], "succeeded");
+    let final_ft = complete_body["fencing_token"].as_u64().unwrap();
+    assert!(
+        final_ft > *rtoks.last().unwrap(),
+        "complete fencing_token {final_ft} must be strictly greater than last sent renew token {:?}",
+        rtoks
+    );
+    assert_eq!(
+        complete_body["idempotency_key"],
+        format!("complete:dgx-hanzod:fenced-1:{final_ft}")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn event_driven_progress_streams_renew_immediately_while_silent_runs_use_60s_backstop() {
+    use tokio::sync::Notify;
+
+    // 1. Silent 180s lease uses the quiet 60s Quasar backstop (NOT noisy 15s polling).
+    let notify_silent = Arc::new(Notify::new());
+    let start_s = Instant::now();
+    let mut beats_s = 0usize;
+    let stop_s = lease::keep_with_progress(
+        leased(180),
+        Some(Arc::clone(&notify_silent)),
+        || {
+            beats_s += 1;
+            std::future::ready(Beat::Terminal)
+        },
+    )
+    .await;
+    assert_eq!(stop_s, Stop::Canceled);
+    assert_eq!(beats_s, 1);
+    assert_eq!(
+        start_s.elapsed().as_secs(),
+        60,
+        "silent 180s lease must wait for 60s Quasar backstop, not 15s polling"
+    );
+
+    // 2. Live output notification triggers a coalesced progress renew at ~2s even on a 180s lease.
+    let notify_live = Arc::new(Notify::new());
+    let trigger = Arc::clone(&notify_live);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        trigger.notify_one();
+    });
+    let start_l = Instant::now();
+    let mut beats_l = 0usize;
+    let stop_l = lease::keep_with_progress(leased(180), Some(notify_live), || {
+        beats_l += 1;
+        std::future::ready(Beat::Terminal)
+    })
+    .await;
+    assert_eq!(stop_l, Stop::Canceled);
+    assert_eq!(beats_l, 1);
+    assert_eq!(
+        start_l.elapsed().as_secs(),
+        3,
+        "output at 1s + 2s coalesce must stream progress renew at 3s instead of waiting 60s"
     );
 }

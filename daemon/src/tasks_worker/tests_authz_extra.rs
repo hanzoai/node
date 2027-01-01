@@ -137,6 +137,7 @@ fn build_named_test_worker(
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
         queue_only: false,
+        targeted_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
         tiers,
@@ -173,12 +174,17 @@ async fn placement_requires_a_recent_idle_poll_of_the_registered_gpu_queue() {
         build_named_test_worker(dir.path(), &srv.addr, "dgx", "dgx", vec!["normal".into()]);
     let cfg = worker.cfg.lock().unwrap().clone();
     assert!(worker.placement(&cfg).await.is_null());
-    for code in [204, 403, 404, 500, 204] {
-        *srv.claim_status_overrides.lock().unwrap() = vec![(GPU.into(), code, String::new())];
+    for code in [200, 403, 404, 500, 200] {
+        let body = if code == 200 {
+            r#"{"runs":[]}"#.to_string()
+        } else {
+            String::new()
+        };
+        *srv.claim_status_overrides.lock().unwrap() = vec![(DEVICE.into(), code, body)];
         let poll = worker.poll_and_execute_once("test-jwt-token", 0).await;
         assert_eq!(poll.is_err(), code == 500);
         let card = worker.placement(&cfg).await;
-        if code == 204 {
+        if code == 200 {
             assert_eq!(card["queue"], GPU);
         } else {
             assert!(card.is_null(), "advertised after HTTP {code}");
@@ -209,15 +215,15 @@ async fn poll_skips_403_forbidden_queue_and_claims_subsequent_queue() {
         vec![P1.to_string(), GPU.to_string(), format!("hanzod:{DEVICE}")]
     );
 
-    // 1. The P1 queue returns HTTP 403 while the gpu lane has a valid activity.
+    // 1. The device target returns HTTP 403 while the shared target has a valid run.
     // Polling must skip the 403 and execute it.
     srv.claim_status_overrides.lock().unwrap().push((
-        P1.into(),
+        DEVICE.into(),
         403,
         r#"{"error":"queue owned by another user"}"#.into(),
     ));
     srv.queued.lock().unwrap().push((
-        GPU.into(),
+        "shared".into(),
         json!({
             "execution": { "workflowId": "dgx-job-1", "runId": "run-1" },
             "type": { "name": "echo" },
@@ -229,13 +235,13 @@ async fn poll_skips_403_forbidden_queue_and_claims_subsequent_queue() {
     let ran = worker
         .poll_and_execute_once("test-jwt-token", 0)
         .await
-        .expect("403 on a queue must not abort poll_and_execute_once");
-    assert!(ran, "must claim and execute valid activity on the gpu lane");
+        .expect("403 on a target must not abort poll_and_execute_once");
+    assert!(ran, "must claim and execute valid run on the shared target");
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
-    assert_eq!(*srv.polled_queues.lock().unwrap(), vec![P1, GPU]);
+    assert_eq!(*srv.polled_queues.lock().unwrap(), vec![DEVICE, "shared"]);
     assert!(
         worker.status_json()["last_error"].is_null(),
-        "partial 403 must not pollute last_error when other queues are claimable"
+        "partial 403 must not pollute last_error when other targets are claimable"
     );
 
     // 2. When EVERY queue returns 403, poll_and_execute_once returns Ok(false) (no tight spin)
@@ -276,14 +282,14 @@ async fn poll_propagates_401_unauthorized_error_fail_closed() {
         vec!["p1".into(), "normal".into()],
     );
 
-    // The first queue returns 401 (expired/invalid credentials), while the gpu lane has a queued job.
+    // The first target returns 401 (expired/invalid credentials), while shared has a queued run.
     srv.claim_status_overrides.lock().unwrap().push((
-        P1.into(),
+        DEVICE.into(),
         401,
         r#"{"error":"token expired"}"#.into(),
     ));
     srv.queued.lock().unwrap().push((
-        GPU.into(),
+        "shared".into(),
         json!({
             "execution": { "workflowId": "should-not-run", "runId": "run-1" },
             "type": { "name": "echo" },
@@ -302,8 +308,8 @@ async fn poll_propagates_401_unauthorized_error_fail_closed() {
     );
     assert_eq!(
         *srv.polled_queues.lock().unwrap(),
-        vec![P1],
-        "must stop immediately on 401 without polling subsequent queues"
+        vec![DEVICE],
+        "must stop immediately on 401 without polling subsequent targets"
     );
     assert_eq!(srv.completes.load(Ordering::SeqCst), 0);
 }
@@ -321,7 +327,7 @@ async fn claim_403_identity_required_propagates_auth_refresh_without_blackholing
     );
 
     srv.claim_status_overrides.lock().unwrap().push((
-        P1.into(),
+        DEVICE.into(),
         403,
         r#"{"error":"identity required","code":403}"#.into(),
     ));

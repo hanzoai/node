@@ -12,7 +12,7 @@
 use super::{delivery, TasksWorker};
 use crate::zap_ws::{
     decode_wf_wake_push_view, encode_wf_attach_bin, encode_wf_ready_bin, METHOD_WF_ATTACH,
-    METHOD_WF_READY, METHOD_WF_WAKE_PUSH,
+    METHOD_WF_READY, METHOD_WF_WAKE_PUSH, METHOD_ZAP_PING,
 };
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
@@ -21,6 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Calm bounded claim-wake interval used ONLY when running over request/response
+/// `POST /v1/zap` (`ZapTransport::HttpZap`) where Cloudflare/Edge has no server-push
+/// stream. Never fires when duplex `:9999` PQ ZAP / QUIC is connected.
+const HTTP_ZAP_WAKE_INTERVAL: Duration = Duration::from_secs(30);
 const MIN_BACKOFF_MS: u64 = 1_000;
 const MAX_BACKOFF_MS: u64 = 30_000;
 
@@ -57,7 +61,7 @@ impl TasksWorker {
                 if !cfg.enabled {
                     me.state.lock().unwrap().sse_connected = false;
                     tokio::select! {
-                        _ = me.wake_notify.notified() => {}
+                        _ = me.stop_notify.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     }
                     continue;
@@ -65,7 +69,7 @@ impl TasksWorker {
                 let Some(_tok) = me.active_token() else {
                     me.state.lock().unwrap().sse_connected = false;
                     tokio::select! {
-                        _ = me.wake_notify.notified() => {}
+                        _ = me.stop_notify.notified() => {}
                         _ = tokio::time::sleep(Duration::from_secs(5)) => {}
                     }
                     continue;
@@ -111,9 +115,9 @@ impl TasksWorker {
                         me.state.lock().unwrap().sse_connected = false;
                         return;
                     }
-                    let wake_sig = me.wake_notify.notified();
-                    tokio::pin!(wake_sig);
-                    wake_sig.as_mut().enable();
+                    let stop_sig = me.stop_notify.notified();
+                    tokio::pin!(stop_sig);
+                    stop_sig.as_mut().enable();
                     if me.stopped.load(Ordering::Relaxed) {
                         me.state.lock().unwrap().sse_connected = false;
                         return;
@@ -128,7 +132,7 @@ impl TasksWorker {
                                 }
                             }
                         }
-                        _ = &mut wake_sig => {
+                        _ = &mut stop_sig => {
                             if me.stopped.load(Ordering::Relaxed) {
                                 me.state.lock().unwrap().sse_connected = false;
                                 return;
@@ -140,42 +144,63 @@ impl TasksWorker {
                 // Subscribe BEFORE sending METHOD_WF_ATTACH so wake pushes emitted
                 // immediately upon attach are never dropped in the attach->subscribe race.
                 let mut wake_rx = zap_client.subscribe_opcode(METHOD_WF_WAKE_PUSH);
+                let is_http_zap = zap_client.is_http_zap();
                 let queues = me.claim_queues();
                 let (busy, _) = me.busy_status().await;
                 let attach_body = encode_wf_attach_bin(&cfg.worker_id, &queues, busy.is_none());
-                match zap_client
+                let attach_res = zap_client
                     .call_ack(METHOD_WF_ATTACH, &attach_body, ATTACH_TIMEOUT)
-                    .await
-                {
-                    Ok((200, _)) => {}
-                    Ok((status, _)) => {
+                    .await;
+                let attached = match attach_res {
+                    Ok((200, _)) => Ok(()),
+                    Ok((status, _))
+                        if is_http_zap && !matches!(status, 401 | 403) && status < 500 =>
+                    {
+                        // Over request/response POST /v1/zap, fall back to METHOD_ZAP_PING
+                        // when streaming attach isn't supported on the unary HTTP route.
+                        match zap_client
+                            .call_ack(METHOD_ZAP_PING, &[], ATTACH_TIMEOUT)
+                            .await
                         {
-                            let mut st = me.state.lock().unwrap();
-                            st.sse_connected = false;
-                            st.stream_error = Some(format!("zap attach rejected (HTTP {status})"));
+                            Ok((200, _)) => Ok(()),
+                            Ok((pstat, _)) => {
+                                if pstat == 401 || pstat >= 500 {
+                                    zap_client.force_reconnect(epoch);
+                                }
+                                Err(format!("zap ping rejected (HTTP {pstat})"))
+                            }
+                            Err(err) => {
+                                if is_transport_failure(&err) {
+                                    zap_client.force_reconnect(epoch);
+                                }
+                                Err(format!("zap ping failed: {err}"))
+                            }
                         }
+                    }
+                    Ok((status, _)) => {
                         if status == 401 || status >= 500 {
                             zap_client.force_reconnect(epoch);
                         }
-                        tokio::time::sleep(backoff_with_jitter(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
-                        continue;
+                        Err(format!("zap attach rejected (HTTP {status})"))
                     }
                     Err(err) => {
-                        {
-                            let mut st = me.state.lock().unwrap();
-                            st.sse_connected = false;
-                            st.stream_error = Some(format!("zap attach failed: {err}"));
-                        }
                         if is_transport_failure(&err) {
                             // Recycle stalled/half-open socket immediately instead of looping
                             // forever on the same dead connect_epoch.
                             zap_client.force_reconnect(epoch);
                         }
-                        tokio::time::sleep(backoff_with_jitter(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
-                        continue;
+                        Err(format!("zap attach failed: {err}"))
                     }
+                };
+                if let Err(err_msg) = attached {
+                    {
+                        let mut st = me.state.lock().unwrap();
+                        st.sse_connected = false;
+                        st.stream_error = Some(err_msg);
+                    }
+                    tokio::time::sleep(backoff_with_jitter(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+                    continue;
                 }
 
                 backoff_ms = MIN_BACKOFF_MS;
@@ -185,8 +210,14 @@ impl TasksWorker {
                     st.stream_error = None;
                 }
                 // On every reconnect, trigger BOTH a fresh heartbeat and a claim check.
-                me.reconnect_heartbeat.store(true, Ordering::Release);
+                if epoch > 1 {
+                    me.reconnect_heartbeat.store(true, Ordering::Release);
+                }
                 me.wake();
+
+                let mut http_wake_tick = tokio::time::interval(HTTP_ZAP_WAKE_INTERVAL);
+                http_wake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                http_wake_tick.tick().await;
 
                 let state_notify = zap_client.state_notify();
                 loop {
@@ -210,6 +241,9 @@ impl TasksWorker {
                                 me.wake();
                             }
                         }
+                        _ = http_wake_tick.tick(), if is_http_zap => {
+                            me.wake();
+                        }
                         _ = me.idle_notify.notified() => {
                             let ready_body = encode_wf_ready_bin(&me.claim_queues(), true);
                             match zap_client
@@ -217,6 +251,9 @@ impl TasksWorker {
                                 .await
                             {
                                 Ok((200, _)) => {
+                                    me.wake();
+                                }
+                                Ok((status, _)) if is_http_zap && matches!(status, 404 | 405 | 501) => {
                                     me.wake();
                                 }
                                 Ok(_) => {

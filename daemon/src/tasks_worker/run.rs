@@ -6,53 +6,58 @@
 
 use super::claim::Admitted;
 use super::delivery::{
-    heartbeat_body, http_json_post, post_terminal_with_retry, safe_id, terminal_report,
+    http_json_post, post_terminal_with_retry, renew_body, terminal_report,
     TERMINAL_DELIVERY_ATTEMPTS, TERMINAL_DELIVERY_BASE_BACKOFF,
 };
 use super::lease::{self, Beat, Keeper, Lease, Stop};
 use super::meter::Meter;
-use super::{TasksWorker, WorkerConfig, ENGINE_API};
+use super::{TasksWorker, WorkerConfig, GPU_RUNS_API};
 use crate::research::LIVE;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often a job's leftover processes are looked for again.
 const HELD_CHECK: Duration = Duration::from_secs(5);
 
 impl TasksWorker {
-    /// Starts keeping the lease of a job just claimed. `job` is its path under
-    /// `namespaces/`.
+    /// Starts keeping the lease of a job just claimed via `POST /v1/gpus/runs/{job_id}/renew`.
     pub(super) fn keep_lease(
         self: &Arc<Self>,
         meter: Meter,
         lease: Lease,
         claimed: &str,
         cfg: &WorkerConfig,
-        job: &str,
-        lease_token: &str,
+        job_id: &str,
     ) -> Keeper {
         let me = Arc::clone(self);
         let claimed = claimed.to_owned();
         let api = cfg.cloud_api.clone();
-        let path = format!("{ENGINE_API}/namespaces/{job}/heartbeat");
+        let path = format!("{GPU_RUNS_API}/{job_id}/renew");
         let wid = cfg.worker_id.clone();
-        let lease_token = lease_token.to_owned();
-        Keeper::start(lease, move || {
+        let lease_for_beat = lease.clone();
+        let progress = meter.live.changed();
+        Keeper::start_with_progress(lease, Some(progress), move || {
             let (me, claimed, api, path) =
                 (Arc::clone(&me), claimed.clone(), api.clone(), path.clone());
-            let (meter, wid, lease_token) = (meter.clone(), wid.clone(), lease_token.clone());
+            let (meter, wid, lease_for_beat) =
+                (meter.clone(), wid.clone(), lease_for_beat.clone());
             async move {
+                let fencing_token = lease_for_beat.fencing_token();
+                let lease_secs = lease_for_beat.lease_seconds();
                 let body = tokio::task::spawn_blocking(move || {
                     meter.sample();
-                    let mut body = heartbeat_body(&wid, &lease_token, &meter.live.tail());
+                    let mut body = renew_body(&wid, fencing_token, lease_secs, &meter.live.tail());
                     meter.report(&mut body["details"]);
                     body
                 })
                 .await;
                 match body {
-                    Ok(body) => me.heartbeat_job(claimed, api, path, body).await,
+                    Ok(body) => {
+                        me.heartbeat_job(claimed, api, path, body, lease_for_beat)
+                            .await
+                    }
                     Err(e) => Beat::Failed(format!("heartbeat task failed: {e}")),
                 }
             }
@@ -60,6 +65,7 @@ impl TasksWorker {
     }
 
     pub(super) async fn run_admitted(self: &Arc<Self>, mut job: Admitted) -> Result<bool, String> {
+        let started_at = Instant::now();
         let claim = self.note(&job);
         let token = job.token.clone();
         let mut keeper = job.keeper;
@@ -160,34 +166,31 @@ impl TasksWorker {
             return Ok(true);
         }
 
-        let bridge_id = |k: &str| {
-            job.act
-                .input
-                .get(k)
-                .and_then(Value::as_str)
-                .filter(|v| !job.is_queue_job && safe_id(v))
-                .map(str::to_owned)
-        };
-        let bridge_wf = bridge_id("_bridge_wf_id");
-        let bridge_run = bridge_id("_bridge_run_id");
-
         let api = job.cfg.cloud_api.clone();
         let wid = job.cfg.worker_id.clone();
-        let mut lease = match self.lease_credential(&token).await {
+        let mut cred = match self.lease_credential(&token).await {
             Some(cred) => cred,
             None => self
                 .refresh_lease_credential(&token)
                 .await
                 .ok_or_else(|| "no matching worker credential for result delivery".to_string())?,
         };
-        let mut auth = format!("Bearer {lease}");
-        let (path, payload, bridge_reason, succeeded) = terminal_report(
-            &job.namespace,
-            &job.wf_id,
-            &job.run_id,
+        let mut auth = format!("Bearer {cred}");
+        let fencing_token = lease.fencing_token();
+        let elapsed = started_at.elapsed();
+        let duration_ms = elapsed.as_millis() as u64;
+        let gpu_seconds = if super::authz::needs_gpu(&job.act.input) {
+            elapsed.as_secs_f64()
+        } else {
+            0.0
+        };
+        let (path, payload, succeeded) = terminal_report(
+            &job.job_id,
             &wid,
-            &job.act.lease_token,
+            fencing_token,
             outcome,
+            duration_ms,
+            gpu_seconds,
         );
         let mut delivered = {
             let api_d = api.clone();
@@ -210,9 +213,9 @@ impl TasksWorker {
         if let Err(ref e) = delivered {
             if crate::me::is_http_401(e) {
                 if let Some(fresh) = self.refresh_lease_credential(&token).await {
-                    if fresh != lease {
-                        lease = fresh;
-                        auth = format!("Bearer {lease}");
+                    if fresh != cred {
+                        cred = fresh;
+                        auth = format!("Bearer {cred}");
                         let api_d = api.clone();
                         let auth_d = auth.clone();
                         let path_d = path.clone();
@@ -233,8 +236,6 @@ impl TasksWorker {
                 }
             }
         }
-        let api_term = api.clone();
-        let auth_term = auth.clone();
         if let Err(e) = delivered {
             if lost {
                 // Expected: the job is no longer this worker's to report on.
@@ -255,37 +256,17 @@ impl TasksWorker {
         } else {
             self.metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
         }
-        if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
-            let term_path = format!(
-                "{ENGINE_API}/namespaces/{}/workflows/{bwf}/terminate?runId={brun}",
-                job.namespace
-            );
-            let term_body = json!({ "reason": bridge_reason, "identity": wid });
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = post_terminal_with_retry(
-                    &api_term,
-                    &auth_term,
-                    &term_path,
-                    &term_body,
-                    TERMINAL_DELIVERY_ATTEMPTS,
-                    TERMINAL_DELIVERY_BASE_BACKOFF,
-                ) {
-                    eprintln!(
-                        "hanzod tasks_worker: failed to terminate bridged workflow {bwf}/{brun}: {e}"
-                    );
-                }
-            })
-            .await;
-        }
         Ok(true)
     }
-    /// One heartbeat on a claimed job, with a fresh credential once on a 401.
+    /// One lease renewal on a claimed job (`POST /v1/gpus/runs/{id}/renew`), with a fresh
+    /// credential once on a 401.
     async fn heartbeat_job(
         self: Arc<Self>,
         claimed: String,
         api: String,
         path: String,
         body: Value,
+        lease: Lease,
     ) -> Beat {
         let Some(mut credential) = self.lease_credential(&claimed).await else {
             return Beat::Terminal;
@@ -304,12 +285,15 @@ impl TasksWorker {
                 }
             }
         }
-        // The machine's presence, apart from the lease, which must not wait on it.
-        tokio::spawn(async move {
-            let _ = self.heartbeat_only(&credential).await;
-        });
+        // Only refresh HTTP presence alongside active job renews when no duplex
+        // `/v1/zap` (`:9999` PQ ZAP / QUIC) stream is maintaining live liveness.
+        if !self.is_duplex_zap_connected() {
+            tokio::spawn(async move {
+                let _ = self.heartbeat_only(&credential).await;
+            });
+        }
         match answer {
-            Ok(answer) => lease::judge(answer),
+            Ok(answer) => lease::judge_renew(&lease, answer),
             Err(e) => Beat::Failed(format!("heartbeat task failed: {e}")),
         }
     }

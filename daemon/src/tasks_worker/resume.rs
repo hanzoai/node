@@ -79,8 +79,13 @@ impl TasksWorker {
             return None;
         }
         let id = attempt::receipt_id(&job.wf_id, &job.run_id, job.act.attempt);
+        let mut act = job.act.clone();
+        act.fencing_token = job.keeper.lease().fencing_token();
+        if act.job_id.is_empty() {
+            act.job_id = job.job_id.clone();
+        }
         let record = Record {
-            act: job.act.clone(),
+            act,
             namespace: job.namespace.clone(),
             target_gpu_index: job.target_gpu_index,
             is_queue_job: job.is_queue_job,
@@ -165,14 +170,18 @@ impl TasksWorker {
         let cfg = self.cfg.lock().unwrap().clone();
         let wf_id = record.act.execution.workflow_id.clone();
         let run_id = record.act.execution.run_id.clone();
+        let job_id = if !record.act.job_id.is_empty() {
+            record.act.job_id.clone()
+        } else {
+            wf_id.clone()
+        };
         let meter = Meter::new();
         let keeper = self.keep_lease(
             meter.clone(),
             Lease::resumed(&record.act),
             token,
             &cfg,
-            &format!("{}/activities/{wf_id}/{run_id}", record.namespace),
-            &record.act.lease_token,
+            &job_id,
         );
         let writer = if record.writer {
             self.gpu_lease.acquire_exclusive(Duration::ZERO).await.ok()
@@ -200,6 +209,7 @@ impl TasksWorker {
         }
         Admitted {
             act: record.act,
+            job_id,
             keeper,
             meter,
             namespace: record.namespace,

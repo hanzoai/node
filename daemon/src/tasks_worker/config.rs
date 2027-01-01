@@ -153,6 +153,10 @@ pub struct WorkerConfig {
     /// `gpu:`/`hanzod:` queues the embedded worker drains.
     #[serde(default)]
     pub queue_only: bool,
+    /// When `true`, only query runs explicitly targeted to this host's `device_id`
+    /// (`GET /v1/gpus/runs?gpu={device_id}&status=queued`) and skip `gpu=shared`.
+    #[serde(default)]
+    pub targeted_only: bool,
     /// Priority tiers this device serves, in claim order. Empty means all three.
     #[serde(default)]
     pub tiers: Vec<String>,
@@ -391,6 +395,10 @@ pub(super) fn load_worker_config_at(
             .unwrap_or(0),
         min_free_disk_gb: tw.get("min_free_disk_gb").and_then(Value::as_u64),
         queue_only: false,
+        targeted_only: tw
+            .get("targeted_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         p1_reserve_gb: tw.get("p1_reserve_gb").and_then(Value::as_u64).unwrap_or(0),
         gpu_lock_path: tw
             .get("gpu_lock_path")

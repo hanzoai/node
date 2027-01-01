@@ -548,6 +548,7 @@ fn build_multi_gpu_test_worker(
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
         queue_only: false,
+        targeted_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
         tiers: vec![],
@@ -609,13 +610,21 @@ async fn jobs_are_claimed_from_the_gpu_namespace_for_this_device_only() {
     assert_eq!(srv.completes.load(Ordering::SeqCst), 1);
     assert!(srv.reports.lock().unwrap()[0]
         .0
-        .contains("/v1/workflow/namespaces/gpu/activities/own/r/complete"));
+        .contains("/v1/gpus/runs/own/complete"));
     assert!(srv
         .polled_claims
         .lock()
         .unwrap()
         .iter()
         .all(|(ns, _)| ns == "gpu"));
+    assert!(
+        !srv.seen_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("/v1/workflow/namespaces")),
+        "zero calls to retired /v1/workflow/namespaces/*"
+    );
 }
 
 #[test]

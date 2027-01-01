@@ -389,7 +389,10 @@ const CANCEL_GRACE_SECS: u64 = 5;
 
 /// What a running command has written so far, for whoever reports on it.
 #[derive(Clone, Default)]
-pub struct LiveOutput(Arc<Mutex<[Vec<u8>; 2]>>);
+pub struct LiveOutput {
+    streams: Arc<Mutex<[Vec<u8>; 2]>>,
+    changed: Arc<tokio::sync::Notify>,
+}
 
 /// Kept per stream: well past the tail that is reported, so what is redacted is
 /// read whole.
@@ -402,17 +405,29 @@ tokio::task_local! {
 
 impl LiveOutput {
     pub(super) fn push(&self, stream: usize, bytes: &[u8]) {
-        let mut streams = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = &mut streams[stream];
-        kept.extend_from_slice(bytes);
-        if kept.len() > 2 * LIVE_KEEP_BYTES {
-            kept.drain(..kept.len() - LIVE_KEEP_BYTES);
+        if bytes.is_empty() {
+            return;
         }
+        {
+            let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = &mut streams[stream];
+            kept.extend_from_slice(bytes);
+            if kept.len() > 2 * LIVE_KEEP_BYTES {
+                kept.drain(..kept.len() - LIVE_KEEP_BYTES);
+            }
+        }
+        self.changed.notify_one();
+    }
+
+    /// Notified whenever new stdout/stderr bytes arrive so lease renewal can
+    /// stream live progress reactively instead of noisy fixed-interval polling.
+    pub fn changed(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.changed)
     }
 
     /// The `output_tail` the run would report if it ended now.
     pub fn tail(&self) -> String {
-        let streams = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         output_tail(&transcript(&streams[0], &streams[1])).to_string()
     }
 }

@@ -202,6 +202,7 @@ impl TasksWorker {
             }
         }
         self.wake();
+        self.stop_notify.notify_waiters();
         Ok(self.status_json())
     }
 

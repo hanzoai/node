@@ -19,10 +19,7 @@ const MAX_LIST_PAGES: usize = 50;
 pub const DEFAULT_NAMESPACE: &str = "gpu";
 
 pub(crate) fn api_for_host(host: &str) -> String {
-    format!(
-        "{}/v1/workflow/namespaces/{DEFAULT_NAMESPACE}",
-        host.trim_end_matches('/')
-    )
+    format!("{}/v1/gpus/runs", host.trim_end_matches('/'))
 }
 
 fn api() -> String {
@@ -239,6 +236,7 @@ fn call(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> 
 fn is_terminal_status(status: &str) -> bool {
     let up = status.to_ascii_uppercase();
     up.contains("COMPLETED")
+        || up.contains("SUCCEEDED")
         || up.contains("FAILED")
         || up.contains("CANCELED")
         || up.contains("CANCELLED")
@@ -259,10 +257,10 @@ fn encode_query_component(s: &str) -> String {
     out
 }
 
-fn activities_list_path(cursor: Option<&str>) -> String {
+fn runs_list_path(cursor: Option<&str>) -> String {
     match cursor {
-        Some(c) if !c.is_empty() => format!("/activities?cursor={}", encode_query_component(c)),
-        _ => "/activities".to_string(),
+        Some(c) if !c.is_empty() => format!("?cursor={}", encode_query_component(c)),
+        _ => String::new(),
     }
 }
 
@@ -278,11 +276,19 @@ fn extract_next_cursor(listed: &Value) -> Option<String> {
 
 fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, String), String> {
     let extract = |x: &Value| -> Option<(String, String, bool)> {
-        let exec = x.get("execution")?;
-        let wf = exec.get("workflowId").and_then(Value::as_str)?;
-        let run = exec.get("runId").and_then(Value::as_str)?;
+        let wf = x
+            .get("job_id")
+            .or_else(|| x.get("id"))
+            .or_else(|| x.pointer("/execution/workflowId"))
+            .and_then(Value::as_str)?;
+        let run = x
+            .get("run_id")
+            .or_else(|| x.pointer("/execution/runId"))
+            .and_then(Value::as_str)
+            .unwrap_or(wf);
         let active = x
-            .get("status")
+            .get("state")
+            .or_else(|| x.get("status"))
             .and_then(Value::as_str)
             .map(|s| !is_terminal_status(s))
             .unwrap_or(true);
@@ -291,7 +297,7 @@ fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, Str
 
     let validate = |wf: String, run: String| -> Result<(String, String), String> {
         if !crate::tasks_worker::safe_id(&wf) || !crate::tasks_worker::safe_id(&run) {
-            return Err("unsafe activity execution id returned by server".into());
+            return Err("unsafe run id returned by server".into());
         }
         Ok((wf, run))
     };
@@ -301,11 +307,12 @@ fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, Str
     let mut run_fallback: Option<(String, String)> = None;
 
     for _ in 0..MAX_LIST_PAGES {
-        let path = activities_list_path(cursor.as_deref());
+        let path = runs_list_path(cursor.as_deref());
         let listed = request_json(base_url, tok, "GET", &path, None).map_err(String::from)?;
         let empty = Vec::new();
         let entries = listed
-            .get("activities")
+            .get("runs")
+            .or_else(|| listed.get("activities"))
             .and_then(Value::as_array)
             .or_else(|| listed.as_array())
             .unwrap_or(&empty);
@@ -340,7 +347,7 @@ fn resolve_execution(base_url: &str, tok: &str, id: &str) -> Result<(String, Str
         cursor = Some(next);
     }
 
-    let (wf, run) = run_fallback.ok_or_else(|| format!("activity {id} not found"))?;
+    let (wf, run) = run_fallback.ok_or_else(|| format!("gpu run {id} not found"))?;
     validate(wf, run)
 }
 
@@ -373,21 +380,44 @@ fn list_activities(base_url: &str, tok: &str, limit: Option<usize>) -> Result<Va
     let mut seen_cursors: HashSet<String> = HashSet::new();
 
     for _ in 0..MAX_LIST_PAGES {
-        let path = activities_list_path(cursor.as_deref());
+        let path = runs_list_path(cursor.as_deref());
         let listed = request_json(base_url, tok, "GET", &path, None).map_err(String::from)?;
         let empty = Vec::new();
         let entries = listed
-            .get("activities")
+            .get("runs")
+            .or_else(|| listed.get("activities"))
             .and_then(Value::as_array)
             .or_else(|| listed.as_array())
             .unwrap_or(&empty);
 
         for x in entries {
+            let id = x
+                .get("job_id")
+                .or_else(|| x.get("id"))
+                .or_else(|| x.pointer("/execution/workflowId"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let queue = x
+                .get("task_queue")
+                .or_else(|| x.get("taskQueue"))
+                .or_else(|| x.get("device_id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let status = x
+                .get("state")
+                .or_else(|| x.get("status"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let rtype = x
+                .get("type")
+                .and_then(|t| t.as_str().or_else(|| t.get("name").and_then(Value::as_str)))
+                .map(|s| json!(s))
+                .unwrap_or(Value::Null);
             rows.push(json!({
-                "id": x["execution"]["workflowId"],
-                "queue": x["taskQueue"],
-                "status": x["status"],
-                "type": x["type"]["name"],
+                "id": id,
+                "queue": queue,
+                "status": status,
+                "type": rtype,
             }));
             if let Some(max) = limit {
                 if rows.len() >= max {
@@ -410,29 +440,16 @@ fn list_activities(base_url: &str, tok: &str, limit: Option<usize>) -> Result<Va
 
 fn get_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
     if !crate::tasks_worker::safe_id(id) {
-        return Err(format!("invalid activity id: {id}"));
+        return Err(format!("invalid run id: {id}"));
     }
-    match request_json(
-        base_url,
-        tok,
-        "GET",
-        &format!("/activities/{id}/{id}"),
-        None,
-    ) {
+    match request_json(base_url, tok, "GET", &format!("/{id}"), None) {
         Ok(v) => Ok(v),
         Err(ApiError::NotFound(orig)) => {
-            let (wf_id, run_id) = resolve_execution(base_url, tok, id)?;
-            if wf_id == id && run_id == id {
+            let (job_id, _run_id) = resolve_execution(base_url, tok, id)?;
+            if job_id == id {
                 return Err(orig);
             }
-            request_json(
-                base_url,
-                tok,
-                "GET",
-                &format!("/activities/{wf_id}/{run_id}"),
-                None,
-            )
-            .map_err(Into::into)
+            request_json(base_url, tok, "GET", &format!("/{job_id}"), None).map_err(Into::into)
         }
         Err(ApiError::Other(e)) => Err(e),
     }
@@ -440,26 +457,26 @@ fn get_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
 
 fn cancel_activity(base_url: &str, tok: &str, id: &str) -> Result<Value, String> {
     if !crate::tasks_worker::safe_id(id) {
-        return Err(format!("invalid activity id: {id}"));
+        return Err(format!("invalid run id: {id}"));
     }
     match request_json(
         base_url,
         tok,
         "POST",
-        &format!("/activities/{id}/{id}/cancel"),
+        &format!("/{id}/cancel"),
         Some(json!({})),
     ) {
         Ok(v) => Ok(v),
         Err(ApiError::NotFound(orig)) => {
-            let (wf_id, run_id) = resolve_execution(base_url, tok, id)?;
-            if wf_id == id && run_id == id {
+            let (job_id, _run_id) = resolve_execution(base_url, tok, id)?;
+            if job_id == id {
                 return Err(orig);
             }
             request_json(
                 base_url,
                 tok,
                 "POST",
-                &format!("/activities/{wf_id}/{run_id}/cancel"),
+                &format!("/{job_id}/cancel"),
                 Some(json!({})),
             )
             .map_err(Into::into)
@@ -525,17 +542,28 @@ pub fn admit(args: &[String]) -> i32 {
 pub fn run(args: &[String]) -> i32 {
     let out = match args.first().map(String::as_str) {
         Some("submit") => build(&args[1..], now()).and_then(|s| {
+            let gpu = s
+                .queue
+                .strip_prefix("queue:")
+                .and_then(|rest| rest.split('.').next())
+                .or_else(|| {
+                    s.queue
+                        .strip_prefix("gpu:")
+                        .and_then(|rest| rest.split('.').next())
+                })
+                .unwrap_or("shared");
             call(
                 "POST",
-                "/activities",
+                "",
                 Some(json!({
-                    "activityId": s.id,
-                    "activityType": { "name": "hanzod.run" },
-                    "taskQueue": s.queue,
-                    "heartbeatTimeout": format!("{}s", s.lease.as_secs()),
-                    "retryPolicy": { "maximumAttempts": s.input["attempts"] },
+                    "id": s.id,
+                    "type": "hanzod.run",
+                    "gpu": gpu,
+                    "task_queue": s.queue,
+                    "heartbeat_timeout": format!("{}s", s.lease.as_secs()),
+                    "max_attempts": s.input["attempts"],
                     "input": s.input,
-                    "requestId": s.id,
+                    "idempotency_key": s.id,
                 })),
             )
             .map(|_| json!({ "id": s.id, "queue": s.queue }))

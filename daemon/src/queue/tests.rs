@@ -138,10 +138,7 @@ fn get_and_cancel_resolve_distinct_run_id_and_reject_unsafe_ids() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let base_url = format!(
-        "http://{}/v1/workflow/namespaces/gpu",
-        listener.local_addr().unwrap()
-    );
+    let base_url = format!("http://{}/v1/gpus/runs", listener.local_addr().unwrap());
     let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let reqs_c = Arc::clone(&requests);
@@ -168,42 +165,44 @@ fn get_and_cancel_resolve_distinct_run_id_and_reject_unsafe_ids() {
             reqs_c.lock().unwrap().push(format!("{method} {path}"));
 
             let (status, body) = match (method, path) {
-                ("GET", "/v1/workflow/namespaces/gpu/activities") => (
+                ("GET", "/v1/gpus/runs") => (
                     "200 OK",
                     json!({
-                        "activities": [
+                        "runs": [
                             {
-                                "execution": { "workflowId": "job-1", "runId": "a1b2c3d4e5f6" },
-                                "status": "ACTIVITY_TASK_STATE_COMPLETED"
+                                "job_id": "job-1",
+                                "run_id": "a1b2c3d4e5f6",
+                                "state": "succeeded"
                             },
                             {
-                                "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
-                                "status": "ACTIVITY_TASK_STATE_STARTED"
+                                "job_id": "job-1",
+                                "run_id": "9f8e7d6c5b4a",
+                                "state": "running"
                             },
                             {
-                                "execution": { "workflowId": "bad-run-job", "runId": "../../etc/passwd" },
-                                "status": "ACTIVITY_TASK_STATE_STARTED"
+                                "job_id": "bad-run-job",
+                                "run_id": "../../etc/passwd",
+                                "state": "running"
                             }
                         ]
                     })
                     .to_string(),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a") => (
+                ("GET", "/v1/gpus/runs/job-1") => (
                     "200 OK",
                     json!({
-                        "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
-                        "status": "ACTIVITY_TASK_STATE_STARTED"
+                        "job_id": "job-1",
+                        "run_id": "9f8e7d6c5b4a",
+                        "state": "running"
                     })
                     .to_string(),
                 ),
-                (
-                    "POST",
-                    "/v1/workflow/namespaces/gpu/activities/job-1/9f8e7d6c5b4a/cancel",
-                ) => (
+                ("POST", "/v1/gpus/runs/job-1/cancel") => (
                     "200 OK",
                     json!({
-                        "execution": { "workflowId": "job-1", "runId": "9f8e7d6c5b4a" },
-                        "status": "ACTIVITY_TASK_STATE_CANCELED"
+                        "job_id": "job-1",
+                        "run_id": "9f8e7d6c5b4a",
+                        "state": "canceled"
                     })
                     .to_string(),
                 ),
@@ -218,12 +217,12 @@ fn get_and_cancel_resolve_distinct_run_id_and_reject_unsafe_ids() {
     });
 
     let got = get_activity(&base_url, "test-tok", "job-1").unwrap();
-    assert_eq!(got["execution"]["workflowId"], "job-1");
-    assert_eq!(got["execution"]["runId"], "9f8e7d6c5b4a");
+    assert_eq!(got["job_id"], "job-1");
+    assert_eq!(got["run_id"], "9f8e7d6c5b4a");
 
     let canceled = cancel_activity(&base_url, "test-tok", "job-1").unwrap();
-    assert_eq!(canceled["status"], "ACTIVITY_TASK_STATE_CANCELED");
-    assert_eq!(canceled["execution"]["runId"], "9f8e7d6c5b4a");
+    assert_eq!(canceled["state"], "canceled");
+    assert_eq!(canceled["run_id"], "9f8e7d6c5b4a");
 
     assert!(get_activity(&base_url, "test-tok", "../evil").is_err());
     assert!(cancel_activity(&base_url, "test-tok", "a/b").is_err());
@@ -253,10 +252,7 @@ fn resolve_execution_and_list_follow_next_cursor_across_pages() {
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let base_url = format!(
-        "http://{}/v1/workflow/namespaces/gpu",
-        listener.local_addr().unwrap()
-    );
+    let base_url = format!("http://{}/v1/gpus/runs", listener.local_addr().unwrap());
     let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let reqs_c = Arc::clone(&requests);
@@ -283,85 +279,92 @@ fn resolve_execution_and_list_follow_next_cursor_across_pages() {
             reqs_c.lock().unwrap().push(format!("{method} {path}"));
 
             let (status, body) = match (method, path) {
-                ("GET", "/v1/workflow/namespaces/gpu/activities") => (
+                ("GET", "/v1/gpus/runs") => (
                     "200 OK",
                     json!({
-                        "activities": [
+                        "runs": [
                             {
-                                "execution": { "workflowId": "job-p1-a", "runId": "run-p1-a" },
-                                "taskQueue": "queue:dgx.p1",
-                                "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                                "type": { "name": "hanzod.run" }
+                                "job_id": "job-p1-a",
+                                "run_id": "run-p1-a",
+                                "task_queue": "queue:dgx.p1",
+                                "state": "succeeded",
+                                "type": "hanzod.run"
                             },
                             {
-                                "execution": { "workflowId": "job-p1-b", "runId": "run-p1-b" },
-                                "taskQueue": "queue:dgx.p2",
-                                "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                                "type": { "name": "hanzod.run" }
+                                "job_id": "job-p1-b",
+                                "run_id": "run-p1-b",
+                                "task_queue": "queue:dgx.p2",
+                                "state": "succeeded",
+                                "type": "hanzod.run"
                             }
                         ],
-                        "nextCursor": "job-p1-b|run-p1-b"
+                        "next_cursor": "job-p1-b|run-p1-b"
                     })
                     .to_string(),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p1-b%7Crun-p1-b") => (
+                ("GET", "/v1/gpus/runs?cursor=job-p1-b%7Crun-p1-b") => (
                     "200 OK",
                     json!({
-                        "activities": [
+                        "runs": [
                             {
-                                "execution": { "workflowId": "job-p2-a", "runId": "run-p2-a" },
-                                "taskQueue": "queue:evo.p2",
-                                "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                                "type": { "name": "hanzod.run" }
+                                "job_id": "job-p2-a",
+                                "run_id": "run-p2-a",
+                                "task_queue": "queue:evo.p2",
+                                "state": "succeeded",
+                                "type": "hanzod.run"
                             }
                         ],
-                        "nextCursor": "job-p2-a|run-p2-a"
+                        "next_cursor": "job-p2-a|run-p2-a"
                     })
                     .to_string(),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p2-a%7Crun-p2-a") => (
+                ("GET", "/v1/gpus/runs?cursor=job-p2-a%7Crun-p2-a") => (
                     "200 OK",
                     json!({
-                        "activities": [
+                        "runs": [
                             {
-                                "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
-                                "taskQueue": "queue:dgx.p1",
-                                "status": "ACTIVITY_TASK_STATE_COMPLETED",
-                                "type": { "name": "hanzod.run" }
+                                "job_id": "job-p3-target",
+                                "run_id": "run-p3-999",
+                                "task_queue": "queue:dgx.p1",
+                                "state": "succeeded",
+                                "type": "hanzod.run"
                             }
                         ],
-                        "nextCursor": "job-p3-target|run-p3-999"
+                        "next_cursor": "job-p3-target|run-p3-999"
                     })
                     .to_string(),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu/activities?cursor=job-p3-target%7Crun-p3-999") => (
+                ("GET", "/v1/gpus/runs?cursor=job-p3-target%7Crun-p3-999") => (
                     "200 OK",
                     json!({
-                        "activities": [
+                        "runs": [
                             {
-                                "execution": { "workflowId": "job-p4-last", "runId": "run-p4-last" },
-                                "taskQueue": "queue:any.p3",
-                                "status": "ACTIVITY_TASK_STATE_STARTED",
-                                "type": { "name": "hanzod.run" }
+                                "job_id": "job-p4-last",
+                                "run_id": "run-p4-last",
+                                "task_queue": "queue:any.p3",
+                                "state": "running",
+                                "type": "hanzod.run"
                             }
                         ],
-                        "nextCursor": ""
+                        "next_cursor": ""
                     })
                     .to_string(),
                 ),
-                ("GET", "/v1/workflow/namespaces/gpu/activities/job-p3-target/run-p3-999") => (
+                ("GET", "/v1/gpus/runs/job-p3-target") => (
                     "200 OK",
                     json!({
-                        "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
-                        "status": "ACTIVITY_TASK_STATE_COMPLETED"
+                        "job_id": "job-p3-target",
+                        "run_id": "run-p3-999",
+                        "state": "succeeded"
                     })
                     .to_string(),
                 ),
-                ("POST", "/v1/workflow/namespaces/gpu/activities/job-p3-target/run-p3-999/cancel") => (
+                ("POST", "/v1/gpus/runs/job-p3-target/cancel") => (
                     "200 OK",
                     json!({
-                        "execution": { "workflowId": "job-p3-target", "runId": "run-p3-999" },
-                        "status": "ACTIVITY_TASK_STATE_CANCELED"
+                        "job_id": "job-p3-target",
+                        "run_id": "run-p3-999",
+                        "state": "canceled"
                     })
                     .to_string(),
                 ),
@@ -388,15 +391,15 @@ fn resolve_execution_and_list_follow_next_cursor_across_pages() {
             .any(|r| r.contains("job-p3-target%7Crun-p3-999")));
     }
 
-    // 2. get_activity and cancel_activity both resolve page-3 workflow cleanly.
+    // 2. get_activity and cancel_activity both resolve page-3 run cleanly.
     let got = get_activity(&base_url, "test-tok", "job-p3-target").unwrap();
-    assert_eq!(got["execution"]["runId"], "run-p3-999");
+    assert_eq!(got["run_id"], "run-p3-999");
     let canceled = cancel_activity(&base_url, "test-tok", "job-p3-target").unwrap();
-    assert_eq!(canceled["status"], "ACTIVITY_TASK_STATE_CANCELED");
+    assert_eq!(canceled["state"], "canceled");
 
     // 3. Exhausted pagination returns clean not-found error.
     let err = resolve_execution(&base_url, "test-tok", "nonexistent-job").unwrap_err();
-    assert_eq!(err, "activity nonexistent-job not found");
+    assert_eq!(err, "gpu run nonexistent-job not found");
 
     // 4. list_activities follows all pages when limit is None and honors --limit early.
     let all = list_activities(&base_url, "test-tok", None).unwrap();
@@ -428,7 +431,7 @@ fn default_namespace_is_canonical_gpu_and_supports_per_gpu_target() {
     assert_eq!(DEFAULT_NAMESPACE, "gpu");
     assert_eq!(
         api_for_host("https://api.hanzo.ai/"),
-        "https://api.hanzo.ai/v1/workflow/namespaces/gpu"
+        "https://api.hanzo.ai/v1/gpus/runs"
     );
 
     let gpu_target = format!("{DGX}-gpu1");

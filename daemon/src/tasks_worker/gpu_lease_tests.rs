@@ -458,6 +458,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
         queue_only: false,
+        targeted_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
         tiers: vec![],

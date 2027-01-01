@@ -955,7 +955,7 @@ mod owner_tests {
         invalidate_command_token(Some(&cmd));
         assert_eq!(command_token(&cmd).as_deref(), Some("tok-2"));
         assert!(is_http_401(
-            "HTTP 401 on /v1/workflow/namespaces/gpu/activities/claim: expired"
+            "HTTP 401 on /v1/gpus/runs/run-1/claim: expired"
         ));
         assert!(is_http_401(
             r#"claim gpu:dev_123 HTTP 403: {"error":"identity required","code":403}"#

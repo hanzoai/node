@@ -1,51 +1,23 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Fleet registration, heartbeat, and schedule-workflow bridging for `TasksWorker`.
+//! Worker presence & cloud queue reachability over `/v1/gpus/runs` + `/v1/zap`
+//! (`METHOD_WF_READY`) for `TasksWorker`.
+//!
+//! Zero calls to retired `/v1/workflow/namespaces/*` (`410 Gone`).
 
-use super::delivery::http_json_post;
-use super::{rfc3339_now, TasksWorker, ENGINE_API, FLEET_NS, JOBS_NS};
-use serde_json::{json, Value};
+use super::delivery::http_json_get;
+use super::{is_device_id, rfc3339_now, TasksWorker, GPU_RUNS_API};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-struct HeartbeatTelemetry {
-    gpus_count: usize,
-    ts: String,
-    is_busy: bool,
-    busy_reason: Option<String>,
-    gpu_busy: bool,
-    gpu_busy_reason: Option<String>,
-    active_dev: usize,
-    active_res: usize,
-    gpu_util: Option<f64>,
-    placement: Value,
-    memory_free: Option<usize>,
-}
-
-fn build_fleet_heartbeat_body(t: &HeartbeatTelemetry) -> Value {
-    json!({
-        "details": {
-            "gpus": t.gpus_count,
-            "ts": t.ts,
-            "busy": t.is_busy,
-            "busy_reason": t.busy_reason,
-            "busyReason": t.busy_reason,
-            "gpu_busy": t.gpu_busy,
-            "gpuBusy": t.gpu_busy,
-            "gpu_busy_reason": t.gpu_busy_reason,
-            "gpuBusyReason": t.gpu_busy_reason,
-            "active_dev_sessions": t.active_dev,
-            "activeDevSessions": t.active_dev,
-            "active_research_runs": t.active_res,
-            "activeResearchRuns": t.active_res,
-            "gpu_util": t.gpu_util,
-            "gpuUtil": t.gpu_util,
-            "placement": t.placement,
-            "memoryFree": t.memory_free,
-        }
-    })
+/// Selects the canonical `/v1/gpus` reachability probe path for this host.
+pub(super) fn presence_probe_path(device_id: Option<&str>) -> String {
+    match device_id.filter(|id| is_device_id(id)) {
+        Some(dev_id) => format!("{GPU_RUNS_API}?gpu={dev_id}&status=queued"),
+        None => "/v1/gpus".to_string(),
+    }
 }
 
 impl TasksWorker {
@@ -55,85 +27,60 @@ impl TasksWorker {
         crate::memory_admission::measured_available_at(&self.ledger_path).ok()
     }
 
-    pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
+    async fn sync_presence_once(
+        self: &Arc<Self>,
+        token: &str,
+        clear_idle_queue: bool,
+        sync_zap: bool,
+    ) -> Result<(), String> {
         let cfg = self.cfg.lock().unwrap().clone();
         let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
             self.telemetry_busy_status().await;
         let is_busy = busy_reason.is_some();
         {
             let mut st = self.state.lock().unwrap();
-            st.idle_queue = None;
+            if clear_idle_queue {
+                st.idle_queue = None;
+            }
             st.busy = is_busy;
-            st.busy_reason = busy_reason.clone();
+            st.busy_reason = busy_reason;
             st.gpu_busy = gpu_busy;
-            st.gpu_busy_reason = gpu_busy_reason.clone();
+            st.gpu_busy_reason = gpu_busy_reason;
             st.gpu_util_pct = gpu_util;
         }
 
-        let loaded = self.engine.loaded().await;
-        let reg = self.registration_payload(&cfg.worker_id, &loaded);
-        let active_dev = self.dev.active_sessions_count();
-        let active_res = self.research.active_runs();
-        let placement = self.placement(&cfg).await;
-        let memory_free = self.memory_free();
-        let gpus_count = self.effective().gpus;
         let api = cfg.cloud_api.clone();
-        let wid = cfg.worker_id.clone();
         let tok = token.to_string();
+        let linked = (self.device)();
+        let path = presence_probe_path(linked.as_deref());
 
         let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let auth = format!("Bearer {tok}");
-            for ns in [FLEET_NS, JOBS_NS] {
-                let _ = crate::zap_client::shared_http_agent()
-                    .post(&format!("{api}{ENGINE_API}/namespaces"))
-                    .timeout(Duration::from_secs(8))
-                    .set("Authorization", &auth)
-                    .set("Content-Type", "application/json")
-                    .send_string(&json!({ "namespaceInfo": { "name": ns } }).to_string());
-            }
-
-            let start_body = json!({
-                "activityId": wid,
-                "runId": wid,
-                "activityType": { "name": "fleet.worker" },
-                "taskQueue": FLEET_NS,
-                "heartbeatTimeout": "120s",
-                "input": reg,
-            });
-            http_json_post(
-                &api,
-                &auth,
-                &format!("{ENGINE_API}/namespaces/{FLEET_NS}/activities"),
-                &start_body,
-            )?;
-
-            let ts = rfc3339_now();
-            let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
-                gpus_count,
-                ts: ts.clone(),
-                is_busy,
-                busy_reason,
-                gpu_busy,
-                gpu_busy_reason,
-                active_dev,
-                active_res,
-                gpu_util,
-                placement,
-                memory_free,
-            });
-            http_json_post(
-                &api,
-                &auth,
-                &format!("{ENGINE_API}/namespaces/{FLEET_NS}/activities/{wid}/{wid}/heartbeat"),
-                &hb_body,
-            )?;
-            Ok(ts)
+            http_json_get(&api, &format!("Bearer {tok}"), &path)?;
+            Ok(rfc3339_now())
         })
         .await
         .map_err(|e| e.to_string())?;
 
         match res {
             Ok(ts) => {
+                // Sync live idle status with Cloud's binary ZAP wake hub over the
+                // shared multiplexed ZapClient (zero extra connection).
+                if sync_zap {
+                    let shared = self.shared_zap.lock().unwrap().clone();
+                    if let Some(zap_client) = shared {
+                        if zap_client.is_connected() {
+                            let ready_body =
+                                crate::zap_ws::encode_wf_ready_bin(&self.claim_queues(), !is_busy);
+                            let _ = zap_client
+                                .call_ack(
+                                    crate::zap_ws::METHOD_WF_READY,
+                                    &ready_body,
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                        }
+                    }
+                }
                 self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
                 let mut st = self.state.lock().unwrap();
                 st.linked = true;
@@ -150,202 +97,27 @@ impl TasksWorker {
         }
     }
 
+    pub async fn register_and_heartbeat(self: &Arc<Self>, token: &str) -> Result<(), String> {
+        self.sync_presence_once(token, true, false).await
+    }
+
     pub async fn heartbeat_only(self: &Arc<Self>, token: &str) -> Result<(), String> {
-        let cfg = self.cfg.lock().unwrap().clone();
-        let (busy_reason, gpu_busy, gpu_busy_reason, gpu_util) =
-            self.telemetry_busy_status().await;
-        let is_busy = busy_reason.is_some();
-        {
-            let mut st = self.state.lock().unwrap();
-            st.busy = is_busy;
-            st.busy_reason = busy_reason.clone();
-            st.gpu_busy = gpu_busy;
-            st.gpu_busy_reason = gpu_busy_reason.clone();
-            st.gpu_util_pct = gpu_util;
-        }
-        let api = cfg.cloud_api.clone();
-        let wid = cfg.worker_id.clone();
-        let tok = token.to_string();
-        let placement = self.placement(&cfg).await;
-        let memory_free = self.memory_free();
-        let gpus_count = self.effective().gpus;
-        let active_dev = self.dev.active_sessions_count();
-        let active_res = self.research.active_runs();
-
-        let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let ts = rfc3339_now();
-            let hb_body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
-                gpus_count,
-                ts: ts.clone(),
-                is_busy,
-                busy_reason,
-                gpu_busy,
-                gpu_busy_reason,
-                active_dev,
-                active_res,
-                gpu_util,
-                placement,
-                memory_free,
-            });
-            http_json_post(
-                &api,
-                &format!("Bearer {tok}"),
-                &format!("{ENGINE_API}/namespaces/{FLEET_NS}/activities/{wid}/{wid}/heartbeat"),
-                &hb_body,
-            )?;
-            Ok(ts)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-
-        match res {
-            Ok(ts) => {
-                // Keep Cloud's binary ZAP wake hub synced with live idle status
-                // over the shared multiplexed ZapClient (zero extra connection).
-                let shared = self.shared_zap.lock().unwrap().clone();
-                if let Some(zap_client) = shared {
-                    if zap_client.is_connected() {
-                        let ready_body =
-                            crate::zap_ws::encode_wf_ready_bin(&self.claim_queues(), !is_busy);
-                        let _ = zap_client
-                            .call_ack(
-                                crate::zap_ws::METHOD_WF_READY,
-                                &ready_body,
-                                Duration::from_secs(5),
-                            )
-                            .await;
-                    }
-                }
-                self.metrics.heartbeats.fetch_add(1, Ordering::Relaxed);
-                let mut st = self.state.lock().unwrap();
-                st.linked = true;
-                st.last_heartbeat = Some(ts);
-                drop(st);
-                self.spawn_scientist_telemetry(token.to_string());
-                Ok(())
-            }
+        match self.sync_presence_once(token, false, true).await {
+            Ok(()) => Ok(()),
             Err(e) => {
                 let fresh = if crate::me::is_http_401(&e) {
                     self.refresh_active_token()
                         .or_else(|| self.active_token())
                         .unwrap_or_else(|| token.to_string())
                 } else {
-                    self.active_token().unwrap_or_else(|| token.to_string())
+                    return Err(e);
                 };
-                self.register_and_heartbeat(&fresh).await.or(Err(e))
+                if fresh == token {
+                    return Err(e);
+                }
+                self.sync_presence_once(&fresh, false, true).await.or(Err(e))
             }
         }
-    }
-
-    /// Pre-v1.54 schedule workflow bridge: converts `RUNNING` schedule workflows in
-    /// `gpu` into idempotent pull-claimed standalone activities and closes the parent
-    /// workflow once the activity finishes. Zero-op on v1.54+ `ActivityType` schedules.
-    pub(super) async fn bridge_running_schedule_workflows(&self, token: &str) {
-        let cfg = self.cfg.lock().unwrap().clone();
-        let linked = (self.device)();
-        let ns = JOBS_NS;
-        let queues = self.claim_queues_for(linked.as_deref());
-        let api = cfg.cloud_api.clone();
-        let tok = token.to_string();
-
-        let _ = tokio::task::spawn_blocking(move || {
-            let auth = format!("Bearer {tok}");
-            let list_url = format!(
-                "{api}{ENGINE_API}/namespaces/{ns}/workflows?query=ExecutionStatus%3D%27Running%27"
-            );
-            let Ok(resp) = crate::zap_client::shared_http_agent()
-                .get(&list_url)
-                .timeout(Duration::from_secs(8))
-                .set("Authorization", &auth)
-                .call()
-            else {
-                return;
-            };
-            let Ok(body) = serde_json::from_reader::<_, Value>(resp.into_reader()) else {
-                return;
-            };
-            let Some(execs) = body.get("executions").and_then(Value::as_array) else {
-                return;
-            };
-            for wf in execs {
-                let tq = wf.get("taskQueue").and_then(Value::as_str).unwrap_or("");
-                if !queues.iter().any(|q| q == tq) {
-                    continue;
-                }
-                let wf_type = wf
-                    .get("type")
-                    .and_then(|t| t.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let mapped_act = match wf_type {
-                    "research.bench" | "research.tick" | "hanzod.run" | "gen.run"
-                    | "coding.run" | "bot.run" | "team.task" | "fn.run" => wf_type,
-                    "ResearchCampaignTickWorkflow" => "research.tick",
-                    "FleetDispatchWorkflow" => "hanzod.run",
-                    _ => continue,
-                };
-                let wf_id = wf
-                    .get("execution")
-                    .and_then(|e| e.get("workflowId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let run_id = wf
-                    .get("execution")
-                    .and_then(|e| e.get("runId"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if wf_id.is_empty() || run_id.is_empty() {
-                    continue;
-                }
-                let hist_url = format!(
-                    "{api}{ENGINE_API}/namespaces/{ns}/workflows/{wf_id}/history?runId={run_id}&pageSize=5"
-                );
-                let mut wf_input = wf.get("input").cloned().unwrap_or_else(|| json!({}));
-                if let Ok(hresp) = crate::zap_client::shared_http_agent()
-                    .get(&hist_url)
-                    .timeout(Duration::from_secs(6))
-                    .set("Authorization", &auth)
-                    .call()
-                {
-                    if let Ok(hval) = serde_json::from_reader::<_, Value>(hresp.into_reader()) {
-                        if let Some(ev0) = hval
-                            .get("events")
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.first())
-                        {
-                            if let Some(inp) =
-                                ev0.get("attributes").and_then(|at| at.get("input"))
-                            {
-                                if !inp.is_null() {
-                                    wf_input = inp.clone();
-                                }
-                            }
-                        }
-                    }
-                }
-                if !wf_input.is_object() {
-                    wf_input = json!({ "payload": wf_input });
-                }
-                wf_input["_bridge_wf_id"] = json!(wf_id);
-                wf_input["_bridge_run_id"] = json!(run_id);
-
-                let act_body = json!({
-                    "activityId": wf_id,
-                    "activityType": { "name": mapped_act },
-                    "taskQueue": tq,
-                    "heartbeatTimeout": "180s",
-                    "input": wf_input,
-                    "requestId": run_id,
-                });
-                let _ = http_json_post(
-                    &api,
-                    &auth,
-                    &format!("{ENGINE_API}/namespaces/{ns}/activities"),
-                    &act_body,
-                );
-            }
-        })
-        .await;
     }
 }
 
@@ -354,20 +126,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_heartbeat_reports_free_memory() {
-        let body = build_fleet_heartbeat_body(&HeartbeatTelemetry {
-            gpus_count: 1,
-            ts: String::new(),
-            is_busy: false,
-            busy_reason: None,
-            gpu_busy: false,
-            gpu_busy_reason: None,
-            active_dev: 0,
-            active_res: 0,
-            gpu_util: None,
-            placement: Value::Null,
-            memory_free: Some(7 << 30),
-        });
-        assert_eq!(body["details"]["memoryFree"], 7u64 << 30);
+    fn presence_probe_targets_canonical_gpu_runs_without_workflow_namespaces() {
+        let dev = "dev_0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            presence_probe_path(Some(dev)),
+            format!("/v1/gpus/runs?gpu={dev}&status=queued")
+        );
+        assert_eq!(presence_probe_path(None), "/v1/gpus");
+        assert_eq!(presence_probe_path(Some("not-a-device-id")), "/v1/gpus");
     }
 }

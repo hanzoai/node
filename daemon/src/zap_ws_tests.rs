@@ -573,3 +573,235 @@ async fn an_interrupted_quic_frame_is_kept() {
         .expect_err("a short frame");
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn pq_tcp_defaults_to_canonical_9999_and_http_zap_url_fails_closed() {
+    assert_eq!(ZAP_DEFAULT_PORT, 9999);
+    assert_eq!(
+        pq_tcp_addr_for("zap://10.0.0.19"),
+        Some(("10.0.0.19".to_string(), 9999))
+    );
+    assert_eq!(
+        pq_tcp_addr_for("zap+pq://cloud.hanzo.zt"),
+        Some(("cloud.hanzo.zt".to_string(), 9999))
+    );
+    assert_eq!(
+        pq_tcp_addr_for("zap+purepq://10.0.0.19:19999"),
+        Some(("10.0.0.19".to_string(), 19999))
+    );
+    assert_eq!(pq_tcp_addr_for("zap://cloud.hanzo.svc.cluster.local"), None);
+    assert_eq!(pq_tcp_addr_for("zap+plain://10.0.0.19:9999"), None);
+    assert_eq!(pq_tcp_addr_for("https://api.hanzo.ai"), None);
+
+    assert_eq!(
+        http_zap_url_for("https://api.hanzo.ai", "/v1/zap").unwrap(),
+        "https://api.hanzo.ai/v1/zap"
+    );
+    assert_eq!(
+        http_zap_url_for("zap://cloud.hanzo.zt", "/v1/zap").unwrap(),
+        "https://cloud.hanzo.zt/v1/zap"
+    );
+    assert_eq!(
+        http_zap_url_for("http://127.0.0.1:8080", "/v1/zap").unwrap(),
+        "http://127.0.0.1:8080/v1/zap"
+    );
+    assert!(http_zap_url_for("http://api.hanzo.ai", "/v1/zap").is_err());
+    assert!(http_zap_url_for("zap+plain://api.hanzo.ai", "/v1/zap").is_err());
+    assert!(http_zap_url_for("zap://cloud.hanzo.svc.cluster.local", "/v1/zap").is_err());
+}
+
+#[tokio::test]
+async fn pq_tcp_mlkem1024_framed_binary_zap_roundtrip() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = rustls_pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+
+    let srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(tls_provider(true)))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).unwrap();
+    let cli_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider(true)))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = ln.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = ln.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut rx = Vec::new();
+        let req = read_prefixed(&mut tls, &mut rx).await.unwrap().unwrap();
+        let (method, promise, cap, body) = router_request_parts(&req).unwrap();
+        assert_eq!(method, METHOD_ZAP_PING);
+        assert_eq!(promise, 7);
+        assert_eq!(cap, b"pq-cap");
+        assert_eq!(body, b"hello-pq-9999");
+
+        let resp = router_response(200, promise, b"pong-pq-9999");
+        let mut wire = (resp.len() as u32).to_le_bytes().to_vec();
+        wire.extend_from_slice(&resp);
+        tls.write_all(&wire).await.unwrap();
+        tls.flush().await.unwrap();
+    });
+
+    let mut client = ZapTransport::connect_pq_tcp_with_config("localhost", port, cli_cfg)
+        .await
+        .unwrap();
+    assert!(client.is_pq_tcp());
+    assert!(!client.is_ws());
+
+    let env = router_request(METHOD_ZAP_PING, 7, b"pq-cap", b"hello-pq-9999");
+    client.send_binary(&env).await.unwrap();
+    let raw = client.recv_binary().await.unwrap().unwrap();
+    let (status, promise, body) = router_response_parts(&raw).unwrap();
+    assert_eq!((status, promise, body), (200, 7, &b"pong-pq-9999"[..]));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn http_zap_sends_binary_post_v1_zap_and_decodes_single_and_framed_responses() {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for req_idx in 0..3usize {
+            let (mut sock, _) = ln.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head_end, content_len) = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                    let cl = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break (pos + 4, cl);
+                    }
+                }
+            };
+            let hdr_text = String::from_utf8_lossy(&buf[..head_end]);
+            let first_line = hdr_text.lines().next().unwrap();
+            assert!(
+                first_line.starts_with("POST /v1/zap HTTP/1.1"),
+                "expected POST /v1/zap, got {first_line}"
+            );
+            assert!(
+                hdr_text
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/x-zap"),
+                "missing application/x-zap header: {hdr_text}"
+            );
+            assert!(
+                hdr_text.contains("Authorization: Bearer test-http-zap-tok"),
+                "missing Authorization header on req #{req_idx}: {hdr_text}"
+            );
+            let body = &buf[head_end..head_end + content_len];
+            let (method, promise, _, payload) = router_request_parts(body).unwrap();
+
+            let resp_body = match req_idx {
+                0 => {
+                    assert_eq!(method, METHOD_ZAP_AUTH);
+                    // Single raw ZAP envelope response
+                    router_response(200, promise, &[ZAP_WIRE_V1])
+                }
+                1 => {
+                    assert_eq!(method, METHOD_ZAP_TICKET);
+                    let mut tk = vec![0x33u8; 48];
+                    tk[0..4].copy_from_slice(ZAP_TICKET_MAGIC);
+                    // Length-prefixed [u32 LE len][envelope] response
+                    let env = router_response(200, promise, &tk);
+                    let mut framed = (env.len() as u32).to_le_bytes().to_vec();
+                    framed.extend_from_slice(&env);
+                    framed
+                }
+                _ => {
+                    assert_eq!(method, METHOD_ZAP_PING);
+                    assert_eq!(payload, b"ping-http2");
+                    assert!(
+                        hdr_text.contains("X-Zap-Ticket:"),
+                        "expected X-Zap-Ticket after ticket mint: {hdr_text}"
+                    );
+                    router_response(200, promise, b"pong-http2")
+                }
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-zap\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_body.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&resp_body).await.unwrap();
+        }
+    });
+
+    let mut client =
+        ZapTransport::connect_http_zap(&format!("http://{addr}/v1/zap"), false).unwrap();
+    assert!(client.is_http_zap());
+    assert!(!client.is_ws());
+
+    // 1. Auth (single raw ZAP envelope)
+    client
+        .send_binary(&router_request(
+            METHOD_ZAP_AUTH,
+            1,
+            b"test-http-zap-tok",
+            &[],
+        ))
+        .await
+        .unwrap();
+    let r1 = client.recv_binary().await.unwrap().unwrap();
+    assert_eq!(router_response_parts(&r1).unwrap(), (200, 1, &[ZAP_WIRE_V1][..]));
+
+    // 2. Ticket mint ([u32 LE len][envelope] response)
+    client
+        .send_binary(&router_request(
+            METHOD_ZAP_TICKET,
+            2,
+            &[],
+            &encode_ticket_req_bin(),
+        ))
+        .await
+        .unwrap();
+    let r2 = client.recv_binary().await.unwrap().unwrap();
+    let (st2, p2, tk) = router_response_parts(&r2).unwrap();
+    assert_eq!((st2, p2), (200, 2));
+    assert!(is_session_ticket(tk));
+
+    // 3. Ping carries both Bearer and X-Zap-Ticket
+    client
+        .send_binary(&router_request(METHOD_ZAP_PING, 3, &[], b"ping-http2"))
+        .await
+        .unwrap();
+    let r3 = client.recv_event().await.unwrap();
+    let ZapRecv::Binary(raw3) = r3 else {
+        panic!("expected Binary frame, got {r3:?}");
+    };
+    assert_eq!(
+        router_response_parts(&raw3).unwrap(),
+        (200, 3, &b"pong-http2"[..])
+    );
+
+    server.await.unwrap();
+}

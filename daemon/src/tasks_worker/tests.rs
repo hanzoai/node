@@ -135,6 +135,7 @@ pub(super) fn build_test_worker(
         min_free_memory_gb: 0,
         min_free_disk_gb: None,
         queue_only: false,
+        targeted_only: false,
         p1_reserve_gb: 0,
         gpu_lock_path: None,
         tiers: vec![],
@@ -187,8 +188,18 @@ async fn fleet_registration_and_heartbeat_link_worker() {
             .any(|v| v.as_str() == Some("gen.run")),
         "capabilities must include gen.run"
     );
-    assert_eq!(srv.fleet_regs.load(Ordering::SeqCst), 1);
     assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
+    let paths = srv.seen_paths.lock().unwrap();
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.contains(&format!("/v1/gpus/runs?gpu={DEVICE}&status=queued"))),
+        "expected canonical /v1/gpus/runs reachability probe, got {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.contains("/v1/workflow/namespaces")),
+        "must never call retired /v1/workflow/namespaces/*: {paths:?}"
+    );
 }
 
 #[tokio::test]
@@ -425,9 +436,9 @@ async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
         "forbidden gpu:dev_*-gpuN* must never be polled: {queues:?}"
     );
 
-    // Permanent suppression when Cloud returns HTTP 403 for an invalid queue name.
+    // Permanent suppression when Cloud returns HTTP 403 for an invalid queue/target name.
     srv.claim_status_overrides.lock().unwrap().push((
-        GPU.to_string(),
+        DEVICE.to_string(),
         403,
         "that is not a queue name a worker polls: a machine is named in one by its device id, never by what it is called".to_string(),
     ));
@@ -440,7 +451,7 @@ async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|q| q.as_str() == GPU)
+        .filter(|q| q.as_str() == DEVICE)
         .count();
     assert!(first_hits >= 1);
 
@@ -454,11 +465,11 @@ async fn claim_queues_never_polls_forbidden_gpu_any_or_per_gpu_suffix_queues() {
         .lock()
         .unwrap()
         .iter()
-        .filter(|q| q.as_str() == GPU)
+        .filter(|q| q.as_str() == DEVICE)
         .count();
     assert_eq!(
         second_hits, 0,
-        "queue rejected with 403 invalid-queue-name must be permanently suppressed on subsequent polls"
+        "target rejected with 403 invalid-queue-name must be permanently suppressed on subsequent polls"
     );
 }
 
@@ -796,20 +807,20 @@ async fn when_idle_only_false_reports_gpu_busy_telemetry_while_allowing_claims()
     worker.cfg.lock().unwrap().when_idle_only = false;
 
     // Even with when_idle_only=false and an active research run, claim status stays idle (`None`)
-    // while heartbeat telemetry reports `gpu_busy: true` and `active_research_runs: 1`.
+    // while live worker state reports `gpu_busy: true` and `gpu_busy_reason: "active_research_run"`.
     let _guard = research.hold_active_guard();
     worker
         .register_and_heartbeat("test-jwt-token")
         .await
         .unwrap();
-    let hb = srv.fleet_hb_bodies.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(hb["details"]["busy"], json!(false));
-    assert_eq!(hb["details"]["gpu_busy"], json!(true));
-    assert_eq!(
-        hb["details"]["gpu_busy_reason"],
-        json!("active_research_run")
-    );
-    assert_eq!(hb["details"]["active_research_runs"], json!(1));
+    {
+        let st = worker.state.lock().unwrap();
+        assert!(!st.busy);
+        assert!(st.gpu_busy);
+        assert_eq!(st.gpu_busy_reason.as_deref(), Some("active_research_run"));
+        assert!(st.linked);
+    }
+    assert_eq!(worker.status_json()["active_research_runs"], json!(1));
     assert!(worker.busy_status().await.0.is_none());
 }
 
@@ -834,17 +845,24 @@ async fn heartbeat_only_pushes_http_when_gpu_busy_transitions_on_zap() {
         .unwrap();
     assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 1);
 
-    // Transition GPU busy while keepalive window has not elapsed -> must send immediate HTTP heartbeat.
+    // Transition GPU busy -> verifies reachability via /v1/gpus/runs and syncs METHOD_WF_READY over ZAP.
     let _guard = research.hold_active_guard();
     worker.heartbeat_only("test-jwt-token").await.unwrap();
     assert_eq!(srv.fleet_hbs.load(Ordering::SeqCst), 2);
-    let hb = srv.fleet_hb_bodies.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(hb["details"]["gpu_busy"], json!(true));
-    assert_eq!(
-        hb["details"]["gpu_busy_reason"],
-        json!("active_research_run")
-    );
+    {
+        let st = worker.state.lock().unwrap();
+        assert!(st.gpu_busy);
+        assert_eq!(st.gpu_busy_reason.as_deref(), Some("active_research_run"));
+    }
 
     shared_zap.stop();
-    let _ = zap_srv.await.unwrap();
+    let seen_methods = zap_srv.await.unwrap();
+    assert!(
+        seen_methods
+            .iter()
+            .filter(|&&m| m == crate::zap_ws::METHOD_WF_READY)
+            .count()
+            >= 1,
+        "expected METHOD_WF_READY sync over ZAP, got {seen_methods:?}"
+    );
 }

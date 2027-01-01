@@ -15,7 +15,8 @@
 use crate::zap_ws::{
     decode_event_push_view, decode_ticket_resp_view, encode_subscribe_bin, encode_ticket_req_bin,
     is_session_ticket, ZapRecv, ZapTransport, METHOD_ZAP_AUTH, METHOD_ZAP_EVENT_PUSH,
-    METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_TICKET, ZAP_TICKET_DEFAULT_TTL, ZAP_TICKET_REFRESH_MARGIN,
+    METHOD_ZAP_PING, METHOD_ZAP_SUBSCRIBE, METHOD_ZAP_TICKET, ZAP_TICKET_DEFAULT_TTL,
+    ZAP_TICKET_REFRESH_MARGIN,
 };
 use std::collections::HashMap;
 use std::io;
@@ -100,6 +101,7 @@ pub struct ZapClient {
     next_promise: AtomicU32,
     next_sub: AtomicU32,
     connected: AtomicBool,
+    http_zap_mode: AtomicBool,
     connect_epoch: AtomicU64,
     connect_notify: Arc<Notify>,
     reconnect_epoch: AtomicU64,
@@ -262,6 +264,7 @@ impl ZapClient {
             next_promise: AtomicU32::new(1),
             next_sub: AtomicU32::new(1),
             connected: AtomicBool::new(false),
+            http_zap_mode: AtomicBool::new(false),
             connect_epoch: AtomicU64::new(0),
             connect_notify: Arc::new(Notify::new()),
             reconnect_epoch: AtomicU64::new(0),
@@ -409,6 +412,12 @@ impl ZapClient {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` when the active session runs over native HTTP/2 `POST /v1/zap`
+    /// (`ZapTransport::HttpZap`) rather than a server-push duplex stream.
+    pub fn is_http_zap(&self) -> bool {
+        self.http_zap_mode.load(Ordering::Relaxed)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -619,12 +628,20 @@ impl ZapClient {
                         }
                     }
 
+                    // On stateless HTTP/2 POST /v1/zap, auth is also verified by HTTP
+                    // headers; if METHOD_ZAP_AUTH is not implemented, probe METHOD_ZAP_PING.
+                    if zap.is_http_zap() && matches!(auth_status, Some(404 | 405 | 501)) {
+                        let ping_p = self.next_promise();
+                        auth_status = send_ping_frame(&mut zap, ping_p).await;
+                    }
+
                     if auth_status != Some(200) {
                         *self.error.lock().unwrap() = Some(match auth_status {
                             Some(status) => format!("zap auth refused (HTTP {status})"),
                             None => "zap auth got no answer".to_string(),
                         });
                         self.connected.store(false, Ordering::Relaxed);
+                        self.http_zap_mode.store(false, Ordering::Relaxed);
                         self.connect_notify.notify_waiters();
                         self.sleep_or_stopped(backoff_with_jitter(backoff_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
@@ -663,6 +680,7 @@ impl ZapClient {
 
                     backoff_ms = 500;
                     *self.error.lock().unwrap() = None;
+                    self.http_zap_mode.store(zap.is_http_zap(), Ordering::Relaxed);
                     let session_epoch = self.connect_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                     self.connected.store(true, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
@@ -841,11 +859,13 @@ impl ZapClient {
                         )));
                     }
                     self.connected.store(false, Ordering::Relaxed);
+                    self.http_zap_mode.store(false, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
                 }
                 Err(e) => {
                     *self.error.lock().unwrap() = Some(format!("zap connect: {e}"));
                     self.connected.store(false, Ordering::Relaxed);
+                    self.http_zap_mode.store(false, Ordering::Relaxed);
                     self.connect_notify.notify_waiters();
                 }
             }
@@ -860,6 +880,19 @@ impl ZapClient {
 async fn send_auth_frame(zap: &mut ZapTransport, promise: u32, cap: &[u8]) -> Option<u32> {
     let auth_env = hanzo_zap::router_request(METHOD_ZAP_AUTH, promise, cap, &[]);
     if zap.send_binary(&auth_env).await.is_err() {
+        return None;
+    }
+    match tokio::time::timeout(Duration::from_secs(10), zap.recv_binary()).await {
+        Ok(Ok(Some(raw))) => hanzo_zap::router_response_parts(&raw)
+            .ok()
+            .and_then(|(st, p, _)| (p == promise).then_some(st)),
+        _ => None,
+    }
+}
+
+async fn send_ping_frame(zap: &mut ZapTransport, promise: u32) -> Option<u32> {
+    let ping_env = hanzo_zap::router_request(METHOD_ZAP_PING, promise, &[], &[]);
+    if zap.send_binary(&ping_env).await.is_err() {
         return None;
     }
     match tokio::time::timeout(Duration::from_secs(10), zap.recv_binary()).await {

@@ -152,10 +152,10 @@ impl Held {
     /// Asks it and its process group to end, kills them after `grace`, and reaps our own.
     pub async fn end(mut self, grace: Duration) {
         self.left = true;
-        match self.child.as_mut() {
-            Some(child) => super::terminate(child, grace).await,
-            None if self.same() => super::end_group(self.pid, grace).await,
-            None => {}
+        if let Some(child) = self.child.as_mut() {
+            super::terminate(child, grace).await;
+        } else if self.same() {
+            super::end_group(self.pid, grace).await;
         }
         self.over.store(true, Ordering::Release);
     }

@@ -1,12 +1,12 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Outbound `hanzoai/tasks` linked-machine worker embedded inside `hanzod`.
+//! Outbound GPU/compute linked-machine worker embedded inside `hanzod`.
 //!
-//! Registers machine presence in `/v1/workflow/namespaces/fleet/activities` and
-//! claims work queued for this computer's device id from
-//! `/v1/workflow/namespaces/gpu/activities/claim` reactively via outbound SSE (`/v1/workflow/events`) and
-//! in-process `Notify` busy-to-idle transitions — with zero fragile polling timers.
+//! Claims work queued for this computer's device id from `/v1/gpus/runs`
+//! (with monotonic Quasar fencing tokens on claim/renew/complete) reactively via
+//! canonical `/v1/zap` + `:9999` Pure-PQ ZAP and in-process `Notify` busy-to-idle
+//! transitions.
 
 mod admin;
 mod authz;
@@ -88,8 +88,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 pub(super) const DEFAULT_CLOUD_API: &str = "https://api.hanzo.ai";
-pub(super) const ENGINE_API: &str = "/v1/workflow";
-pub(super) const FLEET_NS: &str = "fleet";
+pub(super) const GPU_RUNS_API: &str = "/v1/gpus/runs";
 pub(super) const JOBS_NS: &str = "gpu";
 const HEARTBEAT_SECS: u64 = 30;
 pub(super) const JOB_HEARTBEAT_SECS: u64 = 15;
@@ -205,6 +204,7 @@ pub struct TasksWorker {
     pub(super) cluster: Arc<ClusterCore>,
     pub(super) idle_notify: Arc<Notify>,
     pub(super) wake_notify: Arc<Notify>,
+    pub(super) stop_notify: Arc<Notify>,
     pub(super) stopped: AtomicBool,
     /// Set whenever the live wake stream attaches/reconnects so `spawn()` triggers
     /// a fresh fleet heartbeat alongside the immediate claim check.
@@ -328,6 +328,7 @@ impl TasksWorker {
             cluster,
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
+            stop_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
             reconnect_heartbeat: AtomicBool::new(false),
             token_override: Mutex::new(None),
@@ -355,6 +356,16 @@ impl TasksWorker {
     /// `network_worker` and other subsystems.
     pub fn set_shared_zap(&self, client: Arc<crate::zap_client::ZapClient>) {
         *self.shared_zap.lock().unwrap() = Some(client);
+    }
+
+    /// Returns `true` when a live duplex `/v1/zap` (`:9999` PQ ZAP / QUIC / WS)
+    /// stream is attached and maintaining liveness + push wakes with zero HTTP polling.
+    pub(super) fn is_duplex_zap_connected(&self) -> bool {
+        self.shared_zap
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.is_connected() && !c.is_http_zap())
     }
 
     #[cfg(test)]
@@ -391,6 +402,7 @@ impl TasksWorker {
             cluster,
             idle_notify,
             wake_notify: Arc::new(Notify::new()),
+            stop_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
             reconnect_heartbeat: AtomicBool::new(false),
             token_override: Mutex::new(Some(token.to_string())),
@@ -452,6 +464,7 @@ impl TasksWorker {
             z.stop();
         }
         self.wake_notify.notify_waiters();
+        self.stop_notify.notify_waiters();
         self.idle_notify.notify_waiters();
     }
 
@@ -679,7 +692,9 @@ impl TasksWorker {
         self.spawn_zap_listener();
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
+            let hb_period = Duration::from_secs(HEARTBEAT_SECS);
+            let mut hb_tick =
+                tokio::time::interval_at(tokio::time::Instant::now() + hb_period, hb_period);
             let mut registered = false;
             let mut resumed = false;
 
@@ -756,7 +771,9 @@ impl TasksWorker {
                 tokio::select! {
                     _ = me.wake_notify.notified() => {}
                     _ = me.idle_notify.notified() => {}
-                    _ = hb_tick.tick() => {
+                    // When duplex /v1/zap (:9999 PQ ZAP / QUIC) is live, rely on the stream
+                    // itself for idle liveness + wake pushes (zero periodic HTTP polling).
+                    _ = hb_tick.tick(), if !me.is_duplex_zap_connected() => {
                         if let Some(t) = me.active_token() {
                             let _ = me.heartbeat_only(&t).await;
                         }

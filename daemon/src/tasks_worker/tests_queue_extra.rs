@@ -309,7 +309,7 @@ async fn a_job_cloud_vouches_for_as_the_owners_runs_and_every_report_carries_its
     let dir = tempfile::tempdir().unwrap();
     let (worker, _, _) = build_test_worker(dir.path(), &srv.addr);
     worker.cfg.lock().unwrap().accept_others = false;
-    let job = |id: &str, ty: &str, input: Value| {
+    let job = |id: &str, ty: &str, ft: u64, input: Value| {
         (
             GPU.to_string(),
             json!({
@@ -317,6 +317,7 @@ async fn a_job_cloud_vouches_for_as_the_owners_runs_and_every_report_carries_its
                 "type": { "name": ty },
                 "taskQueue": GPU,
                 "input": input,
+                "fencing_token": ft,
                 "leaseToken": format!("held-{id}"),
                 "vouched": {"submitter": "sub-test-owner"},
             }),
@@ -324,11 +325,12 @@ async fn a_job_cloud_vouches_for_as_the_owners_runs_and_every_report_carries_its
     };
     {
         let mut q = srv.queued.lock().unwrap();
-        q.push(job("done", "echo", json!({})));
-        q.push(job("broken", "no.such.type", json!({})));
+        q.push(job("done", "echo", 101, json!({})));
+        q.push(job("broken", "coding.run", 102, json!({})));
         q.push(job(
             "later",
             "hanzod.run",
+            103,
             json!({"command": "true", "required_backend": "METAL"}),
         ));
     }
@@ -343,23 +345,23 @@ async fn a_job_cloud_vouches_for_as_the_owners_runs_and_every_report_carries_its
     assert_eq!(srv.releases.load(Ordering::SeqCst), 1);
     let reports = srv.reports.lock().unwrap();
     assert_eq!(reports.len(), 3);
-    for (path, body) in reports.iter() {
-        let id = path.split('/').nth(6).unwrap();
+    for ((path, body), expected_ft) in reports.iter().zip([101u64, 102, 103]) {
+        assert!(path.starts_with("/v1/gpus/runs/"), "{path}");
         assert_eq!(
-            body["leaseToken"],
-            format!("held-{id}"),
-            "{path}: the lease the claim holds"
+            body["fencing_token"], expected_ft,
+            "{path}: the fencing token the claim holds"
         );
-        assert_eq!(body["identity"], "dgx-hanzod", "{path}");
+        assert_eq!(body["worker_id"], "dgx-hanzod", "{path}");
     }
 }
 
 #[test]
 fn a_heartbeat_carries_the_claimant_and_the_lease() {
-    let beat = claim::heartbeat_body("dgx-hanzod", "held-1", "so far");
+    let beat = claim::renew_body("dgx-hanzod", 42, 60, "so far");
     assert_eq!(beat["details"]["output_tail"], "so far");
-    assert_eq!(beat["identity"], "dgx-hanzod");
-    assert_eq!(beat["leaseToken"], "held-1");
+    assert_eq!(beat["worker_id"], "dgx-hanzod");
+    assert_eq!(beat["fencing_token"], 42);
+    assert_eq!(beat["lease_seconds"], 60);
 }
 
 #[tokio::test]

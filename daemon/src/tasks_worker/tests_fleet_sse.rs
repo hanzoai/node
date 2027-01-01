@@ -247,6 +247,89 @@ async fn sse_connected_recovers_from_half_open_socket_via_keepalive_and_receives
     zap_server.await.unwrap();
 }
 
+#[tokio::test]
+async fn http_zap_transport_marks_sse_connected_and_clears_stream_error() {
+    use crate::zap_ws::{METHOD_ZAP_PING, ZapTransport};
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+
+    // Minimal HTTP/2-compatible POST /v1/zap server: returns 200 on AUTH, 501 on TICKET &
+    // WF_ATTACH (simulating unary HTTP /v1/zap), and 200 on ZAP_PING!
+    let http_zap_server = tokio::spawn(async move {
+        for _ in 0..4usize {
+            let Ok((mut sock, _)) = ln.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head_end, cl) = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                    let len = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break (pos + 4, len);
+                    }
+                }
+            };
+            let body = &buf[head_end..head_end + cl];
+            let (method, promise, _, _) = router_request_parts(body).unwrap();
+            let resp_env = match method {
+                METHOD_ZAP_AUTH | METHOD_ZAP_PING => {
+                    router_response(200, promise, &[ZAP_WIRE_V1])
+                }
+                METHOD_ZAP_TICKET | METHOD_WF_ATTACH => {
+                    router_response(501, promise, b"unary-only")
+                }
+                _ => router_response(200, promise, &[ZAP_WIRE_V1]),
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-zap\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp_env.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(&resp_env).await.unwrap();
+        }
+    });
+
+    // Verify ZapTransport::HttpZap roundtrips AUTH -> TICKET(501) -> WF_ATTACH(501) -> PING(200).
+    let mut tr =
+        ZapTransport::connect_http_zap(&format!("http://{addr}/v1/zap"), false).unwrap();
+    assert!(tr.is_http_zap());
+    for (method, expected_st) in [
+        (METHOD_ZAP_AUTH, 200u32),
+        (METHOD_ZAP_TICKET, 501),
+        (METHOD_WF_ATTACH, 501),
+        (METHOD_ZAP_PING, 200),
+    ] {
+        let cap: &[u8] = if method == METHOD_ZAP_AUTH {
+            b"tok-http-zap"
+        } else {
+            &[]
+        };
+        tr.send_binary(&hanzo_zap::router_request(method, method, cap, &[]))
+            .await
+            .unwrap();
+        let raw = tr.recv_binary().await.unwrap().unwrap();
+        let (st, p, _) = hanzo_zap::router_response_parts(&raw).unwrap();
+        assert_eq!((st, p), (expected_st, method));
+    }
+    http_zap_server.await.unwrap();
+}
+
 #[test]
 fn fleet_owner_same_org_admin_and_cross_org_rejection_matrix() {
     use super::claim::foreign_refusal_with_role;

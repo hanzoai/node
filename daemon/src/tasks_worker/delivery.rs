@@ -1,9 +1,10 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Activity claim wire types, capacity mismatch checks, and terminal delivery retries.
+//! GPU run claim wire types (`/v1/gpus/runs`), capacity mismatch checks, and
+//! terminal delivery retries.
 
-use super::{rfc3339_now, ENGINE_API, JOBS_NS};
+use super::{rfc3339_now, GPU_RUNS_API, JOBS_NS};
 use crate::capacity::Capacity;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,24 +34,29 @@ pub(super) fn sse_data_matches_job_namespace(raw: &str) -> bool {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct ClaimedActivity {
+    #[serde(default)]
+    pub(super) job_id: String,
     pub(super) execution: ExecutionRef,
     pub(super) r#type: TypeRef,
     #[serde(default)]
     pub(super) input: Value,
-    #[serde(rename = "taskQueue", default)]
+    #[serde(rename = "taskQueue", alias = "task_queue", default)]
     pub(super) task_queue: String,
     #[serde(default)]
     pub(super) attempt: u32,
-    /// The lease this claim holds; every report on the job carries it back.
-    #[serde(rename = "leaseToken", default)]
+    /// Monotonic Quasar fencing token issued on claim and strictly advanced on every renew.
+    #[serde(default)]
+    pub(super) fencing_token: u64,
+    /// The lease key/token this claim holds; every report on the job carries it back.
+    #[serde(rename = "leaseToken", alias = "lease_key", default)]
     pub(super) lease_token: String,
     /// When that lease ends and when it was granted, both on the control plane's clock.
-    #[serde(rename = "leaseExpiry", default)]
+    #[serde(rename = "leaseExpiry", alias = "expires_at", default)]
     pub(super) lease_expiry: String,
-    #[serde(rename = "lastHeartbeatTime", default)]
+    #[serde(rename = "lastHeartbeatTime", alias = "claimed_at", default)]
     pub(super) last_heartbeat: String,
     /// The lease the job's sender asked for, which every accepted heartbeat grants again.
-    #[serde(rename = "heartbeatTimeout", default)]
+    #[serde(rename = "heartbeatTimeout", alias = "heartbeat_timeout", default)]
     pub(super) heartbeat_timeout: String,
     /// Set by cloud's gate on the claim, never by a client: who sent the job.
     #[serde(default)]
@@ -254,6 +260,29 @@ pub(crate) fn validate_pq_zap_endpoint(url: &str) -> Result<(), String> {
     validate_transport_endpoint(trimmed, true)
 }
 
+pub(super) fn http_json_get(api: &str, auth: &str, path: &str) -> Result<Value, String> {
+    validate_transport_endpoint(api, false)?;
+    let url = format!("{api}{path}");
+    match crate::zap_client::shared_http_agent()
+        .get(&url)
+        .timeout(Duration::from_secs(12))
+        .set("Authorization", auth)
+        .call()
+    {
+        Ok(resp) => {
+            if resp.status() == 204 {
+                return Ok(Value::Null);
+            }
+            Ok(serde_json::from_reader(resp.into_reader()).unwrap_or(Value::Null))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let txt = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} on {path}: {txt}"))
+        }
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
 pub(super) fn http_json_post(
     api: &str,
     auth: &str,
@@ -299,57 +328,326 @@ pub(super) struct Ability {
     pub(super) memory_gb: u64,
 }
 
+/// Canonical GPU run capability types supported by `hanzod`'s embedded tasks worker.
+pub(super) fn is_supported_gpu_run_type(run_type: &str) -> bool {
+    matches!(
+        run_type,
+        "hanzod.run"
+            | "research.bench"
+            | "research.tick"
+            | "fn.run"
+            | "eval.run"
+            | "coding.run"
+            | "bot.run"
+            | "team.task"
+            | "gen.run"
+            | "engine.serve"
+            | "zen7.serve"
+            | "studio.render"
+            | "echo"
+    )
+}
+
+fn run_type_of(v: &Value) -> &str {
+    v.get("type")
+        .and_then(|t| t.as_str().or_else(|| t.get("name").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("hanzod.run")
+}
+
+fn run_id_of(v: &Value) -> Option<&str> {
+    v.get("id")
+        .or_else(|| v.get("job_id"))
+        .or_else(|| v.pointer("/execution/workflowId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn run_task_queue_of(v: &Value) -> &str {
+    v.get("task_queue")
+        .or_else(|| v.get("taskQueue"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn queue_priority_rank(task_queue: &str, allowed_queues: &[String]) -> usize {
+    if !task_queue.is_empty() {
+        if let Some(pos) = allowed_queues.iter().position(|q| q == task_queue) {
+            return pos;
+        }
+        if task_queue.ends_with(".p1") {
+            return 0;
+        }
+        if task_queue.ends_with(".p2") {
+            return 1;
+        }
+        if task_queue.ends_with(".p3") {
+            return 2;
+        }
+        if task_queue.ends_with(".p4") {
+            return 3;
+        }
+        if task_queue.ends_with(".high") {
+            return 4;
+        }
+        if task_queue.ends_with(".low") {
+            return allowed_queues.len() + 2;
+        }
+    }
+    allowed_queues.len() + 1
+}
+
+/// Parses a `POST /v1/gpus/runs/{id}/claim` JSON response into `ClaimedActivity`.
+pub(super) fn parse_claimed_gpu_run(
+    val: Value,
+    fallback_id: &str,
+    fallback_queue: &str,
+) -> Result<ClaimedActivity, String> {
+    let job_id = val
+        .get("job_id")
+        .or_else(|| val.get("id"))
+        .or_else(|| val.pointer("/execution/workflowId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id)
+        .to_string();
+    let run_id = val
+        .get("run_id")
+        .or_else(|| val.pointer("/execution/runId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&job_id)
+        .to_string();
+    let type_name = run_type_of(&val).to_string();
+    let task_queue = {
+        let q = run_task_queue_of(&val);
+        if !q.is_empty() {
+            q.to_string()
+        } else if !fallback_queue.is_empty() {
+            fallback_queue.to_string()
+        } else if let Some(dev) = val
+            .get("device_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            format!("gpu:{dev}")
+        } else {
+            String::new()
+        }
+    };
+    let attempt = val
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as u32;
+    let fencing_token = val
+        .get("fencing_token")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let lease_token = val
+        .get("lease_key")
+        .or_else(|| val.get("leaseToken"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let lease_expiry = val
+        .get("expires_at")
+        .or_else(|| val.get("leaseExpiry"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let last_heartbeat = val
+        .get("claimed_at")
+        .or_else(|| val.get("lastHeartbeatTime"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let heartbeat_timeout = val
+        .get("heartbeat_timeout")
+        .or_else(|| val.get("heartbeatTimeout"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input = val.get("input").cloned().unwrap_or_else(|| json!({}));
+    let mut vouched: Option<Vouched> = val
+        .get("vouched")
+        .and_then(|v| (!v.is_null()).then(|| serde_json::from_value(v.clone()).ok()).flatten());
+    if let Some(ref mut v) = vouched {
+        if v.org.trim().is_empty() {
+            if let Some(org) = val.get("org").and_then(Value::as_str) {
+                v.org = org.trim().to_string();
+            }
+        }
+    }
+    Ok(ClaimedActivity {
+        job_id: job_id.clone(),
+        execution: ExecutionRef {
+            workflow_id: job_id,
+            run_id,
+        },
+        r#type: TypeRef { name: type_name },
+        input,
+        task_queue,
+        attempt,
+        fencing_token,
+        lease_token,
+        lease_expiry,
+        last_heartbeat,
+        heartbeat_timeout,
+        vouched,
+    })
+}
+
+/// Lists queued GPU runs for `gpu_target` (`GET /v1/gpus/runs?gpu={gpu_target}&status=queued`),
+/// filters to supported capabilities & allowed queues, sorts by priority tier, and claims the
+/// first available candidate via `POST /v1/gpus/runs/{id}/claim` (skipping `409 Conflict`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn claim_one(
+pub(super) fn claim_next_gpu_run(
     api: &str,
     token: &str,
-    namespace: &str,
-    queue: &str,
+    gpu_target: &str,
+    device_id: &str,
     worker_id: &str,
     lease_secs: u64,
-    wait_secs: u64,
-    can: &Ability,
+    queue_only: bool,
+    allowed_queues: &[String],
 ) -> Result<ClaimOutcome, String> {
     validate_transport_endpoint(api, false)?;
-    let url = format!("{api}{ENGINE_API}/namespaces/{namespace}/activities/claim");
-    let body = json!({
-        "taskQueue": queue,
-        "identity": worker_id,
-        "leaseSeconds": lease_secs,
-        "waitSeconds": wait_secs,
-        "backends": can.backends,
-        "memoryGb": can.memory_gb,
-    });
-    match crate::zap_client::shared_http_agent()
-        .post(&url)
-        .timeout(Duration::from_secs(wait_secs + 10))
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .send_string(&body.to_string())
+    let list_path = format!("{GPU_RUNS_API}?gpu={gpu_target}&status=queued");
+    let list_url = format!("{api}{list_path}");
+    let auth = format!("Bearer {token}");
+    let listed: Value = match crate::zap_client::shared_http_agent()
+        .get(&list_url)
+        .timeout(Duration::from_secs(12))
+        .set("Authorization", &auth)
+        .call()
     {
         Ok(resp) => {
             if resp.status() == 204 {
                 return Ok(ClaimOutcome::Empty);
             }
-            let act: ClaimedActivity =
-                serde_json::from_reader(resp.into_reader()).map_err(|e| e.to_string())?;
-            Ok(ClaimOutcome::Claimed(act))
+            serde_json::from_reader(resp.into_reader()).unwrap_or(Value::Null)
         }
-        Err(ureq::Error::Status(404, _)) => Ok(ClaimOutcome::Missing),
+        Err(ureq::Error::Status(404, _)) => return Ok(ClaimOutcome::Missing),
         Err(ureq::Error::Status(403, resp)) => {
             let txt = resp.into_string().unwrap_or_default();
-            let msg = format!("claim {queue} HTTP 403: {txt}");
+            let msg = format!("list {gpu_target} HTTP 403: {txt}");
             if crate::me::is_http_401(&msg) {
                 return Err(msg);
             }
-            Ok(ClaimOutcome::Forbidden(msg))
+            return Ok(ClaimOutcome::Forbidden(msg));
         }
         Err(ureq::Error::Status(code, resp)) => {
             let txt = resp.into_string().unwrap_or_default();
-            Err(format!("claim {queue} HTTP {code}: {txt}"))
+            return Err(format!("list {gpu_target} HTTP {code}: {txt}"));
         }
-        Err(e) => Err(format!("claim {queue}: {e}")),
+        Err(e) => return Err(format!("list {gpu_target}: {e}")),
+    };
+
+    let empty = Vec::new();
+    let raw_runs = listed
+        .get("runs")
+        .and_then(Value::as_array)
+        .or_else(|| listed.as_array())
+        .unwrap_or(&empty);
+    if raw_runs.is_empty() {
+        return Ok(ClaimOutcome::Empty);
     }
+
+    let mut candidates: Vec<(usize, usize, String, String, u32)> = Vec::new();
+    for (idx, run) in raw_runs.iter().enumerate() {
+        let Some(id) = run_id_of(run) else {
+            continue;
+        };
+        if !safe_id(id) {
+            continue;
+        }
+        let rtype = run_type_of(run);
+        if !is_supported_gpu_run_type(rtype) {
+            continue;
+        }
+        let tq = run_task_queue_of(run);
+        if !tq.is_empty() {
+            if queue_only && !tq.starts_with("queue:") {
+                continue;
+            }
+            if gpu_target == device_id
+                && !allowed_queues.is_empty()
+                && !allowed_queues.iter().any(|q| q == tq)
+            {
+                continue;
+            }
+        }
+        let attempt = run
+            .get("attempt")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as u32;
+        let rank = queue_priority_rank(tq, allowed_queues);
+        candidates.push((rank, idx, id.to_string(), tq.to_string(), attempt));
+    }
+
+    candidates.sort_by_key(|(rank, idx, _, _, _)| (*rank, *idx));
+
+    let mut last_forbidden: Option<String> = None;
+    for (_, _, id, tq, attempt) in candidates {
+        let claim_path = format!("{GPU_RUNS_API}/{id}/claim");
+        let claim_url = format!("{api}{claim_path}");
+        let body = json!({
+            "worker_id": worker_id,
+            "device_id": device_id,
+            "lease_seconds": lease_secs,
+            "idempotency_key": format!("{worker_id}:{id}:{attempt}"),
+        });
+        match crate::zap_client::shared_http_agent()
+            .post(&claim_url)
+            .timeout(Duration::from_secs(12))
+            .set("Authorization", &auth)
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+        {
+            Ok(resp) => {
+                if resp.status() == 204 {
+                    continue;
+                }
+                let val: Value =
+                    serde_json::from_reader(resp.into_reader()).map_err(|e| e.to_string())?;
+                let fallback_q = if !tq.is_empty() {
+                    tq
+                } else {
+                    format!("gpu:{device_id}")
+                };
+                let act = parse_claimed_gpu_run(val, &id, &fallback_q)?;
+                return Ok(ClaimOutcome::Claimed(act));
+            }
+            // 409 Conflict (`job_already_claimed` / `job_terminal`) or 404: skip to next candidate.
+            Err(ureq::Error::Status(409 | 404, _)) => continue,
+            Err(ureq::Error::Status(403, resp)) => {
+                let txt = resp.into_string().unwrap_or_default();
+                let msg = format!("claim {id} HTTP 403: {txt}");
+                if crate::me::is_http_401(&msg) {
+                    return Err(msg);
+                }
+                last_forbidden = Some(msg);
+                continue;
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let txt = resp.into_string().unwrap_or_default();
+                return Err(format!("claim {id} HTTP {code}: {txt}"));
+            }
+            Err(e) => return Err(format!("claim {id}: {e}")),
+        }
+    }
+
+    if let Some(detail) = last_forbidden {
+        return Ok(ClaimOutcome::Forbidden(detail));
+    }
+    Ok(ClaimOutcome::Empty)
 }
 
 /// A workflow or run id as the engine mints them: short, no path syntax.
@@ -364,39 +662,63 @@ pub(crate) fn safe_id(v: &str) -> bool {
 pub(super) const TERMINAL_DELIVERY_ATTEMPTS: usize = 4;
 pub(super) const TERMINAL_DELIVERY_BASE_BACKOFF: Duration = Duration::from_millis(250);
 
-/// A running job's heartbeat: the claimant and the lease the claim holds, which cloud
-/// checks, and the end of what the job has written.
-pub(super) fn heartbeat_body(wid: &str, lease: &str, output_tail: &str) -> Value {
+/// A running job's lease renewal payload for `POST /v1/gpus/runs/{id}/renew`.
+pub(super) fn renew_body(
+    wid: &str,
+    fencing_token: u64,
+    lease_secs: u64,
+    output_tail: &str,
+) -> Value {
     let mut details = json!({ "worker": wid, "ts": rfc3339_now() });
     if !output_tail.is_empty() {
         details["output_tail"] = json!(output_tail);
     }
-    json!({ "identity": wid, "leaseToken": lease, "details": details })
+    json!({
+        "worker_id": wid,
+        "fencing_token": fencing_token,
+        "lease_seconds": lease_secs,
+        "details": details,
+    })
 }
 
-/// What a job's end is reported with: the verb's path, its body, why a bridged workflow is
-/// closed, and whether it succeeded.
+/// Terminal completion payload for `POST /v1/gpus/runs/{id}/complete`: returns
+/// `(path, body, succeeded)`.
 pub(super) fn terminal_report(
-    namespace: &str,
-    wf_id: &str,
-    run_id: &str,
+    job_id: &str,
     wid: &str,
-    lease: &str,
+    fencing_token: u64,
     outcome: Result<Value, String>,
-) -> (String, Value, String, bool) {
-    let verb =
-        |v: &str| format!("{ENGINE_API}/namespaces/{namespace}/activities/{wf_id}/{run_id}/{v}");
+    duration_ms: u64,
+    gpu_seconds: f64,
+) -> (String, Value, bool) {
+    let path = format!("{GPU_RUNS_API}/{job_id}/complete");
+    let idem = format!("complete:{wid}:{job_id}:{fencing_token}");
     match outcome {
         Ok(result) => (
-            verb("complete"),
-            json!({ "result": result, "identity": wid, "leaseToken": lease }),
-            "completed via linked hanzod activity".to_string(),
+            path,
+            json!({
+                "worker_id": wid,
+                "fencing_token": fencing_token,
+                "status": "succeeded",
+                "result": result,
+                "duration_ms": duration_ms,
+                "gpu_seconds": gpu_seconds,
+                "idempotency_key": idem,
+            }),
             true,
         ),
         Err(cause) => (
-            verb("fail"),
-            json!({ "cause": cause, "identity": wid, "leaseToken": lease }),
-            format!("activity failed: {cause}"),
+            path,
+            json!({
+                "worker_id": wid,
+                "fencing_token": fencing_token,
+                "status": "failed",
+                "error_message": cause,
+                "result": { "error": cause },
+                "duration_ms": duration_ms,
+                "gpu_seconds": gpu_seconds,
+                "idempotency_key": idem,
+            }),
             false,
         ),
     }
@@ -405,8 +727,11 @@ pub(super) fn terminal_report(
 fn is_idempotent_terminal_ack(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("activity terminal")
+        || lower.contains("job_terminal")
+        || lower.contains("run_terminal")
         || lower.contains("already completed")
         || lower.contains("already terminal")
+        || lower.contains("already_terminal")
 }
 
 fn is_retryable_delivery_error(err: &str) -> bool {
@@ -451,7 +776,6 @@ pub(super) fn post_terminal_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks_worker::JOBS_NS;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::Ordering;
@@ -461,19 +785,16 @@ mod tests {
     fn deliver_terminal_outcome(
         api: &str,
         auth: &str,
-        wf_id: &str,
-        run_id: &str,
+        job_id: &str,
         wid: &str,
-        lease: &str,
+        fencing_token: u64,
         outcome: Result<Value, String>,
-        bridge_wf: Option<&str>,
-        bridge_run: Option<&str>,
         metrics: &super::super::WorkerMetrics,
         max_attempts: usize,
         base_backoff: Duration,
     ) -> Result<(), String> {
-        let (path, payload, bridge_reason, succeeded) =
-            terminal_report(JOBS_NS, wf_id, run_id, wid, lease, outcome);
+        let (path, payload, succeeded) =
+            terminal_report(job_id, wid, fencing_token, outcome, 125, 0.125);
 
         post_terminal_with_retry(api, auth, &path, &payload, max_attempts, base_backoff)?;
 
@@ -482,33 +803,19 @@ mod tests {
         } else {
             metrics.jobs_failed.fetch_add(1, Ordering::Relaxed);
         }
-
-        if let (Some(bwf), Some(brun)) = (bridge_wf, bridge_run) {
-            let term_path =
-                format!("{ENGINE_API}/namespaces/{JOBS_NS}/workflows/{bwf}/terminate?runId={brun}");
-            let term_body = json!({ "reason": bridge_reason, "identity": wid });
-            if let Err(e) = post_terminal_with_retry(
-                api,
-                auth,
-                &term_path,
-                &term_body,
-                max_attempts,
-                base_backoff,
-            ) {
-                eprintln!(
-                    "hanzod tasks_worker: failed to terminate bridged workflow {bwf}/{brun}: {e}"
-                );
-            }
-        }
         Ok(())
     }
 
     fn spawn_scripted_server(
         responses: Vec<(u16, &'static str)>,
-    ) -> (String, Arc<Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(String, Value)>>>,
+        std::thread::JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let seen_bg = seen.clone();
         let handle = std::thread::spawn(move || {
             for (status, body) in responses {
@@ -545,9 +852,12 @@ mod tests {
                     }
                 }
                 let req = String::from_utf8_lossy(&req_buf);
-                if let Some(first_line) = req.lines().next() {
-                    seen_bg.lock().unwrap().push(first_line.to_string());
-                }
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                let req_body = req
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str::<Value>(b).ok())
+                    .unwrap_or(Value::Null);
+                seen_bg.lock().unwrap().push((first_line, req_body));
                 let reason = match status {
                     200 => "OK",
                     409 => "Conflict",
@@ -567,23 +877,19 @@ mod tests {
     }
 
     #[test]
-    fn terminal_delivery_retries_transient_error_then_counts_and_terminates_bridge() {
+    fn terminal_delivery_retries_transient_error_then_counts() {
         let (api, seen, handle) = spawn_scripted_server(vec![
             (503, r#"{"error":"transient"}"#),
             (200, r#"{"ok":true}"#),
-            (200, r#"{"terminated":true}"#),
         ]);
         let metrics = super::super::WorkerMetrics::default();
         let res = deliver_terminal_outcome(
             &api,
             "Bearer tok",
-            "wf-1",
-            "run-1",
+            "job-1",
             "worker-1",
-            "lease-1",
+            7,
             Ok(json!({"answer": 42})),
-            Some("bridge-wf"),
-            Some("bridge-run"),
             &metrics,
             3,
             Duration::from_millis(5),
@@ -592,15 +898,17 @@ mod tests {
         assert!(res.is_ok(), "expected retry to succeed: {res:?}");
         assert_eq!(metrics.jobs_completed.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.jobs_failed.load(Ordering::Relaxed), 0);
-        let paths = seen.lock().unwrap();
-        assert_eq!(paths.len(), 3);
-        assert!(paths[0].contains("/activities/wf-1/run-1/complete"));
-        assert!(paths[1].contains("/activities/wf-1/run-1/complete"));
-        assert!(paths[2].contains("/workflows/bridge-wf/terminate?runId=bridge-run"));
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].0.contains("/v1/gpus/runs/job-1/complete"));
+        assert!(reqs[1].0.contains("/v1/gpus/runs/job-1/complete"));
+        assert_eq!(reqs[1].1["status"], "succeeded");
+        assert_eq!(reqs[1].1["fencing_token"], 7);
+        assert_eq!(reqs[1].1["idempotency_key"], "complete:worker-1:job-1:7");
     }
 
     #[test]
-    fn terminal_delivery_failure_does_not_count_or_terminate_bridge() {
+    fn terminal_delivery_failure_does_not_count() {
         let (api, seen, handle) = spawn_scripted_server(vec![
             (503, r#"{"error":"down"}"#),
             (503, r#"{"error":"down"}"#),
@@ -609,13 +917,10 @@ mod tests {
         let res = deliver_terminal_outcome(
             &api,
             "Bearer tok",
-            "wf-2",
-            "run-2",
+            "job-2",
             "worker-1",
-            "lease-1",
+            3,
             Ok(json!({"ok": true})),
-            Some("bridge-wf"),
-            Some("bridge-run"),
             &metrics,
             2,
             Duration::from_millis(5),
@@ -623,28 +928,25 @@ mod tests {
         handle.join().unwrap();
         assert!(res.is_err(), "persistent 503 must return Err");
         assert_eq!(metrics.jobs_completed.load(Ordering::Relaxed), 0);
-        let paths = seen.lock().unwrap();
-        assert_eq!(paths.len(), 2);
-        assert!(paths.iter().all(|p| !p.contains("/terminate")));
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs
+            .iter()
+            .all(|(p, _)| p.contains("/v1/gpus/runs/job-2/complete")));
     }
 
     #[test]
-    fn terminal_delivery_treats_already_terminal_as_idempotent_ack() {
-        let (api, seen, handle) = spawn_scripted_server(vec![
-            (409, r#"{"error":"activity terminal"}"#),
-            (200, r#"{"terminated":true}"#),
-        ]);
+    fn terminal_delivery_treats_job_terminal_as_idempotent_ack() {
+        let (api, seen, handle) =
+            spawn_scripted_server(vec![(409, r#"{"error":"job_terminal"}"#)]);
         let metrics = super::super::WorkerMetrics::default();
         let res = deliver_terminal_outcome(
             &api,
             "Bearer tok",
-            "wf-3",
-            "run-3",
+            "job-3",
             "worker-1",
-            "lease-1",
+            4,
             Ok(json!({"ok": true})),
-            Some("bridge-wf"),
-            Some("bridge-run"),
             &metrics,
             3,
             Duration::from_millis(5),
@@ -652,13 +954,12 @@ mod tests {
         handle.join().unwrap();
         assert!(res.is_ok());
         assert_eq!(metrics.jobs_completed.load(Ordering::Relaxed), 1);
-        let paths = seen.lock().unwrap();
-        assert_eq!(paths.len(), 2);
-        assert!(paths[1].contains("/workflows/bridge-wf/terminate?runId=bridge-run"));
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
     }
 
     #[test]
-    fn terminal_fail_delivery_does_not_count_or_terminate_on_error() {
+    fn terminal_fail_delivery_sends_failed_status_to_complete_endpoint() {
         let (api, seen, handle) = spawn_scripted_server(vec![
             (503, r#"{"error":"unavailable"}"#),
             (503, r#"{"error":"unavailable"}"#),
@@ -667,13 +968,10 @@ mod tests {
         let res = deliver_terminal_outcome(
             &api,
             "Bearer tok",
-            "wf-4",
-            "run-4",
+            "job-4",
             "worker-1",
-            "lease-1",
+            5,
             Err("boom".to_string()),
-            Some("bridge-wf"),
-            Some("bridge-run"),
             &metrics,
             2,
             Duration::from_millis(5),
@@ -681,10 +979,14 @@ mod tests {
         handle.join().unwrap();
         assert!(res.is_err());
         assert_eq!(metrics.jobs_failed.load(Ordering::Relaxed), 0);
-        let paths = seen.lock().unwrap();
-        assert_eq!(paths.len(), 2);
-        assert!(paths
-            .iter()
-            .all(|p| p.contains("/fail") && !p.contains("/terminate")));
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs.iter().all(|(p, b)| {
+            p.contains("/v1/gpus/runs/job-4/complete")
+                && b["status"] == "failed"
+                && b["error_message"] == "boom"
+                && b["result"]["error"] == "boom"
+                && b["fencing_token"] == 5
+        }));
     }
 }

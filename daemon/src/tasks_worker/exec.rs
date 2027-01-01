@@ -7,7 +7,7 @@
 use super::authz::{chosen_workspace, gpu_visibility_env, job_sandbox, needs_gpu};
 use super::claim::attempt;
 use super::delivery::{capacity_mismatch, http_json_post};
-use super::{Own, TasksWorker, WorkerConfig, ENGINE_API};
+use super::{Own, TasksWorker, WorkerConfig, GPU_RUNS_API};
 use crate::dev_native::{CreateSessionReq, RunTurnReq};
 use crate::research::{ArtifactDigest, Checkout, ExecuteResearchReq, Gpu};
 use base64::Engine as _;
@@ -378,31 +378,29 @@ impl TasksWorker {
     pub(super) async fn release_or_let_expire(
         &self,
         api: &str,
-        namespace: &str,
         token: &str,
         worker_id: &str,
-        wf_id: &str,
-        run_id: &str,
+        job_id: &str,
+        fencing_token: u64,
         lease_token: &str,
         reason: &str,
         delay_secs: u64,
     ) {
         self.metrics.deferred_busy.fetch_add(1, Ordering::Relaxed);
         let api = api.to_string();
-        let ns = namespace.to_string();
         let auth = format!("Bearer {token}");
         let wid = worker_id.to_string();
-        let wf = wf_id.to_string();
-        let run = run_id.to_string();
+        let jid = job_id.to_string();
         let why = reason.to_string();
         let lease = lease_token.to_string();
         let _ = tokio::task::spawn_blocking(move || {
-            let url = format!("{api}{ENGINE_API}/namespaces/{ns}/activities/{wf}/{run}/release");
+            let url = format!("{api}{GPU_RUNS_API}/{jid}/release");
             let body = json!({
+                "worker_id": wid,
+                "fencing_token": fencing_token,
+                "lease_key": lease,
                 "reason": why,
-                "identity": wid,
-                "leaseToken": lease,
-                "delaySeconds": delay_secs,
+                "delay_seconds": delay_secs,
             });
             let _ = crate::zap_client::shared_http_agent()
                 .post(&url)

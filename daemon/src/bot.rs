@@ -772,7 +772,7 @@ fn sync_bot_schedule(cloud_api: &str, token: &str, bot: &BotRecord) -> Result<()
         "state": { "paused": !bot.enabled }
     });
     let _ = crate::zap_client::shared_http_agent()
-        .post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/schedules"))
+        .post(&format!("{cloud_api}/v1/gpus/schedules"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -794,19 +794,20 @@ fn enqueue_bot_activity(
         return Err("missing IAM token for async tasks enqueue".into());
     }
     let body = json!({
-        "activityId": act_id,
-        "activityType": { "name": "bot.run" },
-        "taskQueue": queue,
-        "heartbeatTimeout": "60s",
+        "id": act_id,
+        "type": "bot.run",
+        "gpu": "shared",
+        "task_queue": queue,
+        "heartbeat_timeout": "60s",
         "input": {
             "bot_id": bot_id,
             "prompt": prompt,
             "model": model,
         },
-        "requestId": act_id,
+        "idempotency_key": act_id,
     });
     crate::zap_client::shared_http_agent()
-        .post(&format!("{cloud_api}/v1/workflow/namespaces/gpu/activities"))
+        .post(&format!("{cloud_api}/v1/gpus/runs"))
         .timeout(Duration::from_secs(10))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
@@ -960,18 +961,14 @@ mod tests {
         let reqs = seen.lock().unwrap();
         assert_eq!(reqs.len(), 2);
         assert!(
-            reqs[0].0.contains("/v1/workflow/namespaces/gpu/schedules"),
+            reqs[0].0.contains("/v1/gpus/schedules"),
             "{:?}",
             reqs[0].0
         );
         assert_eq!(reqs[0].1["namespace"], "gpu");
         assert_eq!(reqs[0].1["action"]["taskQueue"], "gpu");
-        assert!(
-            reqs[1].0.contains("/v1/workflow/namespaces/gpu/activities"),
-            "{:?}",
-            reqs[1].0
-        );
-        assert_eq!(reqs[1].1["taskQueue"], "gpu");
+        assert!(reqs[1].0.contains("/v1/gpus/runs"), "{:?}", reqs[1].0);
+        assert_eq!(reqs[1].1["task_queue"], "gpu");
     }
 
     #[tokio::test]

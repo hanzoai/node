@@ -19,8 +19,10 @@ use super::authz::{
 #[cfg(not(test))]
 use super::delivery::safe_id;
 #[cfg(test)]
-pub(super) use super::delivery::{capacity_mismatch, heartbeat_body, safe_id};
-use super::delivery::{claim_one, validate_transport_endpoint, ClaimOutcome, ClaimedActivity};
+pub(super) use super::delivery::{capacity_mismatch, renew_body, safe_id};
+use super::delivery::{
+    claim_next_gpu_run, validate_transport_endpoint, ClaimOutcome, ClaimedActivity,
+};
 use super::gpu_lease::{
     self, ExclusiveWriterGuard, GpuJobMode, SharedReaderGuard,
 };
@@ -64,6 +66,7 @@ pub(super) fn is_command(act_type: &str) -> bool {
 /// lease, GPU lock, and ledger memory reservation.
 pub(super) struct Admitted {
     pub(super) act: ClaimedActivity,
+    pub(super) job_id: String,
     /// Keeps the lease, from the claim on.
     pub(super) keeper: Keeper,
     /// What the running job writes and takes, read at each beat.
@@ -183,29 +186,37 @@ impl TasksWorker {
             return Ok(None);
         }
 
-        self.bridge_running_schedule_workflows(token).await;
-
         let linked = (self.device)();
-        if linked.as_deref().is_some_and(|id| !is_device_id(id)) {
+        let Some(device_id) = linked.as_deref() else {
+            return Ok(None);
+        };
+        if !is_device_id(device_id) {
             crate::proc::rate_limited_eprintln(
                 "tasks_worker.claim.linked_id",
                 "hanzod tasks_worker: claiming nothing: this host is linked under an id that is no registry device id",
             );
             return Ok(None);
         }
-        let claimant = linked.clone().unwrap_or_else(|| cfg.worker_id.clone());
-        let can = self.ability(&cfg);
+        let device_id = device_id.to_string();
+        let worker_id = cfg.worker_id.clone();
         let mut claimed: Option<(ClaimedActivity, Lease)> = None;
-        let gpu_queue = format!("gpu:{claimant}");
+        let gpu_queue = format!("gpu:{device_id}");
         let mut idle_queue = None;
         let mut attempted_polls = 0usize;
         let mut forbidden_count = 0usize;
         let mut last_forbidden: Option<String> = None;
 
         let ns = JOBS_NS;
-        let queues = self.claim_queues_for(linked.as_deref());
-        for (idx, q) in queues.iter().enumerate() {
-            let fkey = format!("{ns}/{q}");
+        let allowed_queues = self.claim_queues_for(Some(&device_id));
+        let targeted_only = cfg.queue_only || cfg.targeted_only;
+        let mut targets: Vec<String> = vec![device_id.clone()];
+        if !targeted_only {
+            targets.push("shared".to_string());
+        }
+        let _ = long_poll_wait_secs;
+
+        for target in &targets {
+            let fkey = format!("{ns}/{target}");
             {
                 let fq = self.forbidden_queues.lock().unwrap();
                 if let Some(&(count, since)) = fq.get(&fkey) {
@@ -216,28 +227,24 @@ impl TasksWorker {
                     }
                 }
             }
-            let wait = if idx + 1 == queues.len() {
-                long_poll_wait_secs
-            } else {
-                0
-            };
             let api = cfg.cloud_api.clone();
             let tok = token.to_string();
-            let wid = claimant.clone();
-            let ns_name = ns.to_string();
-            let q_name = q.clone();
-            let can = can.clone();
+            let gpu_target = target.clone();
+            let dev_id = device_id.clone();
+            let wid = worker_id.clone();
+            let queue_only = cfg.queue_only;
+            let queues_for_call = allowed_queues.clone();
             let sent = (tokio::time::Instant::now(), SystemTime::now());
             let got = tokio::task::spawn_blocking(move || {
-                claim_one(
+                claim_next_gpu_run(
                     &api,
                     &tok,
-                    &ns_name,
-                    &q_name,
+                    &gpu_target,
+                    &dev_id,
                     &wid,
                     CLAIM_LEASE_SECS,
-                    wait,
-                    &can,
+                    queue_only,
+                    &queues_for_call,
                 )
             })
             .await
@@ -252,8 +259,8 @@ impl TasksWorker {
                 ClaimOutcome::Empty => {
                     attempted_polls += 1;
                     self.forbidden_queues.lock().unwrap().remove(&fkey);
-                    if q == &gpu_queue {
-                        idle_queue = Some((q.clone(), std::time::Instant::now()));
+                    if target == &device_id {
+                        idle_queue = Some((gpu_queue.clone(), std::time::Instant::now()));
                     }
                 }
                 ClaimOutcome::Missing => continue,
@@ -278,11 +285,11 @@ impl TasksWorker {
                     if prev == 0 {
                         if permanent {
                             eprintln!(
-                                "hanzod tasks_worker: permanently suppressing forbidden queue {q} in namespace {ns}: {detail}"
+                                "hanzod tasks_worker: permanently suppressing forbidden GPU target {target}: {detail}"
                             );
                         } else {
                             eprintln!(
-                                "hanzod tasks_worker: skipping forbidden queue {q} in namespace {ns}: {detail}"
+                                "hanzod tasks_worker: skipping forbidden GPU target {target}: {detail}"
                             );
                         }
                     }
@@ -320,20 +327,18 @@ impl TasksWorker {
         self.metrics.jobs_claimed.fetch_add(1, Ordering::Relaxed);
         let wf_id = act.execution.workflow_id.clone();
         let run_id = act.execution.run_id.clone();
-        if !safe_id(&wf_id) || !safe_id(&run_id) {
+        let job_id = if !act.job_id.is_empty() {
+            act.job_id.clone()
+        } else {
+            wf_id.clone()
+        };
+        if !safe_id(&wf_id) || !safe_id(&run_id) || !safe_id(&job_id) {
             return Ok(None);
         }
         // Beats from here, so a slow admission cannot lose a job before it starts. Every
         // return below drops the keeper, which ends it.
         let meter = Meter::new();
-        let keeper = self.keep_lease(
-            meter.clone(),
-            lease,
-            token,
-            &cfg,
-            &format!("{ns}/activities/{wf_id}/{run_id}"),
-            &act.lease_token,
-        );
+        let keeper = self.keep_lease(meter.clone(), lease, token, &cfg, &job_id);
 
         let eval = act.r#type.name == super::eval::TYPE;
         let gpu = needs_gpu(&act.input);
@@ -351,11 +356,10 @@ impl TasksWorker {
                 Err(reason) => {
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        &job_id,
+                        keeper.lease().fencing_token(),
                         &act.lease_token,
                         reason,
                         30,
@@ -397,11 +401,10 @@ impl TasksWorker {
         if let GpuJobMode::Defer(reason) = gpu_mode {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                ns,
                 token,
                 &cfg.worker_id,
-                &wf_id,
-                &run_id,
+                &job_id,
+                keeper.lease().fencing_token(),
                 &act.lease_token,
                 reason,
                 15,
@@ -415,11 +418,10 @@ impl TasksWorker {
         {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                ns,
                 token,
                 &cfg.worker_id,
-                &wf_id,
-                &run_id,
+                &job_id,
+                keeper.lease().fencing_token(),
                 &act.lease_token,
                 &reason,
                 delay,
@@ -490,11 +492,10 @@ impl TasksWorker {
         if let Some(reason) = refusal {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                ns,
                 token,
                 &cfg.worker_id,
-                &wf_id,
-                &run_id,
+                &job_id,
+                keeper.lease().fencing_token(),
                 &act.lease_token,
                 reason,
                 FOREIGN_RETRY_SECS,
@@ -514,11 +515,10 @@ impl TasksWorker {
         {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                ns,
                 token,
                 &cfg.worker_id,
-                &wf_id,
-                &run_id,
+                &job_id,
+                keeper.lease().fencing_token(),
                 &act.lease_token,
                 "device_mismatch",
                 30,
@@ -529,11 +529,10 @@ impl TasksWorker {
         if let Some(reason) = self.placement_mismatch(&act.input).await {
             self.release_or_let_expire(
                 &cfg.cloud_api,
-                ns,
                 token,
                 &cfg.worker_id,
-                &wf_id,
-                &run_id,
+                &job_id,
+                keeper.lease().fencing_token(),
                 &act.lease_token,
                 reason,
                 30,
@@ -560,11 +559,10 @@ impl TasksWorker {
             if let (Some(reason), _) = self.busy_status_for_gpu(check_gpu, target_gpu_index).await {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    &job_id,
+                    keeper.lease().fencing_token(),
                     &act.lease_token,
                     &reason,
                     10,
@@ -590,11 +588,10 @@ impl TasksWorker {
             ) {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    &job_id,
+                    keeper.lease().fencing_token(),
                     &act.lease_token,
                     reason,
                     30,
@@ -621,11 +618,10 @@ impl TasksWorker {
                 Err(reason) => {
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        &job_id,
+                        keeper.lease().fencing_token(),
                         &act.lease_token,
                         reason,
                         10,
@@ -645,11 +641,10 @@ impl TasksWorker {
                     Err(reason) => {
                         self.release_or_let_expire(
                             &cfg.cloud_api,
-                            ns,
                             token,
                             &cfg.worker_id,
-                            &wf_id,
-                            &run_id,
+                            &job_id,
+                            keeper.lease().fencing_token(),
                             &act.lease_token,
                             reason,
                             10,
@@ -662,11 +657,10 @@ impl TasksWorker {
             let Some(taken_slot) = self.slots.take(gpu) else {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    &job_id,
+                    keeper.lease().fencing_token(),
                     &act.lease_token,
                     if gpu {
                         "gpu_lease_held"
@@ -685,11 +679,10 @@ impl TasksWorker {
             let Ok(lock) = self.hold_gpu_lock_for_index(require_gpu_lock, target_gpu_index) else {
                 self.release_or_let_expire(
                     &cfg.cloud_api,
-                    ns,
                     token,
                     &cfg.worker_id,
-                    &wf_id,
-                    &run_id,
+                    &job_id,
+                    keeper.lease().fencing_token(),
                     &act.lease_token,
                     "local_gpu_lock_held",
                     10,
@@ -716,11 +709,10 @@ impl TasksWorker {
                 Err(e) => {
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        &job_id,
+                        keeper.lease().fencing_token(),
                         &act.lease_token,
                         &format!("memory_admission:{e}"),
                         30,
@@ -762,11 +754,10 @@ impl TasksWorker {
                     drop(gpu_lock);
                     self.release_or_let_expire(
                         &cfg.cloud_api,
-                        ns,
                         token,
                         &cfg.worker_id,
-                        &wf_id,
-                        &run_id,
+                        &job_id,
+                        keeper.lease().fencing_token(),
                         &act.lease_token,
                         why,
                         delay,
@@ -778,6 +769,7 @@ impl TasksWorker {
         }
         Ok(Some(Admitted {
             act,
+            job_id,
             keeper,
             meter,
             namespace: ns.to_string(),
