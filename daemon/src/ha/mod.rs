@@ -93,6 +93,9 @@ pub struct HaConfig {
     /// directly serving Hanzo Datastore `Coordination::QuasarClient` over `hanzod`'s shared Quasar
     /// consensus backend.
     pub quasar_zap_listen: Option<String>,
+    /// Optional secondary opt-in transition Pure-PQ ZAP listener on `:9182` (`None` by default;
+    /// enabled only when `HANZO_QUASAR_COMPAT_9182=1` is explicitly set alongside `:9999`).
+    pub quasar_zap_compat_listen: Option<String>,
     /// Optional local Unix Domain Socket path (`HANZO_QUASAR_UDS_PATH`, default
     /// `/run/hanzo/quasar.zap.sock` when parent dir is writable) serving co-located
     /// same-UID ZAP clients alongside `:9999` Pure-PQ mTLS.
@@ -554,6 +557,31 @@ impl HaConfig {
                 );
             }
         }
+        let quasar_zap_compat_requested = str_opt(
+            &["HANZO_QUASAR_COMPAT_9182", "HANZO_HA_QUASAR_COMPAT_9182"],
+            "quasar_compat_9182",
+        )
+        .map(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("quasar_compat_9182")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        let quasar_zap_compat_listen = if quasar_zap_compat_requested {
+            quasar_zap_listen
+                .as_deref()
+                .and_then(|addr| addr.parse::<SocketAddr>().ok())
+                .filter(|sa| sa.port() != 9182)
+                .map(|sa| SocketAddr::new(sa.ip(), 9182).to_string())
+        } else {
+            None
+        };
         let quasar_zap_uds_raw = str_opt(
             &[
                 "HANZO_QUASAR_UDS_PATH",
@@ -995,6 +1023,7 @@ impl HaConfig {
             listen_addr,
             metrics_addr,
             quasar_zap_listen,
+            quasar_zap_compat_listen,
             quasar_zap_uds_path,
             quasar_zap_tls,
             quasar_zap_cluster_seed,
@@ -1111,6 +1140,7 @@ struct RunningHa {
 
 struct QuasarZapRef {
     listen_addr: SocketAddr,
+    extra_listen_addrs: Vec<SocketAddr>,
     uds_path: Option<PathBuf>,
     tls_enabled: bool,
     chain_id: u32,
@@ -1485,6 +1515,7 @@ impl Ha {
         let bootstrap_tls = self.cfg.bootstrap_zap_tls_dir.clone();
         let metrics_addr = self.cfg.metrics_addr.clone();
         let quasar_zap_listen = self.cfg.quasar_zap_listen.clone();
+        let quasar_zap_compat_listen = self.cfg.quasar_zap_compat_listen.clone();
         let embedded_kv_addr = self.cfg.embedded_kv_addr.clone();
         let embedded_kv_password = self.cfg.embedded_kv_password.clone();
         let zapdb_endpoint_raw = self.cfg.zapdb_endpoint.clone();
@@ -1506,6 +1537,7 @@ impl Ha {
             peer_rpc: self.peer_rpc_slot.clone(),
             embedded_kv_password: embedded_kv_password.clone(),
             uds_path: self.cfg.quasar_zap_uds_path.clone(),
+            extra_listen_addrs: quasar_zap_compat_listen.into_iter().collect(),
             ..Default::default()
         };
 
@@ -1806,6 +1838,7 @@ impl Ha {
             let m = qz.metrics_fn();
             QuasarZapRef {
                 listen_addr: qz.listen_addr,
+                extra_listen_addrs: qz.extra_listen_addrs.clone(),
                 uds_path: qz.uds_path.clone(),
                 tls_enabled: qz.tls_enabled,
                 chain_id: qz.chain_id,
@@ -2047,7 +2080,7 @@ impl Ha {
                 .as_ref()
                 .map(|qz| {
                     let (last_height, active_watch_subscribers, active_connections) = (qz.metrics)();
-                    json!({
+                    let mut qz_json = json!({
                         "running": true,
                         "listen": qz.listen_addr.to_string(),
                         "uds_path": qz.uds_path.as_ref().map(|p| p.display().to_string()),
@@ -2083,7 +2116,11 @@ impl Ha {
                         "last_height": last_height,
                         "active_watch_subscribers": active_watch_subscribers,
                         "active_connections": active_connections,
-                    })
+                    });
+                    if let Some(compat) = qz.extra_listen_addrs.first() {
+                        qz_json["compat_listen"] = json!(compat.to_string());
+                    }
+                    qz_json
                 })
                 .unwrap_or(Value::Null);
         let lease_tls = self
@@ -3738,6 +3775,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
+            quasar_zap_compat_listen: None,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4858,6 +4896,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
+            quasar_zap_compat_listen: None,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -5054,6 +5093,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{gp}"),
             metrics_addr: format!("127.0.0.1:{mp}"),
             quasar_zap_listen: None,
+            quasar_zap_compat_listen: None,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -5545,5 +5585,44 @@ mod tests {
             );
             assert_eq!(disabled.quasar_zap_listen, None, "HANZO_ZAP_PORT={off:?}");
         }
+    }
+
+    #[test]
+    fn compat_9182_is_opt_in_only_and_default_remains_sole_9999() {
+        // Default (unset or disabled) binds ONLY :9999 with zero :9182 compat listener.
+        let unset_cfg = HaConfig::from_sources(&Value::Null, &env_of(LIVE_UNIT_ENV));
+        assert_eq!(unset_cfg.config_error, None);
+        assert_eq!(unset_cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+        assert_eq!(unset_cfg.quasar_zap_compat_listen, None);
+
+        for off in ["0", "false", "off", "no"] {
+            let mut env = env_of(LIVE_UNIT_ENV);
+            env.insert("HANZO_QUASAR_COMPAT_9182".into(), off.into());
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert_eq!(cfg.config_error, None);
+            assert_eq!(cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+            assert_eq!(cfg.quasar_zap_compat_listen, None);
+        }
+
+        // Opt-in HANZO_QUASAR_COMPAT_9182=1 binds :9182 compat alongside canonical :9999.
+        let mut compat_env = env_of(LIVE_UNIT_ENV);
+        compat_env.insert("HANZO_QUASAR_COMPAT_9182".into(), "1".into());
+        let compat_cfg = HaConfig::from_sources(&Value::Null, &compat_env);
+        assert_eq!(compat_cfg.config_error, None);
+        assert_eq!(
+            compat_cfg.quasar_zap_listen.as_deref(),
+            Some("0.0.0.0:9999")
+        );
+        assert_eq!(
+            compat_cfg.quasar_zap_compat_listen.as_deref(),
+            Some("0.0.0.0:9182")
+        );
+
+        // Retired HANZO_QUASAR_LEGACY_9182=1 continues to fail closed.
+        let mut legacy_env = env_of(LIVE_UNIT_ENV);
+        legacy_env.insert("HANZO_QUASAR_LEGACY_9182".into(), "1".into());
+        assert!(HaConfig::from_sources(&Value::Null, &legacy_env)
+            .config_error
+            .is_some());
     }
 }
