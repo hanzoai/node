@@ -8939,4 +8939,148 @@ pub(crate) mod tests {
         handle.stop().await;
         backend.stop().await;
     }
+
+    #[tokio::test]
+    async fn pure_pq_mtls_dual_bind_serves_identical_zap_opcodes_on_both_listeners() {
+        let pki = generate_ephemeral_pure_pq_pki("dual-bind-pq-9999");
+        let srv_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let cli_tls = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.client_cert_pem.clone()),
+            key_pem: Some(pki.client_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let dispatch: crate::chain_native_zap::ChainRpcDispatch = Arc::new(
+            |method: &str, path: &str, _host: Option<&str>, _body: &[u8]| match (method, path) {
+                ("GET", "/v1/health") => {
+                    hanzo_chain::RpcResponse::json(200, br#"{"healthy":true,"mux":"9999"}"#.to_vec())
+                }
+                _ => hanzo_chain::RpcResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
+            },
+        );
+
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-dual-pq-9999".into(),
+            tls: srv_tls,
+            chain_rpc: ChainRpcSlot::new(Some(dispatch)),
+            extra_listen_addrs: vec!["127.0.0.1:0".into()],
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        let primary_addr = handle.listen_addr;
+        assert_eq!(handle.extra_listen_addrs.len(), 1);
+        let secondary_addr = handle.extra_listen_addrs[0];
+        assert_ne!(primary_addr.port(), secondary_addr.port());
+
+        let connector = build_pure_pq_client_connector(&cli_tls).expect("pq client connector");
+
+        // Both listeners enforce Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) and share state.
+        let sni_a = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let tls_a = connector
+            .connect(sni_a, TcpStream::connect(primary_addr).await.unwrap())
+            .await
+            .expect("primary pure-pq mtls");
+        verify_negotiated_client_tls(tls_a.get_ref().1).expect("primary ML-KEM-1024");
+        let mut client_a = TestQuasarClient::handshake(tls_a, "pq-cli-primary").await;
+        assert_eq!(client_a.peer_id, "hanzod-dual-pq-9999");
+
+        let sni_b = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let tls_b = connector
+            .connect(sni_b, TcpStream::connect(secondary_addr).await.unwrap())
+            .await
+            .expect("secondary pure-pq mtls");
+        verify_negotiated_client_tls(tls_b.get_ref().1).expect("secondary ML-KEM-1024");
+        let mut client_b = TestQuasarClient::handshake(tls_b, "pq-cli-secondary").await;
+        assert_eq!(client_b.peer_id, "hanzod-dual-pq-9999");
+
+        assert!(client_a.create_session(7777, 30_000).await.ok);
+        assert!(client_b.subscribe_watches().await.ok);
+        let create_mut = serde_json::json!({
+            "kind": 1,
+            "session_id": 7777,
+            "request": {
+                "op": OP_CREATE,
+                "xid": 1,
+                "path": "/dual-pq-key",
+                "data": B64.encode(b"pure-pq-9999"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let apply_resp = client_a.apply_batch(vec![create_mut], true).await;
+        assert!(apply_resp.ok);
+        let kr: WireTreeResp = serde_json::from_slice(&apply_resp.results[0].data).unwrap();
+        assert_eq!(kr.Err, ZOK);
+
+        let watch_ev = tokio::time::timeout(Duration::from_secs(3), client_b.wait_watch_event())
+            .await
+            .expect("watch event delivered to secondary pure-pq listener");
+        assert!(watch_ev.height >= apply_resp.height);
+
+        let (_, read_b) = client_b
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/dual-pq-key"}))
+            .await;
+        assert_eq!(read_b.Err, ZOK);
+        assert_eq!(B64.decode(read_b.Data.unwrap()).unwrap(), b"pure-pq-9999");
+
+        // LeaseGet (0x40 -> 0x41) and Chain RPC (0x82 -> 0x83) behave identically on both.
+        for addr in [primary_addr, secondary_addr] {
+            let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector
+                .connect(sni, TcpStream::connect(addr).await.unwrap())
+                .await
+                .expect("pure-pq mtls");
+            write_le_frame(&mut tls, &encode_zap_node_id_handshake("pq-op-probe"))
+                .await
+                .unwrap();
+            let _ = read_le_frame(&mut tls).await.unwrap().unwrap();
+
+            let lease_req = encode_correlated_zap_raw(
+                11,
+                ZAP_REQ_FLAG_REQ,
+                ZAP_OP_LEASE_GET,
+                &encode_lease_get_req("/hanzo/ha/leases/sql"),
+            );
+            write_le_frame(&mut tls, &lease_req).await.unwrap();
+            let lease_raw = read_le_frame(&mut tls).await.unwrap().unwrap();
+            let (cid, flag, inner) = unwrap_zap_correlated(&lease_raw).unwrap();
+            assert_eq!((cid, flag), (11, ZAP_REQ_FLAG_RESP));
+            assert_eq!(decode_zap_raw_view(inner).unwrap().0, ZAP_OP_LEASE_GET_RESP);
+
+            let op_req = crate::chain_native_zap::encode_op_request(
+                false,
+                0,
+                0,
+                "GET /v1/health",
+                "hanzo",
+                "probe",
+                "",
+                &[],
+                &[],
+            );
+            write_le_frame(&mut tls, &wrap_zap_correlated(12, ZAP_REQ_FLAG_REQ, &op_req))
+                .await
+                .unwrap();
+            let resp_raw = read_le_frame(&mut tls).await.unwrap().unwrap();
+            let (rcid, rflag, rinner) = unwrap_zap_correlated(&resp_raw).unwrap();
+            assert_eq!((rcid, rflag), (12, ZAP_REQ_FLAG_RESP));
+            let op_resp = crate::chain_native_zap::decode_op_response(rinner).unwrap();
+            assert_eq!(op_resp.status, 200);
+            assert_eq!(op_resp.payload, br#"{"healthy":true,"mux":"9999"}"#);
+        }
+
+        drop(client_a);
+        drop(client_b);
+        handle.stop().await;
+        backend.stop().await;
+    }
 }

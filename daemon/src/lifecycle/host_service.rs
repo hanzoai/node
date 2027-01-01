@@ -152,6 +152,7 @@ pub fn resolve_quasar_zap_addr() -> String {
     for key in [
         "HA_QUASAR_ZAP_ADDR",
         "HANZO_ZAP_ADDR",
+        "HANZO_ZAP_PORT",
         "HANZO_HA_QUASAR_ZAP_LISTEN",
         "HANZO_QUASAR_ZAP_LISTEN",
     ] {
@@ -165,6 +166,12 @@ pub fn resolve_quasar_zap_addr() -> String {
                 "1" | "true" | "on" | "yes" | "default"
             ) {
                 return DEFAULT_QUASAR_ZAP_ADDR.to_string();
+            }
+            if let Ok(port) = trimmed.parse::<u16>() {
+                if port == 0 {
+                    continue;
+                }
+                return format!("127.0.0.1:{port}");
             }
             let bare = strip_zap_addr(trimmed);
             if bare.is_empty() {

@@ -178,16 +178,16 @@ pub enum BackendError {
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyExists => write!(f, "etcdserver: duplicate key given in txn request"),
+            Self::KeyExists => write!(f, "quasar: key already exists"),
             Self::Compacted { .. } => {
-                write!(f, "etcdserver: mvcc: required revision has been compacted")
+                write!(f, "quasar: required revision has been compacted")
             }
             Self::FutureRev => {
-                write!(f, "etcdserver: mvcc: required revision is a future revision")
+                write!(f, "quasar: required revision is a future revision")
             }
-            Self::NoLeader => write!(f, "etcdserver: no leader"),
+            Self::NoLeader => write!(f, "quasar: no leader"),
             Self::OutcomeUnknown(m) => write!(f, "quasar: commit outcome unknown: {m}"),
-            Self::Unsupported(m) => write!(f, "etcdserver: unsupported: {m}"),
+            Self::Unsupported(m) => write!(f, "quasar: unsupported: {m}"),
             Self::Internal(m) => write!(f, "{m}"),
         }
     }

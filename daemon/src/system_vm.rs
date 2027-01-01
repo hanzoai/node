@@ -471,8 +471,14 @@ impl SystemVmConfig {
                 )
             })
             .unwrap_or(true);
-        let zap_port = get("HANZO_HA_QUASAR_ZAP_PORT")
-            .and_then(|v| v.trim().parse::<u16>().ok())
+        let zap_port = get("HANZO_ZAP_PORT")
+            .or_else(|| get("HANZO_HA_QUASAR_ZAP_PORT"))
+            .and_then(|v| {
+                let t = v.trim();
+                t.parse::<u16>()
+                    .ok()
+                    .or_else(|| t.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+            })
             .filter(|&p| p > 0)
             .unwrap_or(stdio::DEFAULT_QUASAR_ZAP_PORT);
         let raw_datastore = get("HANZO_K3S_DATASTORE_ENDPOINTS")

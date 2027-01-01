@@ -918,7 +918,7 @@ fn k3s_heap_bounds_and_leader_election_hardening_in_effective_boot_cmd() {
 fn the_guest_is_given_the_members_hanzod_json_lists_its_own_hosts_first() {
     let file = json!({ "ha": {
         "node_id": "evo",
-        "quasar_zap_listen": "0.0.0.0:9182",
+        "zap_addr": "0.0.0.0:9999",
         "peers": "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380",
     }});
     let none = Default::default();
@@ -926,9 +926,9 @@ fn the_guest_is_given_the_members_hanzod_json_lists_its_own_hosts_first() {
     assert_eq!(
         stdio::resolve_ha_quasar_endpoints(&peers, port.parse().unwrap()),
         [
-            "zap+pq://192.0.2.57:9182",
-            "zap+pq://192.0.2.19:9182",
-            "zap+pq://192.0.2.235:9182",
+            "zap+pq://192.0.2.57:9999",
+            "zap+pq://192.0.2.19:9999",
+            "zap+pq://192.0.2.235:9999",
         ]
     );
     let alone = crate::ha::HaConfig::from_sources(&json!({}), &none);
@@ -941,7 +941,7 @@ fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio()
         ("HANZO_K3S_VM", "1"),
         ("HANZO_K3S_VM_NAME", "k3s-node"),
         ("HANZO_K3S_VM_BOOT_CMD", "/opt/hanzo-stage3/boot-k3s-node.sh --node-name evo"),
-        ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9182"),
+        ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9999"),
         (
             "HANZO_HA_PEERS",
             "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380",
@@ -952,17 +952,17 @@ fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio()
     assert_eq!(
         cfg.datastore_endpoints,
         vec![
-            "zap+pq://10.0.0.19:9182",
-            "zap+pq://10.0.0.57:9182",
-            "zap+pq://10.0.0.235:9182",
+            "zap+pq://10.0.0.19:9999",
+            "zap+pq://10.0.0.57:9999",
+            "zap+pq://10.0.0.235:9999",
         ]
     );
     let boot = cfg.effective_boot_cmd().unwrap();
     assert!(boot.contains(
-        "K3S_DATASTORE_ENDPOINT=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+        "K3S_DATASTORE_ENDPOINT=zap+pq://10.0.0.19:9999,zap+pq://10.0.0.57:9999,zap+pq://10.0.0.235:9999"
     ));
     assert!(boot.contains(
-        "HANZO_QUASAR_ENDPOINTS=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+        "HANZO_QUASAR_ENDPOINTS=zap+pq://10.0.0.19:9999,zap+pq://10.0.0.57:9999,zap+pq://10.0.0.235:9999"
     ));
     assert!(!boot.contains("127.0.0.1"));
 

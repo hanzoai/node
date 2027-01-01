@@ -234,6 +234,9 @@ fn normalize_quasar_zap_listen(raw: &str) -> String {
     }
     let tail = crate::zap_ws::strip_zap_scheme(trimmed).unwrap_or(trimmed);
     let authority = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if let Ok(port) = authority.parse::<u16>() {
+        return format!("0.0.0.0:{port}");
+    }
     if authority.starts_with(':') {
         return format!("0.0.0.0{authority}");
     }
@@ -489,13 +492,7 @@ impl HaConfig {
             ],
             "listen",
         )
-        .unwrap_or_else(|| {
-            if clustered {
-                "0.0.0.0:2379".to_string()
-            } else {
-                "127.0.0.1:2379".to_string()
-            }
-        });
+        .unwrap_or_default();
 
         let metrics_disable_http = str_opt(
             &["HANZO_HA_METRICS_DISABLE_HTTP"],
@@ -532,6 +529,23 @@ impl HaConfig {
 
         let mut ha_config_errors: Vec<String> = Vec::new();
 
+        let legacy_9182_disabled = str_opt(
+            &["HANZO_QUASAR_LEGACY_9182", "HANZO_HA_LEGACY_9182"],
+            "legacy_9182",
+        )
+        .map(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "none"
+            )
+        })
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("legacy_9182")
+                .and_then(|v| v.as_bool())
+                .map(|on| !on)
+                .unwrap_or(false)
+        });
         let compat_raw = str_opt(
             &[
                 "HANZO_HA_QUASAR_ZAP_COMPAT_PORT",
@@ -539,18 +553,43 @@ impl HaConfig {
             ],
             "quasar_zap_compat_port",
         );
-        let compat_setting = match parse_quasar_zap_compat_port(compat_raw.as_deref()) {
-            Ok(s) => s,
-            Err(e) => {
-                ha_config_errors.push(e);
-                CompatPortSetting::Disabled
+        let compat_setting = if legacy_9182_disabled {
+            CompatPortSetting::Disabled
+        } else {
+            match parse_quasar_zap_compat_port(compat_raw.as_deref()) {
+                Ok(s) => s,
+                Err(e) => {
+                    ha_config_errors.push(e);
+                    CompatPortSetting::Disabled
+                }
             }
         };
 
         let raw_quasar_zap_listen = str_opt(
-            &["HANZO_HA_QUASAR_ZAP_LISTEN", "HANZO_QUASAR_ZAP_LISTEN"],
-            "quasar_zap_listen",
+            &[
+                "HANZO_HA_ZAP_ADDR",
+                "HANZO_ZAP_LISTEN",
+                "HANZO_ZAP_PORT",
+                "HANZO_HA_ZAP_PORT",
+                "HANZO_HA_QUASAR_ZAP_LISTEN",
+                "HANZO_QUASAR_ZAP_LISTEN",
+            ],
+            "zap_addr",
         )
+        .or_else(|| str_opt(&[], "quasar_zap_listen"))
+        .or_else(|| {
+            json_cfg
+                .get("zap_port")
+                .or_else(|| root.get("zap_addr"))
+                .or_else(|| root.get("zap_port"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(true) => Some(format!("0.0.0.0:{DEFAULT_QUASAR_ZAP_PORT}")),
+                    Value::Bool(false) | Value::Null => Some("0".to_string()),
+                    _ => None,
+                })
+        })
         .filter(|v| {
             !matches!(
                 v.to_ascii_lowercase().as_str(),
@@ -600,6 +639,14 @@ impl HaConfig {
                             Some(SocketAddr::new(sa.ip(), DEFAULT_QUASAR_ZAP_PORT).to_string()),
                             Some(SocketAddr::new(sa.ip(), LEGACY_QUASAR_ZAP_PORT).to_string()),
                         ),
+                        (LEGACY_QUASAR_ZAP_PORT, CompatPortSetting::Disabled)
+                            if legacy_9182_disabled =>
+                        {
+                            (
+                                Some(SocketAddr::new(sa.ip(), DEFAULT_QUASAR_ZAP_PORT).to_string()),
+                                None,
+                            )
+                        }
                         (_, CompatPortSetting::Disabled) | (_, CompatPortSetting::Auto) => {
                             (Some(sa.to_string()), None)
                         }
@@ -3472,7 +3519,7 @@ mod tests {
         assert_eq!(cfg.config_error, None);
         assert_eq!(cfg.node_id, "b");
         assert_eq!(cfg.quorum, 2);
-        assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
+        assert!(cfg.listen_addr.is_empty());
         assert_eq!(cfg.sync_writes, Some(true));
         assert!(cfg.client_endpoint().contains("sync=true"));
     }
@@ -3512,7 +3559,7 @@ mod tests {
         ]);
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert_eq!(cfg.node_id, "b");
-        assert_eq!(cfg.listen_addr, "127.0.0.1:2379");
+        assert!(cfg.listen_addr.is_empty());
         assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
         let err = cfg.config_error.unwrap();
         assert!(err.contains("HANZO_KINE_NODE_ID (rename to HANZO_HA_NODE_ID)"));
@@ -5385,5 +5432,48 @@ mod tests {
         assert_eq!(parse_ha_runtime_thread_limits(Some("6"), Some("12")), (6, 12));
         assert_eq!(parse_ha_runtime_thread_limits(Some("99"), Some("200")), (16, 64));
         assert_eq!(parse_ha_runtime_thread_limits(Some("bad"), Some("")), (8, 32));
+    }
+
+    #[test]
+    fn hanzo_zap_port_zap_addr_and_legacy_9182_off_configure_sole_9999_bind() {
+        // 1. HANZO_ZAP_PORT accepts bare port or host:port, and 0/empty disables it.
+        let cfg_port = HaConfig::from_sources(
+            &Value::Null,
+            &env_of(&[
+                ("HANZO_HA_ENABLED", "1"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_ZAP_PORT", "9999"),
+                ("HANZO_QUASAR_LEGACY_9182", "0"),
+            ]),
+        );
+        assert_eq!(cfg_port.config_error, None);
+        assert_eq!(cfg_port.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+        assert_eq!(cfg_port.quasar_zap_compat_listen, None);
+
+        // 2. HANZO_QUASAR_LEGACY_9182=0 on an existing :9182 unit drops :9182 and binds sole :9999.
+        let mut post_cutover = env_of(LIVE_UNIT_ENV);
+        post_cutover.insert("HANZO_QUASAR_LEGACY_9182".into(), "0".into());
+        let sole = HaConfig::from_sources(&Value::Null, &post_cutover);
+        assert_eq!(sole.config_error, None);
+        assert_eq!(sole.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+        assert_eq!(sole.quasar_zap_compat_listen, None);
+
+        // 3. hanzod.json `zap_addr` configures primary :9999 cleanly; `0` / empty disables it.
+        let json_cfg = HaConfig::from_sources(
+            &json!({ "ha": { "zap_addr": "0.0.0.0:9999", "legacy_9182": false } }),
+            &HashMap::new(),
+        );
+        assert_eq!(json_cfg.config_error, None);
+        assert_eq!(json_cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+        assert_eq!(json_cfg.quasar_zap_compat_listen, None);
+
+        for off in ["0", "", "off", "false", "none"] {
+            let disabled = HaConfig::from_sources(
+                &Value::Null,
+                &env_of(&[("HANZO_HA_ENABLED", "1"), ("HANZO_ZAP_PORT", off)]),
+            );
+            assert_eq!(disabled.quasar_zap_listen, None, "HANZO_ZAP_PORT={off:?}");
+            assert_eq!(disabled.quasar_zap_compat_listen, None);
+        }
     }
 }
