@@ -457,6 +457,7 @@ impl ClusterCore {
                     return Response::error(403, &e.to_string());
                 }
                 let mut cmd = proc::bg_tokio_cmd(&hanzo_bin);
+                proc::reset_child_scheduling_priority(&mut cmd);
                 cmd.arg("up");
                 if let Some(cpus) = req.cpus {
                     cmd.args(["--cpus", &cpus.to_string()]);
@@ -495,6 +496,7 @@ impl ClusterCore {
                     let _ = std::fs::create_dir_all(p);
                 }
                 let mut cmd = proc::bg_tokio_cmd(&k3s_bin);
+                proc::reset_child_scheduling_priority(&mut cmd);
                 if let Some(ref server_url) = req.join_server {
                     cmd.args([
                         "agent",
