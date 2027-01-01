@@ -802,7 +802,7 @@ pub(crate) fn dispatch_kv_frame(
                         compact_rev: wr.compact_revision,
                         count: 0,
                         kvs: Vec::new(),
-                        err_msg: "etcdserver: mvcc: required revision has been compacted".into(),
+                        err_msg: "quasar: required revision has been compacted".into(),
                     },
                 );
                 return;

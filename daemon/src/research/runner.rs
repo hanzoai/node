@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 use super::fence::{self, Gpu};
+use super::keep::Keep;
 use super::policy::{scrub_secrets, MAX_CAPTURE_BYTES};
 use super::types::{output_tail, sha256_hex, ArtifactDigest};
 use crate::proc;
@@ -175,67 +176,26 @@ pub(super) fn select_research_runtime(
     }
 }
 
-pub(super) async fn run_command_bounded(
+/// Makes `cmd`, which starts `hanzo-vm`, run `command` in a disposable guest.
+fn in_vm(mut cmd: Command, command: &str) -> Command {
+    // hanzo-vm boots disposable guests with run, not exec. Keep the
+    // command as one argument and create the working directory in-guest.
+    cmd.args(["run", "--", "/bin/sh", "-c"])
+        .arg(r#"mkdir -p /workspace && cd /workspace && exec /bin/sh -lc "$1""#)
+        .arg("hanzo-research")
+        .arg(command);
+    crate::capacity::confine(&mut cmd);
+    cmd
+}
+
+/// Sets `cmd` up as a job on this host, in `workspace`.
+fn on_host(
+    mut cmd: Command,
     workspace: &Path,
-    command: &str,
-    vm_bin: Option<&Path>,
-    max_secs: u64,
     extra_env: &[(String, String)],
     gpu: Gpu,
-) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
-    if let Some(vm) = vm_bin {
-        let mut vm_cmd = proc::bg_tokio_cmd(vm);
-        // hanzo-vm boots disposable guests with run, not exec. Keep the
-        // command as one argument and create the working directory in-guest.
-        vm_cmd
-            .args(["run", "--", "/bin/sh", "-c"])
-            .arg(r#"mkdir -p /workspace && cd /workspace && exec /bin/sh -lc "$1""#)
-            .arg("hanzo-research")
-            .arg(command);
-        crate::capacity::confine(&mut vm_cmd);
-        match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
-            Ok(out) if out.exit_code != 2 => {
-                return Ok((
-                    out.exit_code,
-                    out.stdout,
-                    out.stderr,
-                    "hanzo-vm".to_string(),
-                ));
-            }
-            Err(ProcessRunError::Timeout) => {
-                return Err(format!(
-                    "budget exceeded: execution timed out after {max_secs}s inside hanzo-vm"
-                ));
-            }
-            Ok(_) => return Err("isolated research runtime refused execution (exit 2)".into()),
-            Err(ProcessRunError::Spawn(e)) => {
-                return Err(format!("isolated research runtime failed to start: {e}"));
-            }
-        }
-    }
-
-    let mut cmd = if cfg!(windows) {
-        let mut c = proc::bg_tokio_cmd("powershell");
-        c.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            command,
-        ]);
-        c
-    } else {
-        let mut c = proc::bg_tokio_cmd("sh");
-        c.arg("-lc").arg(command);
-        c
-    };
-    // Do NOT set `kill_on_drop(true)`: `GroupGuard` + `terminate_process_group` own
-    // the full `-pgid` `SIGTERM -> grace -> SIGKILL` lifecycle so `kill_on_drop` never
-    // sends an immediate `SIGKILL` to the shell 1µs after `GroupGuard` sends `SIGTERM`.
-    cmd.current_dir(workspace)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+) -> Result<Command, String> {
+    cmd.current_dir(workspace);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -259,6 +219,91 @@ pub(super) async fn run_command_bounded(
     }
     // Last, so that nothing set up above is behind it.
     fence::raise(&mut cmd, gpu)?;
+    Ok(cmd)
+}
+
+/// [`run_command_bounded`] in `keep`, where the command outlives hanzod. With `again` it is
+/// the one an earlier hanzod started there.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_command_kept(
+    keep: &Keep,
+    again: bool,
+    workspace: &Path,
+    command: &str,
+    vm_bin: Option<&Path>,
+    max_secs: u64,
+    extra_env: &[(String, String)],
+    gpu: Gpu,
+) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
+    let cmd = match vm_bin {
+        _ if again => None,
+        Some(vm) => Some(in_vm(keep.command(vm), command)),
+        None => {
+            let mut cmd = keep.command("sh");
+            cmd.arg("-lc").arg(command);
+            Some(on_host(cmd, workspace, extra_env, gpu)?)
+        }
+    };
+    let (code, stdout, stderr) = keep.run(cmd, max_secs).await?;
+    if vm_bin.is_some() && code == 2 {
+        return Err("isolated research runtime refused execution (exit 2)".into());
+    }
+    let sandbox = if vm_bin.is_some() { "hanzo-vm" } else { "workspace" };
+    Ok((code, stdout, stderr, sandbox.to_string()))
+}
+
+pub(super) async fn run_command_bounded(
+    workspace: &Path,
+    command: &str,
+    vm_bin: Option<&Path>,
+    max_secs: u64,
+    extra_env: &[(String, String)],
+    gpu: Gpu,
+) -> Result<(i32, Vec<u8>, Vec<u8>, String), String> {
+    if let Some(vm) = vm_bin {
+        let vm_cmd = in_vm(proc::bg_tokio_cmd(vm), command);
+        match run_process_bounded(vm_cmd, Duration::from_secs(max_secs), MAX_CAPTURE_BYTES).await {
+            Ok(out) if out.exit_code != 2 => {
+                return Ok((
+                    out.exit_code,
+                    out.stdout,
+                    out.stderr,
+                    "hanzo-vm".to_string(),
+                ));
+            }
+            Err(ProcessRunError::Timeout) => {
+                return Err(format!(
+                    "budget exceeded: execution timed out after {max_secs}s inside hanzo-vm"
+                ));
+            }
+            Ok(_) => return Err("isolated research runtime refused execution (exit 2)".into()),
+            Err(ProcessRunError::Spawn(e)) => {
+                return Err(format!("isolated research runtime failed to start: {e}"));
+            }
+        }
+    }
+
+    let cmd = if cfg!(windows) {
+        let mut c = proc::bg_tokio_cmd("powershell");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            command,
+        ]);
+        c
+    } else {
+        let mut c = proc::bg_tokio_cmd("sh");
+        c.arg("-lc").arg(command);
+        c
+    };
+    // Do NOT set `kill_on_drop(true)`: `GroupGuard` + `terminate_process_group` own
+    // the full `-pgid` `SIGTERM -> grace -> SIGKILL` lifecycle so `kill_on_drop` never
+    // sends an immediate `SIGKILL` to the shell 1µs after `GroupGuard` sends `SIGTERM`.
+    let mut cmd = on_host(cmd, workspace, extra_env, gpu)?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     let pid = child.id();
     proc::RunProcesses::spawned(pid);
@@ -356,7 +401,7 @@ tokio::task_local! {
 }
 
 impl LiveOutput {
-    fn push(&self, stream: usize, bytes: &[u8]) {
+    pub(super) fn push(&self, stream: usize, bytes: &[u8]) {
         let mut streams = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let kept = &mut streams[stream];
         kept.extend_from_slice(bytes);
@@ -490,6 +535,36 @@ pub(super) fn explicit_job_result(stdout: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod live {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_shell_and_descendants_give_way_without_renicing_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        // Observe the real workspace launcher, not just the capacity helper.
+        // A trailing command keeps the outer shell from exec'ing the inner one.
+        let priorities = || unsafe {
+            (
+                libc::getpriority(libc::PRIO_PROCESS, 0),
+                libc::syscall(libc::SYS_ioprio_get, 1, 0),
+            )
+        };
+        let before = priorities();
+        let (code, out, _, runtime) = run_command_bounded(
+            dir.path(),
+            "set -e; nice; ionice; sh -ec 'nice; ionice'; :",
+            None,
+            10,
+            &[("LC_ALL".into(), "C".into())],
+            Gpu::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(priorities(), before);
+        assert_eq!(runtime, "workspace");
+        assert_eq!(code, 0);
+        let expected = format!("{}\nidle\n", before.0.max(10));
+        assert_eq!(String::from_utf8(out).unwrap(), expected.repeat(2));
+    }
 
     #[tokio::test]
     async fn a_running_commands_output_can_be_read_before_it_ends() {

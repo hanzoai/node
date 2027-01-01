@@ -55,7 +55,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Child;
 use tokio::sync::Mutex;
@@ -63,6 +63,7 @@ use tokio::sync::Mutex;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod holders;
 mod recovery;
+mod resident;
 mod swap;
 pub use swap::Target;
 
@@ -442,7 +443,7 @@ fn names(ecfg: &Value, m: &LocalModel) -> bool {
 
 pub struct Engine {
     pins: Arc<Pins>,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<proc::Held>>,
     #[cfg(feature = "embedded-engine")]
     embedded: Mutex<Option<hanzo_cli::EmbeddedServerHandle>>,
     running_embedded: AtomicBool,
@@ -725,18 +726,11 @@ impl Engine {
         }
         let exited = {
             let mut slot = self.child.lock().await;
-            match slot.as_mut().map(|c| c.try_wait()) {
-                Some(Ok(None)) => None,
-                Some(Ok(Some(status))) => {
-                    *slot = None;
-                    Some(status.code())
-                }
-                Some(Err(_)) => {
-                    *slot = None;
-                    Some(None)
-                }
-                None => None,
+            let exited = slot.as_mut().and_then(proc::Held::exited);
+            if exited.is_some() {
+                *slot = None;
             }
+            exited
         };
         if let Some(code) = exited {
             // An exit during a start is that start's failure, counted by whoever asked for it.
@@ -1172,7 +1166,8 @@ impl Engine {
 
         let active_profile = paths::data().join("profiles").join("active.json");
         let ledger_path = crate::memory_admission::default_ledger_path();
-        let mut cmd = proc::bg_tokio_cmd(&bin);
+        // An engine started from a binary of the caller's own is a trial, and ends with hanzod.
+        let mut cmd = if skip_pin_check { proc::bg_tokio_cmd(&bin) } else { proc::detached_tokio_cmd(&bin) };
         cmd.args(&launch_args)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or(default_path))
@@ -1222,47 +1217,20 @@ impl Engine {
             );
             cmd.env("HANZO_OPT_PROFILE", &active_profile);
         }
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-
-        let pid = child.id();
-        if let Some(stdout) = child.stdout.take() {
-            let logs = self.logs.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    logs.push("ENGINE", line);
-                }
-            });
+        let (out, err) = resident::output(port)?;
+        let held = proc::Held::from(cmd.stdin(Stdio::null()).stdout(out).stderr(err).spawn()?);
+        let pid = held.pid();
+        let resident = (!skip_pin_check)
+            .then(|| resident::Resident::of(&held, port, &spec, model_hint))
+            .flatten();
+        if let Some(r) = &resident {
+            r.save()?;
         }
-        // Why an engine that ends before it is ready says it did: its refusal for want of
-        // memory, else the last error it wrote.
-        let refusal = child.stderr.take().map(|stderr| {
-            let logs = self.logs.clone();
-            tokio::spawn(async move {
-                let mut refusal = None;
-                let mut error = None;
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(at) = line.find(crate::memory_admission::DENIED) {
-                        refusal = Some(line[at..].to_string());
-                    } else if !line.trim().is_empty()
-                        && (line.contains("rror") || !error.as_deref().is_some_and(is_error))
-                    {
-                        error = Some(line.trim().to_string());
-                    }
-                    logs.push("ENGINE", line);
-                }
-                refusal.or(error)
-            })
-        });
+        // Why an engine that ends before it is ready says it did.
+        let refusal = tokio::spawn(resident::follow(held.over(), port, false, self.logs.clone()));
 
         {
-            *self.child.lock().await = Some(child);
+            *self.child.lock().await = Some(held);
         }
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *self.cached_engine_version.lock().unwrap() = None;
@@ -1289,9 +1257,9 @@ impl Engine {
                     early_exit = Some(*self.last_exit_code.lock().unwrap());
                     break;
                 };
-                if let Ok(Some(status)) = c.try_wait() {
+                if let Some(code) = c.exited() {
                     *slot = None;
-                    early_exit = Some(status.code());
+                    early_exit = Some(code);
                     break;
                 }
             }
@@ -1309,9 +1277,10 @@ impl Engine {
 
         if !up {
             // Failed-start / cancel rollback: always terminate & reap child and clear state.
-            if let Some(mut c) = self.child.lock().await.take() {
-                proc::terminate(&mut c, Duration::from_secs(2)).await;
+            if let Some(held) = self.child.lock().await.take() {
+                held.end(Duration::from_secs(2)).await;
             }
+            resident::Resident::forget();
             *self.port.lock().unwrap() = None;
             *self.child_pid.lock().unwrap() = None;
             *self.active_model.lock().unwrap() = None;
@@ -1336,10 +1305,7 @@ impl Engine {
                         "hanzo-engine exited before becoming generation-ready on port {port} (generation={gen}, code={code:?})"
                     ),
                 );
-                let refusal = match refusal {
-                    Some(said) => tokio::time::timeout(Duration::from_secs(2), said).await,
-                    None => Ok(Ok(None)),
-                };
+                let refusal = tokio::time::timeout(Duration::from_secs(2), refusal).await;
                 return Err(not_started(refusal.ok().and_then(Result::ok).flatten().unwrap_or_else(
                     || format!("hanzo-engine exited before becoming healthy (code={code:?}); check GET /v1/engine/logs"),
                 )));
@@ -1355,8 +1321,11 @@ impl Engine {
             ));
         }
 
+        if let Some(Err(why)) = resident.map(resident::Resident::serving) {
+            self.logs.push("WARN", format!("hanzo-engine will end with hanzod: {why}"));
+        }
         *self.port.lock().unwrap() = Some(port);
-        *self.child_pid.lock().unwrap() = pid;
+        *self.child_pid.lock().unwrap() = Some(pid);
         *self.launch_hint.lock().unwrap() = model_hint.map(str::to_owned);
         *self.active_model.lock().unwrap() = Some(spec.id().to_string());
         *self.served_models.lock().unwrap() = ready_models;
@@ -1636,7 +1605,7 @@ impl Engine {
                     true
                 } else {
                     let mut guard = self.child.lock().await;
-                    matches!(guard.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+                    guard.as_mut().is_some_and(|c| c.exited().is_none())
                 }
             };
             if alive {
@@ -1751,14 +1720,15 @@ impl Engine {
             let _ = handle.stop().await;
             return true;
         }
-        if let Some(mut c) = self.child.lock().await.take() {
+        if let Some(held) = self.child.lock().await.take() {
             self.logs.push(
                 "INFO",
                 format!(
                     "unloading model and stopping hanzo-engine (maintenance_paused={pause_autostart})"
                 ),
             );
-            proc::terminate(&mut c, Duration::from_secs(10)).await;
+            held.end(Duration::from_secs(10)).await;
+            resident::Resident::forget();
             return true;
         }
         if pause_autostart {
@@ -1913,7 +1883,11 @@ impl Engine {
             });
         }
         let engine = Arc::clone(self);
+        let running = self.claim();
         tokio::spawn(async move {
+            if let Some(found) = running {
+                engine.reattach(found).await;
+            }
             loop {
                 engine.supervise().await;
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -4482,7 +4456,7 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let pid = child.id().expect("child pid");
-        *eng.child.lock().await = Some(child);
+        *eng.child.lock().await = Some(child.into());
         *eng.child_pid.lock().unwrap() = Some(pid);
         *eng.port.lock().unwrap() = Some(36998);
         *eng.active_model.lock().unwrap() = Some("zen7".into());
@@ -4549,7 +4523,7 @@ mod tests {
             .spawn()
             .expect("spawn crashing child");
         let pid = child.id().expect("child pid");
-        *eng.child.lock().await = Some(child);
+        *eng.child.lock().await = Some(child.into());
         *eng.child_pid.lock().unwrap() = Some(pid);
         *eng.port.lock().unwrap() = Some(36997);
         *eng.active_model.lock().unwrap() = Some("zen7".into());
@@ -4915,7 +4889,7 @@ mod tests {
         // Wait until child is spawned into `eng.child`.
         let mut child_pid = None;
         for _ in 0..40 {
-            if let Some(pid) = eng.child.lock().await.as_ref().and_then(|c| c.id()) {
+            if let Some(pid) = eng.child.lock().await.as_ref().map(|c| c.pid()) {
                 child_pid = Some(pid);
                 break;
             }
@@ -5322,6 +5296,8 @@ http.server.HTTPServer((host, port), H).serve_forever()
     mod swapping;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod holding;
+    #[cfg(target_os = "linux")]
+    mod staying;
 
     #[cfg(unix)]
     fn gone(pid: u32) -> bool {
@@ -5954,7 +5930,7 @@ http.server.HTTPServer((host, port), H).serve_forever()
             .spawn()
             .expect("spawn sleep");
         let pid = child.id().expect("child pid");
-        *eng.child.lock().await = Some(child);
+        *eng.child.lock().await = Some(child.into());
         *eng.child_pid.lock().unwrap() = Some(pid);
         *eng.port.lock().unwrap() = Some(36996);
         *eng.active_model.lock().unwrap() = Some("zen7".into());

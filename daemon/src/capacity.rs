@@ -378,39 +378,57 @@ const JOB_CGROUP_CANDIDATES: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
-fn resolve_job_cgroup_procs() -> Option<std::ffi::CString> {
-    if let Ok(raw) = std::env::var("HANZO_JOB_CGROUP_PROCS") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            if let Ok(cstr) = std::ffi::CString::new(trimmed) {
-                if unsafe { libc::access(cstr.as_ptr(), libc::W_OK) } == 0 {
-                    return Some(cstr);
-                }
-            }
-        }
+fn open_job_cgroup(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Component;
+
+    // Only a delegated subgroup may receive a job. Never open an arbitrary
+    // writable path from the environment, including a regular marker file.
+    let relative = path.strip_prefix("/sys/fs/cgroup").ok()?;
+    if relative.components().count() < 2
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        || relative.file_name()? != "cgroup.procs"
+    {
+        return None;
     }
-    for candidate in JOB_CGROUP_CANDIDATES {
-        if let Ok(cstr) = std::ffi::CString::new(*candidate) {
-            if unsafe { libc::access(cstr.as_ptr(), libc::W_OK) } == 0 {
-                return Some(cstr);
-            }
-        }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // Safety: file remains open and fstatfs initializes stats on success.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return None;
     }
-    None
+    let stats = unsafe { stats.assume_init() };
+    // libc exposes signed and unsigned filesystem magic types across Linux ABIs.
+    (stats.f_type as u64 == libc::CGROUP2_SUPER_MAGIC as u64).then_some(file)
 }
 
 #[cfg(target_os = "linux")]
-fn isolate_job_cgroup_at(cmd: &mut tokio::process::Command, procs_path: std::ffi::CString) {
-    // Safety: `open`, `write`, and `close` are async-signal-safe syscalls.
-    // Best-effort: if moving into the job slice fails inside an unprivileged
-    // namespace, keep running rather than aborting job spawn.
+fn resolve_job_cgroup_procs() -> Option<std::fs::File> {
+    let configured = std::env::var("HANZO_JOB_CGROUP_PROCS").ok();
+    configured
+        .as_deref()
+        .map(str::trim)
+        .into_iter()
+        .chain(JOB_CGROUP_CANDIDATES.iter().copied())
+        .find_map(|path| open_job_cgroup(path.as_ref()))
+}
+
+#[cfg(target_os = "linux")]
+fn isolate_job_cgroup_at(cmd: &mut tokio::process::Command, procs: std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // Safety: only write(2) runs in the child. The pre-opened descriptor
+    // stays pinned to the selected group until exec and closes on exec.
+    // If delegation is withdrawn, nice and idle I/O still apply.
     unsafe {
         cmd.pre_exec(move || {
-            let fd = libc::open(procs_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-            if fd >= 0 {
-                let _ = libc::write(fd, b"0\n".as_ptr().cast(), 2);
-                libc::close(fd);
-            }
+            let _ = libc::write(procs.as_raw_fd(), b"0\n".as_ptr().cast(), 2);
             Ok(())
         });
     }
@@ -501,24 +519,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn a_job_keeps_a_stricter_inherited_nice_value() {
+        let mut cmd = crate::proc::bg_tokio_cmd("nice");
+        // Seed the child's inherited priority before confine runs. This
+        // never changes the test process and needs no scheduling privilege.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpriority(libc::PRIO_PROCESS, 0, 19) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        confine(&mut cmd);
+        let result = cmd.output().await.unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"19\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn isolate_job_cgroup_writes_self_marker_in_pre_exec() {
-        let tmp = std::env::temp_dir().join(format!(
-            "hanzo-cgroup-procs-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::write(&tmp, b"").unwrap();
-        let cstr = std::ffi::CString::new(tmp.to_str().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("cgroup.procs");
+        let moved = dir.path().join("old");
+        let pinned = std::fs::File::create_new(&tmp).unwrap();
+        assert!(open_job_cgroup(&tmp).is_none());
+        assert!(open_job_cgroup("/sys/fs/cgroup/cgroup.procs".as_ref()).is_none());
+        assert!(open_job_cgroup("/sys/fs/cgroup/jobs/../cgroup.procs".as_ref()).is_none());
         let mut cmd = crate::proc::bg_tokio_cmd("sh");
         cmd.args(["-c", "true"]);
-        isolate_job_cgroup_at(&mut cmd, cstr);
+        isolate_job_cgroup_at(&mut cmd, pinned);
+        std::fs::rename(&tmp, &moved).unwrap();
+        std::fs::write(&tmp, "replacement").unwrap();
         let status = cmd.status().await.unwrap();
         assert!(status.success());
-        let recorded = std::fs::read_to_string(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
+        let recorded = std::fs::read_to_string(&moved).unwrap();
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "replacement");
         assert_eq!(recorded, "0\n");
     }
 

@@ -393,7 +393,13 @@ impl SystemVmConfig {
         #[cfg(not(target_os = "linux"))]
         let auto_linux_vm = false;
 
-        let mut cfg = Self::from_lookup(|k| std::env::var(k).ok());
+        // The store's members are in `hanzod.json` as often as in the environment.
+        let store = stdio::store(&crate::ha::HaConfig::load());
+        let mut cfg = Self::from_lookup(|k| match (k, &store) {
+            ("HANZO_HA_PEERS", Some((peers, _))) => Some(peers.clone()),
+            ("HANZO_HA_QUASAR_ZAP_PORT", Some((_, port))) => Some(port.clone()),
+            _ => std::env::var(k).ok(),
+        });
         if !explicit_disable
             && (cfg.enabled || cfg.has_explicit_config() || has_sizing_override || auto_linux_vm)
         {
@@ -465,8 +471,14 @@ impl SystemVmConfig {
                 )
             })
             .unwrap_or(true);
-        let zap_port = get("HANZO_HA_QUASAR_ZAP_PORT")
-            .and_then(|v| v.trim().parse::<u16>().ok())
+        let zap_port = get("HANZO_ZAP_PORT")
+            .or_else(|| get("HANZO_HA_QUASAR_ZAP_PORT"))
+            .and_then(|v| {
+                let t = v.trim();
+                t.parse::<u16>()
+                    .ok()
+                    .or_else(|| t.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+            })
             .filter(|&p| p > 0)
             .unwrap_or(stdio::DEFAULT_QUASAR_ZAP_PORT);
         let raw_datastore = get("HANZO_K3S_DATASTORE_ENDPOINTS")
@@ -1541,7 +1553,8 @@ async fn supervise_loop(
                     let exit_loop = loop {
                         tokio::select! {
                             _ = stop_rx.changed() => {
-                                match *stop_rx.borrow() {
+                                let action = *stop_rx.borrow();
+                                match action {
                                     StopAction::Detach => {
                                         if let Some(r) = reservation.take() {
                                             r.detach();
@@ -1891,7 +1904,8 @@ async fn supervise_loop(
             let exit_loop = loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        match *stop_rx.borrow() {
+                        let action = *stop_rx.borrow();
+                        match action {
                             StopAction::Detach => {
                                 // Drop Child with kill_on_drop(false): detached VM stays alive!
                                 if let Some(r) = reservation.take() {
@@ -2181,7 +2195,8 @@ async fn supervise_loop(
                     let pid = zap_boot_pid.expect("checked above");
                     tokio::select! {
                         _ = stop_rx.changed() => {
-                            match *stop_rx.borrow() {
+                            let action = *stop_rx.borrow();
+                            match action {
                                 StopAction::Detach => {
                                     if let Some(r) = reservation.take() {
                                         r.detach();
@@ -2282,7 +2297,8 @@ async fn supervise_loop(
             } else {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        match *stop_rx.borrow() {
+                        let action = *stop_rx.borrow();
+                        match action {
                             StopAction::Detach => {
                                 if let Some(r) = reservation.take() {
                                     r.detach();

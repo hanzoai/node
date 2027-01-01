@@ -810,6 +810,7 @@ async fn research_subsystem_runs_crud_health_vm_fallback_and_artifact_guards() {
                 env: Vec::new(),
                 gpu: Gpu::None,
                 checkout: None,
+                lasting: false,
             },
         )
         .await

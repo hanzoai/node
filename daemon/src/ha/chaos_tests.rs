@@ -813,8 +813,13 @@ async fn a_writer_whose_disk_fails_hands_the_cluster_to_the_next_member() {
     let mut cluster = Cluster::new(3).await;
     seed(&cluster).await;
 
-    // n0 comes back onto a disk where its term cannot be written.
+    // n0 comes back onto a disk where its term cannot be written: the record
+    // there has another size, so a new one needs a new file, and none can be made.
     cluster.stop_node(0).await;
+    let dir = cluster.dirs[0].path();
+    let mut kept = crate::ha::hardstate::load(dir).unwrap().expect("state file");
+    kept.voted_for = "another".into();
+    crate::ha::hardstate::save(dir, &kept).unwrap();
     std::fs::create_dir(cluster.dirs[0].path().join(crate::ha::hardstate::TMP_FILE)).unwrap();
     cluster.boot(0).await;
 

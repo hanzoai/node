@@ -229,6 +229,9 @@ fn normalize_quasar_zap_listen(raw: &str) -> String {
     }
     let tail = crate::zap_ws::strip_zap_scheme(trimmed).unwrap_or(trimmed);
     let authority = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if let Ok(port) = authority.parse::<u16>() {
+        return format!("0.0.0.0:{port}");
+    }
     if authority.starts_with(':') {
         return format!("0.0.0.0{authority}");
     }
@@ -427,13 +430,7 @@ impl HaConfig {
             ],
             "listen",
         )
-        .unwrap_or_else(|| {
-            if clustered {
-                "0.0.0.0:2379".to_string()
-            } else {
-                "127.0.0.1:2379".to_string()
-            }
-        });
+        .unwrap_or_default();
 
         let metrics_disable_http = str_opt(
             &["HANZO_HA_METRICS_DISABLE_HTTP"],
@@ -470,10 +467,54 @@ impl HaConfig {
 
         let mut ha_config_errors: Vec<String> = Vec::new();
 
-        let quasar_zap_listen = str_opt(
-            &["HANZO_HA_QUASAR_ZAP_LISTEN", "HANZO_QUASAR_ZAP_LISTEN"],
-            "quasar_zap_listen",
+        let legacy_9182_requested = str_opt(
+            &["HANZO_QUASAR_LEGACY_9182", "HANZO_HA_LEGACY_9182"],
+            "legacy_9182",
         )
+        .map(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "none"
+            )
+        })
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("legacy_9182")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
+        if legacy_9182_requested {
+            ha_config_errors.push(
+                "HANZO_QUASAR_LEGACY_9182 is retired: :9182 listener has been removed; use canonical Pure-PQ Quasar ZAP port :9999"
+                    .into(),
+            );
+        }
+
+        let quasar_zap_listen = str_opt(
+            &[
+                "HANZO_HA_ZAP_ADDR",
+                "HANZO_ZAP_LISTEN",
+                "HANZO_ZAP_PORT",
+                "HANZO_HA_ZAP_PORT",
+                "HANZO_HA_QUASAR_ZAP_LISTEN",
+                "HANZO_QUASAR_ZAP_LISTEN",
+            ],
+            "zap_addr",
+        )
+        .or_else(|| str_opt(&[], "quasar_zap_listen"))
+        .or_else(|| {
+            json_cfg
+                .get("zap_port")
+                .or_else(|| root.get("zap_addr"))
+                .or_else(|| root.get("zap_port"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(true) => Some(format!("0.0.0.0:{DEFAULT_QUASAR_ZAP_PORT}")),
+                    Value::Bool(false) | Value::Null => Some("0".to_string()),
+                    _ => None,
+                })
+        })
         .filter(|v| {
             !matches!(
                 v.to_ascii_lowercase().as_str(),
@@ -1044,8 +1085,11 @@ fn ha_engines_key(node: &str) -> String {
     format!("{HA_ENGINES_PREFIX}{node}")
 }
 
-const DEFAULT_HA_WORKER_THREADS: usize = 2;
-const DEFAULT_HA_MAX_BLOCKING_THREADS: usize = 4;
+/// Quorum heartbeats, peer handshakes and lease renewals share these threads. Two workers saturate
+/// under a production member's load, and four blocking threads fill up while the disk is slow: the
+/// member then stops answering for seconds and leases lapse.
+const DEFAULT_HA_WORKER_THREADS: usize = 8;
+const DEFAULT_HA_MAX_BLOCKING_THREADS: usize = 32;
 
 fn parse_ha_runtime_thread_limits(
     workers_env: Option<&str>,
@@ -1297,8 +1341,7 @@ impl Ha {
 
         // Run Quasar consensus + Pure-PQ Quasar ZAP + metrics on a dedicated isolated Tokio
         // runtime so blocking I/O in other hanzod subsystems can never starve HA.
-        // Keep defaults lean (2 workers, 4 blocking threads) to minimize idle CPU and
-        // per-thread memory overhead; override via `HA_WORKER_THREADS` / `HA_MAX_BLOCKING_THREADS`.
+        // Sized by `HA_WORKER_THREADS` / `HA_MAX_BLOCKING_THREADS`.
         let (ha_workers, ha_max_blocking) = ha_runtime_thread_limits();
         let dedicated_rt = DedicatedHaRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -1847,33 +1890,16 @@ impl Ha {
             self.mode.lock().unwrap().clone()
         };
 
-        json!({
-            "ok": true,
-            "running": native,
-            "mode": mode,
-            "backend": self.cfg.backend.as_str(),
-            "storage_engine": if bstat.storage_engine.is_empty() {
-                self.cfg.backend.storage_engine().to_string()
-            } else {
-                bstat.storage_engine
-            },
-            "adapter": self.cfg.adapter,
-            "version": NATIVE_RUST_VERSION,
-            "node_id": if bstat.node_id.is_empty() { self.cfg.node_id.clone() } else { bstat.node_id },
-            "writer_id": bstat.writer_id,
-            "has_quorum": bstat.has_quorum,
-            "term": bstat.term,
-            "current_revision": bstat.current_revision,
-            "compact_revision": bstat.compact_revision,
-            "alive_peers": bstat.alive_peers,
-            "members": bstat.members,
-            "quorum": bstat.quorum,
-            "db_size": bstat.db_size,
-            "listen": Value::Null,
-            "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
-            "metrics": (!is_metrics_addr_disabled(&self.cfg.metrics_addr)).then_some(&self.cfg.metrics_addr),
-            "quasar_zap_listen": self.cfg.quasar_zap_listen,
-            "quasar_zap": self
+        let coordinator = self.coord_ref.lock().unwrap().clone();
+        let (leases_ready, leases) = match coordinator {
+            Some(coordinator) => {
+                let (ready, decisions) = coordinator.status();
+                (ready, Some(decisions))
+            }
+            None => (self.cfg.coordinator.is_none(), None),
+        };
+
+        let quasar_zap = self
                 .quasar_zap_ref
                 .lock()
                 .unwrap()
@@ -1912,7 +1938,55 @@ impl Ha {
                         "active_connections": active_connections,
                     })
                 })
-                .unwrap_or(Value::Null),
+                .unwrap_or(Value::Null);
+        let lease_tls = self
+                .lease_tls_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(addr, pure_pq, mtls)| {
+                    json!({
+                        "running": true,
+                        "listen": addr.to_string(),
+                        "protocol": "https-lease-only",
+                        "pure_pq": *pure_pq,
+                        "mtls": *mtls,
+                        "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
+                        "kem": CANONICAL_PQ_KEM,
+                        "sig": CANONICAL_PQ_SIG,
+                    })
+                })
+                .unwrap_or(Value::Null);
+
+        json!({
+            "ok": native && bstat.ready() && leases_ready,
+            "running": native,
+            "last_sync_error": bstat.last_sync_error,
+            "sync_failures": bstat.sync_failures,
+            "mode": mode,
+            "backend": self.cfg.backend.as_str(),
+            "storage_engine": if bstat.storage_engine.is_empty() {
+                self.cfg.backend.storage_engine().to_string()
+            } else {
+                bstat.storage_engine
+            },
+            "adapter": self.cfg.adapter,
+            "version": NATIVE_RUST_VERSION,
+            "node_id": if bstat.node_id.is_empty() { self.cfg.node_id.clone() } else { bstat.node_id },
+            "writer_id": bstat.writer_id,
+            "has_quorum": bstat.has_quorum,
+            "term": bstat.term,
+            "current_revision": bstat.current_revision,
+            "compact_revision": bstat.compact_revision,
+            "alive_peers": bstat.alive_peers,
+            "members": bstat.members,
+            "quorum": bstat.quorum,
+            "db_size": bstat.db_size,
+            "listen": Value::Null,
+            "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
+            "metrics": (!is_metrics_addr_disabled(&self.cfg.metrics_addr)).then_some(&self.cfg.metrics_addr),
+            "quasar_zap_listen": self.cfg.quasar_zap_listen,
+            "quasar_zap": quasar_zap,
             "lease_tls_listen": self.cfg.lease_tls_listen,
             "embedded_kv_addr": self.cfg.embedded_kv_addr,
             "embedded_kv": self
@@ -1944,36 +2018,14 @@ impl Ha {
                     })
                 })
                 .unwrap_or(Value::Null),
-            "lease_tls": self
-                .lease_tls_ref
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(addr, pure_pq, mtls)| {
-                    json!({
-                        "running": true,
-                        "listen": addr.to_string(),
-                        "protocol": "https-lease-only",
-                        "pure_pq": *pure_pq,
-                        "mtls": *mtls,
-                        "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
-                        "kem": CANONICAL_PQ_KEM,
-                        "sig": CANONICAL_PQ_SIG,
-                    })
-                })
-                .unwrap_or(Value::Null),
+            "lease_tls": lease_tls,
             "quasar_listen": self.cfg.quasar_listen,
             "quasar_peer_tls_mtls": self.cfg.peer_tls.is_enabled(),
             "peers": self.cfg.peers,
             "quorum": self.cfg.quorum,
             "last_error": self.last_error.lock().unwrap().clone(),
-            "leases": self
-                .coord_ref
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|c| json!(c.decisions()))
-                .unwrap_or(Value::Null),
+            "leases_ready": leases_ready,
+            "leases": leases,
             "latest_anchor": self
                 .latest_anchor_cache
                 .lock()
@@ -3213,12 +3265,18 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let cfg = HaConfig::from_sources(&Value::Null, &HashMap::new());
             let ha = Ha::with_config(Arc::new(Ledger::open(dir.path().join("ledger.db"))), cfg);
-            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+            let starting = ha.probe_status().await.unwrap();
+            assert_eq!(starting, ha.status());
+            assert_eq!(starting["running"], false);
+            assert_eq!(starting["ok"], false);
 
             let dsn = format!("quasar://{}?node-id=status-test&sync=false", dir.path().display());
             let backend = QuasarBackend::open(parse_quasar_dsn(&dsn).unwrap()).await.unwrap();
             *ha.backend_ref.lock().unwrap() = Some(Arc::new(backend.clone()));
-            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+            let starting = ha.probe_status().await.unwrap();
+            assert_eq!(starting, ha.status());
+            assert_eq!(starting["running"], false);
+            assert_eq!(starting["ok"], false);
 
             let (started, waiting) = oneshot::channel();
             let (resume, blocked) = oneshot::channel();
@@ -3237,7 +3295,10 @@ mod tests {
             resume.send(()).unwrap();
             worker.await.unwrap();
             assert!(probe.await.is_err(), "reported a removed backend");
-            assert_eq!(ha.probe_status().await.unwrap(), ha.status());
+            let starting = ha.probe_status().await.unwrap();
+            assert_eq!(starting, ha.status());
+            assert_eq!(starting["running"], false);
+            assert_eq!(starting["ok"], false);
             backend.stop().await;
         });
     }
@@ -3317,7 +3378,7 @@ mod tests {
         assert_eq!(cfg.config_error, None);
         assert_eq!(cfg.node_id, "b");
         assert_eq!(cfg.quorum, 2);
-        assert_eq!(cfg.listen_addr, "0.0.0.0:2379");
+        assert!(cfg.listen_addr.is_empty());
         assert_eq!(cfg.sync_writes, Some(true));
         assert!(cfg.client_endpoint().contains("sync=true"));
     }
@@ -3357,7 +3418,7 @@ mod tests {
         ]);
         let cfg = HaConfig::from_sources(&Value::Null, &env);
         assert_eq!(cfg.node_id, "b");
-        assert_eq!(cfg.listen_addr, "127.0.0.1:2379");
+        assert!(cfg.listen_addr.is_empty());
         assert_eq!(cfg.metrics_addr, "127.0.0.1:2381");
         let err = cfg.config_error.unwrap();
         assert!(err.contains("HANZO_KINE_NODE_ID (rename to HANZO_HA_NODE_ID)"));
@@ -5043,7 +5104,8 @@ mod tests {
         assert_eq!(st["listen"], Value::Null);
         let _unused_grpc = std::net::TcpListener::bind(("127.0.0.1", grpc_port)).unwrap();
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", metrics_port)).await.is_ok());
-        assert_eq!(st["quasar_zap"]["opcodes"], "0x39-0x3D");
+        assert_eq!(st["quasar_zap"]["rns_mesh_mux"], true);
+        assert_eq!(st["quasar_zap"]["opcodes"], "0x39-0x3D,0x55-0x56");
         assert_eq!(st["quasar_zap"]["listen"], qz_addr);
         assert_eq!(st["quasar_zap"]["chain_id"], HANZO_NETWORK_CHAIN_ID);
         assert_eq!(
@@ -5173,11 +5235,58 @@ mod tests {
     }
 
     #[test]
-    fn ha_runtime_thread_limits_default_to_2_workers_and_4_blocking() {
-        assert_eq!(parse_ha_runtime_thread_limits(None, None), (2, 4));
+    fn ha_runtime_thread_limits_have_defaults_and_bounds() {
+        assert_eq!(parse_ha_runtime_thread_limits(None, None), (8, 32));
         assert_eq!(parse_ha_runtime_thread_limits(Some("0"), Some("0")), (1, 1));
         assert_eq!(parse_ha_runtime_thread_limits(Some("6"), Some("12")), (6, 12));
         assert_eq!(parse_ha_runtime_thread_limits(Some("99"), Some("200")), (16, 64));
-        assert_eq!(parse_ha_runtime_thread_limits(Some("bad"), Some("")), (2, 4));
+        assert_eq!(parse_ha_runtime_thread_limits(Some("bad"), Some("")), (8, 32));
+    }
+
+    #[test]
+    fn hanzo_zap_port_zap_addr_and_legacy_9182_off_configure_sole_9999_bind() {
+        // 1. HANZO_ZAP_PORT accepts bare port or host:port, and 0/empty disables it.
+        let cfg_port = HaConfig::from_sources(
+            &Value::Null,
+            &env_of(&[
+                ("HANZO_HA_ENABLED", "1"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_ZAP_PORT", "9999"),
+                ("HANZO_QUASAR_LEGACY_9182", "0"),
+            ]),
+        );
+        assert_eq!(cfg_port.config_error, None);
+        assert_eq!(cfg_port.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+
+        // 2. HANZO_QUASAR_LEGACY_9182=0 on the canonical :9999 unit binds sole :9999 cleanly;
+        //    HANZO_QUASAR_LEGACY_9182=1 fails closed pointing to :9999.
+        let mut post_cutover = env_of(LIVE_UNIT_ENV);
+        post_cutover.insert("HANZO_QUASAR_LEGACY_9182".into(), "0".into());
+        let sole = HaConfig::from_sources(&Value::Null, &post_cutover);
+        assert_eq!(sole.config_error, None);
+        assert_eq!(sole.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+
+        let mut legacy_on = env_of(LIVE_UNIT_ENV);
+        legacy_on.insert("HANZO_QUASAR_LEGACY_9182".into(), "1".into());
+        let legacy_err = HaConfig::from_sources(&Value::Null, &legacy_on)
+            .config_error
+            .expect("HANZO_QUASAR_LEGACY_9182=1 must fail closed");
+        assert!(legacy_err.contains(":9999"), "err={legacy_err}");
+
+        // 3. hanzod.json `zap_addr` configures primary :9999 cleanly; `0` / empty disables it.
+        let json_cfg = HaConfig::from_sources(
+            &json!({ "ha": { "zap_addr": "0.0.0.0:9999", "legacy_9182": false } }),
+            &HashMap::new(),
+        );
+        assert_eq!(json_cfg.config_error, None);
+        assert_eq!(json_cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+
+        for off in ["0", "", "off", "false", "none"] {
+            let disabled = HaConfig::from_sources(
+                &Value::Null,
+                &env_of(&[("HANZO_HA_ENABLED", "1"), ("HANZO_ZAP_PORT", off)]),
+            );
+            assert_eq!(disabled.quasar_zap_listen, None, "HANZO_ZAP_PORT={off:?}");
+        }
     }
 }

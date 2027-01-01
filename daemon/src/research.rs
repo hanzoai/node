@@ -24,6 +24,7 @@ use crate::zap::{Request, Response};
 pub use checkout::Checkout;
 pub use fence::Gpu;
 pub use runner::{LiveOutput, LIVE};
+use keep::Keeps;
 use replay::{request_digest, sweep_stale, Reserved};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -38,6 +39,7 @@ use tokio::sync::Notify;
 use zapdb::{Database, Keyspace, PersistMode};
 
 mod bench;
+mod keep;
 pub(crate) mod fence;
 mod policy;
 mod runner;
@@ -89,6 +91,15 @@ pub struct Research {
     active: AtomicUsize,
     idle_notify: Arc<Notify>,
     allow_workspace: bool,
+    keeps: Arc<Keeps>,
+}
+
+/// Where research keeps what is not in its database.
+fn beside(db_path: &Path) -> PathBuf {
+    match db_path.parent() {
+        Some(dir) => dir.to_path_buf(),
+        None => paths::data().join("research"),
+    }
 }
 
 impl Research {
@@ -139,7 +150,9 @@ impl Research {
         ledger: Arc<Ledger>,
         idle_notify: Arc<Notify>,
     ) -> Self {
+        let keeps = Keeps::new(beside(&db_path).join("running"));
         Self {
+            keeps,
             db_path,
             policy_path,
             policy_lock: Mutex::new(()),
@@ -553,6 +566,54 @@ impl Research {
         })
     }
 
+    pub fn dir(&self) -> PathBuf {
+        beside(&self.db_path)
+    }
+
+    /// hanzod is going: the commands of `lasting` runs stay, for the next one.
+    pub fn leave(&self) {
+        self.keeps.leave();
+    }
+
+    pub fn leaving(&self) -> bool {
+        self.keeps.leaving()
+    }
+
+    /// Whether a `lasting` request for `id` made again now would get that run's own result:
+    /// it has not started, it ended, or its command is still to be followed.
+    pub fn resumable(&self, id: &str) -> bool {
+        match self.get_run(id) {
+            Ok(Some(run)) if run.status == "running" => {
+                let Some(keep) = self.keeps.take(id) else {
+                    return false;
+                };
+                let whole = keep.whole();
+                // Only looked at: what it holds is not to be stopped with it.
+                keep.close();
+                whole
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Stops a run nobody will follow, and says it was interrupted.
+    pub fn abandon(&self, id: &str) {
+        drop(self.keeps.take(id));
+        if let Err(e) = self.interrupt("hanzod", id) {
+            eprintln!("hanzod research: could not save run {id} as interrupted: {e}");
+        }
+    }
+
+    /// Abandons every run an earlier hanzod left that is not in `followed`.
+    pub fn abandon_others(&self, followed: &std::collections::HashSet<String>) {
+        for id in self.keeps.ids() {
+            if !followed.contains(&id) {
+                self.abandon(&id);
+            }
+        }
+    }
+
     pub async fn execute(
         &self,
         who: &str,
@@ -600,9 +661,25 @@ impl Research {
             "workspace".to_string()
         };
         let request = request_digest(&req, &benchmark, &command);
-        if let Some(prior) = self.get_run(&run_id)? {
-            return self.replayed(who, prior, &request, &sandbox_kind);
-        }
+        // A run in progress here is not to be followed twice, so it has no place to give.
+        let keep = (cfg!(unix) && req.lasting)
+            .then(|| self.keeps.take(&run_id))
+            .flatten();
+        let prior = self.get_run(&run_id)?;
+        let since = keep.as_ref().and_then(|k| k.since()).filter(|_| {
+            prior.as_ref().is_some_and(|p| {
+                p.status == "running"
+                    && p.owner == who
+                    && p.request == request
+                    && p.sandbox == sandbox_kind
+            })
+        });
+        let prior = match prior {
+            Some(prior) if since.is_none() => {
+                return self.replayed(who, prior, &request, &sandbox_kind);
+            }
+            prior => prior,
+        };
         let _active_guard = self.hold_active_guard();
 
         let workspace = match req
@@ -612,15 +689,11 @@ impl Research {
             .filter(|s| !s.is_empty())
         {
             Some(ws) => PathBuf::from(ws),
-            None => self
-                .db_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| paths::data().join("research"))
-                .join("workspaces")
-                .join(&run_id),
+            None => self.dir().join("workspaces").join(&run_id),
         };
-        std::fs::create_dir_all(&workspace)?;
+        if since.is_none() {
+            std::fs::create_dir_all(&workspace)?;
+        }
 
         let commit_sha = detect_git_head(&workspace).await;
         let max_secs = req
@@ -630,9 +703,9 @@ impl Research {
         let questions = req.questions.unwrap_or(1).max(1);
 
         let started_ts = now_secs();
-        let mut record = LocalResearchRun {
+        let fresh = || LocalResearchRun {
             owner: who.to_string(),
-            request,
+            request: request.clone(),
             job_result: None,
             id: run_id.clone(),
             hypothesis_id: req.hypothesis_id.clone(),
@@ -660,9 +733,16 @@ impl Research {
         };
         // Of concurrent requests for one id, one reserves it and the rest are answered as
         // retries of that run.
-        if let Some(prior) = self.reserve_run(&record)? {
-            return self.replayed(who, prior, &record.request, &sandbox_kind);
-        }
+        let mut record = match prior {
+            Some(prior) => prior,
+            None => {
+                let record = fresh();
+                if let Some(prior) = self.reserve_run(&record)? {
+                    return self.replayed(who, prior, &request, &sandbox_kind);
+                }
+                record
+            }
+        };
         // From here the row says `running`. If this call is cancelled or returns early,
         // the guard saves it as interrupted, so the id is not wedged.
         let mut reserved = Reserved {
@@ -670,15 +750,21 @@ impl Research {
             who,
             id: run_id.clone(),
             done: false,
+            kept: keep.is_some(),
         };
         self.ledger.record(
             who,
-            "research.start",
+            if since.is_some() {
+                "research.resume"
+            } else {
+                "research.start"
+            },
             &format!("{} ({sandbox_kind}) on {benchmark}", record.id),
         );
 
         let t0 = Instant::now();
         let checked_out = match &req.checkout {
+            _ if since.is_some() => Ok(false),
             Some(_) if vm_bin.is_some() => {
                 Err("a repo run needs the host workspace, not an isolated VM".to_string())
             }
@@ -689,20 +775,30 @@ impl Research {
             Ok(fetched) => {
                 if fetched {
                     record.commit_sha = detect_git_head(&workspace).await;
+                    self.save_run(&record)?;
                 }
-                run_command_bounded(
-                    &workspace,
-                    &command,
-                    vm_bin.as_deref(),
-                    max_secs,
-                    &req.env,
-                    req.gpu,
-                )
-                .await
+                let vm = vm_bin.as_deref();
+                match &keep {
+                    Some(keep) => {
+                        let again = since.is_some();
+                        let (env, gpu) = (&req.env, req.gpu);
+                        run_command_kept(
+                            keep, again, &workspace, &command, vm, max_secs, env, gpu,
+                        )
+                        .await
+                    }
+                    None => {
+                        run_command_bounded(&workspace, &command, vm, max_secs, &req.env, req.gpu)
+                            .await
+                    }
+                }
             }
             Err(why) => Err(why),
         };
-        let duration_ms = t0.elapsed().as_millis() as u64;
+        let duration_ms = match since {
+            Some(since) => now_secs().saturating_sub(since) * 1000,
+            None => t0.elapsed().as_millis() as u64,
+        };
         let ended_str = rfc3339_utc(now_secs());
 
         match exec_outcome {

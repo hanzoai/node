@@ -76,6 +76,15 @@ pub fn resolve_ha_quasar_endpoints(ha_peers: &str, zap_port: u16) -> Vec<String>
     out
 }
 
+/// The store's members as `ha.peers` lists them, this host's first so a guest uses its own
+/// while it is there, and the port they serve ZAP on. `None` when this one serves none.
+pub(super) fn store(ha: &crate::ha::HaConfig) -> Option<(String, String)> {
+    let port = ha.quasar_zap_listen.as_deref()?.rsplit(':').next()?;
+    let mut peers: Vec<&str> = ha.peers.split(',').map(str::trim).collect();
+    peers.sort_by_key(|p| p.split_once('@').is_none_or(|(id, _)| id != ha.node_id));
+    Some((peers.join(","), port.to_string()))
+}
+
 /// Merge explicit datastore endpoints with all cluster Quasar peers from `HANZO_HA_PEERS`,
 /// deduplicating and dropping loopback-only entries whenever non-loopback peers exist.
 pub fn parse_datastore_endpoints(

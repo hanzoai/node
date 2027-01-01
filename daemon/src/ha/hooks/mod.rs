@@ -86,6 +86,17 @@ pub enum ReplicationMode {
     Logical,
 }
 
+impl ReplicationMode {
+    fn require_physical(self) -> Result<(), HookError> {
+        match self {
+            Self::Physical => Ok(()),
+            Self::Logical => Err(HookError::Unsupported(
+                "logical replication does not establish database and DDL parity for writer authority".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -262,17 +273,34 @@ pub struct Hook<B: Backend> {
     seen: AtomicU64,
     /// The engine is writable only until this instant; `None` means fenced.
     until: std::sync::Mutex<Option<Instant>>,
+    /// This hook took over a lease it did not grant: the next keepalive makes
+    /// the engine writable again rather than believe that it still is.
+    resumed: AtomicBool,
 }
 
 impl<B: Backend> Hook<B> {
     pub fn new(node: impl Into<String>, fence: Fence, backend: B) -> Self {
-        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), seen: AtomicU64::new(0), until: std::sync::Mutex::new(None) }
+        Hook { node: node.into(), fence, backend, gate: Mutex::new(()), ready: AtomicBool::new(true), seen: AtomicU64::new(0), until: std::sync::Mutex::new(None), resumed: AtomicBool::new(false) }
     }
 
-    /// Start fenced. A hook that has just started knows no lease; the engine is
+    /// Start under the lease the last hook held, when it has not lapsed: the
+    /// engine kept its clients while hanzod restarted, and the watchdog fences it
+    /// when that lease ends. With no such lease start fenced; the engine is
     /// read-only until a promote or a keepalive says this node holds it.
     pub async fn init(&self) -> Result<(), HookError> {
-        self.read_fence()?;
+        let rec = self.read_fence()?;
+        if rec.holder == self.node && rec.reseed_above.is_none() {
+            if let Some(left) = self.fence.leased(rec.epoch) {
+                self.resumed.store(true, Ordering::SeqCst);
+                *self.until.lock().unwrap() = Some(Instant::now() + left);
+                return Ok(());
+            }
+        }
+        self.fence_engine().await
+    }
+
+    async fn fence_engine(&self) -> Result<(), HookError> {
+        self.fence.release();
         self.backend.fence_writes().await?;
         *self.until.lock().unwrap() = None;
         Ok(())
@@ -288,17 +316,16 @@ impl<B: Backend> Hook<B> {
             // Cancellation during an engine transition must leave a retry due.
             *self.until.lock().unwrap() = Some(Instant::now());
             if let Err(e) = self.backend.make_writable(call).await {
-                self.backend.fence_writes().await?;
-                *self.until.lock().unwrap() = None;
+                self.fence_engine().await?;
                 return Err(e);
             }
         }
         *self.until.lock().unwrap() = Some(deadline);
         if Instant::now() >= deadline {
-            self.backend.fence_writes().await?;
-            *self.until.lock().unwrap() = None;
+            self.fence_engine().await?;
             return Err(HookError::Engine("lease expired during engine authorization".into()));
         }
+        self.fence.lease(call.epoch, deadline.saturating_duration_since(Instant::now()));
         Ok(())
     }
 
@@ -313,8 +340,7 @@ impl<B: Backend> Hook<B> {
         if !matches!(*self.until.lock().unwrap(), Some(t) if Instant::now() >= t) {
             return Ok(false);
         }
-        self.backend.fence_writes().await?;
-        *self.until.lock().unwrap() = None;
+        self.fence_engine().await?;
         Ok(true)
     }
 
@@ -333,8 +359,13 @@ impl<B: Backend> Hook<B> {
                 call.epoch, call.holder
             )));
         }
+        self.backend.replication_mode().require_physical()?;
+        if rec.reseed_above.is_some() {
+            return Err(HookError::Unsupported("keepalive cannot clear a reseed fence".into()));
+        }
         let was_open = self.until.lock().unwrap().is_some_and(|t| t > Instant::now());
-        self.authorize(call, deadline, !was_open).await?;
+        let resumed = self.resumed.swap(false, Ordering::SeqCst);
+        self.authorize(call, deadline, !was_open || resumed).await?;
         drop(_g);
         self.position().await
     }
@@ -342,7 +373,11 @@ impl<B: Backend> Hook<B> {
     pub async fn position(&self) -> Result<Position, HookError> {
         let rec = self.fence.read().map_err(|e| HookError::Engine(format!("fence unreadable: {e}")))?;
         let mode = self.backend.replication_mode();
-        let (role, position, timeline, reseeded) = if rec.reseed_above.is_some() && mode != ReplicationMode::Logical {
+        let (role, position, timeline, reseeded) = if mode == ReplicationMode::Logical {
+            // A subscriber's receive position cannot establish physical replay.
+            let (role, position, timeline) = self.backend.role_position().await?;
+            (role, position, timeline, false)
+        } else if rec.reseed_above.is_some() {
             let (role, position, timeline, backup) = self.backend.role_position_and_backup().await?;
             self.observe(timeline);
             let reseeded = evaluate_reseeded(&rec, role, timeline, backup);
@@ -358,7 +393,7 @@ impl<B: Backend> Hook<B> {
             position,
             timeline,
             fenced_epoch: rec.epoch,
-            ready: self.ready.load(Ordering::SeqCst),
+            ready: mode == ReplicationMode::Physical && self.ready.load(Ordering::SeqCst),
             reseeded,
             arch: (!arch.is_empty()).then_some(arch),
             replication_mode: mode,
@@ -404,8 +439,7 @@ impl<B: Backend> Hook<B> {
                 fenced_at_unix,
             })
             .map_err(|e| HookError::Engine(format!("fence not persisted: {e}")))?;
-        self.backend.fence_writes().await?;
-        *self.until.lock().unwrap() = None;
+        self.fence_engine().await?;
         if let Some(addr) = call.follow.as_deref().filter(|_| call.holder != self.node) {
             self.backend.follow_with_arch(addr, call.arch.as_deref()).await?;
         }
@@ -418,9 +452,8 @@ impl<B: Backend> Hook<B> {
     /// that cannot be read is marked with the last timeline the hook saw it on, and
     /// with one nothing can exceed when the hook has seen none.
     ///
-    /// Cross-architecture writers (`call.arch != local_arch`) and logical standbys
-    /// never use physical WAL timelines / `pg_basebackup` / `pg_rewind`, so they are
-    /// not marked with a physical timeline reseed gate.
+    /// Logical follow cannot erase a previous fence. Without a comparable
+    /// physical timeline keep an unprovable mark across process restarts.
     async fn superseded(&self, rec: &FenceRecord, call: &Call) -> Option<u64> {
         if call.holder == self.node || !self.backend.reseed_on_demotion() {
             return rec.reseed_above;
@@ -428,7 +461,7 @@ impl<B: Backend> Hook<B> {
         if self.backend.replication_mode() == ReplicationMode::Logical
             || is_cross_arch(call.arch.as_deref(), &self.backend.local_arch())
         {
-            return None;
+            return rec.reseed_above.or(Some(UNPROVABLE));
         }
         let on = match self.backend.role_position().await {
             Ok((Role::Replica, ..)) => return rec.reseed_above,
@@ -473,7 +506,8 @@ impl<B: Backend> Hook<B> {
         if call.holder != self.node {
             return Err(HookError::Stale(format!("this node is {}, not {}", self.node, call.holder)));
         }
-        if rec.reseed_above.is_some() && self.backend.replication_mode() != ReplicationMode::Logical {
+        self.backend.replication_mode().require_physical()?;
+        if rec.reseed_above.is_some() {
             let (role, _, timeline, backup) = self.backend.role_position_and_backup().await?;
             if !evaluate_reseeded(&rec, role, timeline, backup) {
                 return Err(HookError::Unsupported(
@@ -741,6 +775,46 @@ mod tests {
         assert_eq!(st.lock().unwrap().min_replicas, 1, "the holder's keepalive reopens it");
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_hook_restarted_inside_its_lease_leaves_the_engine_writable_until_it_ends() {
+        let (addr, st) = kvt::fake(false, 10).await;
+        let d = tempfile::tempdir().unwrap();
+        let open = |node: &str| Hook::new(node, Fence::new(d.path().join("fence")), KvBackend::new(addr.clone(), None, 1));
+        let mut c = call(4, "dgx");
+        c.ttl_ms = Some(700);
+        open("dgx").promote(&c).await.unwrap();
+
+        let h = open("dgx");
+        h.init().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 1, "a restart inside the lease fenced the writer");
+        assert!(!h.watchdog().await.unwrap());
+
+        // The engine restarted too, and came up fenced: the first keepalive reopens it.
+        st.lock().unwrap().min_replicas = 99;
+        h.keepalive(&c).await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 1);
+
+        // Nobody renews: the restarted hook still fences when the lease ends.
+        let h = open("dgx");
+        h.init().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(h.watchdog().await.unwrap());
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+
+        // A lease that ended while no hook ran, or that a newer epoch overtook, is no lease.
+        c.epoch = 5;
+        open("dgx").promote(&c).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        open("dgx").init().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+        c.epoch = 6;
+        open("dgx").promote(&c).await.unwrap();
+        open("dgx").demote(&call(7, "evo")).await.unwrap();
+        open("dgx").init().await.unwrap();
+        assert_eq!(st.lock().unwrap().min_replicas, 99);
+    }
+
     #[tokio::test]
     async fn the_dead_man_switch_fences_when_keepalives_stop() {
         let (h, st, _d) = kv_hook("evo", false, 100).await;
@@ -863,11 +937,11 @@ mod tests {
         // The conninfo is re-rendered under a running hook, and the lease then lapses: the dead-man switch fences.
         let (h, f, _d) = pg_hook("evo", true, 100);
         let mut c = call(7, "evo");
-        c.ttl_ms = Some(50);
+        c.ttl_ms = Some(150);
         h.promote(&c).await.unwrap();
         assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "off");
         f.0.lock().unwrap().superuser = true;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(220)).await;
         assert!(h.watchdog().await.unwrap());
         let s = f.0.lock().unwrap();
         assert_eq!(s.live["default_transaction_read_only"], "on");
@@ -903,6 +977,7 @@ mod tests {
         let (h, f, _d) = pg_hook("van", true, 100);
         let mut c = call(14, "evo");
         c.follow = Some("10.0.0.57:5432".into());
+        c.arch = Some(local_arch());
         h.demote(&c).await.unwrap();
         assert!(f.0.lock().unwrap().live["primary_conninfo"].contains("hostaddr='10.0.0.57' port='5432'"));
         let (h2, _f2, _d2) = pg_hook("dgx", false, 100);
@@ -1122,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pg_cross_arch_demote_switches_to_logical_mode_and_promotes_without_physical_recovery() {
+    async fn pg_cross_arch_demote_keeps_a_durable_fence() {
         let d = tempfile::tempdir().unwrap();
         let f = pgt::fake(false, 9000);
         {
@@ -1135,8 +1210,7 @@ mod tests {
             .with_arch("amd64");
         let h = Hook::new("evo", Fence::new(d.path().join("fence")), b);
 
-        // Cross-arch primary (arm64 dgx) wins epoch 13 -> amd64 evo demotes into logical mode
-        // without leaving a physical WAL timeline reseed_above mark and without touching primary_conninfo.
+        // The two databases have no comparable physical timeline.
         let mut dem = call(13, "dgx");
         dem.service = "pg".into();
         dem.follow = Some("10.0.0.19:5432".into());
@@ -1147,20 +1221,56 @@ mod tests {
         assert_eq!(p.replication_mode, ReplicationMode::Logical);
         assert_eq!(p.logical_lag_bytes, Some(512));
         assert_eq!(p.position, 123_456);
-        assert!(p.reseeded);
-        assert_eq!(mark(&d), None, "cross-arch logical demote must not set physical timeline reseed_above");
+        assert!(!p.ready && !p.reseeded);
+        assert_eq!(mark(&d), Some(UNPROVABLE));
         assert_eq!(f.0.lock().unwrap().live["primary_conninfo"], "");
         assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
 
-        // Later, evo promotes cleanly from logical standby (pg_is_in_recovery() == false)!
+        // A stopped worker and zero measured lag prove nothing about apply.
         f.0.lock().unwrap().logical_active_subs = 0;
         let mut prom = call(14, "evo");
         prom.service = "pg".into();
         prom.arch = Some("amd64".into());
-        let promoted = h.promote(&prom).await.unwrap();
-        assert_eq!(promoted.role, Role::Primary);
-        assert_eq!(promoted.fenced_epoch, 14);
-        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "off");
+        let before = h.read_fence().unwrap();
+        assert_eq!(h.promote(&prom).await.unwrap_err().status(), 501);
+        assert_eq!(h.read_fence().unwrap(), before);
+        assert!(!h.position().await.unwrap().reseeded);
+
+        // Restarting in physical mode cannot clear the persisted refusal.
+        drop(h);
+        let b = PgBackend::new(f.clone(), "ANY 1 (*)", None).with_arch("amd64");
+        let h = Hook::new("evo", Fence::new(d.path().join("fence")), b);
+        assert_eq!(h.promote(&prom).await.unwrap_err().status(), 501);
+        assert_eq!(h.read_fence().unwrap(), before);
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
         assert!(!f.0.lock().unwrap().log.iter().any(|q| q.contains("pg_promote")));
+    }
+
+    #[tokio::test]
+    async fn logical_keepalive_and_promotion_cannot_reopen_a_fenced_holder() {
+        let (h, f, _d) = pg_hook("evo", false, 100);
+        let own = call(9, "evo");
+        h.demote(&own).await.unwrap();
+        h.backend.set_replication_mode(ReplicationMode::Logical);
+        let before = h.read_fence().unwrap();
+        assert_eq!(h.keepalive(&own).await.unwrap_err().status(), 501);
+        assert_eq!(h.promote(&own).await.unwrap_err().status(), 501);
+        assert_eq!(h.read_fence().unwrap(), before);
+        let pos = h.position().await.unwrap();
+        assert!(!pos.reseeded && !pos.ready);
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+    }
+
+    #[tokio::test]
+    async fn logical_demotion_preserves_an_earlier_physical_fence() {
+        let (h, _, d) = pg_hook("evo", false, 100);
+        h.demote(&call(9, "van")).await.unwrap();
+        assert_eq!(mark(&d), Some(1));
+        let before = h.read_fence().unwrap();
+        h.backend.set_replication_mode(ReplicationMode::Logical);
+        let pos = h.demote(&call(10, "dgx")).await.unwrap();
+        assert!(!pos.reseeded && !pos.ready);
+        assert_eq!(mark(&d), Some(1));
+        assert_eq!(h.read_fence().unwrap().fenced_at_unix, before.fenced_at_unix);
     }
 }

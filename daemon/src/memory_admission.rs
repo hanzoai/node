@@ -972,6 +972,11 @@ impl JobReservation {
         &self.lease_id
     }
 
+    /// What the job asked for, in bytes.
+    pub fn asked(&self) -> usize {
+        self.asked
+    }
+
     /// Canonical reservation identifier (`job:<id>`) recorded as `model_id` in
     /// `memory-admission.json` and exported via `HANZO_ADMISSION_LEASE_ID`.
     pub fn model_id(&self) -> &str {
