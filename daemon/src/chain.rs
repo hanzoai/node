@@ -61,7 +61,7 @@ pub struct EmbeddedMultiConfig {
     pub pq_finality_heights: BTreeMap<String, u64>,
     pub strict_sealed: bool,
     /// When `HANZO_ZAP_ONLY=1`, skips binding the legacy plaintext HTTP `:19630`
-    /// listener and serves chain RPCs exclusively over Pure-PQ binary ZAP (`:9182` / `:19653`).
+    /// listener and serves chain RPCs exclusively over Pure-PQ binary ZAP (`:9999` / `:19653`).
     pub zap_only: bool,
 }
 
@@ -583,7 +583,7 @@ impl EmbeddedMultiChain {
             .and_then(|g| g.as_ref().map(|h| h.listen_addr()))
     }
 
-    /// In-process zero-HTTP chain RPC dispatcher for the unified Pure-PQ ZAP multiplexer (`:9182`).
+    /// In-process zero-HTTP chain RPC dispatcher for the unified Pure-PQ ZAP multiplexer (`:9999`).
     pub fn rpc_dispatch(&self) -> crate::chain_native_zap::ChainRpcDispatch {
         crate::chain_native_zap::dispatch_from_rpc_slot(self.rpc_slot.clone())
     }

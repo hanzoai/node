@@ -1615,7 +1615,7 @@ pub(crate) mod tests {
 
         for (raw, want) in [
             ("zap://dgx.zt:9653", "dgx.zt:9653"),
-            ("zap://dgx.zt:9182", "dgx.zt:9182"),
+            ("zap://dgx.zt:9999", "dgx.zt:9999"),
             ("zap+pq://[::1]:9653", "[::1]:9653"),
         ] {
             let parsed = parse_kv_addr("HANZO_HA_KV_ADDR", raw).unwrap();
@@ -1631,8 +1631,8 @@ pub(crate) mod tests {
             ("dgx.zt".into(), "9653".into())
         );
         assert_eq!(
-            split_follow_host_port("zap://dgx.zt:9182").unwrap(),
-            ("dgx.zt".into(), "9182".into())
+            split_follow_host_port("zap://dgx.zt:9999").unwrap(),
+            ("dgx.zt".into(), "9999".into())
         );
     }
 

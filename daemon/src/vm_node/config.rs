@@ -438,7 +438,7 @@ fn owned(path: &Path, uid: u32) -> Result<std::fs::Metadata, String> {
 }
 
 /// `zap+pq://a.b.c.d:port` or `quasarzap://a.b.c.d:port` (optional `?query`):
-/// Pure-PQ Quasar ZAP datastore endpoint (`:2379` etcd/kine, loopback/unspecified
+/// Pure-PQ Quasar ZAP datastore endpoint (`:2379` and retired `:9182`, loopback/unspecified
 /// addresses, and plaintext HTTP/ZAP are refused so `k3s-node` can always fail over
 /// across cluster Quasar peers during local `hanzod` restarts).
 pub fn endpoint(url: &str) -> Option<(Ipv4Addr, u16)> {
@@ -447,7 +447,10 @@ pub fn endpoint(url: &str) -> Option<(Ipv4Addr, u16)> {
         .or_else(|| url.strip_prefix("quasarzap://"))?;
     let host_port = rest.split('?').next()?;
     let (ip, port) = host_port.split_once(':')?;
-    let port: u16 = port.parse().ok().filter(|p| *p != 0 && *p != 2379)?;
+    let port: u16 = port
+        .parse()
+        .ok()
+        .filter(|p| *p != 0 && *p != 2379 && *p != 9182)?;
     let addr: Ipv4Addr = ip.parse().ok()?;
     if addr.is_loopback() || addr.is_unspecified() {
         return None;
@@ -781,7 +784,7 @@ pub(crate) mod tests {
             "root_mb": 16384,
             "data": {"path": data.join("box-vm-data.ext4"), "size_gb": 600},
             "net": {"tap": "hvtap0", "mac": "52:54:00:13:00:3c", "ip": "192.0.2.60/24", "gw": "192.0.2.19", "dns": "192.0.2.1"},
-            "datastore": ["zap+pq://192.0.2.19:9182", "zap+pq://192.0.2.57:9182", "zap+pq://192.0.2.235:9182"],
+            "datastore": ["zap+pq://192.0.2.19:9999", "zap+pq://192.0.2.57:9999", "zap+pq://192.0.2.235:9999"],
             "token": "lan/k3s/server-token",
             "peers": ["192.0.2.19", "192.0.2.57", "192.0.2.235", "192.0.2.60", "192.0.2.61", "192.0.2.62"],
             "tls_san": ["192.0.2.60"],
@@ -1018,12 +1021,12 @@ pub(crate) mod tests {
         );
         refused(
             d,
-            |v| v["datastore"] = json!(["zap://192.0.2.19:9182"]),
+            |v| v["datastore"] = json!(["zap://192.0.2.19:9999"]),
             "node.vm.datastore",
         );
         refused(
             d,
-            |v| v["datastore"] = json!(["zap+pq://db.example:9182"]),
+            |v| v["datastore"] = json!(["zap+pq://db.example:9999"]),
             "node.vm.datastore",
         );
         refused(
@@ -1038,12 +1041,17 @@ pub(crate) mod tests {
         );
         refused(
             d,
-            |v| v["datastore"] = json!(["zap+pq://127.0.0.1:9182"]),
+            |v| v["datastore"] = json!(["zap+pq://192.0.2.19:9182"]),
             "node.vm.datastore",
         );
         refused(
             d,
-            |v| v["datastore"] = json!(["zap+pq://0.0.0.0:9182"]),
+            |v| v["datastore"] = json!(["zap+pq://127.0.0.1:9999"]),
+            "node.vm.datastore",
+        );
+        refused(
+            d,
+            |v| v["datastore"] = json!(["zap+pq://0.0.0.0:9999"]),
             "node.vm.datastore",
         );
         refused(d, |v| v["token"] = json!("/lan/token"), "node.vm.token");

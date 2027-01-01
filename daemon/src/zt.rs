@@ -429,7 +429,7 @@ pub fn parse_consensus_peers(env_peers: Option<&str>, cfg_peers: Option<&[String
 /// Expand deterministic ZT loopback proxy specifications (`<service>:<port>`)
 /// for every remote consensus seat in `peers`:
 /// - Quasar HA peer (`:2380`): `quasar-<name>.<org>:(22380 + seat)`
-/// - Quasar Pure-PQ ZAP (`:9182`): `quasar-zap-<name>.<org>:(29180 + seat)`
+/// - Quasar Pure-PQ ZAP (`:9999`): `quasar-zap-<name>.<org>:(29180 + seat)`
 /// - 9-chain RPC (`:19630`): `chain-rpc-<name>.<org>:(29630 + seat)`
 /// - 9-chain mesh (`slot 0..9`): `chain-<name>-<slot>.<org>:(29640 + seat*10 + slot)`
 pub fn consensus_proxies(peers: &[String], self_node: Option<&str>, org: &str) -> Vec<String> {

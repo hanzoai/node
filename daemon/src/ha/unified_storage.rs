@@ -18,7 +18,7 @@
 //! streams, pure little-endian binary ZAP, zero JSON):
 //! - Local Unix Domain Socket listener (`HANZOD_ZAPDB_SOCK`, default `/run/hanzo/zapdb.sock`
 //!   when enabled) for zero-TLS-overhead co-located SQL, Datastore, and PubSub processes.
-//! - Existing Pure-PQ mTLS 1.3 ZAP multiplexer on `:9182` (`quasar_zap.rs`) for
+//! - Existing Pure-PQ mTLS 1.3 ZAP multiplexer on `:9999` (`quasar_zap.rs`) for
 //!   remote/cross-node Pure-PQ ZAP access (direct `ZAP\0`, `[be32 len][ZAP\0]`,
 //!   and correlated ZAP v2 multiplexed streams).
 
@@ -4887,7 +4887,7 @@ impl UnifiedStorageService {
     }
 }
 
-// ── Streaming Transport Adapters (:9182 Pure-PQ ZAP & Local UDS) ─────────────
+// ── Streaming Transport Adapters (:9999 Pure-PQ ZAP & Local UDS) ─────────────
 
 async fn read_direct_store_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Vec<u8>> {
     let mut hdr = [0u8; ZAP_STORE_HEADER_SIZE];
@@ -4946,7 +4946,7 @@ async fn write_be_frame_with_timeout<W: AsyncWrite + Unpin>(
 }
 
 /// Dispatches a correlated Quasar ZAP v2 multiplexed storage/PubSub frame (`304..=308`, `310..=315`)
-/// on `:9182` without blocking the connection read loop.
+/// on `:9999` without blocking the connection read loop.
 pub(crate) fn dispatch_correlated_store_frame(
     corr_id: u32,
     frame: Vec<u8>,
@@ -4962,7 +4962,7 @@ pub(crate) fn dispatch_correlated_store_frame(
     });
 }
 
-/// Serves a direct `ZAP\0` storage/PubSub stream (`304..=308`, `310..=315`) on `:9182` (or UDS) after
+/// Serves a direct `ZAP\0` storage/PubSub stream (`304..=308`, `310..=315`) on `:9999` (or UDS) after
 /// the 16-byte header of the first frame has already been read during auto-detection.
 pub(crate) async fn serve_direct_store_from_header<R, W>(
     first_hdr: [u8; ZAP_STORE_HEADER_SIZE],
@@ -5035,7 +5035,7 @@ pub(crate) async fn serve_direct_store_from_header<R, W>(
     let _ = tokio::time::timeout(Duration::from_secs(2), writer.shutdown()).await;
 }
 
-/// Serves a `[be32 len][ZAP\0 304..=308 | 310..=315]` stream on `:9182` (or UDS) after the first
+/// Serves a `[be32 len][ZAP\0 304..=308 | 310..=315]` stream on `:9999` (or UDS) after the first
 /// frame has already been read during framing auto-detection.
 pub(crate) async fn serve_direct_be_store<R, W>(
     mut reader: BufReader<R>,
@@ -6065,9 +6065,9 @@ mod tests {
             ZapDbEndpoint::Unix(PathBuf::from("/run/hanzo/zapdb.sock"))
         );
         assert_eq!(
-            ZapDbEndpoint::parse("zap+pq://10.0.0.5:9182").unwrap(),
+            ZapDbEndpoint::parse("zap+pq://10.0.0.5:9999").unwrap(),
             ZapDbEndpoint::PurePqZap {
-                addr: "10.0.0.5:9182".into(),
+                addr: "10.0.0.5:9999".into(),
                 server_name: DEFAULT_ZAPDB_SERVER_NAME.into(),
             }
         );
@@ -6093,17 +6093,17 @@ mod tests {
             }
         );
         assert_eq!(
-            ZapDbEndpoint::parse("zap://dgx.zt:9182").unwrap(),
+            ZapDbEndpoint::parse("zap://dgx.zt:19999").unwrap(),
             ZapDbEndpoint::PurePqZap {
-                addr: "dgx.zt:9182".into(),
+                addr: "dgx.zt:19999".into(),
                 server_name: "dgx.zt".into(),
             }
         );
-        assert!(ZapDbEndpoint::parse("http://127.0.0.1:9182").is_err());
+        assert!(ZapDbEndpoint::parse("http://127.0.0.1:9999").is_err());
         assert!(ZapDbEndpoint::parse("unix://").is_err());
         assert!(ZapDbEndpoint::parse("zap://").is_err());
         assert!(ZapDbEndpoint::parse("zap+pq://10.0.0.5:notaport").is_err());
-        assert!(ZapDbEndpoint::parse("zap+pq://:9182").is_err());
+        assert!(ZapDbEndpoint::parse("zap+pq://:9999").is_err());
     }
 
     #[cfg(unix)]

@@ -23,7 +23,7 @@ fn config_parses_env_and_constructs_system_vm_args() {
         ("HANZO_K3S_VM_TAP", "tap-k3s0"),
         ("HANZO_K3S_VM_DISKS", "/var/lib/hanzo/k3s-data.ext4,/var/lib/hanzo/etcd.ext4"),
         ("HANZO_K3S_VM_MOUNTS", "/etc/hanzo/pki:/etc/hanzo/pki:ro,/var/log/k3s:/var/log/k3s:rw"),
-        ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9182:9182,9731:9731,9732:9732"),
+        ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9999:9999,9731:9731,9732:9732"),
     ]));
     assert!(cfg.enabled);
     assert_eq!(cfg.name, "k3s-node");
@@ -113,7 +113,7 @@ printf 'eof\n' >> "$(dirname "$HANZO_VM_ZAP_SOCKET")/events"
         ("HANZO_K3S_VM_CPUS", "2"),
         ("HANZO_K3S_VM_MEMORY_MB", "512"),
         ("HANZO_K3S_VM_TAP", "tap-k3s0"),
-        ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9182:9182"),
+        ("HANZO_K3S_VM_EXPOSE_HOST", "2379:2379,9999:9999"),
     ]));
     cfg.ready_timeout = Duration::from_secs(5);
     cfg.shutdown_grace = Duration::from_secs(3);
@@ -376,13 +376,13 @@ fn persist_and_no_copy_rootfs_are_mutually_exclusive() {
 #[test]
 fn net_tap_suppresses_expose_host_while_proxy_mode_emits_it() {
     let mut cfg = SystemVmConfig::default();
-    cfg.expose_host = vec!["2379:2379".into(), "9182:9182".into()];
+    cfg.expose_host = vec!["2379:2379".into(), "9999:9999".into()];
 
     cfg.tap = None;
     assert!(cfg.validate().is_ok());
     let proxy_args = cfg.build_args();
     assert!(proxy_args.iter().any(|a| a == "--expose-host=2379:2379"));
-    assert!(proxy_args.iter().any(|a| a == "--expose-host=9182:9182"));
+    assert!(proxy_args.iter().any(|a| a == "--expose-host=9999:9999"));
 
     cfg.tap = Some("tap-k3s0".into());
     assert!(cfg.validate().is_ok());
@@ -920,7 +920,7 @@ fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio()
         ("HANZO_K3S_VM", "1"),
         ("HANZO_K3S_VM_NAME", "k3s-node"),
         ("HANZO_K3S_VM_BOOT_CMD", "/opt/hanzo-stage3/boot-k3s-node.sh --node-name evo"),
-        ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9182"),
+        ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9999"),
         (
             "HANZO_HA_PEERS",
             "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380",
@@ -931,17 +931,17 @@ fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio()
     assert_eq!(
         cfg.datastore_endpoints,
         vec![
-            "zap+pq://10.0.0.19:9182",
-            "zap+pq://10.0.0.57:9182",
-            "zap+pq://10.0.0.235:9182",
+            "zap+pq://10.0.0.19:9999",
+            "zap+pq://10.0.0.57:9999",
+            "zap+pq://10.0.0.235:9999",
         ]
     );
     let boot = cfg.effective_boot_cmd().unwrap();
     assert!(boot.contains(
-        "K3S_DATASTORE_ENDPOINT=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+        "K3S_DATASTORE_ENDPOINT=zap+pq://10.0.0.19:9999,zap+pq://10.0.0.57:9999,zap+pq://10.0.0.235:9999"
     ));
     assert!(boot.contains(
-        "HANZO_QUASAR_ENDPOINTS=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+        "HANZO_QUASAR_ENDPOINTS=zap+pq://10.0.0.19:9999,zap+pq://10.0.0.57:9999,zap+pq://10.0.0.235:9999"
     ));
     assert!(!boot.contains("127.0.0.1"));
 

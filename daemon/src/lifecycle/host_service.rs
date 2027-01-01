@@ -6,7 +6,7 @@
 //! When core infra binaries (`hanzo-edge`, `hanzo-sql`, `hanzo-kv`, `hanzo-s3`,
 //! `hanzo-datastore`, `hanzo-git`, `hanzo-cloud`, `hanzo-iam`, `hanzo-search`) are present
 //! on the host, `hanzod` supervises them directly as managed child processes wired to its
-//! shared Pure-PQ Quasar HA binary ZAP plane (`127.0.0.1:9182`) and per-service ZapDB data
+//! shared Pure-PQ Quasar HA binary ZAP plane (`127.0.0.1:9999`) and per-service ZapDB data
 //! directories, without requiring a K8s VM or `kubectl`.
 
 use super::state::canonical_service_name;
@@ -362,16 +362,16 @@ mod tests {
         // Passing an already-prefixed `zap+pq://` address does not double-prefix `HA_ENDPOINTS`.
         let edge = host_service_spec("edge").unwrap();
         let prefixed: BTreeMap<String, String> =
-            host_service_env(&edge, data_root, "zap+pq://127.0.0.1:9182", pq_tls_dir)
+            host_service_env(&edge, data_root, "zap+pq://127.0.0.1:9999", pq_tls_dir)
                 .into_iter()
                 .collect();
         assert_eq!(
             prefixed.get("HA_ENDPOINTS").map(String::as_str),
-            Some("zap+pq://127.0.0.1:9182")
+            Some("zap+pq://127.0.0.1:9999")
         );
         assert_eq!(
             prefixed.get("HANZO_ZAP_ADDR").map(String::as_str),
-            Some("127.0.0.1:9182")
+            Some("127.0.0.1:9999")
         );
 
         // Port-less `zap://<host>` defaults to canonical `:9999`, while explicit `:port` is honored.
@@ -388,12 +388,12 @@ mod tests {
             Some("dgx.zt:9999")
         );
         let explicit: BTreeMap<String, String> =
-            host_service_env(&edge, data_root, "zap://dgx.zt:9182", pq_tls_dir)
+            host_service_env(&edge, data_root, "zap://dgx.zt:19999", pq_tls_dir)
                 .into_iter()
                 .collect();
         assert_eq!(
             explicit.get("HANZO_ZAP_ADDR").map(String::as_str),
-            Some("dgx.zt:9182")
+            Some("dgx.zt:19999")
         );
     }
 

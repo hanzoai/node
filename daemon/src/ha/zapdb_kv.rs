@@ -1,10 +1,10 @@
 // Copyright (C) 2026, Hanzo AI, Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
-//! Unified multi-tenant `zapdb` KV (`0x60`–`0x6F`) on `:9182` Pure Native Binary PQ ZAP.
+//! Unified multi-tenant `zapdb` KV (`0x60`–`0x6F`) on `:9999` Pure Native Binary PQ ZAP.
 //!
 //! Makes `hanzo-kv` natively BE `zapdb` inside `hanzod`:
-//! - Transport: `:9182` Pure Native Binary PQ ZAP (`[be32 len][ZAP\0 v2]` direct mode
+//! - Transport: `:9999` Pure Native Binary PQ ZAP (`[be32 len][ZAP\0 v2]` direct mode
 //!   matching `hanzoai/resp` byte-for-byte, AND correlated Quasar ZAP v2 multiplexed mode),
 //!   `NextProtos: nil`, strict `ML-KEM-1024` + FIPS 204 `ML-DSA-65`.
 //! - Opcodes `0x60`–`0x6C` (`KV_OP_*`) with pure little-endian zero-JSON binary wire codecs
@@ -2917,10 +2917,10 @@ fn encode_scan_err() -> Vec<u8> {
     vec![KV_STATUS_ERR, 0, 0, 0, 0, 0, 0]
 }
 
-// ── `:9182` Connection Handlers (Direct `[be32 len][ZAP\0 v2]` & Correlated) ──
+// ── `:9999` Connection Handlers (Direct `[be32 len][ZAP\0 v2]` & Correlated) ──
 
 /// Serves a direct `[be32 len][ZAP\0 v2]` multi-tenant `zapdb` KV (`0x60`–`0x6F`)
-/// connection multiplexed on `:9182` (matching `hanzoai/resp` byte-for-byte), with a
+/// connection multiplexed on `:9999` (matching `hanzoai/resp` byte-for-byte), with a
 /// dedicated outbound writer task so `0x84` `StreamFrame` PubSub pushes stream concurrently
 /// without head-of-line blocking.
 #[allow(clippy::too_many_arguments)]
@@ -4144,7 +4144,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pure_pq_mtls_9182_direct_be32_and_correlated_e2e_with_tenant_isolation() {
+    async fn pure_pq_mtls_9999_direct_be32_and_correlated_e2e_with_tenant_isolation() {
         let dir = TempDir::new().unwrap();
         let qcfg = QuasarConfig {
             data_dir: dir.path().join("quasar"),
@@ -4216,7 +4216,7 @@ mod tests {
         };
         let srv = QuasarZapServer::serve(tree, "127.0.0.1:0", srv_cfg)
             .await
-            .expect("start unified :9182 server");
+            .expect("start unified :9999 server");
 
         let srv_addr = srv.listen_addr;
         let connect_client = |cert: String, key: String| {
@@ -4302,7 +4302,7 @@ mod tests {
         assert_eq!(op, KV_OP_GET);
         assert_eq!(body, &[KV_STATUS_NOT_FOUND, 0, 0, 0, 0]);
 
-        // 3. Correlated Quasar ZAP v2 mode on `:9182` also serves `0x60` GET for Acme.
+        // 3. Correlated Quasar ZAP v2 mode on `:9999` also serves `0x60` GET for Acme.
         let mut acme_corr = connect_client(acme_cert, acme_key).await;
         write_le_frame(
             &mut acme_corr,

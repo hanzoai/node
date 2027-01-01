@@ -5,7 +5,7 @@
 //!
 //! Eliminates K3s's `:2379` gRPC/etcd-v3 dependency by exposing `StorageBackend`
 //! directly over the existing fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + `ML-DSA-65`)
-//! ZAP stream (`:9182`) with pure little-endian binary framing (zero JSON/gRPC/protobuf).
+//! ZAP stream (`:9999`) with pure little-endian binary framing (zero JSON/gRPC/protobuf).
 
 use crate::ha::backend::{BackendError, Event as BackendEvent, KeyValue, StorageBackend};
 use crate::ha::quasar_zap::{

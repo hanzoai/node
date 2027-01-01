@@ -470,7 +470,7 @@ fn main() -> ExitCode {
             };
         }
         CliAction::HaServe => {
-            // Standalone HA-only runner: Pure-PQ Quasar ZAP consensus (:9182).
+            // Standalone HA-only runner: Pure-PQ Quasar ZAP consensus (:9999).
             // No engine supervisors, mesh, tray, or chain; ideal for dedicated voters and shadow runs.
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()

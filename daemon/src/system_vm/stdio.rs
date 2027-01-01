@@ -11,7 +11,7 @@ use std::path::Path;
 
 pub const DEFAULT_TAP_IFACE: &str = "hanzo-k3s0";
 pub const DEFAULT_DISK_SIZE_MB: u64 = 32_768;
-pub const DEFAULT_QUASAR_ZAP_PORT: u16 = 9182;
+pub const DEFAULT_QUASAR_ZAP_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');

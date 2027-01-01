@@ -8,7 +8,7 @@
 //! - **ONE cryptographic identity:** `DestHash([u8; 16]) = SHA-256(mldsa65_pub_key)[..16]`
 //!   is derived directly from the node's existing Hanzo PQ CA `ML-DSA-65` keypair/cert
 //!   (`QuasarZapTlsConfig` / `QuasarValidatorSigner`). Zero separate RNS keypair or second CA.
-//! - **ONE Pure-PQ ZAP port (`:9182`):** serves `ZAP_OP_MESH_ANNOUNCE (0x55)` and
+//! - **ONE Pure-PQ ZAP port (`:9999`):** serves `ZAP_OP_MESH_ANNOUNCE (0x55)` and
 //!   `ZAP_OP_MESH_RESOLVE (0x56)` alongside Quasar HA/KV/Tree (`0x39`–`0x4F`) and Chain RPC (`0x82`).
 //! - **Domain-scoped PQ CA federation:** optional `HANZO_PQ_FEDERATED_CA_DIR` / `federated_ca_bundle`
 //!   loads per-org `ML-DSA-87` root CAs for Hanzo (`*.hanzo.zt`), Lux (`*.lux.zt`), and Zoo
@@ -717,7 +717,7 @@ impl RnsAnnounce {
     }
 
     /// Encodes this announce into compact binary wire format (`b"HRNS\x01" || ...`, ~5.4 KiB)
-    /// used identically over LAN UDP multicast (`224.0.0.252:9185`) and ZAP `0x55` (`:9182`).
+    /// used identically over LAN UDP multicast (`224.0.0.252:9185`) and ZAP `0x55` (`:9999`).
     pub fn encode_wire(&self) -> Result<Vec<u8>, RnsError> {
         let mut out = Vec::with_capacity(
             5 + 16
@@ -1648,8 +1648,8 @@ impl RnsRouter {
     }
 }
 
-/// Parses an endpoint URI like `zap://10.0.0.19`, `zap+pq://10.0.0.19:9182`, or
-/// `zap+pq://[fd00::1]:9182` into `(IpAddr, u16)`. Port-less `zap*://` endpoints
+/// Parses an endpoint URI like `zap://10.0.0.19`, `zap+pq://10.0.0.19:9999`, or
+/// `zap+pq://[fd00::1]:9999` into `(IpAddr, u16)`. Port-less `zap*://` endpoints
 /// default to canonical ZAP port `9999`.
 pub fn parse_endpoint_ip_port(ep: &str) -> Option<(IpAddr, u16)> {
     let trimmed = ep.trim();
@@ -1681,7 +1681,7 @@ pub fn parse_endpoint_ip_port(ep: &str) -> Option<(IpAddr, u16)> {
 }
 
 /// Builds this node's shared [`RnsRouter`] from the existing Hanzo PQ CA `ML-DSA-65`
-/// identity (via [`crate::ha::Ha::local_rns_identity`]), local `:9182` Pure-PQ ZAP
+/// identity (via [`crate::ha::Ha::local_rns_identity`]), local `:9999` Pure-PQ ZAP
 /// endpoints, and active services.
 pub fn build_node_rns_router(
     ha: &crate::ha::Ha,
@@ -3612,7 +3612,7 @@ mod tests {
         let now = 1_798_663_000_000u64;
         let mut ann = RnsAnnounce::new(
             "dgx",
-            vec!["zap+pq://10.0.0.19:9182".into()],
+            vec!["zap+pq://10.0.0.19:9999".into()],
             vec!["quasar".into(), "chain".into(), "dns".into(), "iam".into()],
             now,
             300,
@@ -3630,7 +3630,7 @@ mod tests {
 
         // Tamper endpoints -> MUST reject.
         let mut bad_ep = ann.clone();
-        bad_ep.endpoints.push("zap+pq://6.6.6.6:9182".into());
+        bad_ep.endpoints.push("zap+pq://6.6.6.6:9999".into());
         assert_eq!(bad_ep.verify_at(now), Err(RnsError::InvalidSignature));
 
         // Tamper services -> MUST reject.
@@ -3675,7 +3675,7 @@ mod tests {
         let now = 1_798_663_000_000u64;
         let mut ann = RnsAnnounce::new(
             "evo",
-            vec!["zap+pq://10.0.0.20:9182".into()],
+            vec!["zap+pq://10.0.0.20:9999".into()],
             vec!["quasar".into(), "cloud".into()],
             now,
             300,
@@ -3702,14 +3702,14 @@ mod tests {
         let peer_id = test_identity("van", "rns-peer-van");
         let router = RnsRouter::new(
             local_id.clone(),
-            vec!["zap+pq://10.0.0.19:9182".into()],
+            vec!["zap+pq://10.0.0.19:9999".into()],
             vec!["quasar".into(), "chain".into(), "dns".into()],
         );
 
         let t1 = 1_798_663_100_000u64;
         let mut ann_t1 = RnsAnnounce::new(
             "van",
-            vec!["zap+pq://10.0.0.21:9182".into()],
+            vec!["zap+pq://10.0.0.21:9999".into()],
             vec!["quasar".into(), "git".into(), "oci".into()],
             t1,
             300,
@@ -3748,7 +3748,7 @@ mod tests {
         let t2 = t1 + 5_000;
         let mut ann_t2 = RnsAnnounce::new(
             "van",
-            vec!["zap+pq://10.0.0.22:9182".into()],
+            vec!["zap+pq://10.0.0.22:9999".into()],
             vec!["quasar".into(), "git".into(), "oci".into()],
             t2,
             300,
@@ -3768,7 +3768,7 @@ mod tests {
         let by_node = router.resolve_zt_at("van.zt.", t2 + 20);
         assert_eq!(by_node.len(), 1);
         assert_eq!(by_node[0].ips, vec!["10.0.0.22"]);
-        assert_eq!(by_node[0].ports, vec![9182]);
+        assert_eq!(by_node[0].ports, vec![9999]);
         assert_eq!(by_node[0].hops, 1);
         assert_eq!(by_node[0].dest_hash, peer_id.dest_hash().to_hex());
 
@@ -3797,7 +3797,7 @@ mod tests {
         let now = 1_798_663_000_000u64;
         let mut ann = RnsAnnounce::new(
             "dgx",
-            vec!["zap+pq://10.0.0.19:9182".into()],
+            vec!["zap+pq://10.0.0.19:9999".into()],
             vec!["quasar".into(), "chain".into(), "dns".into()],
             now,
             120,
@@ -3809,7 +3809,7 @@ mod tests {
         let decoded = decode_mdns_announce(&pkt).expect("decode mDNS DNS-SD packet");
         assert_eq!(decoded, rec);
         assert_eq!(decoded.service_type, MDNS_SERVICE_TYPE);
-        assert_eq!(decoded.port, 9182);
+        assert_eq!(decoded.port, 9999);
         assert_eq!(decoded.ipv4, Some(Ipv4Addr::new(10, 0, 0, 19)));
         // Opaque mDNS MUST NOT leak node/tenant names; uses `dest-<12-hex>`.
         assert!(decoded.instance_name.starts_with("dest-"));
@@ -3821,7 +3821,7 @@ mod tests {
         let node_id = test_identity("dgx", "rns-iam-dgx");
         let router = RnsRouter::new(
             node_id.clone(),
-            vec!["zap+pq://10.0.0.19:9182".into()],
+            vec!["zap+pq://10.0.0.19:9999".into()],
             vec![
                 "quasar".into(),
                 "chain".into(),
@@ -3868,14 +3868,14 @@ mod tests {
             "acme",
             Visibility::Org { org: "acme".into() },
             "10.10.1.10",
-            9182,
+            9999,
         ));
         router.register_tenant_record(make_rec(
             "app.beta.hanzo.zt",
             "beta",
             Visibility::Org { org: "beta".into() },
             "10.10.2.10",
-            9182,
+            9999,
         ));
         router.register_tenant_record(make_rec(
             "sql.hanzo.zt",
@@ -3894,7 +3894,7 @@ mod tests {
                 principals: vec!["acme".into()],
             },
             "10.10.2.20",
-            9182,
+            9999,
         ));
         router.register_tenant_record(make_rec(
             "vault.acme.hanzo.zt",
@@ -3904,7 +3904,7 @@ mod tests {
                 owner: "acme/bob".into(),
             },
             "10.10.1.99",
-            9182,
+            9999,
         ));
 
         let cust_a = IamPrincipal::new("acme", "acme", "acme/alice");
@@ -4030,11 +4030,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unified_9182_pure_pq_zap_0x55_announce_and_0x56_resolve_roundtrip() {
+    async fn unified_9999_pure_pq_zap_0x55_announce_and_0x56_resolve_roundtrip() {
         // Generate ephemeral Pure-PQ ML-DSA-87 CA + ML-DSA-65 server & client certs.
-        let ca_seed: [u8; 32] = Sha256::digest(b"rns-9182-hanzo-ca").into();
-        let srv_seed: [u8; 32] = Sha256::digest(b"rns-9182-dgx-srv").into();
-        let cli_seed: [u8; 32] = Sha256::digest(b"rns-9182-cli").into();
+        let ca_seed: [u8; 32] = Sha256::digest(b"rns-9999-hanzo-ca").into();
+        let srv_seed: [u8; 32] = Sha256::digest(b"rns-9999-dgx-srv").into();
+        let cli_seed: [u8; 32] = Sha256::digest(b"rns-9999-cli").into();
         let ca_pem = mldsa87_root_ca_pem("hanzo-rns-root", &ca_seed, &[".hanzo.zt"]);
         let (srv_cert, srv_key) = mldsa65_leaf_signed_by_mldsa87(
             2,
@@ -4082,7 +4082,7 @@ mod tests {
             .expect("identity present");
         let router = Arc::new(RnsRouter::new(
             srv_id,
-            vec!["zap+pq://10.0.0.19:9182".into()],
+            vec!["zap+pq://10.0.0.19:9999".into()],
             vec!["quasar".into(), "chain".into(), "dns".into()],
         ));
 
@@ -4117,7 +4117,7 @@ mod tests {
         };
         let handle = crate::ha::quasar_zap::QuasarZapServer::serve(tree, "127.0.0.1:0", cfg)
             .await
-            .expect("start unified :9182 server");
+            .expect("start unified :9999 server");
 
         let connector = build_pure_pq_client_connector(&cli_tls).expect("pq client connector");
         let tcp = TcpStream::connect(handle.listen_addr).await.unwrap();
@@ -4135,10 +4135,10 @@ mod tests {
         );
 
         // 1. Push a signed peer RnsAnnounce via 0x55 (ZAP_OP_MESH_ANNOUNCE).
-        let peer_id = test_identity("evo", "rns-9182-peer-evo");
+        let peer_id = test_identity("evo", "rns-9999-peer-evo");
         let mut peer_ann = RnsAnnounce::new(
             "evo",
-            vec!["zap+pq://10.0.0.20:9182".into()],
+            vec!["zap+pq://10.0.0.20:9999".into()],
             vec!["quasar".into(), "git".into(), "oci".into()],
             now_ms(),
             300,
@@ -4181,8 +4181,8 @@ mod tests {
             assert_eq!(resp.records.len(), 1);
             assert_eq!(resp.records[0].node_name, "evo");
             assert_eq!(resp.records[0].ips, vec!["10.0.0.20"]);
-            assert_eq!(resp.records[0].ports, vec![9182]);
-            assert_eq!(resp.records[0].endpoints, vec!["zap+pq://10.0.0.20:9182"]);
+            assert_eq!(resp.records[0].ports, vec![9999]);
+            assert_eq!(resp.records[0].endpoints, vec!["zap+pq://10.0.0.20:9999"]);
         }
 
         // 3. Tampered announce via 0x55 MUST fail closed.
@@ -4544,7 +4544,7 @@ mod tests {
         let id = test_identity("dgx", "zt-proxy-node");
         let router = Arc::new(RnsRouter::new(
             id.clone(),
-            vec!["zap+pq://127.0.0.1:9182".into()],
+            vec!["zap+pq://127.0.0.1:9999".into()],
             vec!["quasar".into()],
         ));
         let now = now_ms();
@@ -4700,8 +4700,8 @@ mod tests {
             Some(("fd00::1".parse::<IpAddr>().unwrap(), 9999))
         );
         assert_eq!(
-            parse_endpoint_ip_port("zap+pq://10.0.0.19:9182"),
-            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 9182))
+            parse_endpoint_ip_port("zap+pq://10.0.0.19:9999"),
+            Some((IpAddr::V4(Ipv4Addr::new(10, 0, 0, 19)), 9999))
         );
         assert_eq!(
             parse_endpoint_ip_port("zap://10.0.0.19:9653"),

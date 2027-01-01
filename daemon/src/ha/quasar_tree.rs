@@ -964,7 +964,7 @@ impl QuasarTree {
             Err(_) => {
                 let local_rev = backend.status().current_revision;
                 eprintln!(
-                    "hanzod ha quasar_tree: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9182 binds promptly"
+                    "hanzod ha quasar_tree: initial linearizable revision read timed out after 2s (using local rev={local_rev}); continuing boot so :9999 binds promptly"
                 );
                 local_rev
             }
@@ -1009,7 +1009,7 @@ impl QuasarTree {
         }
         if let Some(e) = root_err {
             eprintln!(
-                "hanzod ha quasar_tree: deferring root znode init after transient boot error (keeping :9182 live): {e}"
+                "hanzod ha quasar_tree: deferring root znode init after transient boot error (keeping :9999 live): {e}"
             );
             let adapter_bg = Arc::clone(&adapter);
             tokio::spawn(async move {

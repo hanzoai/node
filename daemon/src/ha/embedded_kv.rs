@@ -7,7 +7,7 @@
 //! Exposes two zero-copy native frontends over one shared [`EmbeddedKvEngine`]:
 //! 1. **Pure Binary ZAP (`ZAP_MSG_KV_BIN = 302`)**: byte-for-byte wire-compatible with
 //!    [`crate::ha::kv_zap`] (`encode_kv_request` / `decode_kv_response`, binary TLV
-//!    [`ZapKvValue`], zero JSON) — always-on on `:9182` (`quasar_zap.rs`) and also
+//!    [`ZapKvValue`], zero JSON) — always-on on `:9999` (`quasar_zap.rs`) and also
 //!    available on an optional dedicated Pure-PQ TLS listener via [`EmbeddedKvZapHandle`].
 //! 2. **Wire-compatible RESP2/RESP3 TCP listener (`HANZOD_EMBEDDED_KV_ADDR`)**: pure-Rust
 //!    inline + bulk-array RESP parser/encoder so `git`, `cloud`, `cd`, `edge`, and `iam`
@@ -2870,7 +2870,7 @@ fn encode_kv_error_frame(status: u32, msg: &str) -> Vec<u8> {
     encode_kv_response(status, &ZapKvValue::Error(msg.to_string())).unwrap_or_default()
 }
 
-// ── Frontend 1 Transport: Binary ZAP (`ZAP_MSG_KV_BIN = 302`) on `:9182` & Dedicated TLS ──
+// ── Frontend 1 Transport: Binary ZAP (`ZAP_MSG_KV_BIN = 302`) on `:9999` & Dedicated TLS ──
 
 /// Returns `true` when `raw` begins with a valid `ZAP_MSG_KV_BIN = 302` v1 frame header.
 #[inline]
@@ -2884,7 +2884,7 @@ pub fn is_zap_kv_bin_frame(raw: &[u8]) -> bool {
 }
 
 /// Dispatches a correlated Quasar ZAP v2 multiplexed `ZAP_MSG_KV_BIN (302)` request
-/// without blocking the connection read loop on `:9182`.
+/// without blocking the connection read loop on `:9999`.
 pub(crate) fn dispatch_correlated_zap_kv_frame(
     corr_id: u32,
     frame: Vec<u8>,
@@ -2900,7 +2900,7 @@ pub(crate) fn dispatch_correlated_zap_kv_frame(
     });
 }
 
-/// Serves a direct `kv_zap.rs` (`ZAP_MSG_KV_BIN = 302`) stream on `:9182` after
+/// Serves a direct `kv_zap.rs` (`ZAP_MSG_KV_BIN = 302`) stream on `:9999` after
 /// the first 4 magic bytes (`b"ZAP\0"`) were already consumed during framing auto-detection.
 #[allow(dead_code)]
 pub(crate) async fn serve_direct_zap_kv_from_magic<R, W>(
@@ -2938,7 +2938,7 @@ pub(crate) async fn serve_direct_zap_kv_from_magic<R, W>(
     .await;
 }
 
-/// Serves a direct `kv_zap.rs` (`ZAP_MSG_KV_BIN = 302`) stream on `:9182` after
+/// Serves a direct `kv_zap.rs` (`ZAP_MSG_KV_BIN = 302`) stream on `:9999` after
 /// the 16-byte `ZAP\0` frame header has already been read during framing auto-detection.
 pub(crate) async fn serve_direct_zap_kv_from_header<R, W>(
     hdr: [u8; ZAP_KV_HEADER_SIZE],
@@ -3532,7 +3532,7 @@ impl EmbeddedKvRespHandle {
         if !sock_addr.ip().is_loopback() {
             return Err(format!(
                 "embedded-kv-resp: refusing plaintext RESP listener on non-loopback {sock_addr}; \
-                 use Pure-PQ mTLS 1.3 ZAP :9182 for network access"
+                 use Pure-PQ mTLS 1.3 ZAP :9999 for network access"
             ));
         }
         let listener = bind_reuse_tcp(listen_addr, "embedded-kv-resp")?;
@@ -4353,7 +4353,7 @@ mod tests {
         assert_eq!((st, val), (200, ZapKvValue::String(b("zv"))));
         zap_srv.stop().await;
 
-        // 2. Unified :9182 QuasarZapServer routing BOTH direct ZAP_MSG_KV_BIN=302 and
+        // 2. Unified :9999 QuasarZapServer routing BOTH direct ZAP_MSG_KV_BIN=302 and
         //    correlated multiplexed ZAP_MSG_KV_BIN=302 to EmbeddedKvEngine.
         let tree = QuasarTree::start(Arc::clone(&backend)).await.unwrap();
         let qz = QuasarZapServer::serve(
@@ -4368,7 +4368,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 2a. Direct kv_zap.rs stream on :9182 (no length prefix, starts with "ZAP\0").
+        // 2a. Direct kv_zap.rs stream on :9999 (no length prefix, starts with "ZAP\0").
         let mut direct = TcpStream::connect(qz.listen_addr).await.unwrap();
         let (st, val) = send_and_recv(&mut direct, 0, "AUTH", &[b"zap-pass"])
             .await

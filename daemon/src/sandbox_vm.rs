@@ -725,7 +725,7 @@ impl SandboxManager {
         Ok(json!({ "ok": true, "id": id, "deleted": true }))
     }
 
-    /// Build a fail-closed async dispatcher for Pure-PQ ZAP `:9182` (`0x82` -> `0x83`)
+    /// Build a fail-closed async dispatcher for Pure-PQ ZAP `:9999` (`0x82` -> `0x83`)
     /// `/v1/sandbox*` requests. Enforces the same machine/service bearer credential
     /// verification as `Daemon::handle` (`HANZO_SANDBOX_TOKEN_FILE` constant-time
     /// comparison or verified IAM application JWT) with zero unauthenticated fallback.

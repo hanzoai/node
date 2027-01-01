@@ -88,11 +88,8 @@ pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
 /// Default Hanzo Network chain ID (`hanzo.network`).
 pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
 
-/// Canonical primary TCP port for Pure-PQ ZAP Quasar (`:9999`, matching `ZAP_DEFAULT_PORT`).
+/// Canonical TCP port for Pure-PQ ZAP Quasar (`:9999`, matching `ZAP_DEFAULT_PORT`).
 pub const DEFAULT_QUASAR_ZAP_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
-
-/// Legacy transition TCP port (`:9182`) dual-bound alongside `:9999` during rolling upgrades.
-pub const LEGACY_QUASAR_ZAP_PORT: u16 = 9182;
 
 /// Default local Unix Domain Socket path for co-located Quasar ZAP clients
 /// (`HANZO_QUASAR_UDS_PATH`). Bound automatically when its parent directory
@@ -1937,7 +1934,7 @@ impl QuasarChainTracker {
 // ── Server Configuration & Handle ───────────────────────────────────────────────
 
 /// Dynamic slot holding the optional in-process Chain RPC dispatcher multiplexed
-/// onto the unified Pure-PQ ZAP listener (`:9182`, opcode `0x82` -> `0x83`).
+/// onto the unified Pure-PQ ZAP listener (`:9999`, opcode `0x82` -> `0x83`).
 #[derive(Clone, Default)]
 pub struct ChainRpcSlot(Arc<StdRwLock<Option<crate::chain_native_zap::ChainRpcDispatch>>>);
 
@@ -1970,7 +1967,7 @@ impl std::fmt::Debug for ChainRpcSlot {
 }
 
 /// Dynamic slot holding the node's shared [`crate::mesh_rns::RnsRouter`] multiplexed
-/// onto the unified Pure-PQ ZAP listener (`:9182`, opcodes `0x55` / `0x56`).
+/// onto the unified Pure-PQ ZAP listener (`:9999`, opcodes `0x55` / `0x56`).
 #[derive(Clone, Default)]
 pub struct RnsRouterSlot(Arc<StdRwLock<Option<Arc<crate::mesh_rns::RnsRouter>>>>);
 
@@ -2003,7 +2000,7 @@ impl std::fmt::Debug for RnsRouterSlot {
 }
 
 /// Async dispatcher for `/v1/sandbox` requests multiplexed onto the unified
-/// Pure-PQ ZAP listener (`:9182`, opcode `0x82` -> `0x83`).
+/// Pure-PQ ZAP listener (`:9999`, opcode `0x82` -> `0x83`).
 pub type SandboxRpcDispatch = Arc<
     dyn Fn(
             crate::zap::Request,
@@ -2013,7 +2010,7 @@ pub type SandboxRpcDispatch = Arc<
 >;
 
 /// Dynamic slot holding the optional in-process `/v1/sandbox` dispatcher multiplexed
-/// onto the unified Pure-PQ ZAP listener (`:9182`, opcode `0x82` -> `0x83`).
+/// onto the unified Pure-PQ ZAP listener (`:9999`, opcode `0x82` -> `0x83`).
 #[derive(Clone, Default)]
 pub struct SandboxRpcSlot(Arc<StdRwLock<Option<SandboxRpcDispatch>>>);
 
@@ -2063,11 +2060,11 @@ pub struct QuasarZapServerConfig {
     pub max_outbound_bytes: usize,
     /// Per-connection outbound queue frame cap before slow-consumer eviction.
     pub max_outbound_frames: usize,
-    /// Optional in-process Chain RPC dispatcher multiplexed onto `:9182` (`0x82`/`0x83`).
+    /// Optional in-process Chain RPC dispatcher multiplexed onto `:9999` (`0x82`/`0x83`).
     pub chain_rpc: ChainRpcSlot,
-    /// Optional in-process `/v1/sandbox` microVM dispatcher multiplexed onto `:9182` (`0x82`/`0x83`).
+    /// Optional in-process `/v1/sandbox` microVM dispatcher multiplexed onto `:9999` (`0x82`/`0x83`).
     pub sandbox_rpc: SandboxRpcSlot,
-    /// Optional shared RNS cryptographic discovery router multiplexed onto `:9182` (`0x55`/`0x56`).
+    /// Optional shared RNS cryptographic discovery router multiplexed onto `:9999` (`0x55`/`0x56`).
     pub rns_router: RnsRouterSlot,
     /// Periodic background TTL sweep interval for multi-tenant `zapdb` KV (`0x60`–`0x6F`).
     pub kv_ttl_sweep_interval: Duration,
@@ -2081,12 +2078,8 @@ pub struct QuasarZapServerConfig {
     pub unified_storage: Option<Arc<crate::ha::unified_storage::UnifiedStorageService>>,
     /// Optional local Unix Domain Socket listener path (e.g. `/run/hanzo/quasar.zap.sock`)
     /// dispatching same-UID co-located ZAP clients straight into `serve_connection`
-    /// while keeping `:9999` (and optional compat `:9182`) Pure-PQ mTLS intact for cross-node `.zt` traffic.
+    /// while keeping `:9999` Pure-PQ mTLS intact for cross-node `.zt` traffic.
     pub uds_path: Option<PathBuf>,
-    /// Optional additional TCP listen addresses (e.g. legacy transition `0.0.0.0:9182` alongside
-    /// canonical `0.0.0.0:9999`) that feed this exact same `QuasarZapServer` instance (shared
-    /// `QuasarTree`, `QuasarChainTracker`, TLS acceptor, watches, and connection pool).
-    pub extra_listen_addrs: Vec<String>,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -2110,7 +2103,6 @@ impl Default for QuasarZapServerConfig {
             embedded_kv: None,
             unified_storage: None,
             uds_path: None,
-            extra_listen_addrs: Vec::new(),
         }
     }
 }
@@ -2261,7 +2253,6 @@ async fn bind_quasar_uds_listener(
 
 pub struct QuasarZapServerHandle {
     pub listen_addr: SocketAddr,
-    pub extra_listen_addrs: Vec<SocketAddr>,
     pub uds_path: Option<PathBuf>,
     pub tls_enabled: bool,
     pub chain_id: u32,
@@ -2277,7 +2268,6 @@ pub struct QuasarZapServerHandle {
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     accept_task: JoinHandle<()>,
-    extra_accept_tasks: Vec<JoinHandle<()>>,
     #[cfg(unix)]
     uds_accept_task: Option<JoinHandle<()>>,
     #[cfg(unix)]
@@ -2338,9 +2328,6 @@ impl QuasarZapServerHandle {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         self.accept_task.abort();
-        for h in &self.extra_accept_tasks {
-            h.abort();
-        }
         #[cfg(unix)]
         if let Some(ref h) = self.uds_accept_task {
             h.abort();
@@ -2349,9 +2336,6 @@ impl QuasarZapServerHandle {
         self.watch_bridge_task.abort();
         self.kv_sweeper_task.abort();
         let _ = self.accept_task.await;
-        for h in self.extra_accept_tasks {
-            let _ = h.await;
-        }
         #[cfg(unix)]
         if let Some(h) = self.uds_accept_task {
             let _ = h.await;
@@ -2400,26 +2384,19 @@ impl QuasarZapServer {
             .parse()
             .map_err(|e| format!("quasar-zap: invalid listen addr {listen_addr:?}: {e}"))?;
 
-        let mut extra_sock_addrs: Vec<SocketAddr> =
-            Vec::with_capacity(cfg.extra_listen_addrs.len());
-        for raw in &cfg.extra_listen_addrs {
-            let sa: SocketAddr = raw
-                .parse()
-                .map_err(|e| format!("quasar-zap: invalid extra listen addr {raw:?}: {e}"))?;
-            if sa.port() != 0 && (sa == sock_addr || extra_sock_addrs.contains(&sa)) {
-                continue;
-            }
-            extra_sock_addrs.push(sa);
+        if matches!(sock_addr.port(), 9181 | 9182 | 2379) {
+            return Err(format!(
+                "quasar-zap: refusing retired port :{} on {sock_addr}; use canonical Pure-PQ ZAP port :{DEFAULT_QUASAR_ZAP_PORT}",
+                sock_addr.port()
+            ));
         }
 
         let tls_enabled = cfg.tls.is_enabled();
-        for sa in std::iter::once(sock_addr).chain(extra_sock_addrs.iter().copied()) {
-            if !sa.ip().is_loopback() && (!tls_enabled || !cfg.tls.require_client_cert) {
-                return Err(format!(
-                    "quasar-zap: refusing plaintext or unauthenticated listener on non-loopback {sa}; \
-                     Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
-                ));
-            }
+        if !sock_addr.ip().is_loopback() && (!tls_enabled || !cfg.tls.require_client_cert) {
+            return Err(format!(
+                "quasar-zap: refusing plaintext or unauthenticated listener on non-loopback {sock_addr}; \
+                 Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
+            ));
         }
         let tls_acceptor = if tls_enabled {
             Some(build_pure_pq_server_acceptor(&cfg.tls)?)
@@ -2442,13 +2419,6 @@ impl QuasarZapServer {
             .unwrap_or_default();
 
         let (listener, bound_addr) = bind_quasar_tcp_listener(sock_addr)?;
-        let mut extra_listeners: Vec<TcpListener> = Vec::with_capacity(extra_sock_addrs.len());
-        let mut bound_extra_addrs: Vec<SocketAddr> = Vec::with_capacity(extra_sock_addrs.len());
-        for sa in extra_sock_addrs {
-            let (extra_listener, extra_bound) = bind_quasar_tcp_listener(sa)?;
-            extra_listeners.push(extra_listener);
-            bound_extra_addrs.push(extra_bound);
-        }
 
         #[cfg(not(unix))]
         if cfg.uds_path.is_some() {
@@ -2487,14 +2457,9 @@ impl QuasarZapServer {
                 if cfg.sandbox_rpc.is_attached() {
                     svcs.push("sandbox".to_string());
                 }
-                let mut rns_endpoints = Vec::with_capacity(1 + bound_extra_addrs.len());
-                rns_endpoints.push(format!("zap+pq://{bound_addr}"));
-                for &extra_addr in &bound_extra_addrs {
-                    rns_endpoints.push(format!("zap+pq://{extra_addr}"));
-                }
                 rns_router.set(Arc::new(crate::mesh_rns::RnsRouter::new(
                     id,
-                    rns_endpoints,
+                    vec![format!("zap+pq://{bound_addr}")],
                     svcs,
                 )));
             }
@@ -2732,54 +2697,6 @@ impl QuasarZapServer {
             None => (None, None),
         };
 
-        let mut extra_accept_tasks = Vec::with_capacity(extra_listeners.len());
-        for extra_listener in extra_listeners {
-            let ex_tls_acceptor = tls_acceptor.clone();
-            let ex_tls_cfg = tls_cfg.clone();
-            let ex_node_id = server_node_id.clone();
-            let ex_adapter = Arc::clone(&accept_adapter);
-            let ex_chain = Arc::clone(&accept_chain);
-            let ex_subs = Arc::clone(&accept_subs);
-            let ex_emitted = Arc::clone(&accept_emitted);
-            let ex_gate = Arc::clone(&apply_gate);
-            let ex_chain_rpc = chain_rpc.clone();
-            let ex_sandbox_rpc = sandbox_rpc.clone();
-            let ex_rns = accept_rns.clone();
-            let ex_kv = Arc::clone(&accept_kv);
-            let ex_embedded_kv = Arc::clone(&accept_embedded_kv);
-            let ex_unified_storage = Arc::clone(&accept_unified_storage);
-            let ex_conns = Arc::clone(&accept_conns);
-            let ex_next_id = Arc::clone(&next_conn_id);
-            let ex_shutdown = Arc::clone(&accept_shutdown);
-            let ex_notify = Arc::clone(&accept_notify);
-            extra_accept_tasks.push(tokio::spawn(async move {
-                accept_loop(
-                    extra_listener,
-                    ex_tls_acceptor,
-                    ex_tls_cfg,
-                    ex_node_id,
-                    ex_adapter,
-                    ex_chain,
-                    ex_subs,
-                    ex_emitted,
-                    ex_gate,
-                    ex_chain_rpc,
-                    ex_sandbox_rpc,
-                    ex_rns,
-                    ex_kv,
-                    ex_embedded_kv,
-                    ex_unified_storage,
-                    ex_conns,
-                    ex_next_id,
-                    max_conns,
-                    conn_limits,
-                    ex_shutdown,
-                    ex_notify,
-                )
-                .await;
-            }));
-        }
-
         let accept_task = tokio::spawn(async move {
             accept_loop(
                 listener,
@@ -2809,7 +2726,6 @@ impl QuasarZapServer {
 
         Ok(QuasarZapServerHandle {
             listen_addr: bound_addr,
-            extra_listen_addrs: bound_extra_addrs,
             uds_path: cfg.uds_path,
             tls_enabled,
             chain_id: cfg.chain_id,
@@ -2825,7 +2741,6 @@ impl QuasarZapServer {
             shutdown,
             shutdown_notify,
             accept_task,
-            extra_accept_tasks,
             #[cfg(unix)]
             uds_accept_task,
             #[cfg(unix)]
@@ -3459,7 +3374,7 @@ fn zap_header_op(raw: &[u8]) -> Option<u16> {
 }
 
 /// Serves direct `:19653`-compatible `[be32 frame_len][ZAP\0 0x82 OpRequest]`
-/// Chain RPC frames multiplexed onto the unified Pure-PQ ZAP listener (`:9182`).
+/// Chain RPC frames multiplexed onto the unified Pure-PQ ZAP listener (`:9999`).
 async fn serve_direct_chain_zap<R, W>(
     mut reader: BufReader<R>,
     mut writer: W,
@@ -7752,7 +7667,7 @@ pub(crate) mod tests {
             sig_iters as f64 / t_sig.elapsed().as_secs_f64()
         );
 
-        // 2. QuasarZapServer :9182 binary LEASE_GET roundtrip + idle reaper benchmark
+        // 2. QuasarZapServer :9999 binary LEASE_GET roundtrip + idle reaper benchmark
         let dir = tempfile::tempdir().unwrap();
         let dsn = format!("quasar://{}?node-id=bench-qz&sync=false", dir.path().display());
         let backend: Arc<dyn StorageBackend> = Arc::new(
@@ -7850,7 +7765,7 @@ pub(crate) mod tests {
         }
         let (p50, p95, p99) = summarize_us(&mut rtt_ns);
         eprintln!(
-            "BENCH_QUASAR_ZAP_9182_LEASE_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            "BENCH_QUASAR_ZAP_9999_LEASE_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
             rtt_iters,
             p50,
             p95,
@@ -7991,7 +7906,7 @@ pub(crate) mod tests {
             cert_iters as f64 / ver_s
         );
 
-        // 2. Start QuasarZapServer :9182 for concurrent pipelined LEASE_GET + GET + PUT
+        // 2. Start QuasarZapServer :9999 for concurrent pipelined LEASE_GET + GET + PUT
         let (_dir, backend, handle) = start_local_server(QuasarZapServerConfig {
             node_id: "bench-qz-pipe".into(),
             ..Default::default()
@@ -8060,7 +7975,7 @@ pub(crate) mod tests {
         let pipe_s = t_pipe.elapsed().as_secs_f64();
         let (pp50, pp95, pp99) = summarize_us(&mut all_pipe_ns);
         eprintln!(
-            "BENCH_QUASAR_ZAP_9182_PIPELINED_LEASE_GET clients={} total={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            "BENCH_QUASAR_ZAP_9999_PIPELINED_LEASE_GET clients={} total={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
             clients,
             clients * ops_per_client,
             pp50,
@@ -8069,7 +7984,7 @@ pub(crate) mod tests {
             (clients * ops_per_client) as f64 / pipe_s
         );
 
-        // 2b. QuasarZap :9182 READ_LINEARIZABLE (OP_GET) & APPLY_BATCH (OP_SET)
+        // 2b. QuasarZap :9999 READ_LINEARIZABLE (OP_GET) & APPLY_BATCH (OP_SET)
         let cli_stream = TcpStream::connect(addr).await.unwrap();
         let _ = cli_stream.set_nodelay(true);
         let mut cli = TestQuasarClient::handshake(cli_stream, "bench-kv").await;
@@ -8094,7 +8009,7 @@ pub(crate) mod tests {
         }
         let (gp50, gp95, gp99) = summarize_us(&mut get_ns);
         eprintln!(
-            "BENCH_QUASAR_ZAP_9182_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            "BENCH_QUASAR_ZAP_9999_GET iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
             get_iters,
             gp50,
             gp95,
@@ -8126,7 +8041,7 @@ pub(crate) mod tests {
         }
         let (wp50, wp95, wp99) = summarize_us(&mut put_ns);
         eprintln!(
-            "BENCH_QUASAR_ZAP_9182_PUT iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
+            "BENCH_QUASAR_ZAP_9999_PUT iters={} p50={:.1}us p95={:.1}us p99={:.1}us throughput={:.0} rps",
             put_iters,
             wp50,
             wp95,
@@ -8237,8 +8152,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unified_9182_multiplexes_chain_rpc_0x82_correlated_and_direct_over_pure_pq_mtls() {
-        let pki = generate_ephemeral_pure_pq_pki("unified-9182");
+    async fn unified_9999_multiplexes_chain_rpc_0x82_correlated_and_direct_over_pure_pq_mtls() {
+        let pki = generate_ephemeral_pure_pq_pki("unified-9999");
         let srv_tls = QuasarZapTlsConfig {
             enabled: true,
             require_client_cert: true,
@@ -8259,7 +8174,7 @@ pub(crate) mod tests {
         let dispatch: crate::chain_native_zap::ChainRpcDispatch = Arc::new(
             |method: &str, path: &str, _host: Option<&str>, body: &[u8]| match (method, path) {
                 ("GET", "/v1/health") => {
-                    hanzo_chain::RpcResponse::json(200, br#"{"healthy":true,"mux":"9182"}"#.to_vec())
+                    hanzo_chain::RpcResponse::json(200, br#"{"healthy":true,"mux":"9999"}"#.to_vec())
                 }
                 ("POST", "/v1/chain/hanzo/rpc") => {
                     let v: serde_json::Value =
@@ -8281,7 +8196,7 @@ pub(crate) mod tests {
         );
 
         let cfg = QuasarZapServerConfig {
-            node_id: "hanzod-unified-9182".into(),
+            node_id: "hanzod-unified-9999".into(),
             tls: srv_tls,
             chain_rpc: ChainRpcSlot::new(Some(dispatch)),
             ..Default::default()
@@ -8304,10 +8219,10 @@ pub(crate) mod tests {
             let srv_hs = read_le_frame(&mut tls).await.unwrap().unwrap();
             assert_eq!(
                 decode_zap_node_id_handshake(&srv_hs).as_deref(),
-                Some("hanzod-unified-9182")
+                Some("hanzod-unified-9999")
             );
 
-            // Send correlated 0x82 Chain RPC frame over :9182.
+            // Send correlated 0x82 Chain RPC frame over :9999.
             let op_req = crate::chain_native_zap::encode_op_request(
                 false,
                 0,
@@ -8351,8 +8266,8 @@ pub(crate) mod tests {
             assert_eq!(l_op, ZAP_OP_LEASE_GET_RESP);
         }
 
-        // 2. Direct `:19653`-compatible mode on `:9182`: `[be32 len][0x82 OpRequest]` with
-        //    no NodeID handshake so existing ingress clients work unchanged on `:9182`.
+        // 2. Direct `:19653`-compatible mode on `:9999`: `[be32 len][0x82 OpRequest]` with
+        //    no NodeID handshake so existing ingress clients work unchanged on `:9999`.
         {
             let tcp = TcpStream::connect(addr).await.unwrap();
             let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
@@ -8383,7 +8298,7 @@ pub(crate) mod tests {
             assert_eq!(resp.status, 200);
             let v: serde_json::Value = serde_json::from_slice(resp.payload).unwrap();
             assert_eq!(v["healthy"], true);
-            assert_eq!(v["mux"], "9182");
+            assert_eq!(v["mux"], "9999");
 
             // Persistent reuse: second request on the same direct stream.
             let rpc_req = crate::chain_native_zap::encode_op_request(
@@ -8417,7 +8332,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unified_9182_returns_503_op_response_when_chain_rpc_not_attached() {
+    async fn unified_9999_returns_503_op_response_when_chain_rpc_not_attached() {
         let cfg = QuasarZapServerConfig {
             node_id: "hanzod-no-chain".into(),
             ..Default::default()
@@ -8456,8 +8371,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unified_9182_multiplexes_sandbox_rpc_0x82_direct_and_correlated_over_pure_pq_mtls() {
-        let pki = generate_ephemeral_pure_pq_pki("unified-sandbox-9182");
+    async fn unified_9999_multiplexes_sandbox_rpc_0x82_direct_and_correlated_over_pure_pq_mtls() {
+        let pki = generate_ephemeral_pure_pq_pki("unified-sandbox-9999");
         let srv_tls = QuasarZapTlsConfig {
             enabled: true,
             require_client_cert: true,
@@ -8506,7 +8421,7 @@ pub(crate) mod tests {
         });
 
         let cfg = QuasarZapServerConfig {
-            node_id: "hanzod-sandbox-9182".into(),
+            node_id: "hanzod-sandbox-9999".into(),
             tls: srv_tls,
             sandbox_rpc: SandboxRpcSlot::new(Some(sb_dispatch)),
             ..Default::default()
@@ -8516,7 +8431,7 @@ pub(crate) mod tests {
         let connector = build_pure_pq_client_connector(&cli_tls).expect("pq client connector");
 
         // 1. Direct Pure-PQ mTLS 1.3 binary ZAP (`[be32 len][0x82 OpRequest]`):
-        //    matches `hanzoai/cloud` `sdk/zt.PurePQZAPTransport` on `zap+pq://hanzod.zt:9182`.
+        //    matches `hanzoai/cloud` `sdk/zt.PurePQZAPTransport` on `zap://hanzod.zt`.
         {
             let tcp = TcpStream::connect(addr).await.unwrap();
             let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
@@ -8578,7 +8493,7 @@ pub(crate) mod tests {
             assert_eq!(body["sandbox"]["id"], "sb-test-1");
         }
 
-        // 2. Correlated multiplexed mode on `:9182` also routes `/v1/sandbox/*` to SandboxRpcSlot.
+        // 2. Correlated multiplexed mode on `:9999` also routes `/v1/sandbox/*` to SandboxRpcSlot.
         {
             let tcp = TcpStream::connect(addr).await.unwrap();
             let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
@@ -8619,7 +8534,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unified_9182_returns_503_op_response_when_sandbox_rpc_not_attached() {
+    async fn unified_9999_returns_503_op_response_when_sandbox_rpc_not_attached() {
         let cfg = QuasarZapServerConfig {
             node_id: "hanzod-no-sandbox".into(),
             ..Default::default()
@@ -8732,86 +8647,71 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn dual_bind_primary_and_compat_listeners_share_single_server_state_and_watches() {
+    async fn canonical_port_is_9999_and_retired_9182_fails_closed() {
         assert_eq!(DEFAULT_QUASAR_ZAP_PORT, 9999);
-        assert_eq!(LEGACY_QUASAR_ZAP_PORT, 9182);
 
-        // Dual-bind two loopback ports feeding ONE QuasarZapServer instance.
         let cfg = QuasarZapServerConfig {
-            node_id: "hanzod-dual-9999".into(),
-            extra_listen_addrs: vec!["127.0.0.1:0".into()],
+            node_id: "hanzod-canon-9999".into(),
             ..Default::default()
         };
         let (_dir, backend, handle) = start_local_server(cfg).await;
-        assert_eq!(handle.extra_listen_addrs.len(), 1);
-        let primary_addr = handle.listen_addr;
-        let compat_addr = handle.extra_listen_addrs[0];
-        assert_ne!(primary_addr, compat_addr);
 
-        // Non-loopback plaintext on an extra/compat listener MUST fail closed.
+        // Retired ports (:9181, :9182, :2379) MUST fail closed directly in QuasarZapServer::serve.
+        for retired_addr in ["127.0.0.1:9181", "127.0.0.1:9182", "127.0.0.1:2379"] {
+            let err = QuasarZapServer::serve(
+                Arc::clone(handle.tree()),
+                retired_addr,
+                QuasarZapServerConfig {
+                    node_id: "retired-fail-closed".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{retired_addr} must fail closed"));
+            assert!(err.contains(":9999"), "err={err}");
+        }
+
+        // Non-loopback plaintext on canonical :9999 MUST fail closed.
         let bad_res = QuasarZapServer::serve(
             Arc::clone(handle.tree()),
-            "127.0.0.1:0",
+            "0.0.0.0:9999",
             QuasarZapServerConfig {
-                node_id: "dual-fail-closed".into(),
-                extra_listen_addrs: vec!["0.0.0.0:9182".into()],
+                node_id: "plaintext-fail-closed".into(),
                 ..Default::default()
             },
         )
         .await;
         assert!(
             bad_res.is_err(),
-            "non-loopback plaintext compat listener must fail closed"
+            "non-loopback plaintext listener must fail closed"
         );
 
-        let mut primary_cli = TestQuasarClient::handshake(
-            TcpStream::connect(primary_addr).await.unwrap(),
-            "primary-9999-cli",
+        let mut cli = TestQuasarClient::handshake(
+            TcpStream::connect(handle.listen_addr).await.unwrap(),
+            "canon-9999-cli",
         )
         .await;
-        let mut compat_cli = TestQuasarClient::handshake(
-            TcpStream::connect(compat_addr).await.unwrap(),
-            "compat-9182-cli",
-        )
-        .await;
-        assert_eq!(primary_cli.peer_id, "hanzod-dual-9999");
-        assert_eq!(compat_cli.peer_id, "hanzod-dual-9999");
-        assert_eq!(handle.active_connections(), 2);
-
-        // Watch subscribed on the compat listener sees commits executed on the primary listener.
-        assert!(compat_cli.subscribe_watches().await.ok);
-        assert!(primary_cli.create_session(9999, 30_000).await.ok);
+        assert_eq!(cli.peer_id, "hanzod-canon-9999");
+        assert!(cli.create_session(9999, 30_000).await.ok);
         let create_payload = serde_json::json!({
             "kind": 1,
             "session_id": 9999,
             "request": {
                 "op": OP_CREATE,
                 "xid": 1,
-                "path": "/dual-bind-shared",
+                "path": "/canon-9999",
                 "data": B64.encode(b"canonical-9999"),
             }
         })
         .to_string()
         .into_bytes();
-        let apply_resp = primary_cli.apply_batch(vec![create_payload], true).await;
+        let apply_resp = cli.apply_batch(vec![create_payload], true).await;
         assert!(apply_resp.ok);
         assert!(apply_resp.cert.is_some());
 
-        // Compat listener receives watch event and observes the exact committed value.
-        let mut saw_create = false;
-        for _ in 0..4 {
-            let ev = tokio::time::timeout(Duration::from_secs(3), compat_cli.wait_watch_event())
-                .await
-                .expect("watch event across dual-bind listeners");
-            if String::from_utf8_lossy(&ev.payload).contains("/dual-bind-shared") {
-                saw_create = true;
-                break;
-            }
-        }
-        assert!(saw_create, "compat watcher must observe primary listener commit");
-
-        let (_, read_resp) = compat_cli
-            .read_query(serde_json::json!({"op": OP_GET, "path": "/dual-bind-shared"}))
+        let (_, read_resp) = cli
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/canon-9999"}))
             .await;
         assert_eq!(read_resp.Err, ZOK);
         assert_eq!(
@@ -8819,8 +8719,7 @@ pub(crate) mod tests {
             b"canonical-9999"
         );
 
-        drop(primary_cli);
-        drop(compat_cli);
+        drop(cli);
         handle.stop().await;
         backend.stop().await;
     }

@@ -164,7 +164,7 @@ pub fn cluster_datastore_endpoints(
     }
     if let Some(peers) = ha_peers_env {
         let port = if quasar_zap_port == 0 {
-            9182
+            crate::zap_ws::ZAP_DEFAULT_PORT
         } else {
             quasar_zap_port
         };
@@ -220,7 +220,8 @@ pub fn k3s_config_with_ha_peers(
         .chain(cfg.tls_san.iter().cloned())
         .chain(from_seed(seed, "tls-san").iter().cloned());
     put("tls-san", seq(unique(san)));
-    let endpoints = cluster_datastore_endpoints(&cfg.datastore, ha_peers, 9182);
+    let endpoints =
+        cluster_datastore_endpoints(&cfg.datastore, ha_peers, crate::zap_ws::ZAP_DEFAULT_PORT);
     put("datastore-endpoint", endpoints.join(",").into());
     if token {
         put("token-file", format!("{GUEST_CONFIG}/token").into());
@@ -515,7 +516,7 @@ pub(crate) mod tests {
              - 192.0.2.242\n\
              - box\n\
              - box.local\n\
-             datastore-endpoint: zap+pq://192.0.2.19:9182,zap+pq://192.0.2.57:9182,zap+pq://192.0.2.235:9182\n\
+             datastore-endpoint: zap+pq://192.0.2.19:9999,zap+pq://192.0.2.57:9999,zap+pq://192.0.2.235:9999\n\
              token-file: /etc/hanzo/node/token\n\
              write-kubeconfig: /run/hanzo-out/kubeconfig\n\
              write-kubeconfig-mode: '0644'\n\
@@ -816,20 +817,20 @@ pub(crate) mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut cfg = config(d.path());
         // Simulate a single-node configured datastore; HA peers supply all 3 consensus nodes.
-        cfg.datastore = vec!["zap+pq://192.0.2.19:9182".into()];
+        cfg.datastore = vec!["zap+pq://192.0.2.19:9999".into()];
         let ha_peers = "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380,bad@127.0.0.1:2380";
-        let merged = cluster_datastore_endpoints(&cfg.datastore, Some(ha_peers), 9182);
+        let merged = cluster_datastore_endpoints(&cfg.datastore, Some(ha_peers), 9999);
         assert_eq!(
             merged,
             vec![
-                "zap+pq://192.0.2.19:9182",
-                "zap+pq://192.0.2.57:9182",
-                "zap+pq://192.0.2.235:9182",
+                "zap+pq://192.0.2.19:9999",
+                "zap+pq://192.0.2.57:9999",
+                "zap+pq://192.0.2.235:9999",
             ]
         );
         let rendered = k3s_config_with_ha_peers(&cfg, &Seed::new(), &Copied::default(), false, Some(ha_peers)).unwrap();
         assert!(rendered.contains(
-            "datastore-endpoint: zap+pq://192.0.2.19:9182,zap+pq://192.0.2.57:9182,zap+pq://192.0.2.235:9182\n"
+            "datastore-endpoint: zap+pq://192.0.2.19:9999,zap+pq://192.0.2.57:9999,zap+pq://192.0.2.235:9999\n"
         ));
     }
 
