@@ -410,7 +410,7 @@ pub async fn read_frame_async_bounded<R: AsyncRead + Unpin>(
     )))
 }
 
-fn parse_header(hdr: &[u8; ZAP_HEADER_SIZE]) -> io::Result<(u8, u16, usize, u32, u32)> {
+pub(super) fn parse_header(hdr: &[u8; ZAP_HEADER_SIZE]) -> io::Result<(u8, u16, usize, u32, u32)> {
     if hdr[0..4] != ZAP_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

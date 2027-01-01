@@ -428,3 +428,14 @@ async fn a_group_is_alive_while_one_member_runs() {
     assert!(!process_group_alive(group));
     leader.wait().await.unwrap();
 }
+
+/// `hanzod` runs in the realtime disk class; what it starts must not.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_detached_child_takes_the_default_disk_priority() {
+    let out = detached_tokio_cmd("ionice").output().await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "best-effort: prio 4"
+    );
+}

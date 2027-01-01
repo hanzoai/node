@@ -21,7 +21,7 @@ use crate::cluster::ClusterCore;
 use crate::dev::Dev;
 use crate::engine::Engine;
 use crate::ledger::Ledger;
-use crate::proc;
+use crate::proc::{self, Held, Name};
 use crate::table::{Fut, Reply, Subsystem};
 use crate::zap::{Request, Response};
 use host_service::HostServiceSpec;
@@ -43,8 +43,42 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::process::Child;
 use tokio::sync::Mutex;
+
+/// The two kinds of process an executor keeps, by the directory their names are written in.
+const APP: &str = "apps";
+const SERVICE: &str = "services";
+
+fn name_path(paths: &StorePaths, kind: &str, name: &str) -> PathBuf {
+    paths.logs_dir.join(kind).join(format!("{name}.json"))
+}
+
+/// What an earlier hanzod started and left running.
+fn running(paths: &StorePaths, kind: &str) -> BTreeMap<String, Held> {
+    let Ok(names) = std::fs::read_dir(paths.logs_dir.join(kind)) else {
+        return BTreeMap::new();
+    };
+    names
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_stem()?.to_str()?.to_string();
+            let held = Name::read(&path).and_then(|n| n.held());
+            if held.is_none() {
+                let _ = std::fs::remove_file(&path);
+            }
+            Some((name, held?))
+        })
+        .collect()
+}
+
+/// How a process ended, for a log line. One an earlier hanzod started has no code to read.
+fn ended(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exit status: {code}"),
+        None => "ended without an exit status".to_string(),
+    }
+}
 
 pub struct SystemExecutor {
     cluster: Arc<ClusterCore>,
@@ -52,8 +86,8 @@ pub struct SystemExecutor {
     upstream: Upstream,
     dev: Arc<Dev>,
     paths: StorePaths,
-    app_children: Mutex<BTreeMap<String, Child>>,
-    service_children: Mutex<BTreeMap<String, Child>>,
+    app_children: Mutex<BTreeMap<String, Held>>,
+    service_children: Mutex<BTreeMap<String, Held>>,
     engine_was_alive: AtomicBool,
 }
 
@@ -70,9 +104,9 @@ impl SystemExecutor {
             engine,
             upstream,
             dev,
+            app_children: Mutex::new(running(&paths, APP)),
+            service_children: Mutex::new(running(&paths, SERVICE)),
             paths,
-            app_children: Mutex::new(BTreeMap::new()),
-            service_children: Mutex::new(BTreeMap::new()),
             engine_was_alive: AtomicBool::new(false),
         })
     }
@@ -81,8 +115,10 @@ impl SystemExecutor {
     pub async fn kill_app_child(&self, slug: &str) -> bool {
         let mut children = self.app_children.lock().await;
         if let Some(child) = children.get_mut(slug) {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            proc::kill_group(child.pid());
+            while child.exited().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             true
         } else {
             false
@@ -93,8 +129,10 @@ impl SystemExecutor {
     pub async fn kill_service_child(&self, name: &str) -> bool {
         let mut children = self.service_children.lock().await;
         if let Some(child) = children.get_mut(name) {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            proc::kill_group(child.pid());
+            while child.exited().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             true
         } else {
             false
@@ -107,7 +145,7 @@ impl SystemExecutor {
             .lock()
             .await
             .get(name)
-            .and_then(|c| c.id())
+            .map(Held::pid)
     }
 
     fn service_endpoint(&self, name: &str, default_port: u16) -> Option<String> {
@@ -125,8 +163,8 @@ impl SystemExecutor {
 
     pub(crate) async fn stop_host_service(&self, name: &str) -> bool {
         let existing = self.service_children.lock().await.remove(name);
-        if let Some(mut child) = existing {
-            proc::terminate(&mut child, Duration::from_secs(5)).await;
+        if let Some(child) = existing {
+            child.end(Duration::from_secs(5)).await;
             self.append_app_log(name, &format!("stopped host service {name}"));
             true
         } else {
@@ -145,7 +183,7 @@ impl SystemExecutor {
         } else {
             let mut children = self.service_children.lock().await;
             if let Some(existing) = children.get_mut(spec.name) {
-                if matches!(existing.try_wait(), Ok(None)) {
+                if existing.exited().is_none() {
                     drop(children);
                     return Ok((
                         "running".to_string(),
@@ -178,28 +216,28 @@ impl SystemExecutor {
             Err(_) => (Stdio::null(), Stdio::null()),
         };
 
-        let mut cmd = proc::bg_tokio_cmd(bin);
+        let mut cmd = proc::detached_tokio_cmd(bin);
         cmd.args(spec.default_args)
             .envs(env_vars)
             .stdin(Stdio::null())
             .stdout(stdout_cfg)
-            .stderr(stderr_cfg)
-            .kill_on_drop(true);
-        let child = cmd.spawn()?;
-        let pid = child.id();
+            .stderr(stderr_cfg);
+        let child = Held::from(cmd.spawn()?);
+        let pid = child.pid();
+        self.keep(SERVICE, spec.name, &child)?;
         let previous = self
             .service_children
             .lock()
             .await
             .insert(spec.name.to_string(), child);
-        if let Some(mut old) = previous {
-            proc::terminate(&mut old, Duration::from_secs(5)).await;
+        if let Some(old) = previous {
+            old.end(Duration::from_secs(5)).await;
         }
 
         self.append_app_log(
             spec.name,
             &format!(
-                "started host service {} ({}, port={}, pid={pid:?}, zap=zap+pq://{quasar_zap_addr})",
+                "started host service {} ({}, port={}, pid={pid}, zap=zap+pq://{quasar_zap_addr})",
                 spec.name,
                 bin.display(),
                 spec.default_port,
@@ -209,6 +247,27 @@ impl SystemExecutor {
             "running".to_string(),
             self.service_endpoint(spec.name, spec.default_port),
         ))
+    }
+
+    /// Writes down which process `name` is, for the next hanzod.
+    fn keep(&self, kind: &str, name: &str, child: &Held) -> io::Result<()> {
+        match child.name() {
+            Some(n) => n.save(&name_path(&self.paths, kind, name)),
+            None => Ok(()),
+        }
+    }
+
+    /// hanzod is going: what it started runs on for the next one, or ends with it.
+    async fn close(&self, leave: bool) {
+        for children in [&self.app_children, &self.service_children] {
+            for (_, child) in std::mem::take(&mut *children.lock().await) {
+                if leave && child.name().is_some() {
+                    child.leave();
+                } else {
+                    child.end(Duration::from_secs(5)).await;
+                }
+            }
+        }
     }
 
     fn find_host_bin(name: &str) -> Option<PathBuf> {
@@ -354,17 +413,16 @@ impl LifecycleExecutor for SystemExecutor {
                 let mut children = self.app_children.lock().await;
                 let slugs: Vec<String> = children.keys().cloned().collect();
                 for slug in slugs {
-                    let outcome = match children.get_mut(&slug).map(|c| c.try_wait()) {
-                        Some(Ok(None)) => {
-                            let pid = children.get(&slug).and_then(|c| c.id());
+                    let outcome = match children.get_mut(&slug).map(Held::exited) {
+                        Some(None) => {
+                            let pid = children.get(&slug).map(Held::pid);
                             app_processes.insert(
                                 slug.clone(),
                                 AppProcessObs { alive: true, pid, exit_reason: None },
                             );
                             None
                         }
-                        Some(Ok(Some(status))) => Some(status.to_string()),
-                        Some(Err(e)) => Some(e.to_string()),
+                        Some(Some(code)) => Some(ended(code)),
                         None => None,
                     };
                     if let Some(reason) = outcome {
@@ -407,13 +465,12 @@ impl LifecycleExecutor for SystemExecutor {
                 let mut children = self.service_children.lock().await;
                 let names: Vec<String> = children.keys().cloned().collect();
                 for name in names {
-                    let outcome = match children.get_mut(&name).map(|c| c.try_wait()) {
-                        Some(Ok(None)) => {
+                    let outcome = match children.get_mut(&name).map(Held::exited) {
+                        Some(None) => {
                             service_processes.insert(name.clone(), true);
                             None
                         }
-                        Some(Ok(Some(status))) => Some(status.to_string()),
-                        Some(Err(e)) => Some(e.to_string()),
+                        Some(Some(code)) => Some(ended(code)),
                         None => None,
                     };
                     if let Some(reason) = outcome {
@@ -556,8 +613,8 @@ impl LifecycleExecutor for SystemExecutor {
                 let mut apps = self.app_children.lock().await;
                 std::mem::take(&mut *apps)
             };
-            for (slug, mut child) in drained {
-                proc::terminate(&mut child, Duration::from_secs(5)).await;
+            for (slug, child) in drained {
+                child.end(Duration::from_secs(5)).await;
                 self.append_app_log(&slug, "drained by runtime stop");
             }
 
@@ -565,8 +622,8 @@ impl LifecycleExecutor for SystemExecutor {
                 let mut services = self.service_children.lock().await;
                 std::mem::take(&mut *services)
             };
-            for (name, mut child) in drained_services {
-                proc::terminate(&mut child, Duration::from_secs(5)).await;
+            for (name, child) in drained_services {
+                child.end(Duration::from_secs(5)).await;
                 self.append_app_log(&name, "drained by runtime stop");
             }
 
@@ -733,8 +790,8 @@ impl LifecycleExecutor for SystemExecutor {
     ) -> Fut<'a, io::Result<AppExecOutcome>> {
         Box::pin(async move {
             if desired == "stopped" {
-                if let Some(mut child) = self.app_children.lock().await.remove(&app.slug) {
-                    proc::terminate(&mut child, Duration::from_secs(5)).await;
+                if let Some(child) = self.app_children.lock().await.remove(&app.slug) {
+                    child.end(Duration::from_secs(5)).await;
                 }
                 let _ = self
                     .kubectl_if_ready(&[
@@ -759,10 +816,10 @@ impl LifecycleExecutor for SystemExecutor {
             if let Some((bin, rest)) = app.command.split_first() {
                 let mut children = self.app_children.lock().await;
                 if let Some(existing) = children.get_mut(&app.slug) {
-                    if matches!(existing.try_wait(), Ok(None)) {
+                    if existing.exited().is_none() {
                         return Ok(AppExecOutcome {
                             actual: "running".to_string(),
-                            pid: existing.id(),
+                            pid: Some(existing.pid()),
                         });
                     }
                     children.remove(&app.slug);
@@ -782,27 +839,27 @@ impl LifecycleExecutor for SystemExecutor {
                     Err(_) => (Stdio::null(), Stdio::null()),
                 };
 
-                let mut cmd = proc::bg_tokio_cmd(bin);
+                let mut cmd = proc::detached_tokio_cmd(bin);
                 cmd.args(rest)
                     .stdin(Stdio::null())
                     .stdout(stdout_cfg)
-                    .stderr(stderr_cfg)
-                    .kill_on_drop(true);
+                    .stderr(stderr_cfg);
                 if Path::new(&app.project_dir).is_dir() {
                     cmd.current_dir(&app.project_dir);
                 }
-                let child = cmd.spawn()?;
-                let pid = child.id();
+                let child = Held::from(cmd.spawn()?);
+                let pid = child.pid();
+                self.keep(APP, &app.slug, &child)?;
                 children.insert(app.slug.clone(), child);
                 drop(children);
 
                 self.append_app_log(
                     &app.slug,
-                    &format!("started managed child {} (pid={pid:?})", bin),
+                    &format!("started managed child {} (pid={pid})", bin),
                 );
                 return Ok(AppExecOutcome {
                     actual: "running".to_string(),
-                    pid,
+                    pid: Some(pid),
                 });
             }
 
@@ -904,6 +961,7 @@ impl Drop for SupervisorGuard {
 
 pub struct Lifecycle {
     pub reconciler: Arc<Reconciler>,
+    executor: Option<Arc<SystemExecutor>>,
 }
 
 impl Lifecycle {
@@ -918,7 +976,15 @@ impl Lifecycle {
         let executor = SystemExecutor::new(cluster, engine, upstream, dev, store_paths.clone());
         let store = StateStore::new(store_paths);
         Self {
-            reconciler: Arc::new(Reconciler::new(store, executor, ledger)),
+            reconciler: Arc::new(Reconciler::new(store, executor.clone(), ledger)),
+            executor: Some(executor),
+        }
+    }
+
+    /// hanzod is going: its host services and applications run on when `leave`, else end.
+    pub async fn close(&self, leave: bool) {
+        if let Some(executor) = &self.executor {
+            executor.close(leave).await;
         }
     }
 
@@ -938,7 +1004,7 @@ impl Lifecycle {
 
     #[cfg(test)]
     pub fn with_reconciler(reconciler: Arc<Reconciler>) -> Self {
-        Self { reconciler }
+        Self { reconciler, executor: None }
     }
 
     async fn handle(&self, who: &str, req: Request) -> Response {

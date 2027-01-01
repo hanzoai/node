@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 
+pub mod held;
+pub use held::{Held, Name, Tail};
 #[cfg(unix)]
 mod live;
 #[cfg(unix)]
-pub use live::{process_alive, process_group_alive};
+pub use live::{process_alive, process_group_alive, process_start};
 #[allow(dead_code)]
 mod nofile;
 #[cfg(unix)]
@@ -283,10 +285,18 @@ pub fn bg_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     cmd
 }
 
+#[cfg(target_os = "linux")]
+const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+/// Best effort, level 4 of 0..=7 (`ioprio_set(2)`).
+#[cfg(target_os = "linux")]
+const IOPRIO_DEFAULT: libc::c_int = (2 << 13) | 4;
+
 /// Build a detached `tokio::process::Command` that outlives `hanzod` restarts and
 /// binary upgrades: starts its own Unix session/process group (`setsid`) and
 /// explicitly clears Linux `PR_SET_PDEATHSIG` to `0` so parent exit never sends
-/// `SIGTERM` or `SIGHUP` to a running `k3s-node` VM.
+/// `SIGTERM` or `SIGHUP` to a running `k3s-node` VM. On Linux it takes the default
+/// disk priority: `hanzod` runs in the realtime class so that consensus writes go
+/// first, and a child that inherited the class would compete with them.
 pub fn detached_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command {
     #[allow(unused_mut)]
     let mut cmd = tokio::process::Command::new(program);
@@ -304,6 +314,9 @@ pub fn detached_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::prctl(libc::PR_SET_PDEATHSIG, 0);
+                    // Lowering the class needs no privilege.
+                    let _ =
+                        libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_DEFAULT);
                 }
                 Ok(())
             });
@@ -473,6 +486,45 @@ pub async fn terminate_process_group(child: &mut Child, pgid: Option<u32>, grace
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
+}
+
+/// Asks the group of a process that is not our child to end, and kills it after `grace`.
+pub async fn end_group(pgid: u32, grace: Duration) {
+    #[cfg(unix)]
+    {
+        let extra = collect_descendant_pids(pgid);
+        for (signal, wait) in [(libc::SIGTERM, grace), (libc::SIGKILL, Duration::from_millis(500))] {
+            signal_group_and_descendants(pgid, &extra, signal);
+            let end = tokio::time::Instant::now() + wait;
+            while any_target_alive(pgid, &extra) && tokio::time::Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if !any_target_alive(pgid, &extra) {
+                return;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (pgid, grace);
+}
+
+/// Kills the group of a process that is not our child.
+pub fn kill_group(pgid: u32) {
+    #[cfg(unix)]
+    signal_group_and_descendants(pgid, &[], libc::SIGKILL);
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// No process but our own child is known here.
+#[cfg(not(unix))]
+pub fn process_alive(_: u32) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub fn process_start(_: u32) -> Option<u64> {
+    None
 }
 
 /// SIGTERM the process group (and child PID), then SIGKILL the process group after `grace`.

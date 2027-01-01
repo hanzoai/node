@@ -71,6 +71,15 @@ pub struct Position {
     pub logical_lag_bytes: Option<u64>,
 }
 
+impl Position {
+    /// Subscriber receive offsets provide no evidence of physical WAL replay.
+    pub(super) fn physical_on(&self, arch: &str) -> bool {
+        self.replication_mode == Some(super::hooks::ReplicationMode::Physical)
+            && self.logical_lag_bytes.is_none()
+            && super::hooks::ensure_same_arch_for_physical(self.arch.as_deref(), arch).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookError {
     /// The engine holds a higher fenced epoch than the call carries.
@@ -392,6 +401,9 @@ pub struct PositionRecord {
     /// `None` is unknown, never "re-seeded".
     #[serde(default)]
     pub reseeded: Option<bool>,
+    /// Present only for a verified physical SQL position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_arch: Option<String>,
     pub updated_at: String,
 }
 
@@ -550,6 +562,7 @@ mod tests {
                 fenced_epoch: LEASE_EPOCH,
                 ready,
                 reseeded: Some(true),
+                physical_arch: None,
                 updated_at: String::new(),
             },
             true,
