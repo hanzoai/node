@@ -13,7 +13,7 @@ use super::state::canonical_service_name;
 use std::path::{Path, PathBuf};
 
 /// Default loopback address of `hanzod`'s shared Pure-PQ Quasar HA binary ZAP listener.
-pub const DEFAULT_QUASAR_ZAP_ADDR: &str = "127.0.0.1:9182";
+pub const DEFAULT_QUASAR_ZAP_ADDR: &str = "127.0.0.1:9999";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostServiceSpec {
@@ -160,6 +160,12 @@ pub fn resolve_quasar_zap_addr() -> String {
             if trimmed.is_empty() {
                 continue;
             }
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes" | "default"
+            ) {
+                return DEFAULT_QUASAR_ZAP_ADDR.to_string();
+            }
             let bare = strip_zap_addr(trimmed);
             if bare.is_empty() {
                 continue;
@@ -172,6 +178,9 @@ pub fn resolve_quasar_zap_addr() -> String {
             }
             if let Some(port) = bare.strip_prefix(':') {
                 return format!("127.0.0.1:{port}");
+            }
+            if bare == "0.0.0.0" || bare == "[::]" || bare == "127.0.0.1" {
+                return DEFAULT_QUASAR_ZAP_ADDR.to_string();
             }
             return bare;
         }
@@ -321,11 +330,11 @@ mod tests {
 
             assert_eq!(
                 env_map.get("HA_ENDPOINTS").map(String::as_str),
-                Some("zap+pq://127.0.0.1:9182")
+                Some("zap+pq://127.0.0.1:9999")
             );
             assert_eq!(
                 env_map.get("HA_QUASAR_ZAP_ADDR").map(String::as_str),
-                Some("127.0.0.1:9182")
+                Some("127.0.0.1:9999")
             );
             assert_eq!(
                 env_map.get("HA_QUASAR_TLS_DIR").map(String::as_str),
@@ -333,7 +342,7 @@ mod tests {
             );
             assert_eq!(
                 env_map.get("HANZO_ZAP_ADDR").map(String::as_str),
-                Some("127.0.0.1:9182")
+                Some("127.0.0.1:9999")
             );
             assert_eq!(
                 env_map.get("HANZO_SERVICE").map(String::as_str),

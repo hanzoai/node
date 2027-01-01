@@ -88,6 +88,12 @@ pub const ZAP_DEFAULT_MAX_OUTBOUND_FRAMES: usize = 16_384;
 /// Default Hanzo Network chain ID (`hanzo.network`).
 pub const HANZO_NETWORK_CHAIN_ID: u32 = 36963;
 
+/// Canonical primary TCP port for Pure-PQ ZAP Quasar (`:9999`, matching `ZAP_DEFAULT_PORT`).
+pub const DEFAULT_QUASAR_ZAP_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
+
+/// Legacy transition TCP port (`:9182`) dual-bound alongside `:9999` during rolling upgrades.
+pub const LEGACY_QUASAR_ZAP_PORT: u16 = 9182;
+
 /// Default local Unix Domain Socket path for co-located Quasar ZAP clients
 /// (`HANZO_QUASAR_UDS_PATH`). Bound automatically when its parent directory
 /// (`/run/hanzo`) already exists and is writable by the current effective user.
@@ -2075,8 +2081,12 @@ pub struct QuasarZapServerConfig {
     pub unified_storage: Option<Arc<crate::ha::unified_storage::UnifiedStorageService>>,
     /// Optional local Unix Domain Socket listener path (e.g. `/run/hanzo/quasar.zap.sock`)
     /// dispatching same-UID co-located ZAP clients straight into `serve_connection`
-    /// while keeping `:9182` Pure-PQ mTLS intact for cross-node `.zt` traffic.
+    /// while keeping `:9999` (and optional compat `:9182`) Pure-PQ mTLS intact for cross-node `.zt` traffic.
     pub uds_path: Option<PathBuf>,
+    /// Optional additional TCP listen addresses (e.g. legacy transition `0.0.0.0:9182` alongside
+    /// canonical `0.0.0.0:9999`) that feed this exact same `QuasarZapServer` instance (shared
+    /// `QuasarTree`, `QuasarChainTracker`, TLS acceptor, watches, and connection pool).
+    pub extra_listen_addrs: Vec<String>,
 }
 
 impl Default for QuasarZapServerConfig {
@@ -2100,6 +2110,7 @@ impl Default for QuasarZapServerConfig {
             embedded_kv: None,
             unified_storage: None,
             uds_path: None,
+            extra_listen_addrs: Vec::new(),
         }
     }
 }
@@ -2250,6 +2261,7 @@ async fn bind_quasar_uds_listener(
 
 pub struct QuasarZapServerHandle {
     pub listen_addr: SocketAddr,
+    pub extra_listen_addrs: Vec<SocketAddr>,
     pub uds_path: Option<PathBuf>,
     pub tls_enabled: bool,
     pub chain_id: u32,
@@ -2265,6 +2277,7 @@ pub struct QuasarZapServerHandle {
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     accept_task: JoinHandle<()>,
+    extra_accept_tasks: Vec<JoinHandle<()>>,
     #[cfg(unix)]
     uds_accept_task: Option<JoinHandle<()>>,
     #[cfg(unix)]
@@ -2325,6 +2338,9 @@ impl QuasarZapServerHandle {
         self.shutdown.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         self.accept_task.abort();
+        for h in &self.extra_accept_tasks {
+            h.abort();
+        }
         #[cfg(unix)]
         if let Some(ref h) = self.uds_accept_task {
             h.abort();
@@ -2333,6 +2349,9 @@ impl QuasarZapServerHandle {
         self.watch_bridge_task.abort();
         self.kv_sweeper_task.abort();
         let _ = self.accept_task.await;
+        for h in self.extra_accept_tasks {
+            let _ = h.await;
+        }
         #[cfg(unix)]
         if let Some(h) = self.uds_accept_task {
             let _ = h.await;
@@ -2341,6 +2360,26 @@ impl QuasarZapServerHandle {
         let _ = self.watch_bridge_task.await;
         let _ = self.kv_sweeper_task.await;
     }
+}
+
+fn bind_quasar_tcp_listener(sock_addr: SocketAddr) -> Result<(TcpListener, SocketAddr), String> {
+    let socket = if sock_addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .map_err(|e| format!("quasar-zap: socket: {e}"))?;
+    let _ = socket.set_reuseaddr(true);
+    socket
+        .bind(sock_addr)
+        .map_err(|e| format!("quasar-zap: bind {sock_addr}: {e}"))?;
+    let listener = socket
+        .listen(256)
+        .map_err(|e| format!("quasar-zap: listen {sock_addr}: {e}"))?;
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| format!("quasar-zap: local_addr: {e}"))?;
+    Ok((listener, bound_addr))
 }
 
 /// Native Pure-PQ ZAP Quasar server embedded directly in `hanzod`.
@@ -2361,12 +2400,26 @@ impl QuasarZapServer {
             .parse()
             .map_err(|e| format!("quasar-zap: invalid listen addr {listen_addr:?}: {e}"))?;
 
+        let mut extra_sock_addrs: Vec<SocketAddr> =
+            Vec::with_capacity(cfg.extra_listen_addrs.len());
+        for raw in &cfg.extra_listen_addrs {
+            let sa: SocketAddr = raw
+                .parse()
+                .map_err(|e| format!("quasar-zap: invalid extra listen addr {raw:?}: {e}"))?;
+            if sa.port() != 0 && (sa == sock_addr || extra_sock_addrs.contains(&sa)) {
+                continue;
+            }
+            extra_sock_addrs.push(sa);
+        }
+
         let tls_enabled = cfg.tls.is_enabled();
-        if !sock_addr.ip().is_loopback() && (!tls_enabled || !cfg.tls.require_client_cert) {
-            return Err(format!(
-                "quasar-zap: refusing plaintext or unauthenticated listener on non-loopback {sock_addr}; \
-                 Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
-            ));
+        for sa in std::iter::once(sock_addr).chain(extra_sock_addrs.iter().copied()) {
+            if !sa.ip().is_loopback() && (!tls_enabled || !cfg.tls.require_client_cert) {
+                return Err(format!(
+                    "quasar-zap: refusing plaintext or unauthenticated listener on non-loopback {sa}; \
+                     Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65/87) is mandatory"
+                ));
+            }
         }
         let tls_acceptor = if tls_enabled {
             Some(build_pure_pq_server_acceptor(&cfg.tls)?)
@@ -2388,22 +2441,14 @@ impl QuasarZapServer {
             .map(QuasarValidatorSigner::mldsa_public_key_hex)
             .unwrap_or_default();
 
-        let socket = if sock_addr.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
+        let (listener, bound_addr) = bind_quasar_tcp_listener(sock_addr)?;
+        let mut extra_listeners: Vec<TcpListener> = Vec::with_capacity(extra_sock_addrs.len());
+        let mut bound_extra_addrs: Vec<SocketAddr> = Vec::with_capacity(extra_sock_addrs.len());
+        for sa in extra_sock_addrs {
+            let (extra_listener, extra_bound) = bind_quasar_tcp_listener(sa)?;
+            extra_listeners.push(extra_listener);
+            bound_extra_addrs.push(extra_bound);
         }
-        .map_err(|e| format!("quasar-zap: socket: {e}"))?;
-        let _ = socket.set_reuseaddr(true);
-        socket
-            .bind(sock_addr)
-            .map_err(|e| format!("quasar-zap: bind {sock_addr}: {e}"))?;
-        let listener = socket
-            .listen(256)
-            .map_err(|e| format!("quasar-zap: listen {sock_addr}: {e}"))?;
-        let bound_addr = listener
-            .local_addr()
-            .map_err(|e| format!("quasar-zap: local_addr: {e}"))?;
 
         #[cfg(not(unix))]
         if cfg.uds_path.is_some() {
@@ -2442,9 +2487,14 @@ impl QuasarZapServer {
                 if cfg.sandbox_rpc.is_attached() {
                     svcs.push("sandbox".to_string());
                 }
+                let mut rns_endpoints = Vec::with_capacity(1 + bound_extra_addrs.len());
+                rns_endpoints.push(format!("zap+pq://{bound_addr}"));
+                for &extra_addr in &bound_extra_addrs {
+                    rns_endpoints.push(format!("zap+pq://{extra_addr}"));
+                }
                 rns_router.set(Arc::new(crate::mesh_rns::RnsRouter::new(
                     id,
-                    vec![format!("zap+pq://{bound_addr}")],
+                    rns_endpoints,
                     svcs,
                 )));
             }
@@ -2682,6 +2732,54 @@ impl QuasarZapServer {
             None => (None, None),
         };
 
+        let mut extra_accept_tasks = Vec::with_capacity(extra_listeners.len());
+        for extra_listener in extra_listeners {
+            let ex_tls_acceptor = tls_acceptor.clone();
+            let ex_tls_cfg = tls_cfg.clone();
+            let ex_node_id = server_node_id.clone();
+            let ex_adapter = Arc::clone(&accept_adapter);
+            let ex_chain = Arc::clone(&accept_chain);
+            let ex_subs = Arc::clone(&accept_subs);
+            let ex_emitted = Arc::clone(&accept_emitted);
+            let ex_gate = Arc::clone(&apply_gate);
+            let ex_chain_rpc = chain_rpc.clone();
+            let ex_sandbox_rpc = sandbox_rpc.clone();
+            let ex_rns = accept_rns.clone();
+            let ex_kv = Arc::clone(&accept_kv);
+            let ex_embedded_kv = Arc::clone(&accept_embedded_kv);
+            let ex_unified_storage = Arc::clone(&accept_unified_storage);
+            let ex_conns = Arc::clone(&accept_conns);
+            let ex_next_id = Arc::clone(&next_conn_id);
+            let ex_shutdown = Arc::clone(&accept_shutdown);
+            let ex_notify = Arc::clone(&accept_notify);
+            extra_accept_tasks.push(tokio::spawn(async move {
+                accept_loop(
+                    extra_listener,
+                    ex_tls_acceptor,
+                    ex_tls_cfg,
+                    ex_node_id,
+                    ex_adapter,
+                    ex_chain,
+                    ex_subs,
+                    ex_emitted,
+                    ex_gate,
+                    ex_chain_rpc,
+                    ex_sandbox_rpc,
+                    ex_rns,
+                    ex_kv,
+                    ex_embedded_kv,
+                    ex_unified_storage,
+                    ex_conns,
+                    ex_next_id,
+                    max_conns,
+                    conn_limits,
+                    ex_shutdown,
+                    ex_notify,
+                )
+                .await;
+            }));
+        }
+
         let accept_task = tokio::spawn(async move {
             accept_loop(
                 listener,
@@ -2711,6 +2809,7 @@ impl QuasarZapServer {
 
         Ok(QuasarZapServerHandle {
             listen_addr: bound_addr,
+            extra_listen_addrs: bound_extra_addrs,
             uds_path: cfg.uds_path,
             tls_enabled,
             chain_id: cfg.chain_id,
@@ -2726,6 +2825,7 @@ impl QuasarZapServer {
             shutdown,
             shutdown_notify,
             accept_task,
+            extra_accept_tasks,
             #[cfg(unix)]
             uds_accept_task,
             #[cfg(unix)]
@@ -8628,6 +8728,100 @@ pub(crate) mod tests {
             !uds_path.exists(),
             "stopping QuasarZapServerHandle must unlink its owned UDS socket"
         );
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dual_bind_primary_and_compat_listeners_share_single_server_state_and_watches() {
+        assert_eq!(DEFAULT_QUASAR_ZAP_PORT, 9999);
+        assert_eq!(LEGACY_QUASAR_ZAP_PORT, 9182);
+
+        // Dual-bind two loopback ports feeding ONE QuasarZapServer instance.
+        let cfg = QuasarZapServerConfig {
+            node_id: "hanzod-dual-9999".into(),
+            extra_listen_addrs: vec!["127.0.0.1:0".into()],
+            ..Default::default()
+        };
+        let (_dir, backend, handle) = start_local_server(cfg).await;
+        assert_eq!(handle.extra_listen_addrs.len(), 1);
+        let primary_addr = handle.listen_addr;
+        let compat_addr = handle.extra_listen_addrs[0];
+        assert_ne!(primary_addr, compat_addr);
+
+        // Non-loopback plaintext on an extra/compat listener MUST fail closed.
+        let bad_res = QuasarZapServer::serve(
+            Arc::clone(handle.tree()),
+            "127.0.0.1:0",
+            QuasarZapServerConfig {
+                node_id: "dual-fail-closed".into(),
+                extra_listen_addrs: vec!["0.0.0.0:9182".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            bad_res.is_err(),
+            "non-loopback plaintext compat listener must fail closed"
+        );
+
+        let mut primary_cli = TestQuasarClient::handshake(
+            TcpStream::connect(primary_addr).await.unwrap(),
+            "primary-9999-cli",
+        )
+        .await;
+        let mut compat_cli = TestQuasarClient::handshake(
+            TcpStream::connect(compat_addr).await.unwrap(),
+            "compat-9182-cli",
+        )
+        .await;
+        assert_eq!(primary_cli.peer_id, "hanzod-dual-9999");
+        assert_eq!(compat_cli.peer_id, "hanzod-dual-9999");
+        assert_eq!(handle.active_connections(), 2);
+
+        // Watch subscribed on the compat listener sees commits executed on the primary listener.
+        assert!(compat_cli.subscribe_watches().await.ok);
+        assert!(primary_cli.create_session(9999, 30_000).await.ok);
+        let create_payload = serde_json::json!({
+            "kind": 1,
+            "session_id": 9999,
+            "request": {
+                "op": OP_CREATE,
+                "xid": 1,
+                "path": "/dual-bind-shared",
+                "data": B64.encode(b"canonical-9999"),
+            }
+        })
+        .to_string()
+        .into_bytes();
+        let apply_resp = primary_cli.apply_batch(vec![create_payload], true).await;
+        assert!(apply_resp.ok);
+        assert!(apply_resp.cert.is_some());
+
+        // Compat listener receives watch event and observes the exact committed value.
+        let mut saw_create = false;
+        for _ in 0..4 {
+            let ev = tokio::time::timeout(Duration::from_secs(3), compat_cli.wait_watch_event())
+                .await
+                .expect("watch event across dual-bind listeners");
+            if String::from_utf8_lossy(&ev.payload).contains("/dual-bind-shared") {
+                saw_create = true;
+                break;
+            }
+        }
+        assert!(saw_create, "compat watcher must observe primary listener commit");
+
+        let (_, read_resp) = compat_cli
+            .read_query(serde_json::json!({"op": OP_GET, "path": "/dual-bind-shared"}))
+            .await;
+        assert_eq!(read_resp.Err, ZOK);
+        assert_eq!(
+            B64.decode(read_resp.Data.unwrap()).unwrap(),
+            b"canonical-9999"
+        );
+
+        drop(primary_cli);
+        drop(compat_cli);
+        handle.stop().await;
         backend.stop().await;
     }
 }

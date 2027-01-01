@@ -3,7 +3,8 @@
 
 //! `/v1/ha`: Pure native Rust Hanzo HA Quasar+ZAP consensus subsystem with
 //! pluggable `StorageBackend` trait (`quasar` default, `base` reserved) and
-//! Pure-PQ binary Quasar ZAP (`:9182`). Zero Go FFI, zero etcd/kine gRPC.
+//! Pure-PQ binary Quasar ZAP (canonical `:9999`, optional transition compat `:9182`).
+//! Zero Go FFI, zero etcd/kine gRPC.
 
 #[cfg(test)]
 mod bft_tests;
@@ -49,7 +50,8 @@ use crate::ha::lease_tls::{LeaseTlsConfig, LeaseTlsServer, LeaseTlsServerHandle}
 use crate::ha::quasar_zap::{
     resolve_quasar_zap_uds_path, ChainRpcSlot, QuasarZapServer, QuasarZapServerConfig,
     QuasarZapServerHandle, QuasarZapTlsConfig, RnsRouterSlot, SandboxRpcSlot,
-    CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, HANZO_NETWORK_CHAIN_ID,
+    CANONICAL_PQ_CRYPTO_SUITE, CANONICAL_PQ_KEM, CANONICAL_PQ_SIG, DEFAULT_QUASAR_ZAP_PORT,
+    HANZO_NETWORK_CHAIN_ID, LEGACY_QUASAR_ZAP_PORT,
 };
 use crate::ha::state_ledger::{now_timestamp_ms, StateLedger, StateLedgerAnchor, StateLedgerEntry};
 use crate::ha::unified_storage::{
@@ -88,13 +90,17 @@ pub struct HaConfig {
     pub node_id: String,
     pub listen_addr: String,
     pub metrics_addr: String,
-    /// Optional native Pure-PQ ZAP Quasar coordination listener (`0x39`–`0x3D`, default port 9182)
+    /// Optional primary Pure-PQ ZAP Quasar coordination listener (`0x39`–`0x3D`, canonical port 9999)
     /// directly serving Hanzo Datastore `Coordination::QuasarClient` over `hanzod`'s shared Quasar
     /// consensus backend.
     pub quasar_zap_listen: Option<String>,
+    /// Optional secondary transition Pure-PQ ZAP listener (default legacy `:9182` alongside `:9999`
+    /// unless `HANZO_HA_QUASAR_ZAP_COMPAT_PORT=off`) feeding the exact same `QuasarZapServer`
+    /// instance for zero-downtime rolling upgrades across live nodes.
+    pub quasar_zap_compat_listen: Option<String>,
     /// Optional local Unix Domain Socket path (`HANZO_QUASAR_UDS_PATH`, default
     /// `/run/hanzo/quasar.zap.sock` when parent dir is writable) serving co-located
-    /// same-UID ZAP clients alongside `:9182` Pure-PQ mTLS.
+    /// same-UID ZAP clients alongside `:9999` Pure-PQ mTLS.
     pub quasar_zap_uds_path: Option<PathBuf>,
     /// Fail-closed Pure-PQ mTLS 1.3 (`MLKEM1024` + FIPS 204 `ML-DSA-65`) config for Quasar ZAP.
     pub quasar_zap_tls: QuasarZapTlsConfig,
@@ -151,7 +157,7 @@ enum RetiredReason {
 fn retired_setting(key: &str) -> Option<RetiredReason> {
     const NO_SUCCESSOR: &str = "remove it: hanzoai/ingress quasarHA owns HA listeners";
     const PATRONI_RETIRED: &str = "remove Patroni: hanzod + hanzoai/ha Quasar consensus owns SQL HA";
-    const KEEPER_RETIRED: &str = "remove legacy ZooKeeper/Keeper (:9181 Jute): hanzod serves native Pure-PQ ZAP Quasar on :9182 (HANZO_HA_QUASAR_ZAP_*)";
+    const KEEPER_RETIRED: &str = "remove legacy ZooKeeper/Keeper (:9181 Jute): hanzod serves native Pure-PQ ZAP Quasar on :9999 (compat :9182; HANZO_HA_QUASAR_ZAP_*)";
     match key {
         "HANZO_HA_KEEPER_LISTEN" | "HANZO_KEEPER_LISTEN" => Some(RetiredReason::Rename(
             "HANZO_HA_QUASAR_ZAP_LISTEN".into(),
@@ -218,6 +224,88 @@ fn retired_settings_error<'a>(
     ))
 }
 
+fn normalize_quasar_zap_listen(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "1" | "true" | "on" | "yes" | "default"
+    ) {
+        return format!("0.0.0.0:{DEFAULT_QUASAR_ZAP_PORT}");
+    }
+    let tail = crate::zap_ws::strip_zap_scheme(trimmed).unwrap_or(trimmed);
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.starts_with(':') {
+        return format!("0.0.0.0{authority}");
+    }
+    if authority.parse::<SocketAddr>().is_ok() {
+        return authority.to_string();
+    }
+    let ip_str = authority
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(authority);
+    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+        return SocketAddr::new(ip, DEFAULT_QUASAR_ZAP_PORT).to_string();
+    }
+    authority.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatPortSetting {
+    Auto,
+    Disabled,
+    DefaultLegacy,
+    Port(u16),
+    Addr(SocketAddr),
+}
+
+fn reject_forbidden_compat_port(port: u16) -> Result<(), String> {
+    if port == 9181 {
+        return Err(
+            "HANZO_HA_QUASAR_ZAP_COMPAT_PORT must not bind legacy Keeper port :9181".into(),
+        );
+    }
+    if port == 2379 {
+        return Err(
+            "HANZO_HA_QUASAR_ZAP_COMPAT_PORT must not bind retired etcd/kine port :2379".into(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_quasar_zap_compat_port(raw: Option<&str>) -> Result<CompatPortSetting, String> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(CompatPortSetting::Auto);
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" | "none" => return Ok(CompatPortSetting::Disabled),
+        "1" | "true" | "on" | "yes" | "default" => return Ok(CompatPortSetting::DefaultLegacy),
+        _ => {}
+    }
+    if let Ok(port) = v.parse::<u16>() {
+        reject_forbidden_compat_port(port)?;
+        return Ok(CompatPortSetting::Port(port));
+    }
+    let tail = crate::zap_ws::strip_zap_scheme(v).unwrap_or(v);
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if let Some(p_str) = authority.strip_prefix(':') {
+        if let Ok(port) = p_str.parse::<u16>() {
+            if port == 0 {
+                return Ok(CompatPortSetting::Disabled);
+            }
+            reject_forbidden_compat_port(port)?;
+            return Ok(CompatPortSetting::Port(port));
+        }
+    }
+    if let Ok(sa) = authority.parse::<SocketAddr>() {
+        reject_forbidden_compat_port(sa.port())?;
+        return Ok(CompatPortSetting::Addr(sa));
+    }
+    Err(format!(
+        "invalid HANZO_HA_QUASAR_ZAP_COMPAT_PORT={v:?}: expected off, port number, or host:port"
+    ))
+}
+
 impl HaConfig {
     pub fn load() -> Self {
         let raw = std::fs::read(paths::data().join("hanzod.json"))
@@ -259,6 +347,7 @@ impl HaConfig {
                 "adapter": cfg.adapter,
                 "bootstrap_zap_socket": cfg.bootstrap_zap_socket,
                 "quasar_zap_listen": cfg.quasar_zap_listen,
+                "quasar_zap_compat_listen": cfg.quasar_zap_compat_listen,
                 "quasar_zap_uds_path": cfg.quasar_zap_uds_path,
                 "embedded_kv_addr": cfg.embedded_kv_addr,
                 "zapdb_endpoint": cfg.zapdb_endpoint,
@@ -443,23 +532,98 @@ impl HaConfig {
 
         let mut ha_config_errors: Vec<String> = Vec::new();
 
-        let quasar_zap_listen = str_opt(
+        let compat_raw = str_opt(
+            &[
+                "HANZO_HA_QUASAR_ZAP_COMPAT_PORT",
+                "HANZO_QUASAR_ZAP_COMPAT_PORT",
+            ],
+            "quasar_zap_compat_port",
+        );
+        let compat_setting = match parse_quasar_zap_compat_port(compat_raw.as_deref()) {
+            Ok(s) => s,
+            Err(e) => {
+                ha_config_errors.push(e);
+                CompatPortSetting::Disabled
+            }
+        };
+
+        let raw_quasar_zap_listen = str_opt(
             &["HANZO_HA_QUASAR_ZAP_LISTEN", "HANZO_QUASAR_ZAP_LISTEN"],
             "quasar_zap_listen",
         )
-        .filter(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "none"));
-        if let Some(ref addr) = quasar_zap_listen {
-            let is_legacy_9181 = addr
-                .parse::<SocketAddr>()
-                .map(|sa| sa.port() == 9181)
-                .unwrap_or_else(|_| addr.ends_with(":9181"));
-            if is_legacy_9181 {
-                ha_config_errors.push(
-                    "quasar_zap_listen must not bind legacy port :9181; use Pure-PQ Quasar ZAP port :9182"
-                        .into(),
-                );
+        .filter(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "none"
+            )
+        })
+        .map(|v| normalize_quasar_zap_listen(&v));
+
+        let (quasar_zap_listen, quasar_zap_compat_listen) = match raw_quasar_zap_listen {
+            None => (None, None),
+            Some(addr) => {
+                let parsed_sa = addr.parse::<SocketAddr>().ok();
+                let is_legacy_9181 = parsed_sa
+                    .map(|sa| sa.port() == 9181)
+                    .unwrap_or_else(|| addr.ends_with(":9181"));
+                let is_retired_2379 = parsed_sa
+                    .map(|sa| sa.port() == 2379)
+                    .unwrap_or_else(|| addr.ends_with(":2379"));
+                if is_legacy_9181 {
+                    ha_config_errors.push(
+                        "quasar_zap_listen must not bind legacy port :9181; use Pure-PQ Quasar ZAP port :9999 (compat :9182)"
+                            .into(),
+                    );
+                }
+                if is_retired_2379 {
+                    ha_config_errors.push(
+                        "quasar_zap_listen must not bind retired etcd/kine port :2379; use Pure-PQ Quasar ZAP port :9999 (compat :9182)"
+                            .into(),
+                    );
+                }
+                if let Some(sa) = parsed_sa {
+                    match (sa.port(), compat_setting) {
+                        (
+                            DEFAULT_QUASAR_ZAP_PORT,
+                            CompatPortSetting::Auto | CompatPortSetting::DefaultLegacy,
+                        ) => (
+                            Some(sa.to_string()),
+                            Some(SocketAddr::new(sa.ip(), LEGACY_QUASAR_ZAP_PORT).to_string()),
+                        ),
+                        (
+                            LEGACY_QUASAR_ZAP_PORT,
+                            CompatPortSetting::Auto
+                            | CompatPortSetting::DefaultLegacy
+                            | CompatPortSetting::Port(LEGACY_QUASAR_ZAP_PORT)
+                            | CompatPortSetting::Port(DEFAULT_QUASAR_ZAP_PORT),
+                        ) => (
+                            Some(SocketAddr::new(sa.ip(), DEFAULT_QUASAR_ZAP_PORT).to_string()),
+                            Some(SocketAddr::new(sa.ip(), LEGACY_QUASAR_ZAP_PORT).to_string()),
+                        ),
+                        (_, CompatPortSetting::Disabled) | (_, CompatPortSetting::Auto) => {
+                            (Some(sa.to_string()), None)
+                        }
+                        (_, CompatPortSetting::DefaultLegacy) => {
+                            let compat = SocketAddr::new(sa.ip(), LEGACY_QUASAR_ZAP_PORT);
+                            let compat_opt = (compat != sa).then(|| compat.to_string());
+                            (Some(sa.to_string()), compat_opt)
+                        }
+                        (_, CompatPortSetting::Port(port)) => {
+                            let compat = SocketAddr::new(sa.ip(), port);
+                            let compat_opt = (compat != sa).then(|| compat.to_string());
+                            (Some(sa.to_string()), compat_opt)
+                        }
+                        (_, CompatPortSetting::Addr(compat)) => {
+                            let compat_opt =
+                                (compat.port() == 0 || compat != sa).then(|| compat.to_string());
+                            (Some(sa.to_string()), compat_opt)
+                        }
+                    }
+                } else {
+                    (Some(addr), None)
+                }
             }
-        }
+        };
         let quasar_zap_uds_raw = str_opt(
             &[
                 "HANZO_QUASAR_UDS_PATH",
@@ -798,7 +962,7 @@ impl HaConfig {
         }
         if matches!(adapter.to_ascii_lowercase().as_str(), "kine" | "etcd") {
             ha_config_errors.push(format!(
-                "HANZO_HA_ADAPTER={adapter} is retired: etcd/kine (:2379 gRPC) has been removed; use native Pure-PQ Quasar ZAP (:9182, HANZO_HA_ADAPTER=zap-only)"
+                "HANZO_HA_ADAPTER={adapter} is retired: etcd/kine (:2379 gRPC) has been removed; use native Pure-PQ Quasar ZAP (:9999, compat :9182, HANZO_HA_ADAPTER=zap-only)"
             ));
         } else if !matches!(adapter.as_str(), "zap-only" | "native") {
             ha_config_errors.push(format!(
@@ -844,6 +1008,7 @@ impl HaConfig {
             listen_addr,
             metrics_addr,
             quasar_zap_listen,
+            quasar_zap_compat_listen,
             quasar_zap_uds_path,
             quasar_zap_tls,
             quasar_zap_cluster_seed,
@@ -960,6 +1125,7 @@ struct RunningHa {
 
 struct QuasarZapRef {
     listen_addr: SocketAddr,
+    compat_listen_addrs: Vec<SocketAddr>,
     uds_path: Option<PathBuf>,
     tls_enabled: bool,
     chain_id: u32,
@@ -1111,13 +1277,13 @@ impl Ha {
         )
     }
 
-    /// Configured Pure-PQ Quasar ZAP port (defaults to `9182`).
+    /// Configured primary Pure-PQ Quasar ZAP port (defaults to canonical `9999`).
     pub fn quasar_zap_port(&self) -> u16 {
         self.cfg
             .quasar_zap_listen
             .as_deref()
             .and_then(|raw| raw.parse::<SocketAddr>().ok().map(|sa| sa.port()))
-            .unwrap_or(crate::mesh_rns::DEFAULT_ZAP_PORT)
+            .unwrap_or(DEFAULT_QUASAR_ZAP_PORT)
     }
 
     /// Clones the configured Pure-PQ TLS material (Hanzo PQ CA + optional federated org CAs)
@@ -1301,6 +1467,7 @@ impl Ha {
             rns_router: self.rns_router_slot.clone(),
             embedded_kv_password: embedded_kv_password.clone(),
             uds_path: self.cfg.quasar_zap_uds_path.clone(),
+            extra_listen_addrs: self.cfg.quasar_zap_compat_listen.iter().cloned().collect(),
             ..Default::default()
         };
 
@@ -1580,6 +1747,7 @@ impl Ha {
             let m = qz.metrics_fn();
             QuasarZapRef {
                 listen_addr: qz.listen_addr,
+                compat_listen_addrs: qz.extra_listen_addrs.clone(),
                 uds_path: qz.uds_path.clone(),
                 tls_enabled: qz.tls_enabled,
                 chain_id: qz.chain_id,
@@ -1830,6 +1998,7 @@ impl Ha {
             "bootstrap_zap_socket": self.cfg.bootstrap_zap_socket,
             "metrics": (!is_metrics_addr_disabled(&self.cfg.metrics_addr)).then_some(&self.cfg.metrics_addr),
             "quasar_zap_listen": self.cfg.quasar_zap_listen,
+            "quasar_zap_compat_listen": self.cfg.quasar_zap_compat_listen,
             "quasar_zap": self
                 .quasar_zap_ref
                 .lock()
@@ -1840,6 +2009,11 @@ impl Ha {
                     json!({
                         "running": true,
                         "listen": qz.listen_addr.to_string(),
+                        "compat_listen": qz.compat_listen_addrs.first().map(ToString::to_string),
+                        "listen_addrs": std::iter::once(qz.listen_addr)
+                            .chain(qz.compat_listen_addrs.iter().copied())
+                            .map(|a| a.to_string())
+                            .collect::<Vec<_>>(),
                         "uds_path": qz.uds_path.as_ref().map(|p| p.display().to_string()),
                         "protocol": "zap",
                         "pure_pq": true,
@@ -3258,7 +3432,11 @@ mod tests {
         assert_eq!(cfg.adapter, "zap-only");
         assert_eq!(cfg.node_id, "b");
         assert_eq!(cfg.quorum, 2);
-        assert_eq!(cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9182"));
+        assert_eq!(cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+        assert_eq!(
+            cfg.quasar_zap_compat_listen.as_deref(),
+            Some("0.0.0.0:9182")
+        );
         assert!(cfg.metrics_addr.is_empty());
         assert_eq!(cfg.client_endpoint(), LIVE_UNIT_ENV[5].1);
     }
@@ -3423,6 +3601,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
+            quasar_zap_compat_listen: None,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4543,6 +4722,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{grpc_port}"),
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
+            quasar_zap_compat_listen: None,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4739,6 +4919,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{gp}"),
             metrics_addr: format!("127.0.0.1:{mp}"),
             quasar_zap_listen: None,
+            quasar_zap_compat_listen: None,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4843,7 +5024,158 @@ mod tests {
         let err4 = cfg4
             .config_error
             .expect("legacy :9181 port on quasar_zap_listen must fail closed");
-        assert!(err4.contains(":9181") && err4.contains(":9182"), "err={err4}");
+        assert!(
+            err4.contains(":9181") && err4.contains(":9999") && err4.contains(":9182"),
+            "err={err4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn quasar_zap_defaults_to_9999_with_9182_compat_dual_bind_and_guards_retired_ports() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Default / bare zap:// / :9999 / legacy :9182 all bind canonical :9999 primary
+        //    plus :9182 transition compat listener unless HANZO_HA_QUASAR_ZAP_COMPAT_PORT disables it.
+        for raw in [
+            "default",
+            "true",
+            "0.0.0.0",
+            "zap://0.0.0.0",
+            "0.0.0.0:9999",
+            "0.0.0.0:9182",
+        ] {
+            let env = env_of(&[
+                ("HANZO_HA_NODE_ID", "n1"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_HA_QUASAR_ZAP_LISTEN", raw),
+            ]);
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert_eq!(cfg.config_error, None, "raw={raw}");
+            assert_eq!(
+                cfg.quasar_zap_listen.as_deref(),
+                Some("0.0.0.0:9999"),
+                "raw={raw}"
+            );
+            assert_eq!(
+                cfg.quasar_zap_compat_listen.as_deref(),
+                Some("0.0.0.0:9182"),
+                "raw={raw}"
+            );
+        }
+
+        // 2. Disabling HANZO_HA_QUASAR_ZAP_COMPAT_PORT keeps only the primary listener.
+        for off in ["0", "false", "off", "none"] {
+            let env = env_of(&[
+                ("HANZO_HA_NODE_ID", "n1"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_HA_QUASAR_ZAP_LISTEN", "0.0.0.0:9999"),
+                ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", off),
+            ]);
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert_eq!(cfg.config_error, None, "off={off}");
+            assert_eq!(cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+            assert_eq!(cfg.quasar_zap_compat_listen, None);
+        }
+        let legacy_only = HaConfig::from_sources(
+            &Value::Null,
+            &env_of(&[
+                ("HANZO_HA_NODE_ID", "n1"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_HA_QUASAR_ZAP_LISTEN", "0.0.0.0:9182"),
+                ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", "off"),
+            ]),
+        );
+        assert_eq!(legacy_only.config_error, None);
+        assert_eq!(
+            legacy_only.quasar_zap_listen.as_deref(),
+            Some("0.0.0.0:9182")
+        );
+        assert_eq!(legacy_only.quasar_zap_compat_listen, None);
+
+        // 3. Retired :9181 (Keeper) and :2379 (etcd/kine) fail closed on both primary and compat.
+        for (k, v) in [
+            ("HANZO_HA_QUASAR_ZAP_LISTEN", "127.0.0.1:9181"),
+            ("HANZO_HA_QUASAR_ZAP_LISTEN", "127.0.0.1:2379"),
+            ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", "9181"),
+            ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", "2379"),
+            ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", "127.0.0.1:9181"),
+            ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", "127.0.0.1:2379"),
+            ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", "not-a-port"),
+        ] {
+            let mut env = env_of(&[
+                ("HANZO_HA_NODE_ID", "n1"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_HA_QUASAR_ZAP_LISTEN", "127.0.0.1:9999"),
+            ]);
+            env.insert(k.into(), v.into());
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert!(
+                cfg.config_error.is_some(),
+                "{k}={v} must fail closed, got ok"
+            );
+        }
+
+        // 4. Live Ha::ensure_running dual-binds primary + compat on one shared QuasarZapServer.
+        let dir = tempfile::tempdir().unwrap();
+        let p_primary = crate::proc::free_port().unwrap();
+        let p_compat = crate::proc::free_port().unwrap();
+        let primary_addr = format!("127.0.0.1:{p_primary}");
+        let compat_addr = format!("127.0.0.1:{p_compat}");
+
+        let env = env_of(&[
+            ("HANZO_HA_NODE_ID", "hanzod-dual-ha"),
+            ("HANZO_HA_ADAPTER", "zap-only"),
+            ("HANZO_HA_METRICS_BIND_ADDRESS", "off"),
+            ("HANZO_HA_DATA_DIR", &dir.path().display().to_string()),
+            ("HANZO_HA_SYNC", "false"),
+            ("HANZO_HA_QUASAR_ZAP_LISTEN", &primary_addr),
+            ("HANZO_HA_QUASAR_ZAP_COMPAT_PORT", &p_compat.to_string()),
+            ("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED", "dual-bind-ha-seed"),
+        ]);
+        let cfg = HaConfig::from_sources(&Value::Null, &env);
+        assert_eq!(cfg.config_error, None);
+        assert_eq!(
+            cfg.quasar_zap_listen.as_deref(),
+            Some(primary_addr.as_str())
+        );
+        assert_eq!(
+            cfg.quasar_zap_compat_listen.as_deref(),
+            Some(compat_addr.as_str())
+        );
+
+        let ledger = Arc::new(Ledger::open(dir.path().join("ledger.db")));
+        let ha = Ha::with_config(ledger, cfg);
+        assert_eq!(ha.quasar_zap_port(), p_primary);
+        assert!(ha.ensure_running().await.unwrap());
+
+        let st = ha.status();
+        assert_eq!(st["quasar_zap"]["listen"], primary_addr);
+        assert_eq!(st["quasar_zap"]["compat_listen"], compat_addr);
+        assert_eq!(
+            st["quasar_zap"]["listen_addrs"],
+            json!([primary_addr, compat_addr])
+        );
+
+        for target in [&primary_addr, &compat_addr] {
+            let mut stream = tokio::net::TcpStream::connect(target).await.unwrap();
+            let cli_hs = crate::ha::quasar_zap::encode_zap_node_id_handshake("dual-probe");
+            stream
+                .write_all(&(cli_hs.len() as u32).to_le_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&cli_hs).await.unwrap();
+            let mut lbuf = [0u8; 4];
+            stream.read_exact(&mut lbuf).await.unwrap();
+            let peer_len = u32::from_le_bytes(lbuf) as usize;
+            let mut peer_buf = vec![0u8; peer_len];
+            stream.read_exact(&mut peer_buf).await.unwrap();
+            assert_eq!(
+                crate::ha::quasar_zap::decode_zap_node_id_handshake(&peer_buf).as_deref(),
+                Some("hanzod-dual-ha")
+            );
+        }
+
+        ha.stop_embedded().await;
     }
 
     #[tokio::test]

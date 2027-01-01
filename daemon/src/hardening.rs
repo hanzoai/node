@@ -38,6 +38,7 @@ pub const TAP_IFACE: &str = "hanzo-k3s0";
 pub const POD_CIDR: &str = "10.42.0.0/16";
 pub const VM_CIDR: &str = "10.44.0.0/16";
 pub const CLUSTER_CIDR: &str = "10.0.0.0/8";
+pub const ZAP_CANONICAL_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
 pub const ZAP_PORT: u16 = 9182;
 pub const CHAIN_ZAP_PORT: u16 = 19653;
 pub const QUASAR_PEER_PORT: u16 = 2380;
@@ -156,6 +157,7 @@ pub fn render_pod_quorum_guard_rules() -> String {
              }}\n\
              chain pod_egress_guard {{\n\
                  ct state established,related accept\n\
+                 tcp dport {ZAP_CANONICAL_PORT} accept\n\
                  tcp dport {ZAP_PORT} accept\n\
                  tcp dport {CHAIN_ZAP_PORT} accept\n\
                  tcp dport @pod_blocked_host_ports counter drop\n\
@@ -175,15 +177,15 @@ pub fn render_pod_quorum_guard_rules() -> String {
     )
 }
 
-/// Compile the guest-side DNAT table routing local `:9182` to the host `hanzod` gateway IP.
+/// Compile the guest-side DNAT table routing local `:9999` and compat `:9182` to the host `hanzod` gateway IP.
 pub fn render_guest_quasar_dnat_rules(vm_ip: &str, vm_gw: &str) -> String {
     format!(
         "add table ip hanzo_host_quasar_dnat\n\
          delete table ip hanzo_host_quasar_dnat\n\
          table ip hanzo_host_quasar_dnat {{\n\
-             chain prerouting {{ type nat hook prerouting priority dstnat - 5; policy accept; ip daddr {vm_ip} tcp dport {ZAP_PORT} dnat to {vm_gw}:{ZAP_PORT}; }}\n\
-             chain output {{ type nat hook output priority dstnat - 5; policy accept; ip daddr {vm_ip} tcp dport {ZAP_PORT} dnat to {vm_gw}:{ZAP_PORT}; }}\n\
-             chain postrouting {{ type nat hook postrouting priority srcnat; policy accept; ip daddr {vm_gw} tcp dport {ZAP_PORT} masquerade; }}\n\
+             chain prerouting {{ type nat hook prerouting priority dstnat - 5; policy accept; ip daddr {vm_ip} tcp dport {ZAP_CANONICAL_PORT} dnat to {vm_gw}:{ZAP_CANONICAL_PORT}; ip daddr {vm_ip} tcp dport {ZAP_PORT} dnat to {vm_gw}:{ZAP_PORT}; }}\n\
+             chain output {{ type nat hook output priority dstnat - 5; policy accept; ip daddr {vm_ip} tcp dport {ZAP_CANONICAL_PORT} dnat to {vm_gw}:{ZAP_CANONICAL_PORT}; ip daddr {vm_ip} tcp dport {ZAP_PORT} dnat to {vm_gw}:{ZAP_PORT}; }}\n\
+             chain postrouting {{ type nat hook postrouting priority srcnat; policy accept; ip daddr {vm_gw} tcp dport {{ {ZAP_PORT}, {ZAP_CANONICAL_PORT} }} masquerade; }}\n\
          }}\n"
     )
 }
@@ -214,6 +216,7 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  ct state established,related accept\n\
                  ip protocol icmp icmp type {{ echo-request, destination-unreachable, time-exceeded, parameter-problem }} limit rate 10/second burst 20 packets accept\n\
                  ip6 nexthdr ipv6-icmp icmpv6 type {{ echo-request, destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }} limit rate 10/second burst 20 packets accept\n\
+                 iifname \"{TAP_IFACE}\" tcp dport {ZAP_CANONICAL_PORT} accept comment \"Pure-PQ Quasar ZAP canonical from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport {ZAP_PORT} accept comment \"Pure-PQ Quasar ZAP from k3s VM/pods\"\n\
                  iifname \"{TAP_IFACE}\" udp dport {{ 53, 67 }} accept comment \"DNS and DHCP for k3s VM\"\n\
                  iifname \"{TAP_IFACE}\" tcp dport 53 accept comment \"DNS TCP for k3s VM\"\n\
@@ -227,7 +230,7 @@ pub fn render_host_firewall_rules(ctx: &HostContext) -> String {
                  tcp dport 22 ct state new counter drop comment \"drop excessive SSH attempts\"\n\
                  tcp dport {{ 443, 3022, 3023, 10080 }} accept comment \"Hanzo ZT TCP\"\n\
                  udp dport {{ 443, 3022, 51820 }} accept comment \"Hanzo ZT UDP\"\n\
-                 ip saddr {CLUSTER_CIDR} tcp dport {{ {QUASAR_PEER_PORT}, 9182, 19630, 19640-19648, 19653 }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
+                 ip saddr {CLUSTER_CIDR} tcp dport {{ {QUASAR_PEER_PORT}, 9182, 9999, 19630, 19640-19648, 19653 }} accept comment \"inter-node hanzod Pure-PQ Quasar ZAP & consensus\"\n\
                  ip saddr {CLUSTER_CIDR} tcp dport {{ 6443, 10250 }} accept comment \"inter-node k3s API & kubelet\"\n\
                  ip saddr {CLUSTER_CIDR} udp dport 8472 accept comment \"inter-node Flannel VXLAN\"\n\
                  {nfs_rules}\
@@ -326,9 +329,13 @@ impl PostureReport {
     pub fn evaluate(home: &Path) -> Self {
         let ctx = HostContext::detect();
         let pod_rules = render_pod_quorum_guard_rules();
+        let accept_canon_pos = pod_rules.find(&format!("tcp dport {ZAP_CANONICAL_PORT} accept"));
         let accept_pos = pod_rules.find(&format!("tcp dport {ZAP_PORT} accept"));
         let drop_pos = pod_rules.find("tcp dport @pod_blocked_host_ports counter drop");
-        let pod_quorum_order_ok = matches!((accept_pos, drop_pos), (Some(a), Some(b)) if a < b);
+        let pod_quorum_order_ok = matches!(
+            (accept_canon_pos, accept_pos, drop_pos),
+            (Some(c), Some(a), Some(b)) if c < b && a < b
+        );
         let no_blanket_rfc1918_drop = !pod_rules.contains("10.0.0.0/8")
             && !pod_rules.contains("192.168.0.0/16")
             && !pod_rules.contains("172.16.0.0/12");
@@ -594,10 +601,12 @@ mod tests {
     #[test]
     fn pod_quorum_guard_allows_9182_before_drops_and_has_no_rfc1918_drop() {
         let rules = render_pod_quorum_guard_rules();
+        let canon_idx = rules.find("tcp dport 9999 accept").expect("must allow :9999");
         let allow_idx = rules.find("tcp dport 9182 accept").expect("must allow :9182");
         let drop_idx = rules
             .find("tcp dport @pod_blocked_host_ports counter drop")
             .expect("must drop blocked ports");
+        assert!(canon_idx < drop_idx, ":9999 accept must precede blocked-port drop");
         assert!(allow_idx < drop_idx, ":9182 accept must precede blocked-port drop");
         assert!(rules.contains("169.254.0.0/16"));
         assert!(!rules.contains("10.0.0.0/8"));
@@ -615,6 +624,9 @@ mod tests {
             iam_ca_present: true,
         };
         let rules = render_host_firewall_rules(&ctx);
+        let tap_canon_allow = rules
+            .find("iifname \"hanzo-k3s0\" tcp dport 9999 accept")
+            .expect("TAP :9999 allow");
         let tap_allow = rules
             .find("iifname \"hanzo-k3s0\" tcp dport 9182 accept")
             .expect("TAP :9182 allow");
@@ -627,10 +639,14 @@ mod tests {
         let tap_pod_drop = rules
             .find("iifname \"hanzo-k3s0\" ip saddr 10.42.0.0/16 counter drop")
             .expect("TAP pod drop");
+        assert!(tap_canon_allow < tap_pod_drop, "TAP :9999 must precede pod CIDR drop");
         assert!(tap_allow < tap_pod_drop, "TAP :9182 must precede pod CIDR drop");
         assert!(tap_rpc_allow < tap_pod_drop, "TAP :19630 must precede pod CIDR drop");
         assert!(!rules.contains("2379"), "legacy etcd/kine :2379 must never be accepted");
-        assert!(rules.contains("2380, 9182, 19630, 19640-19648, 19653"), "Quasar :2380 & :9182 peer mesh must remain allowed");
+        assert!(
+            rules.contains("2380, 9182, 9999, 19630, 19640-19648, 19653"),
+            "Quasar :2380, :9182 & :9999 peer mesh must remain allowed"
+        );
         assert!(tap_chain_zap_allow < tap_pod_drop, "TAP :19653 must precede pod CIDR drop");
         assert!(rules.contains("111, 2049, 36803, 54321"));
         assert!(rules.contains("111, 2049, 42281"));

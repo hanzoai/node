@@ -73,8 +73,8 @@ pub const MAX_ANNOUNCE_TTL_SECS: u32 = 86_400;
 pub const DEFAULT_RNS_MCAST_ADDR: &str = "224.0.0.252:9185";
 /// Standard mDNS DNS-SD service type advertised for Pure-PQ ZAP nodes.
 pub const MDNS_SERVICE_TYPE: &str = "_hanzo-zap._tcp.local";
-/// Default unified Pure-PQ ZAP port.
-pub const DEFAULT_ZAP_PORT: u16 = 9182;
+/// Default unified Pure-PQ ZAP port (canonical `:9999`, matching `ZAP_DEFAULT_PORT`).
+pub const DEFAULT_ZAP_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
 /// Default loopback-only IAM-authenticated `.zt` browser bridge address (`HANZO_ZT_BROWSER_PROXY`).
 pub const DEFAULT_ZT_BROWSER_PROXY_ADDR: &str = "127.0.0.1:9188";
 /// Public/infrastructure role tags permitted in opaque LAN multicast / mDNS packets.
