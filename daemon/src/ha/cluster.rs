@@ -5014,7 +5014,8 @@ impl QuasarBackend {
 
         // The peer lags: bring it up to date, then send the records again. Until
         // the second append leaves, the records are applied nowhere new. A peer
-        // whose entry at that point is not this log's gets the snapshot.
+        // whose entry at that point is not this log's gets the snapshot: it
+        // says so with `NO_MATCH`, or with revision 0 after naming a later one.
         let mut from = resp.revision;
         loop {
             let Some(repair) = self.prepare_peer_repair(from, req.clone()).await else {
@@ -5057,7 +5058,12 @@ impl QuasarBackend {
                     match decode_append_resp(&a.frame.payload) {
                         Ok(rr) if rr.stale_term => PeerReply::Stale(rr.term),
                         Ok(rr) if rr.ok => PeerReply::Accepted,
-                        Ok(rr) if rr.need_sync && rr.revision == NO_MATCH && entries_only => {
+                        Ok(rr)
+                            if entries_only
+                                && rr.need_sync
+                                && (rr.revision == NO_MATCH
+                                    || (rr.revision == 0 && from > 0 && rr.err_msg.is_empty())) =>
+                        {
                             from = NO_MATCH;
                             continue;
                         }

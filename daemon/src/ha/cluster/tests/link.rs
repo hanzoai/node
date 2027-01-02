@@ -260,6 +260,60 @@ async fn a_push_replaces_a_fork_instead_of_extending_it() {
 }
 
 #[tokio::test]
+async fn a_peer_that_answers_revision_0_to_a_repair_gets_the_snapshot() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    // It holds revision 2, and answers 0 for an entry of another term there.
+    tokio::spawn(async move {
+        let appends = Arc::new(AtomicUsize::new(0));
+        while let Ok((s, _)) = l.accept().await {
+            let appends = Arc::clone(&appends);
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let first = req.msg_type == MSG_APPEND_REQ
+                        && appends.fetch_add(1, Ordering::SeqCst) < 2;
+                    let resp = AppendResp {
+                        ok: !first,
+                        need_sync: first,
+                        revision: match appends.load(Ordering::SeqCst) {
+                            1 => 2,
+                            _ => 0,
+                        },
+                        ..Default::default()
+                    };
+                    let out = ZapFrame {
+                        msg_type: MSG_APPEND_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_append_resp(&resp),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let a = open_node(dir.path(), "n0").await;
+    a.store
+        .commit_records(&[
+            tail(1, 1, "/a", "1"),
+            tail(6, 2, "/k", "Y"),
+            tail(6, 3, "/z", "Z"),
+        ])
+        .unwrap();
+    a.store.set_term(6);
+    let new = vec![tail(6, 4, "/n", "N")];
+    let reply = a
+        .replicate_one_peer_records(&peer("n1", &addr), 6, 3, 6, new, Duration::from_secs(2))
+        .await;
+    assert_eq!(reply, PeerReply::Accepted);
+    StorageBackend::stop(&a).await;
+}
+
+#[tokio::test]
 async fn a_pushed_snapshot_replaces_neither_a_newer_tail_nor_a_majority_one() {
     // A longer log ending in an older term, and a newer one against a tail that
     // another member holds too.
