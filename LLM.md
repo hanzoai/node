@@ -1,5 +1,7 @@
 # node
 
+Hanzo SQL uses logical replication between different CPU architectures. A new writer epoch requires a verified physical hook on the same architecture. Incoming subscriptions, even disabled ones, keep a restarted subscriber out of physical promotion. The existing holder can report its CPU when it renews without changing epoch.
+
 Quasar shares one reply writer per peer connection. A write error or timeout wakes the reader and stops any remaining replies on that stream. Accepted writes finish without being replayed.
 
 Start the resident daemon with `hanzod` and no arguments. Linux permits one resident per brand and network namespace across users and data directories. The daemon, embedded runtime, `worker` and `ha-serve` hold the same abstract Unix socket until exit. Chain children and read-only commands stay independent. Unknown commands exit before opening any services. Use `hanzo compute fleet` to list devices.

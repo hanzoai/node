@@ -5,7 +5,7 @@
 //! a promote below the fenced epoch is refused (409), a demote fences at its
 //! epoch, and an engine is writable only after a successful promote.
 
-use super::tests::{local, single};
+use super::tests::{local, primary, rewrite, single};
 use super::*;
 use crate::ha::promoter::Hook;
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ use tokio::io::AsyncReadExt;
 pub(crate) struct Eng {
     pub(crate) primary: bool,
     pub(crate) logical: bool,
+    pub(crate) arch: Option<String>,
     pub(crate) position: u64,
     pub(crate) fenced_epoch: u64,
     /// Epoch of the last successful promote; a keepalive above it is refused.
@@ -31,6 +32,7 @@ pub(crate) struct Eng {
     pub(crate) promotes: Vec<u64>,
     pub(crate) demotes: Vec<u64>,
     pub(crate) demote_follows: Vec<Option<String>>,
+    pub(crate) demote_arch: Option<String>,
     pub(crate) keepalives: Vec<u64>,
     /// Dead-man: when set, the engine stops being writable at this instant
     /// unless a keepalive or promote moves it.
@@ -105,7 +107,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                                 "fenced_epoch": e.fenced_epoch,
                                 "ready": e.ready,
                                 "reseeded": true,
-                                "arch": crate::ha::hooks::local_arch(),
+                                "arch": e.arch.clone().unwrap_or_else(crate::ha::hooks::local_arch),
                                 "replication_mode": if e.logical { "logical" } else { "physical" },
                             })
                             .to_string(),
@@ -128,6 +130,7 @@ pub(crate) async fn serve(eng: Shared) -> String {
                         e.fenced_epoch = e.fenced_epoch.max(epoch);
                         e.demotes.push(epoch);
                         e.demote_follows.push(body["follow"].as_str().map(String::from));
+                        e.demote_arch = body["arch"].as_str().map(String::from);
                         (200, "{}".into())
                     } else if line.starts_with("POST /keepalive") {
                         if epoch < e.fenced_epoch || epoch > e.promoted_epoch {
@@ -493,15 +496,82 @@ async fn a_failed_promote_is_demoted_and_never_left_writable() {
 }
 
 #[tokio::test]
-async fn without_a_hook_promotion_stays_an_operator_action() {
+async fn without_a_hook_a_probe_never_authorizes_a_new_sql_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let store = single(dir.path()).await;
-    let n = local("b", "192.0.2.2:5432", true, Verdict::NotPrimary);
     let t0 = SystemTime::now();
+    let writer = local("a", &pg_service("a").addr, true, Verdict::Primary);
+    assert_eq!(writer.elector.grant(&store, t0).await.outcome, Outcome::Refused);
     seed_lease(&store, "a", 5, t0).await;
-    let d = n.elector.reconcile(&store, t0 + s(60)).await;
-    assert_eq!(d.outcome, Outcome::Expired);
-    assert_eq!(lease_of(&store).await.epoch, 5);
+    let late = t0 + s(60);
+    for n in [
+        writer,
+        local("b", &pg_service("b").addr, true, Verdict::Primary),
+        local("c", &pg_service("c").addr, true, Verdict::NotPrimary),
+    ] {
+        let d = n.elector.reconcile(&store, late).await;
+        assert_eq!((d.outcome, d.authorized), (Outcome::Expired, false));
+        assert_eq!(n.elector.grant(&store, late).await.outcome, Outcome::Refused);
+        assert_eq!(lease_of(&store).await.epoch, 5);
+    }
+}
+
+#[tokio::test]
+async fn a_follower_fences_without_an_address_until_the_writer_reports_arch() {
+    let (t, t0) = trio((100, 99, 98)).await;
+    let mut lease = lease_of(&t.store).await;
+    lease.arch.clear();
+    rewrite(&t.store, &lease).await;
+    let follower = &t.b.elector;
+    assert_eq!(follower.reconcile(&t.store, t0 + s(1)).await.outcome, Outcome::Follower);
+    {
+        let eng = t.b.eng.lock().unwrap();
+        assert_eq!(eng.fenced_epoch, lease.epoch);
+        assert_eq!(eng.demote_follows, [None]);
+        assert!(eng.demote_arch.is_none());
+    }
+    lease.arch = if crate::ha::hooks::local_arch() == "arm64" { "amd64" } else { "arm64" }.into();
+    rewrite(&t.store, &lease).await;
+    assert_eq!(follower.reconcile(&t.store, t0 + s(2)).await.outcome, Outcome::Follower);
+    {
+        let mut eng = t.b.eng.lock().unwrap();
+        assert_eq!(eng.demote_follows, [None, Some(lease.addr.clone())]);
+        assert_eq!(eng.demote_arch.as_ref(), Some(&lease.arch));
+        eng.logical = true;
+    }
+    assert_eq!(follower.reconcile(&t.store, t0 + s(3)).await.outcome, Outcome::Follower);
+    assert_eq!(t.b.eng.lock().unwrap().demotes.len(), 2);
+}
+
+#[tokio::test]
+async fn stale_keepalive_cannot_promote_a_logical_hook() {
+    let (t, t0) = trio((100, 99, 98)).await;
+    t.a.eng.lock().unwrap().logical = true;
+    t.a.elector.reconcile(&t.store, t0 + s(1)).await;
+    assert!(t.a.eng.lock().unwrap().promotes.is_empty());
+}
+
+#[tokio::test]
+async fn a_hook_with_the_wrong_arch_cannot_be_granted_or_follow_physically() {
+    let (t, t0) = trio((100, 100, 98)).await;
+    let other = if crate::ha::hooks::local_arch() == "arm64" { "amd64" } else { "arm64" };
+    let before = lease_of(&t.store).await;
+    for arch in ["", "unknown", other] {
+        {
+            let mut eng = t.b.eng.lock().unwrap();
+            eng.primary = true;
+            eng.arch = Some(arch.to_owned());
+        }
+        let follower = t.b.elector.reconcile(&t.store, t0 + s(1)).await;
+        assert_eq!(follower.outcome, Outcome::Follower);
+        assert_eq!(t.b.eng.lock().unwrap().demote_follows.last(), Some(&None));
+        t.b.eng.lock().unwrap().primary = true;
+        let late = t0 + s(60);
+        assert_eq!(t.b.elector.reconcile(&t.store, late).await.outcome, Outcome::Expired);
+        assert_eq!(t.b.elector.grant(&t.store, late).await.outcome, Outcome::Refused);
+        assert_eq!(lease_of(&t.store).await, before);
+        assert!(t.b.eng.lock().unwrap().promotes.is_empty());
+    }
 }
 
 #[test]
@@ -1180,7 +1250,7 @@ async fn slow_quorum_reads_release_the_elector_and_bound_outstanding_work() {
 async fn a_late_grant_reply_retains_the_committed_epoch_without_authority() {
     let dir = tempfile::tempdir().unwrap();
     let inner = single(dir.path()).await;
-    let a = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let a = primary(dir.path(), "a", &pg_service("a").addr, false).await;
     let ttl = a.elector.runtime_policy().lease_ttl;
     let delayed: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
         write_reply_delay: Some(ttl),
@@ -1208,7 +1278,7 @@ async fn a_late_grant_reply_retains_the_committed_epoch_without_authority() {
 async fn a_late_readback_never_authorizes_or_replays_a_committed_renewal() {
     let dir = tempfile::tempdir().unwrap();
     let inner = single(dir.path()).await;
-    let a = local("a", &pg_service("a").addr, true, Verdict::Primary);
+    let a = primary(dir.path(), "a", &pg_service("a").addr, true).await;
     let mut policy = a.elector.current_policy();
     policy.renew_interval_ms = 500;
     a.elector.apply_policy(&policy);
@@ -1296,7 +1366,7 @@ async fn slow_committed_cas_is_attributed_without_extending_or_replaying_it() {
     let inner = single(dir.path()).await;
     let a = local("a", &pg_service("a").addr, false, Verdict::Primary);
     let now = SystemTime::now();
-    assert!(a.elector.grant(&inner, now).await.authorized);
+    seed_lease(&inner, "a", 1, now).await;
     let ttl = a.elector.runtime_policy().lease_ttl;
     let delay = ttl + s(30);
     let delayed: Arc<dyn StorageBackend> = Arc::new(ForgetsTheReply {
@@ -1324,9 +1394,9 @@ async fn slow_committed_cas_is_attributed_without_extending_or_replaying_it() {
 async fn expired_ledger_read_cannot_strand_the_elector_after_quorum_recovers() {
     let dir = tempfile::tempdir().unwrap();
     let store = single(dir.path()).await;
-    let first = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let first = primary(dir.path(), "a", &pg_service("a").addr, false).await;
     let follower = local("b", &pg_service("b").addr, false, Verdict::NotPrimary);
-    let next = local("c", &pg_service("c").addr, false, Verdict::Primary);
+    let next = primary(dir.path(), "c", &pg_service("c").addr, false).await;
     let at = SystemTime::now();
     let grant = first.elector.grant(&store, at).await;
     assert!(grant.authorized);
@@ -1386,7 +1456,7 @@ async fn expired_ledger_read_cannot_strand_the_elector_after_quorum_recovers() {
 async fn expiry_read_rejects_a_same_epoch_renewal_without_a_new_ledger_block() {
     let dir = tempfile::tempdir().unwrap();
     let store = single(dir.path()).await;
-    let writer = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let writer = primary(dir.path(), "a", &pg_service("a").addr, false).await;
     let t0 = SystemTime::now();
     let old = writer.elector.grant(&store, t0).await.lease.unwrap();
     let rev = store.get(CANONICAL_PG_WRITER_KEY, 0, false).await.unwrap().1.unwrap().mod_revision;
@@ -1403,7 +1473,7 @@ async fn expiry_read_rejects_a_same_epoch_renewal_without_a_new_ledger_block() {
 async fn expiry_deadline_does_not_cancel_a_committed_block_awaiting_its_reply() {
     let dir = tempfile::tempdir().unwrap();
     let store = single(dir.path()).await;
-    let writer = local("a", &pg_service("a").addr, false, Verdict::Primary);
+    let writer = primary(dir.path(), "a", &pg_service("a").addr, false).await;
     let follower = local("b", &pg_service("b").addr, false, Verdict::NotPrimary);
     let t0 = SystemTime::now();
     assert!(writer.elector.grant(&store, t0).await.authorized);

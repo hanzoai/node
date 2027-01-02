@@ -1209,10 +1209,20 @@ impl Elector {
             return Ok(Read::Absent);
         };
         let rev = kv.mod_revision;
-        let lease = match serde_json::from_slice::<HaWriterLease>(&kv.value) {
+        let parsed = if self.service.name == "pg" {
+            PgLease::decode(&kv.value)
+        } else {
+            serde_json::from_slice(&kv.value).map_err(|e| e.to_string())
+        };
+        let lease = match parsed {
             Ok(l) => l,
             Err(e) => return Ok(Read::Invalid(format!("unparseable lease: {e}"))),
         };
+        if self.service.name == "pg" && lease.node == self.node_id && !lease.arch.is_empty()
+            && !lease.matches_cpu()
+        {
+            return Ok(Read::Invalid("SQL holder architecture differs from the native CPU".into()));
+        }
         if !lease.key.is_empty() && lease.key != self.service.key {
             return Ok(Read::Invalid(format!("lease key {:?}", lease.key)));
         }
@@ -1515,6 +1525,11 @@ impl Elector {
                     // was already primary): promote at the lease epoch, which
                     // is idempotent for the holder, then keep alive.
                     Err(crate::ha::promoter::HookError::Stale) => {
+                        if name == "pg" && !self.sql_primary(Some(lease)).await {
+                            return self.hook_failed("promote", &crate::ha::promoter::HookError::Failed(
+                                "SQL writer parity unverified".into(),
+                            ));
+                        }
                         match timed("promote-hook", hook.notify_holder(name, lease, key, left(), true)).await {
                             Ok(()) => {
                                 if let Err(e) = timed("keepalive-hook", ka()).await {
@@ -1533,17 +1548,32 @@ impl Elector {
                 }
             }
             Outcome::Follower => match timed("position-hook", hook.position()).await {
-                Ok(p) if p.role == "primary" || p.fenced_epoch < lease.epoch => {
+                Ok(p) => {
+                    // A legacy hook ignores arch and treats any follow address as physical.
+                    // Fence without an address until both ends identify their CPUs.
+                    let can_follow = name != "pg" || (
+                        matches!(crate::ha::hooks::normalize_arch(&lease.arch).as_str(), "arm64" | "amd64")
+                        && p.replication_mode.is_some()
+                        && crate::ha::hooks::ensure_same_arch_for_physical(
+                            p.arch.as_deref(), &crate::ha::hooks::local_arch(),
+                        ).is_ok()
+                    );
+                    // A writer upgraded in place publishes arch at its current epoch.
+                    let switch_to_logical = name == "pg" && can_follow && !lease.matches_cpu()
+                        && p.replication_mode == Some(crate::ha::hooks::ReplicationMode::Physical)
+                        && p.fenced_epoch == lease.epoch;
+                    if p.role != "primary" && p.fenced_epoch >= lease.epoch && !switch_to_logical {
+                        return;
+                    }
                     let follow_addr = lease.effective_addr(self.service.default_port);
-                    let follow = (!follow_addr.is_empty() && lease.node != self.node_id)
+                    let follow = (can_follow && !follow_addr.is_empty() && lease.node != self.node_id)
                         .then_some(follow_addr.as_str());
-                    let writer_arch = (!lease.arch.is_empty()).then_some(lease.arch.as_str());
+                    let writer_arch = (can_follow && !lease.arch.is_empty()).then_some(lease.arch.as_str());
                     let demote = hook.demote_with_arch(name, lease.epoch, &lease.node, key, follow, writer_arch);
                     if let Err(e) = timed("demote-hook", demote).await {
                         self.hook_failed("demote", &e);
                     }
                 }
-                Ok(_) => {}
                 Err(e) => self.hook_failed("position", &e),
             },
             _ => {}
@@ -1552,10 +1582,21 @@ impl Elector {
 
     /// Recheck the engine immediately before acquiring a new SQL epoch. A
     /// successful network probe or an earlier position cannot prove parity.
-    async fn physical_candidate(&self, hook: &Hook) -> bool {
+    async fn physical_candidate(&self, hook: &Hook, primary: bool) -> bool {
         matches!(timed("position-hook", hook.position()).await,
             Ok(p) if p.ready && p.reseeded == Some(true)
+                && (!primary || p.role == "primary")
                 && p.physical_on(&crate::ha::hooks::local_arch()))
+    }
+
+    /// A writable subscriber can pass the SQL probe. Only the initial explicit
+    /// grant can lack a previous lease, and it still needs a physical primary.
+    async fn sql_primary(&self, prior: Option<&HaWriterLease>) -> bool {
+        if prior.is_some_and(|lease| !lease.matches_cpu()) {
+            return false;
+        }
+        let Some(hook) = self.hook() else { return false };
+        self.physical_candidate(&hook, true).await
     }
 
     /// An expired lease and a local engine that is a replica: promote it only
@@ -1590,7 +1631,7 @@ impl Elector {
         };
         if self.service.name == "pg" {
             let arch = crate::ha::hooks::local_arch();
-            if crate::ha::hooks::ensure_same_arch_for_physical(Some(&lease.arch), &arch).is_err() {
+            if !lease.matches_cpu() {
                 return self.decide(Outcome::Expired, Some(lease), "SQL writer architecture is unverified or different".into());
             }
             // Keep the full voter set as denominator. Only comparable WAL
@@ -1610,10 +1651,12 @@ impl Elector {
             );
             return self.decide(Outcome::Expired, Some(lease), format!("not eligible to promote: {why}"));
         }
-        if self.service.name == "pg" && !self.physical_candidate(hook).await {
+        if self.service.name == "pg" && !self.physical_candidate(hook, false).await {
             return self.decide(Outcome::Expired, Some(lease), "SQL replica parity unverified".into());
         }
-        let epoch = lease.epoch.max(st.high_water) + 1;
+        let Some(epoch) = lease.epoch.max(st.high_water).checked_add(1) else {
+            return self.decide(Outcome::Refused, Some(lease), "writer epoch exhausted".into());
+        };
         let next = self.mint(epoch, sent, policy.lease_ttl);
         let won = self
             .swap(backend, st, now, Some(rev), next, Outcome::TookOver)
@@ -1782,9 +1825,13 @@ impl Elector {
             let due = now.duration_since(updated).unwrap_or_default() >= policy.renew_interval
                 || expires.duration_since(now).unwrap_or_default() <= policy.lease_ttl / 2
                 || lease.key.is_empty()
-                || lease.addr.trim().is_empty();
+                || lease.addr.trim().is_empty()
+                || (self.service.name == "pg" && !blind && lease.arch.is_empty());
             let kept = if due {
-                let next = self.mint(lease.epoch, sent, policy.lease_ttl);
+                let mut next = self.mint(lease.epoch, sent, policy.lease_ttl);
+                if self.service.name == "pg" && blind && lease.arch.is_empty() {
+                    next.arch.clear();
+                }
                 let writing = Instant::now();
                 let result = self.swap(backend, &mut st, now, Some(rev), next, Outcome::Renewed).await;
                 if writing.elapsed() >= policy.renew_interval || !result.authorized {
@@ -1840,16 +1887,12 @@ impl Elector {
             .await;
             return self.decide(Outcome::Expired, Some(lease), detail);
         }
-        if self.service.name == "pg" && (mine || policy.takeover) {
-            if let Some(hook) = self.hook() {
-                if crate::ha::hooks::ensure_same_arch_for_physical(
-                    Some(&lease.arch), &crate::ha::hooks::local_arch(),
-                ).is_err() || !self.physical_candidate(&hook).await {
-                    return self.decide(Outcome::Expired, Some(lease), "SQL writer parity unverified".into());
-                }
-            }
+        if self.service.name == "pg" && (mine || policy.takeover) && !self.sql_primary(Some(&lease)).await {
+            return self.decide(Outcome::Expired, Some(lease), "SQL writer parity unverified".into());
         }
-        let epoch = lease.epoch.max(st.high_water) + 1;
+        let Some(epoch) = lease.epoch.max(st.high_water).checked_add(1) else {
+            return self.decide(Outcome::Refused, Some(lease), "writer epoch exhausted".into());
+        };
         if mine {
             let next = self.mint(epoch, sent, policy.lease_ttl);
             return self
@@ -1879,8 +1922,11 @@ impl Elector {
             Err(e) => return self.decide(Outcome::QuorumLost, None, e.to_string()),
             Ok(r) => r,
         };
-        let (rev, floor) = match current {
-            Read::Absent => (None, 0),
+        let (rev, prior) = match current {
+            Read::Absent if self.service.name == "pg" && st.high_water != 0 => {
+                return self.decide(Outcome::Refused, None, "previous SQL writer lease missing".into());
+            }
+            Read::Absent => (None, None),
             Read::Invalid(why) => {
                 let detail = format!("existing record is not a valid lease ({why}); remove it explicitly first");
                 return self.decide(Outcome::Refused, None, detail);
@@ -1939,22 +1985,23 @@ impl Elector {
                         detail: String::new(),
                     }.status_at(clock());
                 }
-                (Some(rev), lease.epoch)
+                (Some(rev), Some(lease))
             }
         };
         let sent = clock();
         let verdict = timed("writer-probe", self.verify_local()).await;
-        let now = clock();
         if verdict != Verdict::Primary {
             let detail = format!("local writer is {verdict:?}; only a verified primary is granted");
             return self.decide(Outcome::Refused, None, detail);
         }
-        if let Some(hook) = self.hook().filter(|_| self.service.name == "pg") {
-            if !self.physical_candidate(&hook).await {
-                return self.decide(Outcome::Refused, None, "SQL writer parity unverified".into());
-            }
+        if self.service.name == "pg" && !self.sql_primary(prior.as_ref()).await {
+            return self.decide(Outcome::Refused, prior, "SQL writer parity unverified".into());
         }
-        let next = self.mint(floor.max(st.high_water) + 1, sent, policy.lease_ttl);
+        let now = clock();
+        let Some(epoch) = st.high_water.checked_add(1) else {
+            return self.decide(Outcome::Refused, prior, "writer epoch exhausted".into());
+        };
+        let next = self.mint(epoch, sent, policy.lease_ttl);
         // A delayed probe cannot create authority measured from its reply.
         // Keep the original issue time, including whole-second fencing.
         if next.is_expired(now) {
@@ -2253,7 +2300,41 @@ pub struct HaWriterLease {
     pub updated_at: String,
 }
 
+/// SQL leases may carry a second architecture in the SQL metadata string.
+/// Never infer a missing native architecture from it or accept contradictory data.
+#[derive(Deserialize)]
+struct PgLease {
+    #[serde(flatten)]
+    lease: HaWriterLease,
+    #[serde(default)]
+    payload: String,
+}
+
+impl PgLease {
+    fn decode(value: &[u8]) -> Result<HaWriterLease, String> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            arch: String,
+            replication_mode: Option<crate::ha::hooks::ReplicationMode>,
+        }
+        let Self { lease, payload } = serde_json::from_slice(value).map_err(|e| e.to_string())?;
+        if !payload.is_empty() {
+            let meta: Metadata = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+            if meta.replication_mode == Some(crate::ha::hooks::ReplicationMode::Logical)
+                || crate::ha::hooks::ensure_same_arch_for_physical(Some(&meta.arch), &lease.arch).is_err()
+            {
+                return Err("conflicting SQL writer metadata".into());
+            }
+        }
+        Ok(lease)
+    }
+}
+
 impl HaWriterLease {
+    fn matches_cpu(&self) -> bool {
+        crate::ha::hooks::ensure_same_arch_for_physical(Some(&self.arch), &crate::ha::hooks::local_arch()).is_ok()
+    }
+
     pub fn effective_addr(&self, default_port: u16) -> String {
         if !self.addr.trim().is_empty() {
             return self.addr.trim().to_string();
@@ -2368,6 +2449,23 @@ mod tests {
         assert_eq!(v["addr"], A_PG);
         assert_eq!(v["epoch"], 3);
         assert_eq!(v["ttl_seconds"], 15);
+    }
+
+    #[test]
+    fn sql_lease_metadata_cannot_substitute_or_contradict_the_native_cpu() {
+        let mut record = serde_json::json!({
+            "node":"a", "addr":A_PG, "epoch":5, "expires_at":at(15), "updated_at":at(0),
+            "arch":"amd64", "payload":r#"{"arch":"x86_64","replication_mode":"physical"}"#
+        });
+        let decode = |v: &serde_json::Value| PgLease::decode(&serde_json::to_vec(v).unwrap());
+        assert_eq!(decode(&record).unwrap().arch, "amd64");
+        for bad in [r#"{"arch":"arm64"}"#, r#"{"arch":"amd64","replication_mode":"logical"}"#, "{}", "invalid"] {
+            record["payload"] = bad.into();
+            assert!(decode(&record).is_err());
+        }
+        record["payload"] = r#"{"arch":"amd64"}"#.into();
+        record.as_object_mut().unwrap().remove("arch");
+        assert!(decode(&record).is_err());
     }
 
     #[test]
@@ -2824,6 +2922,20 @@ mod tests {
         Local { verdict, elector: Elector::with_verifier(&cfg, service, verify) }
     }
 
+    async fn primary_hook(dir: &std::path::Path, node: &str) -> Hook {
+        let engine = promotion_tests::Eng { primary: true, ready: true, ..Default::default() };
+        let base = promotion_tests::serve(Arc::new(StdMutex::new(engine))).await;
+        let token_file = dir.join(format!("hook-{node}"));
+        std::fs::write(&token_file, "t").unwrap();
+        Hook { base, token_file }
+    }
+
+    pub(super) async fn primary(dir: &std::path::Path, node: &str, addr: &str, takeover: bool) -> Local {
+        let mut member = local(node, addr, takeover, Verdict::Primary);
+        member.elector.promotion.hooks.insert("pg".into(), primary_hook(dir, node).await);
+        member
+    }
+
     pub(super) async fn single(dir: &std::path::Path) -> Arc<dyn StorageBackend> {
         let qcfg = QuasarConfig {
             data_dir: dir.to_path_buf(),
@@ -2978,7 +3090,7 @@ mod tests {
             node: node.into(),
             addr: addr.into(),
             ip: String::new(),
-            arch: String::new(),
+            arch: crate::ha::hooks::local_arch(),
             epoch,
             ttl_seconds: 15,
             expires_at: expires,
@@ -2995,7 +3107,7 @@ mod tests {
         kv.map(|kv| (kv.mod_revision, serde_json::from_slice(&kv.value).unwrap()))
     }
 
-    async fn rewrite(store: &Arc<dyn StorageBackend>, lease: &HaWriterLease) {
+    pub(super) async fn rewrite(store: &Arc<dyn StorageBackend>, lease: &HaWriterLease) {
         let (rev, _) = stored(store).await.unwrap();
         let (_, _, ok) = store
             .update(CANONICAL_PG_WRITER_KEY, serde_json::to_vec(lease).unwrap(), rev, 0)
@@ -3116,7 +3228,7 @@ mod tests {
             })
         });
         let service = probed(CANONICAL_PG_WRITER_KEY, A_PG);
-        let elector = Elector::with_verifier(&only(vec![service.clone()]), service, verify);
+        let mut elector = Elector::with_verifier(&only(vec![service.clone()]), service, verify);
         seed(&store, "a", A_PG, 7, at(4)).await;
         let (before, _) = stored(&store).await.unwrap();
 
@@ -3124,6 +3236,7 @@ mod tests {
         assert_eq!((d.outcome, d.authorized), (Outcome::Withheld, false), "{}", d.detail);
         assert_eq!(stored(&store).await.unwrap().0, before);
 
+        elector.promotion.hooks.insert("pg".into(), primary_hook(dir.path(), "a").await);
         let d = elector.reconcile(&store, SystemTime::now()).await;
         assert_eq!(d.outcome, Outcome::Reacquired, "{}", d.detail);
         assert_eq!(d.lease.unwrap().epoch, 8);
@@ -3147,7 +3260,7 @@ mod tests {
     async fn a_grant_judges_expiry_after_it_holds_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
-        let a = local("a", A_PG, false, Verdict::Primary);
+        let a = primary(dir.path(), "a", A_PG, false).await;
         seed(&store, "a", A_PG, 5, at(2)).await;
         let lock = a.elector.state.lock().await;
         let (d, ()) = tokio::join!(a.elector.grant(&store, SystemTime::now()), async move {
@@ -3169,7 +3282,8 @@ mod tests {
             tokio::time::sleep(ttl).await;
             Verdict::Primary
         }));
-        let a = Elector::with_verifier(&cfg, service, verify);
+        let mut a = Elector::with_verifier(&cfg, service, verify);
+        a.promotion.hooks.insert("pg".into(), primary_hook(dir.path(), "a").await);
         let d = a.grant(&store, SystemTime::now()).await;
         assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false), "{d:?}");
         assert!(stored(&store).await.is_none());
@@ -3238,7 +3352,8 @@ mod tests {
     async fn grant_requires_a_verified_primary() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
-        let a = local("a", A_PG, false, Verdict::NotPrimary);
+        let a = primary(dir.path(), "a", A_PG, false).await;
+        a.set(Verdict::NotPrimary);
         assert_eq!(a.elector.grant(&store, SystemTime::now()).await.outcome, Outcome::Refused);
         a.set(Verdict::Unreachable);
         assert_eq!(a.elector.grant(&store, SystemTime::now()).await.outcome, Outcome::Refused);
@@ -3267,7 +3382,7 @@ mod tests {
     async fn repeated_grant_refuses_demoted_holder_before_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
-        let a = local("node-a", "192.0.2.10:5432", false, Verdict::Primary);
+        let a = primary(dir.path(), "node-a", "192.0.2.10:5432", false).await;
         let d1 = a.elector.grant(&store, SystemTime::now()).await;
         assert_eq!(d1.outcome, Outcome::Granted);
         assert!(d1.authorized);
@@ -3414,6 +3529,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exhausted_epoch_cannot_wrap_to_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "b", B_PG, u64::MAX, at(-30)).await;
+        let (rev, _) = stored(&store).await.unwrap();
+        let a = primary(dir.path(), "a", A_PG, true).await;
+        let now = SystemTime::now();
+        for d in [a.elector.reconcile(&store, now).await, a.elector.grant(&store, now).await] {
+            assert_eq!((d.outcome, d.authorized), (Outcome::Refused, false));
+        }
+        let (after, lease) = stored(&store).await.unwrap();
+        assert_eq!((after, lease.node.as_str(), lease.epoch), (rev, "b", u64::MAX));
+    }
+
+    #[tokio::test]
     async fn an_address_change_is_never_a_renewal() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
@@ -3445,11 +3575,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_verified_live_holder_repairs_missing_arch_at_the_same_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(60)).await;
+        let (_, mut old) = stored(&store).await.unwrap();
+        old.arch.clear();
+        rewrite(&store, &old).await;
+        let a = local("a", A_PG, false, Verdict::Primary);
+        let b = primary(dir.path(), "b", B_PG, true).await;
+        let now = SystemTime::now();
+        assert_eq!(b.elector.reconcile(&store, now).await.outcome, Outcome::Follower);
+        assert_eq!(stored(&store).await.unwrap().1, old);
+        let renewal = a.elector.reconcile(&store, now).await;
+        assert_eq!((renewal.outcome, renewal.authorized), (Outcome::Renewed, true));
+        let (_, next) = stored(&store).await.unwrap();
+        assert_eq!((next.epoch, next.node.as_str(), next.arch), (5, "a", crate::ha::hooks::local_arch()));
+    }
+
+    #[tokio::test]
+    async fn a_missing_unknown_or_foreign_arch_cannot_authorize_a_new_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        seed(&store, "a", A_PG, 5, at(-30)).await;
+        let a = primary(dir.path(), "a", A_PG, true).await;
+        let b = primary(dir.path(), "b", B_PG, true).await;
+        let other = if crate::ha::hooks::local_arch() == "arm64" { "amd64" } else { "arm64" };
+        let (_, mut old) = stored(&store).await.unwrap();
+        for arch in ["", "unknown", other] {
+            old.arch = arch.into();
+            rewrite(&store, &old).await;
+            let before = stored(&store).await.unwrap();
+            for n in [&a, &b] {
+                assert!(!n.elector.reconcile(&store, SystemTime::now()).await.authorized);
+                assert!(!n.elector.grant(&store, SystemTime::now()).await.authorized);
+                assert_eq!(stored(&store).await.unwrap(), before);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn reacquisition_after_expiry_raises_the_epoch() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
         seed(&store, "a", A_PG, 5, at(-30)).await;
-        let a = local("a", A_PG, false, Verdict::NotPrimary);
+        let a = primary(dir.path(), "a", A_PG, false).await;
+        a.set(Verdict::NotPrimary);
         assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Expired);
         assert_eq!(stored(&store).await.unwrap().1.epoch, 5);
 
@@ -3466,7 +3637,7 @@ mod tests {
         let store = single(dir.path()).await;
         seed(&store, "b", B_PG, 5, at(-30)).await;
 
-        let a = local("a", A_PG, false, Verdict::Primary);
+        let a = primary(dir.path(), "a", A_PG, false).await;
         let d = a.elector.reconcile(&store, SystemTime::now()).await;
         assert_eq!((d.outcome, d.authorized), (Outcome::AwaitingGrant, false));
         assert_eq!(stored(&store).await.unwrap().1.node, "b");
@@ -3487,7 +3658,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
         seed(&store, "b", B_PG, 5, at(-30)).await;
-        let a = local("a", A_PG, true, Verdict::Primary);
+        let a = primary(dir.path(), "a", A_PG, true).await;
         let d = a.elector.reconcile(&store, SystemTime::now()).await;
         assert_eq!((d.outcome, d.authorized), (Outcome::TookOver, true));
         assert_eq!(stored(&store).await.unwrap().1.epoch, 6);
@@ -3518,7 +3689,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
         seed(&store, "b", B_PG, 9, at(60)).await;
-        let a = local("a", A_PG, true, Verdict::Primary);
+        let a = primary(dir.path(), "a", A_PG, true).await;
         assert_eq!(a.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::Follower);
         // Expired, and its epoch regressed to 9 again: next must be 10, not reused.
         let (_, mut l) = stored(&store).await.unwrap();
@@ -3535,8 +3706,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let store = single(dir.path()).await;
             seed(&store, "c", "192.0.2.3:5432", 5, at(-30)).await;
-            let a = local("a", A_PG, true, Verdict::Primary);
-            let b = local("b", B_PG, true, Verdict::Primary);
+            let a = primary(dir.path(), "a", A_PG, true).await;
+            let b = primary(dir.path(), "b", B_PG, true).await;
             let now = SystemTime::now();
             let (da, db) = tokio::join!(
                 a.elector.reconcile(&store, now),
@@ -3559,7 +3730,7 @@ mod tests {
         let store = single(dir.path()).await;
         seed(&store, "a", A_PG, 5, at(-30)).await;
         let (old_rev, _) = stored(&store).await.unwrap();
-        let b = local("b", B_PG, true, Verdict::Primary);
+        let b = primary(dir.path(), "b", B_PG, true).await;
         assert_eq!(b.elector.reconcile(&store, SystemTime::now()).await.outcome, Outcome::TookOver);
 
         // a's renewal, computed before b's takeover, is refused at the boundary.
@@ -3628,7 +3799,7 @@ mod tests {
             nodes.iter().map(|n| Arc::clone(n) as Arc<dyn StorageBackend>).collect();
 
         // With quorum, a verified primary on "c" is granted.
-        let c = local("c", "192.0.2.3:5432", true, Verdict::Primary);
+        let c = primary(dirs[2].path(), "c", "192.0.2.3:5432", true).await;
         let mut granted = None;
         for _ in 0..50 {
             let d = c.elector.grant(&backends[2], SystemTime::now()).await;
@@ -3693,7 +3864,7 @@ mod tests {
         r2.unwrap();
         let c_backend: Arc<dyn StorageBackend> = Arc::clone(&nodes[2]) as Arc<dyn StorageBackend>;
 
-        let c = local("c", "192.0.2.3:5432", true, Verdict::Primary);
+        let c = primary(dirs[2].path(), "c", "192.0.2.3:5432", true).await;
         let mut granted = None;
         for _ in 0..50 {
             let d = c.elector.grant(&c_backend, SystemTime::now()).await;
@@ -3778,7 +3949,7 @@ mod tests {
         {
             let backend: Arc<dyn StorageBackend> =
                 Arc::new(QuasarBackend::open(mk_cfg()).await.unwrap());
-            let writer = local("durability-test-node", A_PG, true, Verdict::Primary);
+            let writer = primary(dir.path(), "durability-test-node", A_PG, true).await;
 
             // Grant initial writer lease (epoch 1) and acknowledge 25 KV writes + updates.
             let t0 = SystemTime::now();
@@ -4133,8 +4304,8 @@ mod tests {
         let store = single(dir.path()).await;
         let t0 = SystemTime::now();
 
-        let a = local("a", A_PG, false, Verdict::Primary);
-        let b = local("b", B_PG, true, Verdict::Primary);
+        let a = primary(dir.path(), "a", A_PG, false).await;
+        let b = primary(dir.path(), "b", B_PG, true).await;
 
         // 1. Granted -> block 1 ("grant")
         let d1 = a.elector.grant(&store, t0).await;
@@ -4178,7 +4349,7 @@ mod tests {
     async fn dynamic_policy_hot_applies_to_elector_without_restart() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
-        let b = local("b", B_PG, false, Verdict::Primary);
+        let b = primary(dir.path(), "b", B_PG, false).await;
         // Seed an expired lease held by node a.
         seed(&store, "a", A_PG, 1, at(-10)).await;
 
