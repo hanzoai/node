@@ -172,6 +172,18 @@ async fn an_append_after_an_entry_of_another_term_is_refused_below_the_tip() {
     StorageBackend::stop(&b).await;
 }
 
+/// `b` hears each of `ids` report the tail `(revision, last_entry_term)`.
+async fn report(b: &Arc<QuasarBackend>, ids: &[&str], revision: i64, last_entry_term: u64) {
+    for id in ids {
+        b.ingest_heartbeat(HeartbeatMsg {
+            revision,
+            last_entry_term,
+            ..hello(id, "127.0.0.1:1")
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn a_push_replaces_a_fork_instead_of_extending_it() {
     let log = [
@@ -193,6 +205,8 @@ async fn a_push_replaces_a_fork_instead_of_extending_it() {
         let b = open_node(db.path(), "n2").await;
         let term = held.last().unwrap().term;
         assert!(send(&b, frame_req("n0", term, 0, 0, held)).await.ok);
+        // The other two members hold the writer's log.
+        report(&b, &["n0", "n1"], 3, 6).await;
         let addr = b.bound_peer_addr().unwrap().to_string();
 
         let new = vec![tail(6, 4, "/n", "N")];
@@ -243,6 +257,36 @@ async fn a_pushed_snapshot_replaces_neither_a_newer_tail_nor_a_majority_one() {
         let r = decode_append_resp(&frame.payload).unwrap();
         assert!(!r.ok, "term {term}: {r:?}");
         assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]));
+        StorageBackend::stop(&b).await;
+    }
+}
+
+/// Five members, and the writer that committed the entry held here is silent.
+#[tokio::test]
+async fn a_pushed_snapshot_replaces_a_tail_only_on_a_majority_of_reports() {
+    // At the held revision, and past it.
+    for len in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path(), "n3");
+        c.peers = ["n0", "n1", "n2", "n3", "n4"]
+            .map(|id| peer(id, "127.0.0.1:1"))
+            .to_vec();
+        c.quorum = 3;
+        let b = QuasarBackend::open(c).await.unwrap();
+        end_loops(&b);
+        b.store.commit_records(&[tail(5, 1, "/k", "X")]).unwrap();
+        let log = [tail(7, 1, "/k", "Y"), tail(7, 2, "/z", "Z")];
+        let snap = encode_snapshot_payload(&snapshot_of(7, log[..len].to_vec()));
+        report(&b, &["n4"], 1, 5).await;
+        report(&b, &["n1", "n2"], len as i64, 7).await;
+        let r = decode_append_resp(&b.handle_install_snapshot(&snap).await.payload).unwrap();
+        assert!(!r.ok, "{len}: {r:?}");
+        assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"X"[..]));
+
+        report(&b, &["n4"], len as i64, 7).await;
+        let r = decode_append_resp(&b.handle_install_snapshot(&snap).await.payload).unwrap();
+        assert!(r.ok, "{len}: {r:?}");
+        assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"Y"[..]));
         StorageBackend::stop(&b).await;
     }
 }

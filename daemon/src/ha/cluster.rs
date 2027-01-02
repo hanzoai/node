@@ -2055,6 +2055,16 @@ fn replaces_tail(snap: &SnapshotData, rev: i64, term: u64) -> bool {
         .any(|r| r.revision == rev && r.term != term)
 }
 
+/// Whether `snap` holds the entry `(rev, term)`.
+fn holds(snap: &SnapshotData, rev: i64, term: u64) -> bool {
+    if snap.current_revision == rev {
+        return snap.last_entry_term == term;
+    }
+    snap.log_entries
+        .iter()
+        .any(|r| r.revision == rev && r.term == term)
+}
+
 /// Reads the persisted promises and reconciles them with the log. The result is
 /// on disk when this returns.
 fn open_hard_state(dir: &std::path::Path, seen_in_log: u64) -> io::Result<HardState> {
@@ -3073,22 +3083,22 @@ impl QuasarBackend {
             >= self.quorum()
     }
 
-    /// True when a majority of members, this one included, last reported the
-    /// tail `(rev, term)`.
-    fn tail_held(&self, rev: i64, term: u64) -> bool {
+    /// True when a majority of members, not counting this one, last reported
+    /// a tail at or after `rev` that `snap` holds. Only then does no majority
+    /// hold what this member has at `rev` instead.
+    fn snapshot_backed(&self, snap: &SnapshotData, rev: i64) -> bool {
         let quorum = self.quorum();
         let st = self.state.read().unwrap();
-        let others = st
-            .alive
+        st.alive
             .values()
             .filter(|q| {
                 q.id != self.cfg.node_id
-                    && q.revision == rev
-                    && q.last_entry_term == term
+                    && q.revision >= rev
                     && q.last_seen.elapsed() <= self.cfg.lease_timeout
+                    && holds(snap, q.revision, q.last_entry_term)
             })
-            .count();
-        others + 1 >= quorum
+            .count()
+            >= quorum
     }
 
     /// The writer this member follows: the first electable member, except that
@@ -6470,12 +6480,13 @@ impl QuasarBackend {
 
         let _sync_guard = self.sync_mu.lock().await;
         // A pushed snapshot may only move this replica forward, in revision and
-        // in the term of its last entry, and may not replace a tail that a
-        // majority holds.
+        // in the term of its last entry, and replaces the tail held here only
+        // on a majority's word.
         let (_, held_rev, held_term, _) = self.store.meta();
         if snap.current_revision < held_rev
             || snap.last_entry_term < held_term
-            || (replaces_tail(&snap, held_rev, held_term) && self.tail_held(held_rev, held_term))
+            || (replaces_tail(&snap, held_rev, held_term)
+                && !self.snapshot_backed(&snap, held_rev))
         {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
