@@ -391,6 +391,7 @@ pub fn committee_operator_node_ids(
 
 /// Build a canonical, byte-deterministic `Policy` (`poai.json`) for
 /// `<brand>/<network>` ready to deploy identically to all 5 validators.
+#[allow(clippy::too_many_arguments)] // one argument per policy field
 pub fn build_canonical_policy(
     brand: &str,
     network: &str,
@@ -502,6 +503,7 @@ fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
 ///    and attribute metered spend to the real user/org.
 /// 3. Signs matching v3 `Usage` statements and broadcasts `poai_evidence` to
 ///    every reachable validator.
+///
 /// Returns `(paired_count, broadcast_errors)`.
 pub fn sync_once(
     issuer: &Issuer,
