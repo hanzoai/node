@@ -47,7 +47,7 @@ jobs:
           export RUST_TEST_THREADS=2
           # Compilation alone proves neither the research security boundary nor the HA proxy invariants.
           # libtest ORs the filters. Keep usage unfiltered and link one target at a time.
-          cargo test --profile ci --locked -p hanzod --bin hanzod -- research::tests vm_manager::tests auth::tests engine::tests cluster::read
+          cargo test --profile ci --locked -p hanzod --bin hanzod -- research::tests vm_manager::tests auth::tests engine::tests cluster::read sandbox_vm:: socket::tests::an_http a_lowest_priority
           cargo test --profile ci --locked -p hanzod --test usage
           cargo test --profile ci --locked -p hanzod --lib -- ha:: vm_node:: cluster:: sync::tests network_worker:: chain_native_zap:: hardening:: mesh_rns::
           # Settlement outbox, PoAI receipts, protocol, fault-evidence, and chain genesis gates.

@@ -509,3 +509,13 @@ async fn reset_child_scheduling_priority_avoids_elevated_inheritance() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lowest_priority_child_runs_at_nice_19() {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", "nice"]);
+    lowest_child_priority(&mut cmd);
+    let out = cmd.output().await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "19");
+}

@@ -415,6 +415,23 @@ pub fn reset_child_scheduling_priority(cmd: &mut tokio::process::Command) {
     let _ = cmd;
 }
 
+/// Runs the child behind everything else on the host: nice 19 and, on Linux, the
+/// idle I/O class. For work that must never slow what the machine serves.
+pub fn lowest_child_priority(cmd: &mut tokio::process::Command) {
+    // Safety: async-signal-safe syscalls only. Lowering priority needs no privilege.
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+            #[cfg(target_os = "linux")]
+            let _ = libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 /// Per-signature error log rate limiter (at most 1 emission per second per signature).
 /// Returns `Some(suppressed_count)` when allowed to emit, or `None` when suppressed.
 pub fn should_log_signature(signature: &str, min_interval: Duration) -> Option<u64> {

@@ -275,6 +275,21 @@ pub async fn local_zap_call(
     local_zap_call_at(&paths::socket(), req, timeout).await
 }
 
+async fn not_http(mut conn: Stream) -> io::Result<()> {
+    const BODY: &str = r#"{"error":"this socket does not take HTTP requests: use the hanzo command, or send HTTP to 127.0.0.1:3690 with a bearer"}"#;
+    let reply = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+        BODY.len()
+    );
+    conn.write_all(reply.as_bytes()).await?;
+    conn.shutdown().await?;
+    // Closing with the request unread would reset the connection and lose the answer.
+    let mut sink = tokio::io::sink();
+    let rest = tokio::io::copy(&mut conn, &mut sink);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), rest).await;
+    Ok(())
+}
+
 async fn connection(mut conn: Stream, d: Arc<Daemon>) -> io::Result<()> {
     let mut p4 = [0u8; 4];
     match conn.read_exact(&mut p4).await {
@@ -317,6 +332,11 @@ async fn connection(mut conn: Stream, d: Arc<Daemon>) -> io::Result<()> {
             }
         }
         return Ok(());
+    }
+
+    // Plain HTTP would read as an oversized frame and end in a bare close.
+    if matches!(&p4, b"POST" | b"PUT " | b"PATC" | b"DELE" | b"HEAD" | b"OPTI") {
+        return not_http(conn).await;
     }
 
     let mut head = [0u8; 4 + zap::HEADER];
@@ -393,6 +413,23 @@ async fn session(mut conn: Stream, head: [u8; 4 + zap::HEADER], d: Arc<Daemon>) 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_http_request_is_answered_not_dropped() {
+        let (mut client, server) = Stream::pair().unwrap();
+        let d = Arc::new(Daemon::test_daemon());
+        let served = tokio::spawn(connection(server, d));
+        client
+            .write_all(b"POST /v1/sandbox/create HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert!(reply.contains("127.0.0.1:3690"), "{reply}");
+        drop(client);
+        served.await.unwrap().unwrap();
+    }
 
     #[test]
     fn single_daemon_lock_rejects_second_holder_and_releases_on_drop() {
