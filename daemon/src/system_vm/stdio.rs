@@ -12,6 +12,7 @@ use std::path::Path;
 pub const DEFAULT_TAP_IFACE: &str = "hanzo-k3s0";
 pub const DEFAULT_DISK_SIZE_MB: u64 = 32_768;
 pub const DEFAULT_QUASAR_ZAP_PORT: u16 = crate::zap_ws::ZAP_DEFAULT_PORT;
+pub const COMPAT_QUASAR_ZAP_PORT: u16 = 9182;
 
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']');
@@ -78,8 +79,15 @@ pub fn resolve_ha_quasar_endpoints(ha_peers: &str, zap_port: u16) -> Vec<String>
 
 /// The store's members as `ha.peers` lists them, this host's first so a guest uses its own
 /// while it is there, and the port they serve ZAP on. `None` when this one serves none.
+/// During Phase A compat (`HANZO_QUASAR_COMPAT_9182=1`), every peer serves `:9182` while only
+/// upgraded peers bind `:9999`, so direct the guest VM to `:9182` until Phase B cutover.
 pub(super) fn store(ha: &crate::ha::HaConfig) -> Option<(String, String)> {
-    let port = ha.quasar_zap_listen.as_deref()?.rsplit(':').next()?;
+    let port = ha
+        .quasar_zap_compat_listen
+        .as_deref()
+        .or(ha.quasar_zap_listen.as_deref())?
+        .rsplit(':')
+        .next()?;
     let mut peers: Vec<&str> = ha.peers.split(',').map(str::trim).collect();
     peers.sort_by_key(|p| p.split_once('@').is_none_or(|(id, _)| id != ha.node_id));
     Some((peers.join(","), port.to_string()))

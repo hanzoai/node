@@ -394,10 +394,13 @@ impl SystemVmConfig {
         let auto_linux_vm = false;
 
         // The store's members are in `hanzod.json` as often as in the environment.
-        let store = stdio::store(&crate::ha::HaConfig::load());
+        let ha_cfg = crate::ha::HaConfig::load();
+        let store = stdio::store(&ha_cfg);
+        let compat_9182 = ha_cfg.quasar_zap_compat_listen.is_some();
         let mut cfg = Self::from_lookup(|k| match (k, &store) {
             ("HANZO_HA_PEERS", Some((peers, _))) => Some(peers.clone()),
             ("HANZO_HA_QUASAR_ZAP_PORT", Some((_, port))) => Some(port.clone()),
+            ("HANZO_HA_QUASAR_COMPAT_9182", _) if compat_9182 => Some("1".to_string()),
             _ => std::env::var(k).ok(),
         });
         if !explicit_disable
@@ -471,16 +474,26 @@ impl SystemVmConfig {
                 )
             })
             .unwrap_or(true);
-        let zap_port = get("HANZO_ZAP_PORT")
+        let compat_9182 = parse_bool(
+            get("HANZO_QUASAR_COMPAT_9182").or_else(|| get("HANZO_HA_QUASAR_COMPAT_9182")),
+        );
+        let explicit_zap_port = get("HANZO_ZAP_PORT")
             .or_else(|| get("HANZO_HA_QUASAR_ZAP_PORT"))
+            .or_else(|| get("HANZO_HA_ZAP_PORT"))
             .and_then(|v| {
                 let t = v.trim();
                 t.parse::<u16>()
                     .ok()
                     .or_else(|| t.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
             })
-            .filter(|&p| p > 0)
-            .unwrap_or(stdio::DEFAULT_QUASAR_ZAP_PORT);
+            .filter(|&p| p > 0);
+        let zap_port = if compat_9182
+            && explicit_zap_port.is_none_or(|p| p == stdio::DEFAULT_QUASAR_ZAP_PORT)
+        {
+            stdio::COMPAT_QUASAR_ZAP_PORT
+        } else {
+            explicit_zap_port.unwrap_or(stdio::DEFAULT_QUASAR_ZAP_PORT)
+        };
         let raw_datastore = get("HANZO_K3S_DATASTORE_ENDPOINTS")
             .or_else(|| get("K3S_DATASTORE_ENDPOINT"));
         let ha_peers = get("HANZO_HA_PEERS");

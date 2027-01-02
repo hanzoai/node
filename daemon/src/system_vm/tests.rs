@@ -975,6 +975,77 @@ fn multi_peer_quasar_datastore_endpoints_exported_and_detached_args_omit_stdio()
     assert_eq!(detached[dash_pos + 3], boot);
 }
 
+#[test]
+fn compat_9182_phase_a_directs_guest_k3s_datastore_to_9182() {
+    // When `quasar_compat_9182` is enabled on `:9999`, un-upgraded peers only serve `:9182`.
+    let file = json!({ "ha": {
+        "node_id": "evo",
+        "zap_addr": "0.0.0.0:9999",
+        "quasar_compat_9182": true,
+        "peers": "dgx@192.0.2.19:2380,evo@192.0.2.57:2380,van@192.0.2.235:2380",
+    }});
+    let none = Default::default();
+    let (peers, port) = stdio::store(&crate::ha::HaConfig::from_sources(&file, &none)).unwrap();
+    assert_eq!(port, "9182");
+    assert_eq!(
+        stdio::resolve_ha_quasar_endpoints(&peers, port.parse().unwrap()),
+        [
+            "zap+pq://192.0.2.57:9182",
+            "zap+pq://192.0.2.19:9182",
+            "zap+pq://192.0.2.235:9182",
+        ]
+    );
+
+    // Env `HANZO_QUASAR_COMPAT_9182=1` overrides both default and `:9999` primary port hints.
+    for extra in [&[][..], &[("HANZO_ZAP_PORT", "9999")][..]] {
+        let mut pairs = vec![
+            ("HANZO_K3S_VM", "1"),
+            (
+                "HANZO_K3S_VM_BOOT_CMD",
+                "/opt/hanzo-stage3/boot-k3s-node.sh --node-name evo",
+            ),
+            ("K3S_DATASTORE_ENDPOINT", "zap+pq://127.0.0.1:9999"),
+            ("HANZO_QUASAR_COMPAT_9182", "1"),
+            (
+                "HANZO_HA_PEERS",
+                "dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380",
+            ),
+        ];
+        pairs.extend_from_slice(extra);
+        let cfg = SystemVmConfig::from_lookup(lookup_map(&pairs));
+        assert_eq!(
+            cfg.datastore_endpoints,
+            [
+                "zap+pq://10.0.0.19:9182",
+                "zap+pq://10.0.0.57:9182",
+                "zap+pq://10.0.0.235:9182",
+            ]
+        );
+        let boot = cfg.effective_boot_cmd().unwrap();
+        assert!(boot.contains(
+            "K3S_DATASTORE_ENDPOINT=zap+pq://10.0.0.19:9182,zap+pq://10.0.0.57:9182,zap+pq://10.0.0.235:9182"
+        ));
+    }
+
+    // Without compat (Phase B / C), default stays `:9999`, and non-canonical custom ports still win.
+    let phase_b = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_VM", "1"),
+        ("HANZO_QUASAR_COMPAT_9182", "0"),
+        ("HANZO_HA_PEERS", "dgx@10.0.0.19:9999,evo@10.0.0.57:9999"),
+    ]));
+    assert_eq!(
+        phase_b.datastore_endpoints,
+        ["zap+pq://10.0.0.19:9999", "zap+pq://10.0.0.57:9999"]
+    );
+    let custom = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_VM", "1"),
+        ("HANZO_QUASAR_COMPAT_9182", "1"),
+        ("HANZO_ZAP_PORT", "19999"),
+        ("HANZO_HA_PEERS", "dgx@10.0.0.19:9999"),
+    ]));
+    assert_eq!(custom.datastore_endpoints, ["zap+pq://10.0.0.19:19999"]);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn detached_vm_survives_hanzod_reload_and_is_adopted_with_drift_and_quorum_gate() {
