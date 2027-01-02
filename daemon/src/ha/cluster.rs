@@ -755,9 +755,15 @@ struct PooledConn {
     used: bool,
 }
 
+struct MuxRxHealth {
+    rx_seq: u64,
+    first_timeout: Option<tokio::time::Instant>,
+}
+
 struct MuxPeerConn {
     writer: AsyncMutex<(tokio::io::WriteHalf<PeerStream>, Vec<u8>)>,
     pending: StdMutex<HashMap<u32, oneshot::Sender<ZapFrame>>>,
+    rx_health: StdMutex<MuxRxHealth>,
     dead: AtomicBool,
     retired: AtomicBool,
     reader_task: StdMutex<Option<JoinHandle<()>>>,
@@ -769,6 +775,10 @@ impl MuxPeerConn {
         let conn = Arc::new(Self {
             writer: AsyncMutex::new((wh, Vec::with_capacity(4096))),
             pending: StdMutex::new(HashMap::with_capacity(64)),
+            rx_health: StdMutex::new(MuxRxHealth {
+                rx_seq: 0,
+                first_timeout: None,
+            }),
             dead: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             reader_task: StdMutex::new(None),
@@ -781,21 +791,15 @@ impl MuxPeerConn {
                 let Some(reader_conn) = reader.upgrade() else {
                     return;
                 };
-                let (tx, empty_after) = {
-                    let mut pending = reader_conn.pending.lock().unwrap();
-                    let tx = pending.remove(&resp.req_id);
-                    (tx, pending.is_empty())
-                };
-                if empty_after && !br.buffer().is_empty() {
-                    // Unsolicited trailing bytes with no other in-flight requests
-                    // spoil the stream framing; mark dead before waking the caller
-                    // so subsequent calls never write into a doomed socket.
-                    reader_conn.dead.store(true, Ordering::Release);
-                    if let Some(tx) = tx {
-                        let _ = tx.send(resp);
-                    }
-                    break;
+                {
+                    let mut health = reader_conn.rx_health.lock().unwrap();
+                    health.rx_seq = health.rx_seq.wrapping_add(1);
+                    health.first_timeout = None;
                 }
+                // Late replies whose callers dropped `PendingReply` return `None` here
+                // while framing remains synchronized, including behind an earlier frame
+                // buffered in `br`.
+                let tx = reader_conn.pending.lock().unwrap().remove(&resp.req_id);
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
@@ -812,6 +816,31 @@ impl MuxPeerConn {
     #[inline]
     fn is_live(&self) -> bool {
         !self.dead.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn rx_seq(&self) -> u64 {
+        self.rx_health.lock().unwrap().rx_seq
+    }
+
+    /// Preserves the shared multiplexed socket across an isolated late reply or
+    /// simultaneous timeout burst, retiring only once a full silent window passes
+    /// with zero frames received (`rx_seq` unchanged for at least `retire_grace`).
+    fn retire_if_silent(&self, rx_seq_before: u64, retire_grace: Duration) {
+        let mut health = self.rx_health.lock().unwrap();
+        if health.rx_seq != rx_seq_before {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        match health.first_timeout {
+            None => {
+                health.first_timeout = Some(now);
+            }
+            Some(first) if now.saturating_duration_since(first) >= retire_grace => {
+                self.retired.store(true, Ordering::Release);
+            }
+            Some(_) => {}
+        }
     }
 
     fn mark_dead(&self) {
@@ -1778,6 +1807,8 @@ impl ZapTransport {
         // pool or head-of-line block heartbeats. Multi-MB snapshot/sync RPCs
         // stay on dedicated pooled connections below.
         if let Some(lane) = mux_lane_for(msg_type) {
+            let retire_grace =
+                (self.rpc_timeout / 2).clamp(Duration::from_millis(100), Duration::from_secs(1));
             for attempt in 0..attempts {
                 let earlier = fate;
                 let started = tokio::time::Instant::now();
@@ -1798,6 +1829,7 @@ impl ZapTransport {
                     Err(err) => return Err(CallFail { fate, err }),
                 };
 
+                let rx_seq_before = mux.rx_seq();
                 let (tx, rx) = oneshot::channel();
                 mux.pending.lock().unwrap().insert(req_id, tx);
                 let _pending = PendingReply(&mux, req_id);
@@ -1828,6 +1860,7 @@ impl ZapTransport {
                         // (`Fate` is still `NotSent`).
                         if fate == Fate::NotSent && attempt + 1 == attempts {
                             if let Ok(fresh) = self.get_or_dial_mux(lane, addr, deadline).await {
+                                let fresh_rx_seq_before = fresh.rx_seq();
                                 let (tx2, rx2) = oneshot::channel();
                                 fresh.pending.lock().unwrap().insert(req_id, tx2);
                                 let _pending2 = PendingReply(&fresh, req_id);
@@ -1856,7 +1889,10 @@ impl ZapTransport {
                                             ));
                                         }
                                         Err(_) => {
-                                            fresh.retired.store(true, Ordering::Release);
+                                            fresh.retire_if_silent(
+                                                fresh_rx_seq_before,
+                                                retire_grace,
+                                            );
                                             last_err = Some(io::Error::new(
                                                 io::ErrorKind::TimedOut,
                                                 format!("quasar rpc to {addr} timed out"),
@@ -1897,9 +1933,9 @@ impl ZapTransport {
                         ));
                     }
                     Err(_) => {
-                        // Retire only this stream. Other readers may still
-                        // complete, and a newer connection is never evicted.
-                        mux.retired.store(true, Ordering::Release);
+                        // One late reply does not spoil framing or evict the shared stream;
+                        // only retire once silence persists across callers.
+                        mux.retire_if_silent(rx_seq_before, retire_grace);
                         last_err = Some(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("quasar rpc to {addr} timed out"),

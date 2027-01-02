@@ -370,3 +370,153 @@ async fn a_stalled_dial_ends_with_the_rpc_timeout() {
     }
     t.close().await;
 }
+
+#[tokio::test]
+async fn a_late_answer_leaves_the_multiplexed_connection_open() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let t = ZapTransport::new(Duration::from_millis(500));
+    let mux_before = t
+        .get_or_dial_mux(
+            MuxLane::Control,
+            &addr,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let (mut peer, _) = l.accept().await.unwrap();
+
+    // Caller 1 times out waiting on a slow response on MuxLane::Control.
+    let err = t
+        .call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    let (late_req, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+    assert!(mux_before.is_live());
+    assert!(
+        !mux_before.retired.load(Ordering::Acquire),
+        "single late answer must not retire the shared MuxLane::Control socket"
+    );
+
+    // Caller 2 uses the same socket; the peer coalesces Caller 2's reply ahead of Caller 1's
+    // late reply into one chunk so BufReader holds an unsolicited late frame after `pending` empties.
+    let c2 = {
+        let (t, addr) = (Arc::clone(&t), addr.clone());
+        tokio::spawn(async move {
+            t.call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), Duration::from_secs(2))
+                .await
+        })
+    };
+    let (req2, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+    let mut coalesced = Vec::new();
+    write_frame_async(
+        &mut coalesced,
+        &ZapFrame {
+            msg_type: MSG_HEARTBEAT_RESP,
+            ..req2
+        },
+    )
+    .await
+    .unwrap();
+    write_frame_async(
+        &mut coalesced,
+        &ZapFrame {
+            msg_type: MSG_HEARTBEAT_RESP,
+            ..late_req
+        },
+    )
+    .await
+    .unwrap();
+    peer.write_all(&coalesced).await.unwrap();
+    peer.flush().await.unwrap();
+    c2.await.unwrap().unwrap();
+
+    // Subsequent traffic continues over the exact same connection with zero redial.
+    let c3 = {
+        let (t, addr) = (Arc::clone(&t), addr.clone());
+        tokio::spawn(async move {
+            t.call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), Duration::from_secs(2))
+                .await
+        })
+    };
+    let (req3, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
+    write_frame_async(
+        &mut peer,
+        &ZapFrame {
+            msg_type: MSG_HEARTBEAT_RESP,
+            ..req3
+        },
+    )
+    .await
+    .unwrap();
+    peer.flush().await.unwrap();
+    c3.await.unwrap().unwrap();
+
+    let mux_after = Arc::clone(&t.mux_peers.lock().unwrap()[&addr]);
+    assert!(Arc::ptr_eq(&mux_before, &mux_after));
+    assert!(mux_after.is_live());
+    assert!(!mux_after.retired.load(Ordering::Acquire));
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_silent_multiplexed_connection_retires_after_grace_and_redials() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let t = ZapTransport::new(Duration::from_millis(200));
+    let first = t
+        .get_or_dial_mux(
+            MuxLane::Control,
+            &addr,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let (_silent, _) = l.accept().await.unwrap();
+
+    // Connection 1 accepts and drops all replies without closing TCP.
+    assert!(t
+        .call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), Duration::from_millis(50))
+        .await
+        .is_err());
+    assert!(!first.retired.load(Ordering::Acquire));
+
+    // After the silent grace window (100ms for rpc_timeout=200ms) with zero frames,
+    // another unanswered timeout retires connection 1 so the next call redials cleanly.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(t
+        .call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), Duration::from_millis(50))
+        .await
+        .is_err());
+    assert!(first.retired.load(Ordering::Acquire));
+
+    let recovery = {
+        let (t, addr) = (Arc::clone(&t), addr.clone());
+        tokio::spawn(async move {
+            t.call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), Duration::from_secs(2))
+                .await
+        })
+    };
+    let (mut healthy, _) = tokio::time::timeout(Duration::from_secs(2), l.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let (req, _) = read_frame_async(&mut healthy).await.unwrap().unwrap();
+    write_frame_async(
+        &mut healthy,
+        &ZapFrame {
+            msg_type: MSG_HEARTBEAT_RESP,
+            ..req
+        },
+    )
+    .await
+    .unwrap();
+    healthy.flush().await.unwrap();
+    recovery.await.unwrap().unwrap();
+
+    let second = Arc::clone(&t.mux_peers.lock().unwrap()[&addr]);
+    assert!(!Arc::ptr_eq(&first, &second));
+    t.close().await;
+}
