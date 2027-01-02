@@ -2460,6 +2460,10 @@ impl QuasarZapServer {
         let initial_has_quorum = adapter.backend_status().has_quorum;
         if initial_has_quorum {
             adapter
+                .ensure_root_initialized()
+                .await
+                .map_err(|e| format!("quasar-zap: ensure root znode: {e}"))?;
+            adapter
                 .ensure_system_nodes()
                 .await
                 .map_err(|e| format!("quasar-zap: seed /keeper system nodes: {e}"))?;
@@ -9143,9 +9147,7 @@ pub(crate) mod tests {
         let kr: WireTreeResp = serde_json::from_slice(&apply_resp.results[0].data).unwrap();
         assert_eq!(kr.Err, ZOK);
 
-        let watch_ev = tokio::time::timeout(Duration::from_secs(3), client_b.wait_watch_event())
-            .await
-            .expect("watch event delivered to peer pure-pq client");
+        let watch_ev = wait_watch_at_or_after(&mut client_b, apply_resp.height, "/canon-pq-key").await;
         assert!(watch_ev.height >= apply_resp.height);
 
         let (_, read_b) = client_b
@@ -9479,24 +9481,8 @@ pub(crate) mod tests {
         let apply = client_primary.apply_batch(vec![mut_payload], true).await;
         assert!(apply.ok);
 
-        // If the finalized watch bridge observes the commit before `record_local_zxid`, a
-        // synthetic event at `apply.height - 1` can precede `commit_and_dispatch`'s event at
-        // `apply.height`; consume until the committed watch event arrives.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let watch_ev = loop {
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let ev = tokio::time::timeout(rem, client_compat.wait_watch_event())
-                .await
-                .expect("watch event delivered over compat listener");
-            if ev.height >= apply.height {
-                break ev;
-            }
-            assert!(
-                String::from_utf8_lossy(&ev.payload).contains("/compat-9182"),
-                "unexpected prior watch event: {}",
-                String::from_utf8_lossy(&ev.payload),
-            );
-        };
+        let watch_ev =
+            wait_watch_at_or_after(&mut client_compat, apply.height, "/compat-9182").await;
         assert!(watch_ev.height >= apply.height);
 
         let (_, read_compat) = client_compat
@@ -9509,5 +9495,29 @@ pub(crate) mod tests {
         drop(client_compat);
         handle.stop().await;
         backend.stop().await;
+    }
+
+    /// Consume synthetic watch-bridge catchup events at `< target_height` for `expected_path`
+    /// until the committed watch event at `>= target_height` arrives.
+    async fn wait_watch_at_or_after<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        client: &mut TestQuasarClient<S>,
+        target_height: u64,
+        expected_path: &str,
+    ) -> QuasarWatchEvent {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, client.wait_watch_event())
+                .await
+                .expect("committed watch event delivered");
+            if ev.height >= target_height {
+                return ev;
+            }
+            assert!(
+                String::from_utf8_lossy(&ev.payload).contains(expected_path),
+                "unexpected prior watch event (expected {expected_path}): {}",
+                String::from_utf8_lossy(&ev.payload),
+            );
+        }
     }
 }

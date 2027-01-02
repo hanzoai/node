@@ -2216,8 +2216,8 @@ impl StandaloneUpgradeManager {
         let plan = st.plan.as_mut()?;
         plan.cancelled = true;
         plan.paused = false;
-        st.mod_rev += 1;
         let out = plan.clone();
+        st.mod_rev += 1;
         drop(st);
         self.set_phase("idle", Some(&out.id), None);
         Some(out)

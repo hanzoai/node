@@ -36,7 +36,11 @@ pub mod wal;
 pub mod zap;
 
 use crate::ha::backend::{BackendError, BackendKind, BackendStatus, StorageBackend};
-use crate::ha::cluster::{parse_quasar_dsn, QuasarBackend, QuasarPeerTlsConfig};
+use crate::ha::cluster::{
+    is_retired_peer_port_2380, parse_quasar_dsn_with_compat, QuasarBackend, QuasarPeerTlsConfig,
+};
+#[cfg(test)]
+use crate::ha::cluster::parse_quasar_dsn;
 use crate::ha::embedded_kv::{EmbeddedKvEngine, EmbeddedKvRespHandle};
 use crate::ha::quasar_tree::QuasarTree;
 use crate::ha::metrics::{is_metrics_addr_disabled, HaServerHandle};
@@ -96,6 +100,9 @@ pub struct HaConfig {
     /// Optional secondary opt-in transition Pure-PQ ZAP listener on `:9182` (`None` by default;
     /// enabled only when `HANZO_QUASAR_COMPAT_9182=1` is explicitly set alongside `:9999`).
     pub quasar_zap_compat_listen: Option<String>,
+    /// Opt-in transitional Quasar `:2380` Pure-PQ mTLS peer listener (`false` by default; enabled
+    /// only when `HANZO_QUASAR_COMPAT_2380=1` is set during zero-downtime Phase A rolling upgrade).
+    pub quasar_compat_2380: bool,
     /// Optional local Unix Domain Socket path (`HANZO_QUASAR_UDS_PATH`, default
     /// `/run/hanzo/quasar.zap.sock` when parent dir is writable) serving co-located
     /// same-UID ZAP clients alongside `:9999` Pure-PQ mTLS.
@@ -582,6 +589,22 @@ impl HaConfig {
         } else {
             None
         };
+        let quasar_compat_2380 = str_opt(
+            &["HANZO_QUASAR_COMPAT_2380", "HANZO_HA_QUASAR_COMPAT_2380"],
+            "quasar_compat_2380",
+        )
+        .map(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+        .unwrap_or_else(|| {
+            json_cfg
+                .get("quasar_compat_2380")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
         let quasar_zap_uds_raw = str_opt(
             &[
                 "HANZO_QUASAR_UDS_PATH",
@@ -817,7 +840,7 @@ impl HaConfig {
 
         let endpoint_override = str_opt(&["HANZO_HA_ENDPOINT"], "endpoint");
         let parsed_ep = match endpoint_override.as_deref() {
-            Some(ep) => match parse_quasar_dsn(ep) {
+            Some(ep) => match parse_quasar_dsn_with_compat(ep, quasar_compat_2380) {
                 Ok(parsed) => Some(parsed),
                 Err(e) => {
                     if e.contains(":2380") {
@@ -844,7 +867,7 @@ impl HaConfig {
         } else {
             (node_id, quasar_listen, peers, quorum)
         };
-        if !quasar_listen.is_empty() {
+        if !quasar_compat_2380 && !quasar_listen.is_empty() {
             let parsed_port = quasar_listen.parse::<SocketAddr>().ok().map(|sa| sa.port());
             if parsed_port == Some(2380) || quasar_listen.ends_with(":2380") {
                 ha_config_errors.push(
@@ -1024,6 +1047,7 @@ impl HaConfig {
             metrics_addr,
             quasar_zap_listen,
             quasar_zap_compat_listen,
+            quasar_compat_2380,
             quasar_zap_uds_path,
             quasar_zap_tls,
             quasar_zap_cluster_seed,
@@ -1161,6 +1185,7 @@ pub struct Ha {
     policy_commit: AsyncMutex<()>,
     status_probe: Arc<AsyncMutex<()>>,
     quasar_zap_ref: StdMutex<Option<QuasarZapRef>>,
+    quasar_peer_compat_ref: StdMutex<Option<SocketAddr>>,
     lease_tls_ref: StdMutex<Option<(SocketAddr, bool, bool)>>,
     embedded_kv_ref: StdMutex<Option<SocketAddr>>,
     unified_storage_ref: StdMutex<Option<(String, Option<String>)>>,
@@ -1249,6 +1274,7 @@ impl Ha {
             policy_commit: AsyncMutex::new(()),
             status_probe: Arc::new(AsyncMutex::new(())),
             quasar_zap_ref: StdMutex::new(None),
+            quasar_peer_compat_ref: StdMutex::new(None),
             lease_tls_ref: StdMutex::new(None),
             embedded_kv_ref: StdMutex::new(None),
             unified_storage_ref: StdMutex::new(None),
@@ -1469,8 +1495,9 @@ impl Ha {
             return Err(io::Error::new(io::ErrorKind::Unsupported, msg));
         }
 
+        let compat_2380 = self.cfg.quasar_compat_2380;
         let dsn = self.cfg.client_endpoint();
-        let mut qcfg = parse_quasar_dsn(&dsn).map_err(|e| {
+        let mut qcfg = parse_quasar_dsn_with_compat(&dsn, compat_2380).map_err(|e| {
             *self.last_error.lock().unwrap() = Some(e.clone());
             *self.mode.lock().unwrap() = "error".into();
             io::Error::new(io::ErrorKind::InvalidInput, e)
@@ -1479,12 +1506,26 @@ impl Ha {
             qcfg.peer_tls = Some(self.cfg.peer_tls.clone());
         }
         // When `:9999` QuasarZapServer is enabled, Quasar peer consensus multiplexes
-        // onto that ONE Pure-PQ mTLS 1.3 port; never bind a second peer listener.
+        // onto that ONE Pure-PQ mTLS 1.3 port; never bind a second peer listener unless
+        // `HANZO_QUASAR_COMPAT_2380=1` explicitly requests transitional `:2380` dual-bind.
         if self.cfg.quasar_zap_listen.is_some() {
             if qcfg.advertise_addr.is_empty() && !qcfg.listen_addr.is_empty() {
                 qcfg.advertise_addr = qcfg.listen_addr.clone();
             }
-            qcfg.listen_addr.clear();
+            if compat_2380 && qcfg.is_clustered() {
+                if !is_retired_peer_port_2380(&qcfg.listen_addr) {
+                    let bind_ip = self
+                        .cfg
+                        .quasar_zap_listen
+                        .as_deref()
+                        .and_then(|raw| raw.parse::<SocketAddr>().ok())
+                        .map(|sa| sa.ip())
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+                    qcfg.listen_addr = SocketAddr::new(bind_ip, 2380).to_string();
+                }
+            } else {
+                qcfg.listen_addr.clear();
+            }
         }
 
         // Run Quasar consensus + Pure-PQ Quasar ZAP + metrics on a dedicated isolated Tokio
@@ -1557,6 +1598,7 @@ impl Ha {
             Option<EmbeddedKvRespHandle>,
             Option<UnifiedStorageUnixHandle>,
             String,
+            Option<SocketAddr>,
         );
         #[cfg(not(unix))]
         type BootRes = (
@@ -1566,11 +1608,15 @@ impl Ha {
             Option<LeaseTlsServerHandle>,
             Option<EmbeddedKvRespHandle>,
             String,
+            Option<SocketAddr>,
         );
 
         let boot_res: Result<BootRes, String> = ha_handle
             .spawn(async move {
-                let quasar = QuasarBackend::open(qcfg).await.map_err(|e| e.to_string())?;
+                let quasar = QuasarBackend::open_with_compat(qcfg, compat_2380)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let bound_compat_peer = quasar.bound_compat_peer_addr();
                 quasar_zap_cfg.peer_rpc.set(Arc::clone(&quasar));
                 let backend: Arc<dyn StorageBackend> = Arc::new(Arc::clone(&quasar));
                 let embedded_kv_engine = Arc::new(EmbeddedKvEngine::with_password(
@@ -1748,6 +1794,7 @@ impl Ha {
                     embedded_kv_resp,
                     unified_storage_unix,
                     endpoint_label,
+                    bound_compat_peer,
                 ));
                 #[cfg(not(unix))]
                 Ok((
@@ -1757,6 +1804,7 @@ impl Ha {
                     lease_tls_server,
                     embedded_kv_resp,
                     endpoint_label,
+                    bound_compat_peer,
                 ))
             })
             .await
@@ -1772,10 +1820,12 @@ impl Ha {
             embedded_kv_resp,
             unified_storage_unix,
             unified_storage_endpoint,
+            bound_compat_peer,
         ) = match boot_res {
             Ok(v) => v,
             Err(msg) => {
                 self.peer_rpc_slot.clear();
+                *self.quasar_peer_compat_ref.lock().unwrap() = None;
                 dedicated_rt
                     .shutdown_off_thread(Duration::from_secs(1))
                     .await;
@@ -1792,10 +1842,12 @@ impl Ha {
             lease_tls_server,
             embedded_kv_resp,
             unified_storage_endpoint,
+            bound_compat_peer,
         ) = match boot_res {
             Ok(v) => v,
             Err(msg) => {
                 self.peer_rpc_slot.clear();
+                *self.quasar_peer_compat_ref.lock().unwrap() = None;
                 dedicated_rt
                     .shutdown_off_thread(Duration::from_secs(1))
                     .await;
@@ -1847,6 +1899,7 @@ impl Ha {
                 metrics: m,
             }
         });
+        *self.quasar_peer_compat_ref.lock().unwrap() = bound_compat_peer;
         *self.lease_tls_ref.lock().unwrap() = lease_tls_server
             .as_ref()
             .map(|lt| (lt.listen_addr, lt.pure_pq, lt.mtls));
@@ -1956,6 +2009,7 @@ impl Ha {
         *self.backend_ref.lock().unwrap() = None;
         self.peer_rpc_slot.clear();
         *self.quasar_zap_ref.lock().unwrap() = None;
+        *self.quasar_peer_compat_ref.lock().unwrap() = None;
         *self.lease_tls_ref.lock().unwrap() = None;
         *self.embedded_kv_ref.lock().unwrap() = None;
         *self.unified_storage_ref.lock().unwrap() = None;
@@ -2080,6 +2134,21 @@ impl Ha {
                 .as_ref()
                 .map(|qz| {
                     let (last_height, active_watch_subscribers, active_connections) = (qz.metrics)();
+                    let opcodes = {
+                        let mut ranges = vec!["0x39-0x3D"];
+                        if self.peer_rpc_slot.is_attached() {
+                            ranges.push("0x50-0x51");
+                        }
+                        if self.rns_router_slot.is_attached() {
+                            ranges.push("0x55-0x56");
+                        }
+                        if self.chain_rpc_slot.is_attached()
+                            || self.sandbox_rpc_slot.is_attached()
+                        {
+                            ranges.push("0x82-0x83");
+                        }
+                        ranges.join(",")
+                    };
                     let mut qz_json = json!({
                         "running": true,
                         "listen": qz.listen_addr.to_string(),
@@ -2089,21 +2158,7 @@ impl Ha {
                         "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
                         "kem": CANONICAL_PQ_KEM,
                         "sig": CANONICAL_PQ_SIG,
-                        "opcodes": {
-                            let mut ranges = vec!["0x39-0x3D"];
-                            if self.peer_rpc_slot.is_attached() {
-                                ranges.push("0x50-0x51");
-                            }
-                            if self.rns_router_slot.is_attached() {
-                                ranges.push("0x55-0x56");
-                            }
-                            if self.chain_rpc_slot.is_attached()
-                                || self.sandbox_rpc_slot.is_attached()
-                            {
-                                ranges.push("0x82-0x83");
-                            }
-                            ranges.join(",")
-                        },
+                        "opcodes": opcodes,
                         "quasar_peer_mux": self.peer_rpc_slot.is_attached(),
                         "chain_rpc_mux": self.chain_rpc_slot.is_attached(),
                         "sandbox_rpc_mux": self.sandbox_rpc_slot.is_attached(),
@@ -2142,7 +2197,7 @@ impl Ha {
                 })
                 .unwrap_or(Value::Null);
 
-        json!({
+        let mut status = json!({
             "ok": native && bstat.ready() && leases_ready,
             "running": native,
             "last_sync_error": bstat.last_sync_error,
@@ -2217,7 +2272,11 @@ impl Ha {
                 .as_ref()
                 .map(|a| json!(a))
                 .unwrap_or(Value::Null),
-        })
+        });
+        if let Some(compat_peer) = *self.quasar_peer_compat_ref.lock().unwrap() {
+            status["quasar_peer_compat_listen"] = json!(compat_peer.to_string());
+        }
+        status
     }
 
     /// Operator grant of a writer lease to this node (`POST /v1/ha/grant`,
@@ -3477,7 +3536,7 @@ impl Subsystem for Ha {
 mod tests {
     use super::*;
     use crate::ha::backend::{run_conformance_suite, StorageBackend};
-    use crate::ha::cluster::{PeerInfo, QuasarConfig};
+    use crate::ha::cluster::{parse_quasar_dsn, PeerInfo, QuasarConfig};
     use crate::ha::store::MvccStore;
     use std::collections::HashMap;
     use std::net::TcpListener;
@@ -3776,6 +3835,7 @@ mod tests {
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
             quasar_zap_compat_listen: None,
+            quasar_compat_2380: false,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -4897,6 +4957,7 @@ mod tests {
             metrics_addr: format!("127.0.0.1:{metrics_port}"),
             quasar_zap_listen: None,
             quasar_zap_compat_listen: None,
+            quasar_compat_2380: false,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -5094,6 +5155,7 @@ mod tests {
             metrics_addr: format!("127.0.0.1:{mp}"),
             quasar_zap_listen: None,
             quasar_zap_compat_listen: None,
+            quasar_compat_2380: false,
             quasar_zap_uds_path: None,
             quasar_zap_tls: QuasarZapTlsConfig::default(),
             quasar_zap_cluster_seed: None,
@@ -5624,5 +5686,232 @@ mod tests {
         assert!(HaConfig::from_sources(&Value::Null, &legacy_env)
             .config_error
             .is_some());
+    }
+
+    #[test]
+    fn compat_2380_is_opt_in_only_and_default_fails_closed() {
+        let legacy_endpoint = "quasar:///tmp/quasar-data?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=30s&rpc-timeout=20s&sync=true";
+        let base_legacy = &[
+            ("HANZO_HA_ENABLED", "1"),
+            ("HANZO_HA_BACKEND", "quasar"),
+            ("HANZO_HA_ADAPTER", "zap-only"),
+            ("HANZO_HA_QUASAR_ZAP_LISTEN", "0.0.0.0:9999"),
+            ("HANZO_HA_METRICS_BIND_ADDRESS", "off"),
+            ("HANZO_HA_ENDPOINT", legacy_endpoint),
+        ];
+
+        // Default (unset or disabled) fails closed on :2380 in HANZO_HA_ENDPOINT / HANZO_HA_QUASAR_LISTEN.
+        let unset_cfg = HaConfig::from_sources(&Value::Null, &env_of(base_legacy));
+        assert!(!unset_cfg.quasar_compat_2380);
+        let unset_err = unset_cfg
+            .config_error
+            .expect("unset HANZO_QUASAR_COMPAT_2380 must fail closed on :2380 DSN");
+        assert!(unset_err.contains(":2380") && unset_err.contains(":9999"), "{unset_err}");
+
+        for off in ["0", "false", "off", "no"] {
+            let mut env = env_of(base_legacy);
+            env.insert("HANZO_QUASAR_COMPAT_2380".into(), off.into());
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert!(!cfg.quasar_compat_2380);
+            assert!(cfg.config_error.is_some(), "off={off:?} must fail closed on :2380");
+        }
+
+        // Opt-in HANZO_QUASAR_COMPAT_2380=1 accepts the transitional :2380 DSN and :9182 compat.
+        let mut compat_env = env_of(base_legacy);
+        compat_env.insert("HANZO_QUASAR_COMPAT_2380".into(), "1".into());
+        compat_env.insert("HANZO_QUASAR_COMPAT_9182".into(), "1".into());
+        let compat_cfg = HaConfig::from_sources(&Value::Null, &compat_env);
+        assert_eq!(compat_cfg.config_error, None);
+        assert!(compat_cfg.quasar_compat_2380);
+        assert_eq!(compat_cfg.quasar_zap_listen.as_deref(), Some("0.0.0.0:9999"));
+        assert_eq!(compat_cfg.quasar_zap_compat_listen.as_deref(), Some("0.0.0.0:9182"));
+        assert_eq!(compat_cfg.quasar_listen, "0.0.0.0:2380");
+
+        // Even with HANZO_QUASAR_COMPAT_2380=1, client ZAP listener on :2380 MUST fail closed.
+        let mut bad_zap = compat_env;
+        bad_zap.insert("HANZO_HA_QUASAR_ZAP_LISTEN".into(), "0.0.0.0:2380".into());
+        assert!(HaConfig::from_sources(&Value::Null, &bad_zap)
+            .config_error
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn compat_2380_opt_in_dual_binds_pure_pq_mtls_peer_and_9999_zap_with_shared_quorum() {
+        use crate::ha::cluster::{PeerInfo, QuasarConfig};
+        use crate::ha::zap::{read_frame_async, write_frame_async, ZapFrame, MSG_READ_INDEX_REQ, MSG_READ_INDEX_RESP};
+        use tokio::io::AsyncWriteExt;
+
+        let pki = crate::ha::quasar_zap::tests::generate_ephemeral_pure_pq_pki("compat-pq-2380");
+        let pki_dir = tempfile::tempdir().unwrap();
+        std::fs::write(pki_dir.path().join("tls.crt"), &pki.server_cert_pem).unwrap();
+        std::fs::write(pki_dir.path().join("tls.key"), &pki.server_key_pem).unwrap();
+        std::fs::write(pki_dir.path().join("ca.crt"), &pki.ca_cert_pem).unwrap();
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let port_a = crate::proc::free_port().unwrap();
+        let port_b = crate::proc::free_port().unwrap();
+        let addr_a_zap = format!("127.0.0.1:{port_a}");
+        let addr_b_peer = format!("127.0.0.1:{port_b}");
+
+        let tls_cfg = QuasarZapTlsConfig {
+            enabled: true,
+            require_client_cert: true,
+            cert_pem: Some(pki.server_cert_pem.clone()),
+            key_pem: Some(pki.server_key_pem.clone()),
+            ca_pem: Some(pki.ca_cert_pem.clone()),
+            ..Default::default()
+        };
+        let peer_tls_b = QuasarPeerTlsConfig {
+            tls: tls_cfg.clone(),
+            server_name: Some("localhost".into()),
+        };
+
+        // Node B models an un-upgraded 0.6.24 peer speaking Pure-PQ mTLS to Node A on :2380.
+        let b_node = QuasarBackend::open(QuasarConfig {
+            data_dir: dir_b.path().to_path_buf(),
+            node_id: "dgx".into(),
+            listen_addr: addr_b_peer.clone(),
+            advertise_addr: addr_b_peer.clone(),
+            peers: vec![
+                PeerInfo {
+                    id: "evo".into(),
+                    addr: "127.0.0.1:2380".into(),
+                },
+                PeerInfo {
+                    id: "dgx".into(),
+                    addr: addr_b_peer.clone(),
+                },
+            ],
+            quorum: 2,
+            heartbeat_interval: Duration::from_millis(80),
+            lease_timeout: Duration::from_millis(800),
+            rpc_timeout: Duration::from_secs(3),
+            sync_writes: true,
+            bft: None,
+            peer_tls: Some(peer_tls_b),
+        })
+        .await
+        .expect("open simulated legacy peer");
+
+        // Phase A Step 1: Node A keeps existing :2380 DSN alongside :9999 ZAP + COMPAT_2380=1.
+        let step1_dsn = format!(
+            "quasar://{}?node-id=evo&listen=127.0.0.1:2380&advertise=127.0.0.1:2380&peers=evo@127.0.0.1:2380,dgx@{}&quorum=2&heartbeat-interval=80ms&lease-timeout=800ms&rpc-timeout=3s&sync=true",
+            dir_a.path().display(),
+            addr_b_peer
+        );
+        let mk_a = |dsn: &str| {
+            let env = env_of(&[
+                ("HANZO_HA_ENABLED", "1"),
+                ("HANZO_HA_BACKEND", "quasar"),
+                ("HANZO_HA_ADAPTER", "zap-only"),
+                ("HANZO_HA_METRICS_BIND_ADDRESS", "off"),
+                ("HANZO_HA_DATA_DIR", &dir_a.path().display().to_string()),
+                ("HANZO_HA_QUASAR_ZAP_LISTEN", &addr_a_zap),
+                ("HANZO_HA_QUASAR_ZAP_TLS_DIR", &pki_dir.path().display().to_string()),
+                ("HANZO_HA_QUASAR_ZAP_CLUSTER_SEED", "compat-2380-seed"),
+                ("HANZO_HA_PEER_REQUIRE_TLS", "1"),
+                ("HANZO_HA_PEER_TLS_SERVER_NAME", "localhost"),
+                ("HANZO_QUASAR_COMPAT_2380", "1"),
+                ("HANZO_HA_ENDPOINT", dsn),
+            ]);
+            let cfg = HaConfig::from_sources(&Value::Null, &env);
+            assert_eq!(cfg.config_error, None);
+            let ledger = Arc::new(Ledger::open(dir_a.path().join("ledger.db")));
+            Ha::with_config(ledger, cfg)
+        };
+
+        let ha1 = mk_a(&step1_dsn);
+        assert!(ha1.ensure_running().await.unwrap());
+        let st1 = ha1.status();
+        assert_eq!(st1["quasar_zap"]["listen"], addr_a_zap);
+        assert_eq!(st1["quasar_peer_compat_listen"], "127.0.0.1:2380");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            if b_node.status().has_quorum && ha1.status()["has_quorum"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(b_node.status().has_quorum, "Node B must reach quorum over :2380");
+        assert_eq!(ha1.status()["has_quorum"], true, "Node A must reach quorum over :2380");
+
+        // Replicated write from Node B (:2380 peer) lands in Node A's shared QuasarBackend.
+        let rev = b_node
+            .create("/compat/2380/phase-a", b"zero-downtime".to_vec(), 0)
+            .await
+            .expect("replicated create via :2380 compat listener");
+        assert!(rev > 0);
+        let a_backend = ha1.backend_ref.lock().unwrap().clone().unwrap();
+        let (_, got_a) = a_backend.get("/compat/2380/phase-a", 0, false).await.unwrap();
+        assert_eq!(got_a.expect("replicated value on Node A").value, b"zero-downtime");
+
+        // Node A simultaneously answers multiplexed Pure-PQ mTLS peer consensus on :9999.
+        let connector = crate::ha::quasar_zap::build_pure_pq_client_connector(&tls_cfg).unwrap();
+        let sni = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+        let mut zap_peer = connector
+            .connect(sni, tokio::net::TcpStream::connect(&addr_a_zap).await.unwrap())
+            .await
+            .expect("Pure-PQ mTLS connect to :9999");
+        write_frame_async(
+            &mut zap_peer,
+            &ZapFrame {
+                msg_type: MSG_READ_INDEX_REQ,
+                flags: 0,
+                req_id: 2380,
+                payload: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let (resp, _) = read_frame_async(&mut zap_peer).await.unwrap().unwrap();
+        assert_eq!(resp.msg_type, MSG_READ_INDEX_RESP);
+        assert_eq!(resp.req_id, 2380);
+        drop(zap_peer);
+
+        // Plaintext connection to :2380 MUST be rejected fail-closed when Pure-PQ mTLS is enabled.
+        let mut plain_2380 = tokio::net::TcpStream::connect("127.0.0.1:2380").await.unwrap();
+        let _ = write_frame_async(
+            &mut plain_2380,
+            &ZapFrame {
+                msg_type: MSG_READ_INDEX_REQ,
+                flags: 0,
+                req_id: 99,
+                payload: Vec::new(),
+            },
+        )
+        .await;
+        let plain_resp =
+            tokio::time::timeout(Duration::from_secs(2), read_frame_async(&mut plain_2380)).await;
+        assert!(
+            !matches!(plain_resp, Ok(Ok(Some(_)))),
+            "plaintext frame to :2380 compat listener must be rejected fail-closed, got: {plain_resp:?}"
+        );
+        let _ = plain_2380.shutdown().await;
+        ha1.stop_embedded().await;
+
+        // Phase A Step 2: listen= removed and peers migrated toward :9999 while COMPAT_2380=1
+        // keeps :2380 bound so remaining peers dialing :2380 stay in consensus without a blip.
+        let step2_dsn = format!(
+            "quasar://{}?node-id=evo&peers=evo@{},dgx@{}&quorum=2&heartbeat-interval=80ms&lease-timeout=800ms&rpc-timeout=3s&sync=true",
+            dir_a.path().display(),
+            addr_a_zap,
+            addr_b_peer
+        );
+        let ha2 = mk_a(&step2_dsn);
+        assert!(ha2.ensure_running().await.unwrap());
+        let st2 = ha2.status();
+        assert_eq!(st2["quasar_zap"]["listen"], addr_a_zap);
+        assert_eq!(st2["quasar_peer_compat_listen"], "127.0.0.1:2380");
+
+        let rev2 = b_node
+            .create("/compat/2380/step-2", b"still-connected".to_vec(), 0)
+            .await
+            .expect("replicated create during Step 2 while :2380 compat remains active");
+        assert!(rev2 > rev);
+
+        ha2.stop_embedded().await;
+        b_node.stop().await;
     }
 }
