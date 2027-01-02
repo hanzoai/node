@@ -13,6 +13,7 @@ use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
+mod link;
 mod lost_answer;
 mod read_budget;
 use read_budget::read_mode;
@@ -936,15 +937,14 @@ async fn cancelling_a_read_removes_only_its_reply_slot() {
     });
     let (mut peer, _) = listener.accept().await.unwrap();
     let (req, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
-    let slot = transport.mux_slot(MuxLane::Control, &addr);
-    let mux = Arc::clone(slot.lock().await.as_ref().unwrap());
+    let mux = Arc::clone(&transport.mux_peers.lock().unwrap()[&addr]);
     assert!(mux.pending.lock().unwrap().contains_key(&req.req_id));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(mux.pending.lock().unwrap().is_empty());
     let deadline = tokio::time::Instant::now() + budget;
     let current = transport
-        .get_or_dial_mux(MuxLane::Control, &addr, deadline, false)
+        .get_or_dial_mux(MuxLane::Control, &addr, deadline)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&mux, &current));
@@ -959,7 +959,7 @@ async fn concurrent_redials_share_one_replacement_and_preserve_inflight_replies(
     let transport = ZapTransport::new(budget);
     let deadline = tokio::time::Instant::now() + budget;
     let old = transport
-        .get_or_dial_mux(MuxLane::Control, &addr, deadline, false)
+        .get_or_dial_mux(MuxLane::Control, &addr, deadline)
         .await
         .unwrap();
     let (mut peer, _) = listener.accept().await.unwrap();
@@ -967,8 +967,8 @@ async fn concurrent_redials_share_one_replacement_and_preserve_inflight_replies(
     old.pending.lock().unwrap().insert(7, tx);
     old.retired.store(true, Ordering::Release);
     let (first, second) = tokio::join!(
-        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline, false),
-        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline, false)
+        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline),
+        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline)
     );
     let first = first.unwrap();
     assert!(!Arc::ptr_eq(&first, &old));
@@ -2415,7 +2415,8 @@ async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
         });
         answers.push(rx);
     }
-    b.commit_group(slots).await;
+    let synced = b.ensure_writer_synced().await;
+    b.commit_group(slots, synced).await;
     for (i, rx) in answers.into_iter().enumerate() {
         let got = rx.await.unwrap();
         assert!(
