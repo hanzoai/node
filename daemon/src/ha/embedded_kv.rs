@@ -16,12 +16,13 @@
 
 use crate::ha::backend::{below, BackendError, StorageBackend};
 use crate::ha::kv_zap::{
-    decode_kv_request, encode_kv_response, read_kv_frame, ZapKvValue, ZAP_KV_HEADER_SIZE,
-    ZAP_KV_MAGIC, ZAP_KV_MAX_FRAME, ZAP_KV_ROOT_SIZE, ZAP_KV_VERSION, ZAP_MSG_KV_BIN,
+    append_kv_response_frame, decode_kv_request, encode_kv_response, read_kv_frame_into,
+    ZapKvValue, ZAP_KV_HEADER_SIZE, ZAP_KV_MAGIC, ZAP_KV_MAX_FRAME, ZAP_KV_ROOT_SIZE,
+    ZAP_KV_VERSION, ZAP_MSG_KV_BIN,
 };
 use crate::ha::quasar_zap::{
-    build_pure_pq_server_acceptor, verify_negotiated_server_tls, wrap_zap_correlated,
-    OutboundSender, QuasarZapTlsConfig, ZAP_REQ_FLAG_RESP,
+    build_pure_pq_server_acceptor, verify_negotiated_server_tls, OutboundSender,
+    QuasarZapTlsConfig, ZAP_CORRELATED_HDR_SIZE, ZAP_REQ_FLAG_RESP,
 };
 use crate::ha::zap::configure_low_latency_tcp;
 use std::collections::hash_map::DefaultHasher;
@@ -84,6 +85,18 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+#[inline]
+fn uppercase_cmd_stack<'a>(cmd: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let b = cmd.as_bytes();
+    if b.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(b.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    std::str::from_utf8(&buf[..b.len()]).ok()
 }
 
 // ── Pure Binary Value Storage Codec (Zero JSON) ──────────────────────────────
@@ -635,8 +648,16 @@ impl EmbeddedKvEngine {
         cmd: &str,
         args: &[Vec<u8>],
     ) -> ZapKvValue {
-        let up = cmd.to_ascii_uppercase();
-        match up.as_str() {
+        let mut up_buf = [0u8; 64];
+        let owned;
+        let up: &str = match uppercase_cmd_stack(cmd, &mut up_buf) {
+            Some(s) => s,
+            None => {
+                owned = cmd.to_ascii_uppercase();
+                &owned
+            }
+        };
+        match up {
             "AUTH" => {
                 let res = self.cmd_auth(args);
                 if matches!(&res, ZapKvValue::String(b) if b == b"OK") {
@@ -658,7 +679,7 @@ impl EmbeddedKvEngine {
             return ZapKvValue::Error("NOAUTH Authentication required.".into());
         }
 
-        match up.as_str() {
+        match up {
             "SELECT" => {
                 if args.len() != 1 {
                     return wrong_arity("select");
@@ -670,14 +691,26 @@ impl EmbeddedKvEngine {
                 ok_val()
             }
             "CLIENT" => self.cmd_client(Some(session), args),
-            _ => self.execute(db, &up, args).await,
+            _ => self.execute_upper(db, up, args).await,
         }
     }
 
     /// Execute one KV command directly against logical database `db`.
     pub async fn execute(&self, db: u32, cmd: &str, args: &[Vec<u8>]) -> ZapKvValue {
-        let up = cmd.to_ascii_uppercase();
-        match up.as_str() {
+        let mut up_buf = [0u8; 64];
+        let owned;
+        let up: &str = match uppercase_cmd_stack(cmd, &mut up_buf) {
+            Some(s) => s,
+            None => {
+                owned = cmd.to_ascii_uppercase();
+                &owned
+            }
+        };
+        self.execute_upper(db, up, args).await
+    }
+
+    async fn execute_upper(&self, db: u32, up: &str, args: &[Vec<u8>]) -> ZapKvValue {
+        match up {
             // ── Connection / Admin ───────────────────────────────────────────
             "PING" => match args.len() {
                 0 => ZapKvValue::String(b"PONG".to_vec()),
@@ -2706,21 +2739,38 @@ impl EmbeddedKvEngine {
         encode_kv_reply_frame(&reply)
     }
 
+    /// Execute one raw binary ZAP v1 KV frame (`ZAP_MSG_KV_BIN = 302`) with session state,
+    /// appending the encoded response frame directly to `out`.
+    pub async fn execute_zap_kv_frame_session_append(
+        &self,
+        session: &mut KvSessionState,
+        frame: &[u8],
+        out: &mut Vec<u8>,
+    ) {
+        let (req_db, op, args) = match decode_kv_request(frame) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                append_kv_error_frame(out, 400, &format!("ERR {e}"));
+                return;
+            }
+        };
+        let effective_db = if req_db != 0 { req_db } else { session.db };
+        let reply = self
+            .execute_session_with_db(session, effective_db, &op, &args)
+            .await;
+        append_kv_reply_frame(out, &reply);
+    }
+
     /// Execute one raw binary ZAP v1 KV frame (`ZAP_MSG_KV_BIN = 302`) with session state.
     pub async fn execute_zap_kv_frame_session(
         &self,
         session: &mut KvSessionState,
         frame: &[u8],
     ) -> Vec<u8> {
-        let (req_db, op, args) = match decode_kv_request(frame) {
-            Ok(parsed) => parsed,
-            Err(e) => return encode_kv_error_frame(400, &format!("ERR {e}")),
-        };
-        let effective_db = if req_db != 0 { req_db } else { session.db };
-        let reply = self
-            .execute_session_with_db(session, effective_db, &op, &args)
+        let mut out = Vec::new();
+        self.execute_zap_kv_frame_session_append(session, frame, &mut out)
             .await;
-        encode_kv_reply_frame(&reply)
+        out
     }
 }
 
@@ -2856,14 +2906,25 @@ fn parse_u32(raw: &[u8]) -> Result<u32, ()> {
         .ok_or(())
 }
 
-fn encode_kv_reply_frame(val: &ZapKvValue) -> Vec<u8> {
+fn append_kv_reply_frame(out: &mut Vec<u8>, val: &ZapKvValue) {
     let status = if matches!(val, ZapKvValue::Error(_)) {
         400
     } else {
         200
     };
-    encode_kv_response(status, val)
-        .unwrap_or_else(|e| encode_kv_error_frame(500, &format!("ERR {e}")))
+    if let Err(e) = append_kv_response_frame(out, status, val) {
+        append_kv_error_frame(out, 500, &format!("ERR {e}"));
+    }
+}
+
+fn append_kv_error_frame(out: &mut Vec<u8>, status: u32, msg: &str) {
+    let _ = append_kv_response_frame(out, status, &ZapKvValue::Error(msg.to_string()));
+}
+
+fn encode_kv_reply_frame(val: &ZapKvValue) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_kv_reply_frame(&mut out, val);
+    out
 }
 
 fn encode_kv_error_frame(status: u32, msg: &str) -> Vec<u8> {
@@ -2894,8 +2955,12 @@ pub(crate) fn dispatch_correlated_zap_kv_frame(
 ) {
     tokio::spawn(async move {
         let mut sess = session.lock().await;
-        let resp_frame = engine.execute_zap_kv_frame_session(&mut sess, &frame).await;
-        let wrapped = wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &resp_frame);
+        let mut wrapped = Vec::with_capacity(ZAP_CORRELATED_HDR_SIZE + 64);
+        wrapped.extend_from_slice(&corr_id.to_le_bytes());
+        wrapped.extend_from_slice(&ZAP_REQ_FLAG_RESP.to_le_bytes());
+        engine
+            .execute_zap_kv_frame_session_append(&mut sess, &frame, &mut wrapped)
+            .await;
         let _ = out_tx.send(wrapped);
     });
 }
@@ -3013,21 +3078,35 @@ async fn serve_direct_zap_kv_loop<R, W>(
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut read_buf = Vec::<u8>::with_capacity(512);
+    let mut resp_buf = Vec::<u8>::with_capacity(512);
     loop {
         if shutdown.load(Ordering::Acquire) || session.quit {
             break;
         }
-        let frame = tokio::select! {
+        if read_buf.capacity() > 64 * 1024 {
+            read_buf.clear();
+            read_buf.shrink_to(16 * 1024);
+        }
+        if resp_buf.capacity() > 64 * 1024 {
+            resp_buf.clear();
+            resp_buf.shrink_to(16 * 1024);
+        }
+        let got_frame = tokio::select! {
             _ = shutdown_notify.notified() => break,
-            res = read_kv_frame(&mut reader) => match res {
-                Ok(f) => f,
-                Err(_) => break,
+            res = read_kv_frame_into(&mut reader, &mut read_buf) => match res {
+                Ok(true) => true,
+                Ok(false) | Err(_) => false,
             }
         };
-        let resp = engine
-            .execute_zap_kv_frame_session(&mut session, &frame)
+        if !got_frame {
+            break;
+        }
+        resp_buf.clear();
+        engine
+            .execute_zap_kv_frame_session_append(&mut session, &read_buf, &mut resp_buf)
             .await;
-        if write_with_timeout(&mut writer, &resp, write_timeout)
+        if write_with_timeout(&mut writer, &resp_buf, write_timeout)
             .await
             .is_err()
         {
@@ -3630,7 +3709,7 @@ mod tests {
     use crate::ha::quasar_tree::QuasarTree;
     use crate::ha::quasar_zap::{
         decode_zap_node_id_handshake, encode_zap_node_id_handshake, unwrap_zap_correlated,
-        QuasarZapServer, QuasarZapServerConfig, ZAP_REQ_FLAG_REQ,
+        wrap_zap_correlated, QuasarZapServer, QuasarZapServerConfig, ZAP_REQ_FLAG_REQ,
     };
     use tokio::net::TcpStream;
     use tokio::sync::mpsc;

@@ -218,13 +218,10 @@ fn meta_out<'a, I>(f: &mut Vec<u8>, slot: usize, items: I)
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let collected: Vec<(&str, &str)> = items.into_iter().take(256).collect();
-    if collected.is_empty() {
-        return;
-    }
     let start = f.len();
-    f.extend_from_slice(&(collected.len() as u16).to_le_bytes());
-    for (k, v) in collected {
+    f.extend_from_slice(&0u16.to_le_bytes());
+    let mut count: u16 = 0;
+    for (k, v) in items.into_iter().take(256) {
         let kb = k.as_bytes();
         let vb = v.as_bytes();
         let kl = kb.len().min(u16::MAX as usize);
@@ -233,7 +230,13 @@ where
         f.extend_from_slice(&kb[..kl]);
         f.extend_from_slice(&(vl as u16).to_le_bytes());
         f.extend_from_slice(&vb[..vl]);
+        count += 1;
     }
+    if count == 0 {
+        f.truncate(start);
+        return;
+    }
+    f[start..start + 2].copy_from_slice(&count.to_le_bytes());
     let len = f.len() - start;
     patch_len(f, slot, start, len);
 }
@@ -310,10 +313,15 @@ pub fn encode_request_with_id(req_id: u32, r: &Request) -> Vec<u8> {
     if extra.is_empty() {
         return encode_rpc_request(req_id, &r.method, &r.target, bearer, org, &r.body);
     }
+    let meta_cap: usize = 2 + extra
+        .iter()
+        .take(256)
+        .map(|(k, v)| 4 + k.len() + v.len())
+        .sum::<usize>();
     let mut f = begin_v2(
         FRAME_RPC_REQ,
         REQ_ROOT_WITH_META,
-        r.target.len() + bearer.len() + org.len() + r.body.len() + 64,
+        r.target.len() + bearer.len() + org.len() + r.body.len() + meta_cap + 8,
     );
     f[HEADER] = verb_code(&r.method).unwrap_or(0);
     f[HEADER + 1] = REQ_FLAG_HAS_META;
@@ -382,7 +390,17 @@ pub fn encode_response(r: &Response) -> Vec<u8> {
 }
 
 pub fn encode_response_for(req_id: u32, r: &Response) -> Vec<u8> {
-    let mut f = begin_v2(FRAME_RPC_RESP, RESP_ROOT_SIZE, r.body.len() + 64);
+    let meta_cap: usize = if r.headers.is_empty() {
+        0
+    } else {
+        2 + r
+            .headers
+            .iter()
+            .take(256)
+            .map(|(k, v)| 4 + k.len() + v.len())
+            .sum::<usize>()
+    };
+    let mut f = begin_v2(FRAME_RPC_RESP, RESP_ROOT_SIZE, r.body.len() + meta_cap + 8);
     f[HEADER..HEADER + 2].copy_from_slice(&r.status.to_le_bytes());
     f[HEADER + 4..HEADER + 8].copy_from_slice(&req_id.to_le_bytes());
     meta_out(
@@ -407,7 +425,16 @@ pub fn decode_response(f: &[u8]) -> io::Result<Response> {
 }
 
 pub fn encode_head(status: u16, headers: &[(String, String)]) -> Vec<u8> {
-    let mut f = begin_v2(FRAME_HEAD, RESP_ROOT_SIZE, 64);
+    let meta_cap: usize = if headers.is_empty() {
+        0
+    } else {
+        2 + headers
+            .iter()
+            .take(256)
+            .map(|(k, v)| 4 + k.len() + v.len())
+            .sum::<usize>()
+    };
+    let mut f = begin_v2(FRAME_HEAD, RESP_ROOT_SIZE, meta_cap + 8);
     f[HEADER..HEADER + 2].copy_from_slice(&status.to_le_bytes());
     meta_out(
         &mut f,
@@ -577,6 +604,17 @@ mod tests {
             decode_response(&encode_response(&resp_json)).unwrap(),
             resp_json
         );
+
+        let head = encode_head(
+            200,
+            &[
+                ("Content-Type".into(), "text/event-stream".into()),
+                ("Cache-Control".into(), "no-cache".into()),
+            ],
+        );
+        let decoded_head = decode_head(&head).unwrap();
+        assert_eq!(decoded_head.status, 200);
+        assert_eq!(decoded_head.headers.len(), 2);
     }
 
     #[test]

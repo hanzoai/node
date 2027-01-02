@@ -9,7 +9,7 @@
 
 use crate::ha::backend::{BackendError, Event as BackendEvent, KeyValue, StorageBackend};
 use crate::ha::quasar_zap::{
-    encode_zap_raw, wrap_zap_correlated, OutboundSender, ZAP_REQ_FLAG_RESP,
+    encode_correlated_zap_raw_with, encode_zap_raw_with, OutboundSender, ZAP_REQ_FLAG_RESP,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -500,8 +500,15 @@ pub fn decode_kv_watch_cancel_req(raw: &[u8]) -> Option<KvWatchCancelReq> {
     })
 }
 
-pub fn encode_kv_txn_resp(resp: &KvTxnResp) -> Vec<u8> {
-    let mut out = Vec::with_capacity(34 + resp.err_msg.len() + resp.kvs.len() * 64);
+fn kv_txn_resp_est_len(resp: &KvTxnResp) -> usize {
+    let mut cap = 34 + resp.err_msg.len();
+    for kv in &resp.kvs {
+        cap += 40 + kv.key.len() + kv.value.len();
+    }
+    cap
+}
+
+fn append_kv_txn_resp(out: &mut Vec<u8>, resp: &KvTxnResp) {
     out.push(resp.err_code);
     out.push(u8::from(resp.succeeded));
     out.extend_from_slice(&resp.revision.to_le_bytes());
@@ -509,9 +516,14 @@ pub fn encode_kv_txn_resp(resp: &KvTxnResp) -> Vec<u8> {
     out.extend_from_slice(&resp.count.to_le_bytes());
     out.extend_from_slice(&(resp.kvs.len() as u32).to_le_bytes());
     for kv in &resp.kvs {
-        push_kv(&mut out, kv);
+        push_kv(out, kv);
     }
-    push_str(&mut out, &resp.err_msg);
+    push_str(out, &resp.err_msg);
+}
+
+pub fn encode_kv_txn_resp(resp: &KvTxnResp) -> Vec<u8> {
+    let mut out = Vec::with_capacity(kv_txn_resp_est_len(resp));
+    append_kv_txn_resp(&mut out, resp);
     out
 }
 
@@ -542,18 +554,33 @@ pub fn decode_kv_txn_resp(raw: &[u8]) -> Option<KvTxnResp> {
     })
 }
 
-pub fn encode_kv_watch_push(push: &KvWatchPush) -> Vec<u8> {
-    let mut out = Vec::with_capacity(34 + push.err_msg.len() + push.events.len() * 80);
+fn kv_watch_push_est_len(push: &KvWatchPush) -> usize {
+    let mut cap = 34 + push.err_msg.len();
+    for ev in &push.events {
+        cap += 42 + ev.kv.key.len() + ev.kv.value.len();
+        if let Some(prev) = &ev.prev_kv {
+            cap += 40 + prev.key.len() + prev.value.len();
+        }
+    }
+    cap
+}
+
+fn append_kv_watch_push(out: &mut Vec<u8>, push: &KvWatchPush) {
     out.extend_from_slice(&push.watch_id.to_le_bytes());
     out.extend_from_slice(&push.current_rev.to_le_bytes());
     out.extend_from_slice(&push.compact_rev.to_le_bytes());
     out.push(push.flags);
     out.push(push.err_code);
-    push_str(&mut out, &push.err_msg);
+    push_str(out, &push.err_msg);
     out.extend_from_slice(&(push.events.len() as u32).to_le_bytes());
     for ev in &push.events {
-        push_event(&mut out, ev);
+        push_event(out, ev);
     }
+}
+
+pub fn encode_kv_watch_push(push: &KvWatchPush) -> Vec<u8> {
+    let mut out = Vec::with_capacity(kv_watch_push_est_len(push));
+    append_kv_watch_push(&mut out, push);
     out
 }
 
@@ -587,8 +614,14 @@ pub fn decode_kv_watch_push(raw: &[u8]) -> Option<KvWatchPush> {
 // ── Server-Side Execution & Dispatch ─────────────────────────────────────────
 
 fn send_kv_resp(out_tx: &OutboundSender, corr_id: u32, resp: &KvTxnResp) -> bool {
-    let zap = encode_zap_raw(ZAP_OP_KV_TXN_RESPONSE, &encode_kv_txn_resp(resp));
-    out_tx.send(wrap_zap_correlated(corr_id, ZAP_REQ_FLAG_RESP, &zap))
+    let frame = encode_correlated_zap_raw_with(
+        corr_id,
+        ZAP_REQ_FLAG_RESP,
+        ZAP_OP_KV_TXN_RESPONSE,
+        kv_txn_resp_est_len(resp),
+        |out| append_kv_txn_resp(out, resp),
+    );
+    out_tx.send(frame)
 }
 
 pub async fn execute_kv_unary(
@@ -853,9 +886,10 @@ pub(crate) fn dispatch_kv_frame(
                                 err_msg: "watch stream closed".into(),
                                 events: Vec::new(),
                             };
-                            let _ = out_tx.send(encode_zap_raw(
+                            let _ = out_tx.send(encode_zap_raw_with(
                                 ZAP_OP_KV_WATCH,
-                                &encode_kv_watch_push(&closed),
+                                kv_watch_push_est_len(&closed),
+                                |out| append_kv_watch_push(out, &closed),
                             ));
                             break;
                         };
@@ -884,9 +918,10 @@ pub(crate) fn dispatch_kv_frame(
                             err_msg: String::new(),
                             events: filtered,
                         };
-                        if !out_tx.send(encode_zap_raw(
+                        if !out_tx.send(encode_zap_raw_with(
                             ZAP_OP_KV_WATCH,
-                            &encode_kv_watch_push(&push),
+                            kv_watch_push_est_len(&push),
+                            |out| append_kv_watch_push(out, &push),
                         )) {
                             break;
                         }
