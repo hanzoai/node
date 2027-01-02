@@ -360,7 +360,7 @@ pub struct LeaseRequest {
     pub backend: Option<ComputeBackend>,
 }
 
-/// Time-bounded, nonce-bound task lease returned by `POST /v1/network/tasks/lease`.
+/// Time-bounded, nonce-bound task lease returned by `POST /v1/mesh/tasks/lease`.
 ///
 /// Captures any unexpected fields in `extra` so defense-in-depth validation can
 /// detect and reject smuggled `command`/`shell`/`script`/`blind_holdout` fields.

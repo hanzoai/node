@@ -1649,9 +1649,9 @@ mod tests {
                     .to_string();
                 let body: serde_json::Value =
                     serde_json::from_slice(&buf[he..he + content_len]).unwrap_or_default();
-                if first_line.contains("/v1/network/nodes/register") {
+                if first_line.contains("/v1/mesh/cohort/register") {
                     *cap_reg_srv.lock().unwrap() = Some(body);
-                } else if first_line.contains("/v1/network/nodes/heartbeat") {
+                } else if first_line.contains("/v1/mesh/cohort/heartbeat") {
                     *cap_hb_srv.lock().unwrap() = Some(body);
                 }
                 let resp = r#"{"ok":true}"#;

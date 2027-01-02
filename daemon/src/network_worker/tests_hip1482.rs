@@ -284,7 +284,7 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
                 continue;
             };
             let resp = match (method.as_str(), path.as_str()) {
-                ("GET", "/v1/network/settlements") => list_payload.to_string(),
+                ("GET", "/v1/mesh/settlements") => list_payload.to_string(),
                 ("POST", "/rpc") => {
                     let v: Value = serde_json::from_str(&body).unwrap();
                     match v["method"].as_str().unwrap_or("") {
@@ -314,7 +314,7 @@ fn settlement_finality_requires_verified_on_chain_receipt_and_finalized_head() {
                         other => panic!("unexpected rpc method {other}"),
                     }
                 }
-                ("POST", "/v1/admin/network/settlements/ack") => {
+                ("POST", "/v1/admin/mesh/settlements/ack") => {
                     ack_c.fetch_add(1, Ordering::SeqCst);
                     let v: Value = serde_json::from_str(&body).unwrap();
                     assert_eq!(v["status"], "finalized");
@@ -1135,11 +1135,11 @@ async fn tee_report_propagates_in_json_registration_heartbeat_and_zap_tlv() {
                 continue;
             };
             let resp = match path.as_str() {
-                "/v1/network/nodes/register" => {
+                "/v1/mesh/cohort/register" => {
                     *reg_c.lock().unwrap() = serde_json::from_str(&body).ok();
                     json!({ "ok": true }).to_string()
                 }
-                "/v1/network/nodes/heartbeat" => {
+                "/v1/mesh/cohort/heartbeat" => {
                     *hb_c.lock().unwrap() = serde_json::from_str(&body).ok();
                     json!({ "recorded": 1 }).to_string()
                 }
@@ -1408,8 +1408,8 @@ fn settlement_finality_requires_status1_emitting_contract_exact_calldata_and_fin
             };
             let m = mode_c.load(Ordering::SeqCst);
             let (status_line, resp) = match (method.as_str(), path.as_str()) {
-                ("GET", "/v1/network/settlements") => ("200 OK", list_payload.to_string()),
-                ("POST", "/v1/admin/network/settlements/ack") => {
+                ("GET", "/v1/mesh/settlements") => ("200 OK", list_payload.to_string()),
+                ("POST", "/v1/admin/mesh/settlements/ack") => {
                     ack_c.fetch_add(1, Ordering::SeqCst);
                     if m == 7 {
                         (
@@ -2204,7 +2204,7 @@ fn poll_and_settle_persists_before_eth_send_raw_transaction_and_never_double_sen
                 continue;
             };
             let (status_line, resp) = match (method.as_str(), path.as_str()) {
-                ("GET", "/v1/network/settlements") => ("200 OK", list_c.clone()),
+                ("GET", "/v1/mesh/settlements") => ("200 OK", list_c.clone()),
                 ("POST", "/rpc") => {
                     let v: Value = serde_json::from_str(&body).unwrap();
                     match v["method"].as_str().unwrap_or("") {

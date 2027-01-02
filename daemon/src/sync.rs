@@ -913,7 +913,7 @@ impl SyncCore {
         }
         let name = format!("{}-computer", id.replace('_', "-"));
         let body = json!({"name": name, "host": "127.0.0.1", "port": crate::door::PORT});
-        let why = match post_heartbeat(&format!("{api}/v1/network/services"), &body, Some(token)) {
+        let why = match post_heartbeat(&format!("{api}/v1/mesh/services"), &body, Some(token)) {
             Ok((200..=299, _)) => {
                 *self.published.lock().unwrap() = Some(id.to_string());
                 return;
@@ -2098,7 +2098,7 @@ pub(crate) mod tests {
         };
         let sent = beat(vec![(201, r#"{"id":"dev_a"}"#), (200, "{}"), (201, "{}")]);
         assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(sent[2].starts_with("POST /v1/network/services "), "{sent:?}");
+        assert!(sent[2].starts_with("POST /v1/mesh/services "), "{sent:?}");
         assert_eq!(core.published.lock().unwrap().as_deref(), Some("dev_a"));
         let sent = beat(vec![(200, "{}")]);
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -2127,7 +2127,7 @@ pub(crate) mod tests {
         }
         let sent = sent.join().unwrap();
         let beat = "POST /v1/devices/dev_a/heartbeat ";
-        let publish = "POST /v1/network/services ";
+        let publish = "POST /v1/mesh/services ";
         let expected = ["POST /v1/devices ", beat, beat, beat, publish, beat, publish];
         assert_eq!(sent.len(), expected.len(), "{sent:?}");
         for (line, prefix) in sent.iter().zip(expected) {

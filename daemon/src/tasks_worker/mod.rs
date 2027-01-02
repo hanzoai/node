@@ -234,7 +234,7 @@ pub struct TasksWorker {
     pub(super) shared_zap: Mutex<Option<Arc<crate::zap_client::ZapClient>>>,
     /// Non-overlapping guard for passive local scientist/engine telemetry.
     pub(super) scientist_hb_inflight: AtomicBool,
-    /// Unix timestamp until which `/v1/research/scientists/heartbeat` is skipped after 404.
+    /// Unix timestamp until which `/v1/science/scientists/heartbeat` is skipped after 404.
     pub(super) scientist_hb_404_until: AtomicU64,
 }
 

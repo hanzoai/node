@@ -817,7 +817,7 @@ impl NetworkWorker {
             http_post_json(
                 &api,
                 token.as_deref(),
-                "/v1/network/nodes/register",
+                "/v1/mesh/cohort/register",
                 &body_json,
                 &headers,
             )
@@ -941,7 +941,7 @@ impl NetworkWorker {
             http_post_json(
                 &api,
                 token.as_deref(),
-                "/v1/network/nodes/heartbeat",
+                "/v1/mesh/cohort/heartbeat",
                 &body_json,
                 &headers,
             )
@@ -958,7 +958,7 @@ impl NetworkWorker {
         Ok(resp)
     }
 
-    /// Requests one typed task lease from `POST /v1/network/tasks/lease`.
+    /// Requests one typed task lease from `POST /v1/mesh/tasks/lease`.
     /// Returns `Ok(None)` when the queue has no matching task or the node is not yet in an open cohort.
     pub async fn lease_task(
         &self,
@@ -979,7 +979,7 @@ impl NetworkWorker {
         let body_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
 
         let result = tokio::task::spawn_blocking(move || -> Result<Option<TaskLease>, String> {
-            let url = format!("{api}/v1/network/tasks/lease");
+            let url = format!("{api}/v1/mesh/tasks/lease");
             let mut r = crate::zap_client::shared_http_agent()
                 .post(&url)
                 .timeout(Duration::from_secs(12))
@@ -999,9 +999,9 @@ impl NetworkWorker {
                 Err(ureq::Error::Status(404 | 403, _)) => Ok(None),
                 Err(ureq::Error::Status(code, resp)) => {
                     let txt = resp.into_string().unwrap_or_default();
-                    Err(format!("HTTP {code} on /v1/network/tasks/lease: {txt}"))
+                    Err(format!("HTTP {code} on /v1/mesh/tasks/lease: {txt}"))
                 }
-                Err(e) => Err(format!("/v1/network/tasks/lease: {e}")),
+                Err(e) => Err(format!("/v1/mesh/tasks/lease: {e}")),
             }
         })
         .await
@@ -1089,7 +1089,7 @@ impl NetworkWorker {
             http_post_json(
                 &api,
                 token.as_deref(),
-                "/v1/network/tasks/submit",
+                "/v1/mesh/tasks/submit",
                 &body_json,
                 &[],
             )
