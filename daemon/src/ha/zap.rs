@@ -866,6 +866,33 @@ pub fn decode_heartbeat(b: &[u8]) -> io::Result<HeartbeatMsg> {
     })
 }
 
+// Later fields follow the ones every member reads: a decoder stops after the
+// last field it knows, so an older member passes over them.
+
+/// A heartbeat also names the highest term its sender knows a majority to hold
+/// an entry of.
+pub fn encode_heartbeat_confirmed(m: &HeartbeatMsg, confirmed_term: u64) -> Vec<u8> {
+    let mut payload = encode_heartbeat(m);
+    payload.extend_from_slice(&confirmed_term.to_le_bytes());
+    payload
+}
+
+pub fn heartbeat_confirmed(b: &[u8]) -> u64 {
+    let read = || -> io::Result<u64> {
+        let mut r = BinReader::new(b);
+        r.str()?;
+        r.str()?;
+        r.u64()?;
+        r.i64()?;
+        r.u64()?;
+        r.i64()?;
+        r.str()?;
+        r.u32()?;
+        r.u64()
+    };
+    read().unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AppendReq {
     pub writer_id: String,
@@ -980,6 +1007,65 @@ pub fn decode_sync_req(b: &[u8]) -> io::Result<SyncReq> {
     Ok(SyncReq {
         from_rev: r.i64()?,
         force_snapshot: r.bool()?,
+    })
+}
+
+/// A sync request that takes a snapshot in pieces names the one it has part of
+/// (0 for none) and how much of it it holds.
+pub fn encode_sync_req_at(req: &SyncReq, id: u64, offset: u64) -> Vec<u8> {
+    let mut payload = encode_sync_req(req);
+    payload.extend_from_slice(&id.to_le_bytes());
+    payload.extend_from_slice(&offset.to_le_bytes());
+    payload
+}
+
+pub fn sync_req_at(b: &[u8]) -> Option<(u64, u64)> {
+    let mut r = BinReader::new(b);
+    r.i64().ok()?;
+    r.bool().ok()?;
+    Some((r.u64().ok()?, r.u64().ok()?))
+}
+
+/// Part of an encoded snapshot: `bytes` of the `total` that snapshot `id` has.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotPiece {
+    pub term: u64,
+    pub compact_revision: i64,
+    pub current_revision: i64,
+    pub id: u64,
+    pub total: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub fn encode_snapshot_piece(p: &SnapshotPiece) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(48 + p.bytes.len());
+    w.u64(p.term);
+    w.i64(p.compact_revision);
+    w.i64(p.current_revision);
+    w.bool(true);
+    w.opt_bytes(Some(&p.bytes));
+    w.u64(p.id);
+    w.u64(p.total);
+    w.buf
+}
+
+/// None for a sync response that is not a piece of a snapshot.
+pub fn decode_snapshot_piece(b: &[u8]) -> Option<SnapshotPiece> {
+    let mut r = BinReader::new(b);
+    let term = r.u64().ok()?;
+    let compact_revision = r.i64().ok()?;
+    let current_revision = r.i64().ok()?;
+    if !r.bool().ok()? {
+        return None;
+    }
+    let bytes = r.opt_bytes().ok()??;
+    Some(SnapshotPiece {
+        term,
+        compact_revision,
+        current_revision,
+        id: r.u64().ok()?,
+        total: r.u64().ok()?,
+        bytes,
     })
 }
 
@@ -1168,6 +1254,23 @@ pub fn decode_read_index_resp(b: &[u8]) -> io::Result<ReadIndexResp> {
         revision: r.i64()?,
         writer_id: r.str()?,
     })
+}
+
+/// A read barrier answer also names the term of the sender's last entry.
+pub fn encode_read_index_resp_at(resp: &ReadIndexResp, last_entry_term: u64) -> Vec<u8> {
+    let mut payload = encode_read_index_resp(resp);
+    payload.extend_from_slice(&last_entry_term.to_le_bytes());
+    payload
+}
+
+/// None from a member that does not name it.
+pub fn read_index_last_term(b: &[u8]) -> Option<u64> {
+    let mut r = BinReader::new(b);
+    r.bool().ok()?;
+    r.u64().ok()?;
+    r.i64().ok()?;
+    r.str().ok()?;
+    r.u64().ok()
 }
 
 pub fn error_to_code(err: Option<&BackendError>) -> (u8, String) {
