@@ -192,7 +192,7 @@ to take: what it asked for less its use, and after ten minutes `min(asked, peak 
 if higher) less its use. Nothing is killed for growing.
 
 The wake stream (`sse_connected`) offers a public `https://` edge X25519+ML-KEM-768 and then ML-KEM-1024;
-a `zap+pq://` endpoint is offered ML-KEM-1024 only. Why it is down is `stream_error`.
+a `zap://` endpoint is offered ML-KEM-1024 only. Why it is down is `stream_error`.
 
 ## Research run ids (`POST /v1/research/runs`)
 
