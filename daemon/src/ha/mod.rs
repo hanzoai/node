@@ -9,6 +9,8 @@
 mod bft_tests;
 #[cfg(test)]
 mod chaos_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod roll_tests;
 pub mod backend;
 pub mod cluster;
 pub mod embedded_kv;

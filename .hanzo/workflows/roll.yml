@@ -1,0 +1,40 @@
+name: Roll
+# Upgrades a live three-member group from the hanzod the fleet runs to this one,
+# one member at a time, under load. A release goes to a machine only after this.
+on:
+  pull_request:
+    paths:
+      - 'daemon/src/ha/**'
+      - '.hanzo/workflows/roll.yml'
+      - '.hanzo/scripts/roll.sh'
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Commit the fleet runs
+        required: false
+
+concurrency:
+  group: roll-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUSTC_WRAPPER: ""
+  CARGO_BUILD_RUSTC_WRAPPER: ""
+  # hanzod 0.6.24, what evo, van and dgx run.
+  FLEET: 95d39302e
+
+jobs:
+  roll:
+    runs-on: [linux-amd64, cpu=8, mem=12Gi]
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Roll
+        env:
+          FROM: ${{ inputs.from }}
+          CARGO_BUILD_JOBS: 8
+        run: bash .hanzo/scripts/roll.sh "${FROM:-$FLEET}"
