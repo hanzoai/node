@@ -699,7 +699,6 @@ async fn queue_worker() -> std::io::Result<()> {
     let worker = tasks_worker::TasksWorker::new(
         dev_sub,
         research_sub,
-        ci_sub,
         bot_sub,
         team_sub,
         engine,
