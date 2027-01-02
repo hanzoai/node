@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::ha::backend::StorageBackend;
+use crate::ha::cluster::parse_quasar_dsn_with_compat;
 use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
@@ -2951,6 +2952,19 @@ fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
     let retired = "quasar:///tmp/q?node-id=dgx&listen=0.0.0.0:2380&peers=dgx@10.0.0.19:9999";
     let rerr = parse_quasar_dsn(retired).unwrap_err();
     assert!(rerr.contains(":2380") && rerr.contains(":9999"), "{rerr}");
+
+    let rerr_off = parse_quasar_dsn_with_compat(retired, false).unwrap_err();
+    assert!(rerr_off.contains(":2380") && rerr_off.contains(":9999"), "{rerr_off}");
+
+    // Opt-in compat_2380 permits transitional :2380 listen & peer ports during Phase A rolling upgrade.
+    let legacy_unit_dsn = "quasar:///tmp/q?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2";
+    assert!(parse_quasar_dsn(legacy_unit_dsn).is_err());
+    let compat_parsed = parse_quasar_dsn_with_compat(legacy_unit_dsn, true)
+        .expect("compat_2380=true must parse legacy :2380 DSN");
+    assert_eq!(compat_parsed.listen_addr, "0.0.0.0:2380");
+    assert_eq!(compat_parsed.advertise_addr, "10.0.0.57:2380");
+    assert_eq!(compat_parsed.peer_addr("dgx").as_deref(), Some("10.0.0.19:2380"));
+    assert_eq!(compat_parsed.peer_addr("van").as_deref(), Some("10.0.0.235:2380"));
 }
 
 #[tokio::test]
@@ -5051,4 +5065,29 @@ async fn write_and_bft_rpcs_multiplex_on_dedicated_lane_without_blocking_heartbe
 
     srv.abort();
     t.close().await;
+}
+
+#[tokio::test]
+async fn default_open_rejects_retired_2380_listener_while_compat_enforces_mtls_on_non_loopback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = cfg(dir.path(), "evo");
+    c.listen_addr = "127.0.0.1:2380".into();
+    c.advertise_addr = "127.0.0.1:2380".into();
+    c.peers = vec![peer("evo", "127.0.0.1:2380"), peer("dgx", "127.0.0.1:1")];
+    c.quorum = 2;
+
+    let err = match QuasarBackend::open(c.clone()).await {
+        Ok(_) => panic!("QuasarBackend::open must reject :2380 when compat_2380=false"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains(":2380") && err.contains(":9999"), "{err}");
+
+    // Even with compat_2380=true, non-loopback plaintext :2380 MUST remain refused.
+    let mut non_lo = c;
+    non_lo.listen_addr = "0.0.0.0:2380".into();
+    let tls_err = match QuasarBackend::open_with_compat(non_lo, true).await {
+        Ok(_) => panic!("non-loopback :2380 must reject plaintext even with compat_2380=true"),
+        Err(e) => e.to_string(),
+    };
+    assert!(tls_err.contains("Pure-PQ mTLS 1.3"), "{tls_err}");
 }

@@ -1154,3 +1154,65 @@ done
     let stopped = svm.stop("test").await;
     assert_eq!(stopped.state, "stopped");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_resets_vm_child_scheduling_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "prio-hanzo-vm",
+        r#"#!/bin/sh
+trap 'exit 0' TERM
+{ nice; ionice; } > "$(dirname "$HANZO_VM_ZAP_SOCKET")/prio"
+printf '{"method":"ready"}\n'
+while IFS= read -r _line; do
+  :
+done
+"#,
+    );
+    let mem_ledger = dir.path().join("memory-admission.json");
+    let ledger = Arc::new(Ledger::open(dir.path().join("ledger")));
+    let mut cfg = SystemVmConfig::from_lookup(lookup_map(&[
+        ("HANZO_K3S_VM_ENABLED", "1"),
+        ("HANZO_K3S_VM_CPUS", "2"),
+        ("HANZO_K3S_VM_MEMORY_MB", "512"),
+        ("HANZO_K3S_VM_TAP", "tap-k3s0"),
+    ]));
+    cfg.ready_timeout = Duration::from_secs(5);
+    cfg.shutdown_grace = Duration::from_secs(3);
+    cfg.initial_backoff = Duration::from_millis(20);
+    cfg.max_backoff = Duration::from_millis(80);
+    let home = dir.path().join("system");
+    let host = SystemVmHost {
+        vmm: Arc::new(move || Some(script.clone())),
+        reserve: Arc::new(move |id, _bytes| {
+            memory_admission::reserve_job_at(mem_ledger.clone(), id, 1024 * 1024, 0, None)
+        }),
+        home: home.clone(),
+        check_ownership: true,
+    };
+    let svm = SystemVm::with_host(ledger, cfg, host);
+    svm.start("test").await.unwrap();
+    let ready = proc::until(Duration::from_secs(3), || async { svm.is_ready() }).await;
+    assert!(ready, "system vm must reach ready: {:?}", svm.status());
+
+    let prio = std::fs::read_to_string(home.join("k3s-node/prio")).unwrap();
+    let mut lines = prio.lines();
+    let child_nice: i32 = lines
+        .next()
+        .expect("nice line")
+        .trim()
+        .parse()
+        .expect("nice int");
+    let child_ionice = lines.next().expect("ionice line").trim();
+    assert!(
+        child_nice >= 0,
+        "vm child must not inherit negative nice: {child_nice}"
+    );
+    assert!(
+        !child_ionice.starts_with("realtime"),
+        "vm child must not inherit realtime ioprio: {child_ionice}"
+    );
+    let _ = svm.stop("test").await;
+}

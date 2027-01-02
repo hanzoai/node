@@ -325,6 +325,96 @@ pub fn detached_tokio_cmd(program: impl AsRef<OsStr>) -> tokio::process::Command
     cmd
 }
 
+#[cfg(any(target_os = "linux", test))]
+const NORMAL_CHILD_NICE: i32 = 0;
+#[cfg(any(target_os = "linux", test))]
+const IOPRIO_CLASS_SHIFT: u32 = 13;
+#[cfg(any(target_os = "linux", test))]
+const IOPRIO_PRIO_MASK: libc::c_long = (1 << IOPRIO_CLASS_SHIFT) - 1;
+#[cfg(any(target_os = "linux", test))]
+const IOPRIO_CLASS_NONE: libc::c_long = 0;
+#[cfg(any(target_os = "linux", test))]
+const IOPRIO_CLASS_RT: libc::c_long = 1;
+#[cfg(any(target_os = "linux", test))]
+const IOPRIO_CLASS_BE: libc::c_long = 2;
+#[cfg(any(target_os = "linux", test))]
+const IOPRIO_BE_NORMAL_LEVEL: libc::c_long = 4;
+#[cfg(target_os = "linux")]
+const IOPRIO_BE_NORMAL: libc::c_int = (2 << 13) | 4;
+
+#[cfg(any(target_os = "linux", test))]
+fn should_reset_nice(current_nice: i32) -> bool {
+    current_nice < NORMAL_CHILD_NICE
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_reset_ioprio(current_ioprio: libc::c_long) -> bool {
+    if current_ioprio < 0 {
+        return true;
+    }
+    let class = (current_ioprio >> IOPRIO_CLASS_SHIFT) & 0x7;
+    let level = current_ioprio & IOPRIO_PRIO_MASK;
+    class == IOPRIO_CLASS_NONE
+        || class == IOPRIO_CLASS_RT
+        || (class == IOPRIO_CLASS_BE && level < IOPRIO_BE_NORMAL_LEVEL)
+}
+
+/// Reset CPU nice (`0`) and I/O priority (`best-effort: prio 4`) before `exec`
+/// when `hanzod` runs with elevated scheduling priority (e.g. `Nice=-10` and
+/// `IOSchedulingClass=realtime` under systemd). Without this reset, spawned
+/// `hanzo-vm` guests and cluster runtimes inherit Quasar Raft's realtime CPU
+/// and NVMe priority and can starve consensus fsyncs.
+///
+/// Processes whose parent is already at or below normal priority (`nice >= 0`,
+/// `IOPRIO_CLASS_IDLE`, or `IOPRIO_CLASS_BE` with `prio >= 4`) keep their lower
+/// scheduling class so `capacity::confine` and unprivileged callers never
+/// attempt a privileged raise.
+pub fn reset_child_scheduling_priority(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        // Safety: async-signal-safe bare syscalls (`getpriority`, `setpriority`,
+        // `syscall(SYS_ioprio_get/set)`) only; no heap allocation or locks.
+        unsafe {
+            cmd.pre_exec(|| {
+                let nice = libc::getpriority(libc::PRIO_PROCESS, 0);
+                if should_reset_nice(nice)
+                    && libc::setpriority(libc::PRIO_PROCESS, 0, NORMAL_CHILD_NICE) != 0
+                {
+                    let err = io::Error::last_os_error();
+                    if !matches!(
+                        err.raw_os_error(),
+                        Some(libc::EPERM | libc::EACCES | libc::ENOSYS)
+                    ) {
+                        return Err(err);
+                    }
+                }
+
+                let cur_ioprio = libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
+                if should_reset_ioprio(cur_ioprio)
+                    && libc::syscall(
+                        libc::SYS_ioprio_set,
+                        IOPRIO_WHO_PROCESS,
+                        0,
+                        IOPRIO_BE_NORMAL,
+                    ) != 0
+                {
+                    let err = io::Error::last_os_error();
+                    if !matches!(
+                        err.raw_os_error(),
+                        Some(libc::EPERM | libc::EACCES | libc::ENOSYS)
+                    ) {
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 /// Per-signature error log rate limiter (at most 1 emission per second per signature).
 /// Returns `Some(suppressed_count)` when allowed to emit, or `None` when suppressed.
 pub fn should_log_signature(signature: &str, min_interval: Duration) -> Option<u64> {

@@ -439,3 +439,73 @@ async fn a_detached_child_takes_the_default_disk_priority() {
         "best-effort: prio 4"
     );
 }
+
+#[test]
+fn reset_child_scheduling_priority_decision_rules() {
+    assert!(should_reset_nice(-10));
+    assert!(should_reset_nice(-5));
+    assert!(should_reset_nice(-1));
+    assert!(!should_reset_nice(0));
+    assert!(!should_reset_nice(10));
+
+    assert!(should_reset_ioprio(0));
+    assert!(should_reset_ioprio(1 << 13));
+    assert!(should_reset_ioprio((1 << 13) | 7));
+    assert!(should_reset_ioprio(2 << 13));
+    assert!(should_reset_ioprio((2 << 13) | 3));
+    assert!(should_reset_ioprio(-1));
+    assert!(!should_reset_ioprio((2 << 13) | 4));
+    assert!(!should_reset_ioprio((2 << 13) | 7));
+    assert!(!should_reset_ioprio(3 << 13));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn reset_child_scheduling_priority_avoids_elevated_inheritance() {
+    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+    let own_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    let own_ioprio = unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) };
+    let own_class = if own_ioprio >= 0 {
+        (own_ioprio >> 13) & 0x7
+    } else {
+        0
+    };
+    let own_level = own_ioprio & ((1 << 13) - 1);
+
+    for detached in [false, true] {
+        let mut cmd = if detached {
+            detached_tokio_cmd("sh")
+        } else {
+            bg_tokio_cmd("sh")
+        };
+        cmd.args(["-c", "nice; ionice"]);
+        reset_child_scheduling_priority(&mut cmd);
+        let out = cmd.output().await.expect("spawn sh for nice/ionice check");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let child_nice: i32 = lines
+            .next()
+            .expect("nice line")
+            .trim()
+            .parse()
+            .expect("nice int");
+        let child_ionice = lines.next().expect("ionice line").trim();
+        assert_eq!(child_nice, own_nice.max(0), "detached={detached}: {text}");
+        assert!(
+            !child_ionice.starts_with("realtime"),
+            "child must never inherit realtime ioprio: {child_ionice}"
+        );
+        if own_class == 3 {
+            assert_eq!(child_ionice, "idle");
+        } else if own_class == 2 && own_level >= 4 {
+            assert_eq!(child_ionice, format!("best-effort: prio {own_level}"));
+        } else {
+            assert_eq!(child_ionice, "best-effort: prio 4");
+        }
+    }
+}

@@ -49,8 +49,33 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// Bounds backend query execution on PostgreSQL's side via startup `options` so
+/// disconnecting a timed-out client never leaves orphaned backends running.
+fn apply_statement_timeout(config: &mut Config, statement_timeout: Option<Duration>) {
+    let Some(limit) = statement_timeout else {
+        return;
+    };
+    let ms = limit.as_millis().clamp(1, i32::MAX as u128);
+    let opt = format!("-c statement_timeout={ms}");
+    let merged = match config.get_options().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => format!("{existing} {opt}"),
+        None => opt,
+    };
+    config.options(merged);
+}
+
 /// Open a session to the server `conninfo` names, or say why there is none.
 pub(crate) async fn connect(conninfo: &str, timeout: Duration) -> Result<(Client, Link), Refusal> {
+    connect_with_statement_timeout(conninfo, timeout, None).await
+}
+
+/// Open a session with an optional server-side `statement_timeout` bound carried in the
+/// PostgreSQL startup packet (`options=-c statement_timeout=<ms>`).
+pub(crate) async fn connect_with_statement_timeout(
+    conninfo: &str,
+    timeout: Duration,
+    statement_timeout: Option<Duration>,
+) -> Result<(Client, Link), Refusal> {
     let bad = Refusal::Misconfigured;
     let (rest, ca) = take_tls(conninfo).map_err(bad)?;
     let mut config: Config = rest.parse().map_err(|e| bad(format!("conninfo: {e}")))?;
@@ -58,6 +83,7 @@ pub(crate) async fn connect(conninfo: &str, timeout: Duration) -> Result<(Client
         return Err(bad("conninfo: host must be a TCP address; a local socket carries no TLS".into()));
     }
     config.ssl_mode(SslMode::Require).connect_timeout(timeout);
+    apply_statement_timeout(&mut config, statement_timeout);
     let pem = tokio::fs::read_to_string(&ca)
         .await
         .map_err(|e| bad(format!("sslrootcert {}: {e}", ca.display())))?;
@@ -432,5 +458,27 @@ pub(crate) mod tests {
         assert_eq!(ca, PathBuf::from("/run/hanzo/ca dir/ca.pem"));
         assert!(rest.parse::<Config>().is_ok());
         assert!(take_tls("host=db sslmode=verify-full sslrootcert='/x").is_err());
+    }
+
+    #[test]
+    fn statement_timeout_is_bounded_and_preserves_existing_options() {
+        let mut bare: Config = "host=127.0.0.1 user=probe".parse().unwrap();
+        apply_statement_timeout(&mut bare, None);
+        assert_eq!(bare.get_options(), None);
+
+        // Zero milliseconds in Postgres means unlimited timeout; clamp up to 1ms.
+        apply_statement_timeout(&mut bare, Some(Duration::ZERO));
+        assert_eq!(bare.get_options(), Some("-c statement_timeout=1"));
+
+        apply_statement_timeout(&mut bare, Some(Duration::from_millis(5000)));
+        assert_eq!(bare.get_options(), Some("-c statement_timeout=1 -c statement_timeout=5000"));
+
+        let mut fresh: Config = "host=127.0.0.1 user=probe".parse().unwrap();
+        apply_statement_timeout(&mut fresh, Some(Duration::from_millis(5000)));
+        assert_eq!(fresh.get_options(), Some("-c statement_timeout=5000"));
+
+        let mut custom: Config = "host=127.0.0.1 options='-c lock_timeout=1000'".parse().unwrap();
+        apply_statement_timeout(&mut custom, Some(Duration::from_micros(100)));
+        assert_eq!(custom.get_options(), Some("-c lock_timeout=1000 -c statement_timeout=1"));
     }
 }

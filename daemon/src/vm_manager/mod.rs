@@ -493,6 +493,7 @@ impl VmManager {
 
         let t0 = Instant::now();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
+        proc::reset_child_scheduling_priority(&mut cmd);
         cmd.env("HANZO_VM_HOME", &tenant);
         cmd.env("HANZO_VM_ZAP_SOCKET", &zap_sock);
         // Pass GPU mode/bridge via child environment so older `hanzo-vm` binaries

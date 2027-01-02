@@ -450,6 +450,7 @@ impl SandboxManager {
         let args = build_sandbox_args(&plan, &kernel, &rootfs, &self.host.policy);
         let t0 = Instant::now();
         let mut cmd = proc::bg_tokio_cmd(&vm_bin);
+        proc::reset_child_scheduling_priority(&mut cmd);
         cmd.env("HANZO_VM_HOME", &sb_home)
             .env("HANZO_VM_ZAP_SOCKET", &zap_sock)
             .args(&args)

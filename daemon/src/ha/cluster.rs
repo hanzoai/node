@@ -373,7 +373,7 @@ pub fn normalize_quasar_peer_addr(raw: &str) -> String {
     format!("{authority}:{DEFAULT_QUASAR_ZAP_PORT}")
 }
 
-fn is_retired_peer_port_2380(addr: &str) -> bool {
+pub(crate) fn is_retired_peer_port_2380(addr: &str) -> bool {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
         return false;
@@ -397,6 +397,13 @@ fn is_loopback_peer_addr(addr: &str) -> bool {
 
 /// Parses a `quasar:///path/to/dir?node-id=...&listen=...&advertise=...&peers=...` DSN.
 pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
+    parse_quasar_dsn_with_compat(dsn, false)
+}
+
+/// Parses a `quasar:///path/to/dir?...` DSN, optionally allowing retired `:2380`
+/// peer listen addresses when `compat_2380` (`HANZO_QUASAR_COMPAT_2380=1`) is
+/// enabled during zero-downtime Phase A rolling upgrades.
+pub fn parse_quasar_dsn_with_compat(dsn: &str, compat_2380: bool) -> Result<QuasarConfig, String> {
     let rest = dsn
         .strip_prefix("quasar://")
         .ok_or_else(|| format!("invalid quasar endpoint: {dsn}"))?;
@@ -428,7 +435,7 @@ pub fn parse_quasar_dsn(dsn: &str) -> Result<QuasarConfig, String> {
         .unwrap_or_else(|| "node-1".to_string());
 
     let listen_addr = params.get("listen").cloned().unwrap_or_default();
-    if is_retired_peer_port_2380(&listen_addr) {
+    if !compat_2380 && is_retired_peer_port_2380(&listen_addr) {
         return Err(
             "quasar: retired plaintext peer port :2380 is forbidden; multiplex peer consensus on canonical Pure-PQ mTLS 1.3 port :9999"
                 .into(),
@@ -963,6 +970,7 @@ struct ZapTransport {
     req_seq: AtomicU32,
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,
+    compat_bound_addr: StdMutex<Option<SocketAddr>>,
     accept_task: StdMutex<Option<JoinHandle<()>>>,
     inbound: StdMutex<JoinSet<()>>,
     allowed_sources: StdMutex<Option<(Instant, HashSet<IpAddr>)>>,
@@ -1074,6 +1082,7 @@ impl ZapTransport {
             req_seq: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             bound_addr: StdMutex::new(None),
+            compat_bound_addr: StdMutex::new(None),
             accept_task: StdMutex::new(None),
             inbound: StdMutex::new(JoinSet::new()),
             allowed_sources: StdMutex::new(None),
@@ -1131,7 +1140,16 @@ impl ZapTransport {
         listen_addr: &str,
         backend: Arc<QuasarBackend>,
     ) -> io::Result<SocketAddr> {
-        if is_retired_peer_port_2380(listen_addr) {
+        self.start_listener_inner(listen_addr, backend, false).await
+    }
+
+    async fn start_listener_inner(
+        self: &Arc<Self>,
+        listen_addr: &str,
+        backend: Arc<QuasarBackend>,
+        compat_2380: bool,
+    ) -> io::Result<SocketAddr> {
+        if !compat_2380 && is_retired_peer_port_2380(listen_addr) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "quasar: refusing retired plaintext peer port :2380; multiplex peer consensus on canonical Pure-PQ mTLS 1.3 port :9999",
@@ -1139,7 +1157,7 @@ impl ZapTransport {
         }
         let ln = bind_reuseaddr_listener(listen_addr).await?;
         let local = ln.local_addr()?;
-        if local.port() == 2380 {
+        if !compat_2380 && local.port() == 2380 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "quasar: refusing retired plaintext peer port :2380; multiplex peer consensus on canonical Pure-PQ mTLS 1.3 port :9999",
@@ -1154,6 +1172,9 @@ impl ZapTransport {
             ));
         }
         *self.bound_addr.lock().unwrap() = Some(local);
+        if compat_2380 && local.port() == 2380 {
+            *self.compat_bound_addr.lock().unwrap() = Some(local);
+        }
         let tr = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let mut err_backoff = Duration::from_millis(50);
@@ -2111,13 +2132,28 @@ pub struct QuasarBackend {
 
 impl QuasarBackend {
     pub async fn open(cfg: QuasarConfig) -> Result<Arc<Self>, BackendError> {
+        Self::open_with_compat(cfg, false).await
+    }
+
+    pub async fn open_with_compat(
+        cfg: QuasarConfig,
+        compat_2380: bool,
+    ) -> Result<Arc<Self>, BackendError> {
         let overrides = resolve_peer_addr_overrides_from_env(&cfg.node_id);
-        Self::open_with_overrides(cfg, overrides).await
+        Self::open_with_overrides_compat(cfg, overrides, compat_2380).await
     }
 
     pub async fn open_with_overrides(
+        cfg: QuasarConfig,
+        peer_addr_overrides: HashMap<String, String>,
+    ) -> Result<Arc<Self>, BackendError> {
+        Self::open_with_overrides_compat(cfg, peer_addr_overrides, false).await
+    }
+
+    pub(crate) async fn open_with_overrides_compat(
         mut cfg: QuasarConfig,
         peer_addr_overrides: HashMap<String, String>,
+        compat_2380: bool,
     ) -> Result<Arc<Self>, BackendError> {
         // A member acknowledges a write only after it is on stable storage.
         if cfg.is_clustered() {
@@ -2258,7 +2294,7 @@ impl QuasarBackend {
 
         if cfg.is_clustered() && !listen_addr.is_empty() {
             let local = transport
-                .start_listener(&listen_addr, Arc::clone(&backend))
+                .start_listener_inner(&listen_addr, Arc::clone(&backend), compat_2380)
                 .await
                 .map_err(|e| BackendError::Internal(format!("quasar listen {listen_addr}: {e}")))?;
             if cfg.advertise_addr.is_empty() {
@@ -2336,6 +2372,10 @@ impl QuasarBackend {
 
     pub fn bound_peer_addr(&self) -> Option<SocketAddr> {
         *self.transport.bound_addr.lock().unwrap()
+    }
+
+    pub fn bound_compat_peer_addr(&self) -> Option<SocketAddr> {
+        *self.transport.compat_bound_addr.lock().unwrap()
     }
 
     pub(crate) fn set_bound_peer_addr(&self, addr: SocketAddr) {

@@ -144,6 +144,20 @@ pub fn ensure_same_arch_for_physical(writer_arch: Option<&str>, local_arch: &str
     Ok(())
 }
 
+/// Reads the active timeline in O(1) with zero directory scans:
+/// - On a primary / non-recovery node, `pg_walfile_name(pg_current_wal_flush_lsn())` gives the
+///   exact current timeline with zero disk I/O.
+/// - On a physical standby (`pg_is_in_recovery()`), `pg_control_checkpoint()` reads `pg_control`
+///   (~0.1ms, zero `stat()` calls) rather than `pg_ls_waldir()`, which scans every file in `pg_wal`
+///   and stacks leaked backends when disk I/O is busy. `PUBLIC` holds `EXECUTE` on `pg_control_checkpoint()`.
+macro_rules! timeline_sql {
+    () => {
+        "CASE WHEN pg_is_in_recovery() \
+         THEN (SELECT lpad(to_hex(timeline_id), 8, '0') FROM pg_control_checkpoint()) \
+         ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END"
+    };
+}
+
 /// What the hook runs in `ReplicationMode::Logical` to inspect `pg_stat_subscription` lag/state,
 /// read-only GUC, WAL timeline, and unprivileged role check (does NOT require `pg_is_in_recovery()`).
 const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read_only'), \
@@ -337,15 +351,23 @@ pub(crate) fn quote_lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// What the hook runs to read role, WAL position, WAL timeline, and whether its role is a superuser.
+const PHYSICAL_POSITION: &str = concat!(
+    "SELECT pg_is_in_recovery()::text, ",
+    "(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, ",
+    timeline_sql!(),
+    ", current_setting('is_superuser')",
+);
+
 /// What the hook runs to read role, WAL position, WAL timeline, backup label, and whether its role is a superuser
 /// in a single round trip (reducing PQ TLS handshakes and PG session count when `reseed_above` is set).
-const POSITION_WITH_BACKUP: &str = "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-    THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-    CASE WHEN pg_is_in_recovery() \
-    THEN (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$') \
-    ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
-    hanzo_ha.backup_label_timeline(), \
-    current_setting('is_superuser')";
+const POSITION_WITH_BACKUP: &str = concat!(
+    "SELECT pg_is_in_recovery()::text, ",
+    "(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, ",
+    timeline_sql!(),
+    ", hanzo_ha.backup_label_timeline(), ",
+    "current_setting('is_superuser')",
+);
 
 /// Parse `hanzo_ha.backup_label_timeline()` return values:
 /// - `""` -> `None`
@@ -407,21 +429,10 @@ impl<S: Sql> Backend for PgBackend<S> {
                 let (role, pos, timeline, _lag) = self.logical_role_position().await?;
                 return Ok((role, pos, timeline));
             }
-            // The timeline leads a WAL segment's name, in hex. A primary names the segment it
-            // writes, which costs the same however many are on disk; a standby takes the newest
-            // on disk, since its checkpoint's timeline lags. Listing pg_wal stats every file, and
-            // on a busy disk that outlasts HOOK_TIMEOUT and fences a healthy writer.
-            let r = self
-                .sql
-                .rows(
-                    "SELECT pg_is_in_recovery()::text, (CASE WHEN pg_is_in_recovery() \
-                     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, \
-                     CASE WHEN pg_is_in_recovery() \
-                     THEN (SELECT coalesce(max(substr(name, 1, 8)), '') FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$') \
-                     ELSE substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
-                     current_setting('is_superuser')",
-                )
-                .await?;
+            // Primary / non-recovery reads the active WAL segment timeline via pg_walfile_name();
+            // standbys read pg_control_checkpoint() in O(1) rather than scanning pg_wal via
+            // pg_ls_waldir() (which stats every WAL segment and leaks backends under load).
+            let r = self.sql.rows(PHYSICAL_POSITION).await?;
             let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
             unprivileged(row.get(3).map(String::as_str))?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
@@ -589,21 +600,22 @@ pub struct PgSessions {
 }
 
 impl PgSessions {
-    async fn client(&self) -> Result<tokio_postgres::Client, HookError> {
+    async fn client(&self, statement_timeout: Duration) -> Result<tokio_postgres::Client, HookError> {
         // The driver bounds TCP connect only. An accepted socket can stall
         // during TLS or PostgreSQL startup while the watchdog holds the gate.
-        tokio::time::timeout(self.timeout, self.open_session())
+        tokio::time::timeout(self.timeout, self.open_session(statement_timeout))
             .await
             .map_err(|_| HookError::Engine("pg connection timed out".into()))?
     }
 
-    async fn open_session(&self) -> Result<tokio_postgres::Client, HookError> {
+    async fn open_session(&self, statement_timeout: Duration) -> Result<tokio_postgres::Client, HookError> {
         let ci = tokio::fs::read_to_string(&self.conninfo_file)
             .await
             .map_err(|e| HookError::Engine(format!("conninfo: {e}")))?;
-        let (client, conn) = crate::ha::pg_tls::connect(&ci, self.timeout)
-            .await
-            .map_err(|e| HookError::Engine(e.to_string()))?;
+        let (client, conn) =
+            crate::ha::pg_tls::connect_with_statement_timeout(&ci, self.timeout, Some(statement_timeout))
+                .await
+                .map_err(|e| HookError::Engine(e.to_string()))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -613,7 +625,7 @@ impl PgSessions {
     /// One statement on a fresh session; with `checked`, the session first says whether its role is a superuser and
     /// the statement does not run unless it says `off`. The check and the statement share the connection.
     async fn run(&self, sql: &str, checked: bool, limit: Duration) -> Result<Vec<Vec<String>>, HookError> {
-        let c = self.client().await?;
+        let c = self.client(limit).await?;
         if checked {
             let said = query(&c, "SELECT current_setting('is_superuser')", self.timeout).await?;
             unprivileged(said.first().and_then(|r| r.first()).map(String::as_str))?;
@@ -1156,11 +1168,29 @@ pub(crate) mod tests {
         sent.extend(log);
 
         assert!(sent.len() >= 12, "{sent:?}");
-        for sql in [IN_RECOVERY, BACKUP_TIMELINE, POSITION_WITH_BACKUP, DROP_WRITERS] {
+        for sql in [IN_RECOVERY, BACKUP_TIMELINE, PHYSICAL_POSITION, POSITION_WITH_BACKUP, LOGICAL_POSITION, DROP_WRITERS] {
             sent.push(sql.to_string());
         }
         for sql in sent {
             assert_eq!(statements(&sql), 1, "{sql}");
+        }
+    }
+
+    #[test]
+    fn timeline_queries_use_pg_control_checkpoint_without_waldir_scan() {
+        for sql in [POSITION_WITH_BACKUP, PHYSICAL_POSITION] {
+            assert!(
+                sql.contains("lpad(to_hex(timeline_id), 8, '0') FROM pg_control_checkpoint()"),
+                "expected pg_control_checkpoint() standby timeline query in {sql}"
+            );
+            assert!(
+                sql.contains("substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8)"),
+                "expected O(1) pg_walfile_name() primary timeline query in {sql}"
+            );
+        }
+        assert!(LOGICAL_POSITION.contains("substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8)"));
+        for sql in [LOGICAL_POSITION, POSITION_WITH_BACKUP, PHYSICAL_POSITION] {
+            assert!(!sql.contains("pg_ls_waldir"), "unexpected pg_ls_waldir() scan in {sql}");
         }
     }
 
@@ -1208,21 +1238,49 @@ pub(crate) mod tests {
     }
 
     /// A Postgres server over the TLS the hook requires. It answers each simple query with what `answer` says, and
-    /// records every query with the number of the connection it came on.
+    /// records every query (and decoded StartupMessage parameters) with the number of the connection it came on.
     struct Wire {
         port: u16,
         seen: Arc<Mutex<Vec<(usize, String)>>>,
+        startups: Arc<Mutex<Vec<(usize, Vec<(String, String)>)>>>,
+    }
+
+    fn decode_startup_params(startup: &[u8]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        // Skip 4-byte protocol version header.
+        let mut i = 4usize;
+        while i < startup.len() && startup[i] != 0 {
+            let Some(k_end) = startup[i..].iter().position(|&b| b == 0) else { break };
+            let key = String::from_utf8_lossy(&startup[i..i + k_end]).into_owned();
+            i += k_end + 1;
+            let Some(v_end) = startup[i..].iter().position(|&b| b == 0) else { break };
+            let val = String::from_utf8_lossy(&startup[i..i + v_end]).into_owned();
+            i += v_end + 1;
+            out.push((key, val));
+        }
+        out
     }
 
     async fn wire(pki: &EphemeralPurePqPki, answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Wire {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let (tls, answer, log) = (crate::ha::pg_tls::tests::acceptor(pki), Arc::new(answer), seen.clone());
+        let startups = Arc::new(Mutex::new(Vec::new()));
+        let (tls, answer, log, startup_log) = (
+            crate::ha::pg_tls::tests::acceptor(pki),
+            Arc::new(answer),
+            seen.clone(),
+            startups.clone(),
+        );
         tokio::spawn(async move {
             for number in 0usize.. {
                 let Ok((mut s, _)) = listener.accept().await else { return };
-                let (tls, answer, log) = (tls.clone(), answer.clone(), log.clone());
+                let (tls, answer, log, startup_log) = (
+                    tls.clone(),
+                    answer.clone(),
+                    log.clone(),
+                    startup_log.clone(),
+                );
                 tokio::spawn(async move {
                     let _: std::io::Result<()> = async {
                         let mut ssl_request = [0u8; 8];
@@ -1231,6 +1289,7 @@ pub(crate) mod tests {
                         let mut s = tls.accept(s).await?;
                         let mut startup = vec![0u8; s.read_i32().await? as usize - 4];
                         s.read_exact(&mut startup).await?;
+                        startup_log.lock().unwrap().push((number, decode_startup_params(&startup)));
                         // AuthenticationOk, then ReadyForQuery.
                         s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await?;
                         loop {
@@ -1251,7 +1310,7 @@ pub(crate) mod tests {
                 });
             }
         });
-        Wire { port, seen }
+        Wire { port, seen, startups }
     }
 
     fn sessions(dir: &std::path::Path, pki: &EphemeralPurePqPki, port: u16) -> PgSessions {
@@ -1311,6 +1370,61 @@ pub(crate) mod tests {
         s.rows("SELECT current_setting('default_transaction_read_only')").await.unwrap();
         let seen = server.seen.lock().unwrap().clone();
         assert_eq!(seen, [(0, statement.to_string()), (1, "SELECT current_setting('default_transaction_read_only')".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn pg_sessions_bind_bounded_statement_timeout_in_startup_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki = generate_ephemeral_pure_pq_pki("pg");
+        let server = wire(&pki, |sql: &str| {
+            if sql == WHO {
+                answer_row(&[("current_setting", "off")])
+            } else if sql == PHYSICAL_POSITION {
+                answer_row(&[
+                    ("pg_is_in_recovery", "false"),
+                    ("lsn", "1234"),
+                    ("timeline", "0000000b"),
+                    ("is_superuser", "off"),
+                ])
+            } else if sql == POSITION_WITH_BACKUP {
+                answer_row(&[
+                    ("pg_is_in_recovery", "true"),
+                    ("lsn", "5678"),
+                    ("timeline", "0000000c"),
+                    ("backup_label_timeline", "12"),
+                    ("is_superuser", "off"),
+                ])
+            } else {
+                answer_done()
+            }
+        })
+        .await;
+        let mut s = sessions(dir.path(), &pki, server.port);
+        s.timeout = Duration::from_secs(5);
+        s.exec("SELECT pg_reload_conf()").await.unwrap();
+        s.exec_any(DROP_WRITERS).await.unwrap();
+
+        let backend = PgBackend::new(s, "ANY 1 (*)", None);
+        assert_eq!(backend.role_position().await.unwrap(), (Role::Primary, 1234, Some(11)));
+        assert_eq!(
+            backend.role_position_and_backup().await.unwrap(),
+            (Role::Replica, 5678, Some(12), Ok(Some(BackupLabel::BaseBackup { timeline: 12 })))
+        );
+
+        let startups = server.startups.lock().unwrap().clone();
+        assert_eq!(startups.len(), 4);
+        let opt_for = |idx: usize| -> String {
+            startups[idx]
+                .1
+                .iter()
+                .find(|(k, _)| k == "options")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(opt_for(0), "-c statement_timeout=60000");
+        assert_eq!(opt_for(1), "-c statement_timeout=60000");
+        assert_eq!(opt_for(2), "-c statement_timeout=5000");
+        assert_eq!(opt_for(3), "-c statement_timeout=5000");
     }
 
     #[tokio::test]
