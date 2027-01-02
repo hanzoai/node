@@ -9,13 +9,14 @@
 use super::*;
 use crate::ha::backend::StorageBackend;
 use crate::ha::cluster::parse_quasar_dsn_with_compat;
-use crate::ha::zap::{write_frame_async, SnapshotData};
+use crate::ha::zap::{encode_heartbeat, write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
 mod link;
 mod lost_answer;
 mod read_budget;
+mod stall;
 use read_budget::read_mode;
 
 #[tokio::test(start_paused = true)]
@@ -1772,11 +1773,6 @@ async fn a_tail_that_no_majority_holds_never_replaces_this_members() {
         Some(&b"X"[..]),
         "a minority's tail replaced an entry"
     );
-    // And the same peer's heartbeat does not make it the one to follow.
-    let st = b.state.read().unwrap();
-    let ps = st.alive.get("n1").unwrap();
-    assert!(!b.tail_supported(&st, ps, Instant::now()));
-    drop(st);
     StorageBackend::stop(&b).await;
 }
 
@@ -2167,11 +2163,10 @@ fn beat(id: &str, revision: i64) -> HeartbeatMsg {
 }
 
 #[tokio::test]
-async fn a_member_that_stays_behind_is_passed_over_for_the_writer_role() {
+async fn a_member_behind_a_majority_is_not_named_writer() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = cfg(dir.path(), "n1");
-    c.lease_timeout = Duration::from_millis(400);
-    let b = QuasarBackend::open(c).await.unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    end_loops(&b);
     for (i, k) in ["/a", "/b", "/c"].iter().enumerate() {
         let rec = tail(1, i as i64 + 1, k, "v");
         b.store.commit_records(&[rec]).unwrap();
@@ -2180,50 +2175,27 @@ async fn a_member_that_stays_behind_is_passed_over_for_the_writer_role() {
     b.ingest_heartbeat(beat("n2", 3)).await;
     assert_eq!(
         b.cluster_role().1,
-        "n0",
-        "the lowest id leads while it is fresh"
-    );
-
-    // n0 stays alive and stays at revision 1 while the others hold 3.
-    for _ in 0..8 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        b.ingest_heartbeat(beat("n0", 1)).await;
-        b.ingest_heartbeat(beat("n2", 3)).await;
-    }
-    assert_eq!(
-        b.cluster_role().1,
         "n1",
-        "a member that cannot serve what it has not applied held the role"
+        "a member behind a majority was named writer"
     );
 
     b.ingest_heartbeat(beat("n0", 3)).await;
     assert_eq!(
         b.cluster_role().1,
         "n0",
-        "it did not get the role back once it caught up"
+        "it did not get the role once it caught up"
     );
     StorageBackend::stop(&b).await;
 }
 
 #[tokio::test]
-async fn a_member_whose_heartbeat_has_not_yet_reported_a_commit_keeps_the_role() {
+async fn a_followed_writer_keeps_the_role_before_its_heartbeat_reports_a_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = cfg(dir.path(), "n1");
-    c.lease_timeout = Duration::from_millis(300);
-    let b = QuasarBackend::open(c).await.unwrap();
+    let b = open_node(dir.path(), "n1").await;
+    end_loops(&b);
     b.ingest_heartbeat(beat("n0", 0)).await;
-    assert_eq!(b.cluster_role().1, "n0");
-    // The group is quiet for longer than a lease timeout, then n0 commits and
-    // this member applies it before n0's next heartbeat arrives.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    b.ingest_heartbeat(beat("n0", 0)).await;
-    b.store.commit_records(&[tail(1, 1, "/a", "v")]).unwrap();
-    assert_eq!(
-        b.cluster_role().1,
-        "n0",
-        "a member whose last heartbeat predates its own commit was passed over"
-    );
-    b.ingest_heartbeat(beat("n0", 1)).await;
+    // This member applies a commit before n0's next heartbeat arrives.
+    assert!(append(&b, "n0", 1, vec![tail(1, 1, "/a", "v")]).await.ok);
     assert_eq!(b.cluster_role().1, "n0");
     StorageBackend::stop(&b).await;
 }
@@ -2347,31 +2319,23 @@ async fn a_write_the_writer_does_not_take_counts_against_it() {
 }
 
 #[tokio::test]
-async fn a_tail_is_supported_only_when_a_majority_holds_it() {
+async fn a_term_is_backed_by_a_majority_or_by_a_confirmed_batch() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
     let mut lone = beat("n1", 4);
     lone.last_entry_term = 9;
     b.ingest_heartbeat(lone).await;
-    {
-        let st = b.state.read().unwrap();
-        let ps = st.alive.get("n1").unwrap();
-        assert!(
-            !b.tail_supported(&st, ps, Instant::now()),
-            "one member is not a majority"
-        );
-    }
+    assert!(!b.backed(9), "one member is not a majority");
     let mut also = beat("n0", 4);
     also.last_entry_term = 9;
     b.ingest_heartbeat(also).await;
-    let st = b.state.read().unwrap();
-    let ps = st.alive.get("n1").unwrap();
-    assert!(b.tail_supported(&st, ps, Instant::now()));
-    drop(st);
+    assert!(b.backed(9));
+    assert!(!b.backed(12));
+    b.state.write().unwrap().confirmed_term = 12;
+    assert!(b.backed(12));
     StorageBackend::stop(&b).await;
 }
-
-// ── A batch that did not commit answers nobody ───────────────────────────────
 
 #[tokio::test]
 async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
@@ -3502,7 +3466,7 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
             } else {
                 assert!(repair.snapshot.is_none());
                 req.prev_rev = 2;
-                req.prev_term = 0;
+                req.prev_term = 1;
                 req.records.insert(0, log[2].clone());
             }
             assert_eq!(repair.append, encode_append_req(&req));
@@ -4279,6 +4243,7 @@ async fn obsolete_periodic_snapshot_yields_to_a_new_writer_tail_without_mux_reus
                 peer: old_peer,
                 membership: 0,
                 term: 2,
+                force: false,
             };
             b.advisory_pull(pull, true).await;
         }

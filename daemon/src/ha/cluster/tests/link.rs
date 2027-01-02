@@ -187,6 +187,11 @@ async fn a_retry_leaves_the_replacement_of_its_connection_open() {
     t.close().await;
 }
 
+async fn follow_n0(b: &Arc<QuasarBackend>) {
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    b.state.write().unwrap().voted_for = "n0".into();
+}
+
 #[tokio::test]
 async fn a_writer_catches_up_without_holding_the_write_lock() {
     // A member that is ahead and never finishes answering the pull.
@@ -212,7 +217,8 @@ async fn a_writer_catches_up_without_holding_the_write_lock() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_beside(dir.path(), "n0", &addr).await;
     end_loops(&b);
-    b.ingest_heartbeat(beat("n1", 1)).await;
+    // n0 is the writer the group follows, and n1 holds an entry it lacks.
+    follow_n0(&b).await;
     let write = {
         let b = Arc::clone(&b);
         tokio::spawn(async move { b.create("/k", b"v".to_vec(), 0).await })
@@ -278,7 +284,8 @@ async fn a_catch_up_that_a_failed_write_overlaps_does_not_count() {
     let dir = tempfile::tempdir().unwrap();
     let b = open_beside(dir.path(), "n0", &addr).await;
     end_loops(&b);
-    b.ingest_heartbeat(beat("n1", 1)).await;
+    // n0 is the writer the group follows, and n1 holds an entry it lacks.
+    follow_n0(&b).await;
     let catch_up = {
         let b = Arc::clone(&b);
         tokio::spawn(async move { b.ensure_writer_synced().await })

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Eco
 
 use super::*;
+use crate::ha::zap::encode_read_index_resp;
 use tokio::time::{advance, pause, resume, timeout};
 
 pub(super) fn read_mode(b: &QuasarBackend) -> PullMode<'static> {
@@ -208,7 +209,7 @@ async fn read_index_snapshot_queued_for_apply_cannot_install_after_deadline() {
     let snap = snapshot_of(1, vec![tail(1, 1, "/held", "late")]);
     let mode = read_mode(&b);
     let held = b.sync_mu.lock().await;
-    let apply = b.install_pulled_snapshot(snap, (0, 0), "peer", mode, || Ok(()));
+    let apply = b.install_pulled_snapshot(snap, (0, 0), mode, || Ok(()));
     tokio::pin!(apply);
     assert!(futures_util::poll!(&mut apply).is_pending());
     pause();

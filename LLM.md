@@ -656,10 +656,15 @@ A member acknowledges nothing it has not first made durable.
   the highest the store has seen (store term, last entry term, BFT persisted term) with no vote; the file
   is written then. A file behind the log yields to the log and drops the vote. A file that does not
   verify stops the member opening; it is never read as an older state.
-- **Snapshots never lower a member.** `MvccStore::install_snapshot` refuses, under the commit lock, a
-  snapshot below its own revision (`Ok(false)`); pushed and pulled snapshots both go through it. A pulled
-  snapshot at exactly the member's revision replaces its tail, so it is installed only while the log still
-  ends the way it did when the pull was decided (`install_pulled_snapshot`).
+- **Logs are ordered by (term of the last entry, revision)** (`store::position`). `install_snapshot`
+  refuses, under the commit lock, a log that ends before the store's own. A pushed snapshot never lowers
+  the revision. A pulled one from a later term may: it cuts back entries no majority took, and only when a
+  majority is known to hold its term (`backed`) and the log has not moved since the pull was decided.
+  Watchers of a replaced store are ended and list again.
+- **Catch-up is in pieces** of at most 1 MiB (`SYNC_PIECE`): entries are committed piece by piece, and a
+  snapshot received in part is kept, so a broken connection goes on where it stopped. Compaction keeps the
+  last 8192 entries it drops (16 MiB at most) for replication, until a restart. A member the writer could
+  only send a snapshot pulls it itself.
 - **A snapshot install is one write.** `ZapdbWal::install_snapshot` removes the keys the snapshot does not
   carry and writes the ones it does in a single journaled batch with the meta: a crash leaves the previous
   store or the snapshot, never a mix.
@@ -682,8 +687,9 @@ A member acknowledges nothing it has not first made durable.
 - **`inflight` is a guard** (`InflightClaim`): it clears when the write ends however it ends, including
   when its future is dropped.
 - **A failed write is not repeated under its term.** After any replicate that fails or is unknown the writer
-  forgets its synced term; the next write probes, catches up from the best peer and claims a new term, so a
-  revision is never written again under a term in which a replica may already hold a different entry.
+  forgets its synced term; the next write probes, catches up from the floor and claims a new term, so a
+  revision is never written again under a term in which a replica may already hold a different entry. From
+  the second failure in a row it waits first, doubling up to 4 s.
 - **A member whose storage failed stands down.** A failed write of the term file, the BFT term or the log
   (`MvccStore::fault`) takes the member out of service: it sends no heartbeat, answers no peer frame as a
   member (a forwarded write is handed back as no leader), reports no quorum and no writer, and refuses reads
@@ -712,11 +718,9 @@ A member acknowledges nothing it has not first made durable.
   A rival append that passed its claim check first finishes under `sync_mu`; the writer then holds that
   entry at those revisions and answers `NoLeader` (nothing applied, retry) rather than acknowledging two
   writers for one revision. This holds for the CFT and BFT paths.
-- **A tail is adopted only when a majority holds it.** At one revision with different tails the higher
-  term proves nothing (a rival's unacknowledged entry carries one too). `tail_supported` counts the fresh
-  members reporting the same revision and last entry term; the writer's best-peer choice, a pull's
-  snapshot fallback and an equal-revision pulled snapshot (`tail_backed`) all require a majority. A pulled
-  snapshot that is refused is an error, so the member does not go on as if it had caught up.
+- **Who writes.** A writer a majority names keeps the role. Otherwise the first member whose log does not
+  end before the floor, the quorum-th lowest live position: a tail only a minority holds is never waited
+  for, and a member that lags is not elected. A term is claimed by the first write, not on taking the role.
 - **Group commit.** `create`, `update` and `delete` on a CFT writer queue as `GroupSlot`s; whoever takes
   `write_mu` takes every queued write (up to `GROUP_MAX`) and commits them together, so a burst costs one
   quorum round and one fsync per member. An idle writer commits at once. `MvccStore::prepare_group` lets each
