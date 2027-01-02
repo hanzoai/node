@@ -281,6 +281,18 @@ async fn open_node(dir: &Path, id: &str) -> Arc<QuasarBackend> {
     QuasarBackend::open(cfg(dir, id)).await.unwrap()
 }
 
+/// n0 as the caught up writer: n1 has reported once and neither peer answers.
+async fn open_writer(dir: &Path) -> Arc<QuasarBackend> {
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir, "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    b.ensure_writer_synced().await.unwrap();
+    b
+}
+
 async fn restart(b: Arc<QuasarBackend>, dir: &Path, id: &str) -> Arc<QuasarBackend> {
     StorageBackend::stop(&b).await;
     drop(b);
@@ -2415,8 +2427,8 @@ async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
         });
         answers.push(rx);
     }
-    let synced = b.ensure_writer_synced().await;
-    b.commit_group(slots, synced).await;
+    let term = b.ensure_writer_synced().await.unwrap();
+    b.commit_group(slots, term).await;
     for (i, rx) in answers.into_iter().enumerate() {
         let got = rx.await.unwrap();
         assert!(
@@ -2463,7 +2475,8 @@ async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own(
         });
         answers.push(rx);
     }
-    b.commit_group(slots).await;
+    let term = b.ensure_writer_synced().await.unwrap();
+    b.commit_group(slots, term).await;
     let mut got = Vec::new();
     for rx in answers {
         got.push(rx.await.unwrap());
@@ -3501,7 +3514,7 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
 #[tokio::test]
 async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
     let dir = tempfile::tempdir().unwrap();
-    let b = open_node(dir.path(), "n0").await;
+    let b = open_writer(dir.path()).await;
     let held = b.write_mu.lock().await;
     for applied in [Some(true), Some(false), None] {
         let cas = b.grouped(GroupOp::Update {

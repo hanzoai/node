@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -176,8 +176,9 @@ const MAX_POOL_IDLE: Duration = Duration::from_secs(300);
 // `MuxPeerConn` per peer (`MuxLane::Write`) so write bursts never thrash the
 // socket pool or head-of-line block heartbeats.
 const PEER_POOL_SIZE: usize = 4;
-/// A dial runs on its own task with this long, however long its callers wait.
-const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// A dial runs on its own task with the rpc timeout, and no less than this,
+/// however long its callers wait.
+const DIAL_TIMEOUT_MIN: Duration = Duration::from_secs(2);
 /// The wait before dialing again after a failed dial, doubled for each further
 /// failure up to `DIAL_WAIT_MAX`.
 const DIAL_WAIT: Duration = Duration::from_millis(50);
@@ -939,11 +940,17 @@ struct Answer {
 /// way a call can be lost without the caller learning whether it was received.
 fn pooled_conn_is_live(pc: &PooledConn) -> bool {
     if !pc.used {
+        let tcp = pc.stream.get_ref().tcp_ref();
+        // A close behind unread handshake bytes shows only in the readiness.
+        let ready = futures_util::FutureExt::now_or_never(tcp.ready(Interest::READABLE));
+        if ready.is_some_and(|r| r.map_or(true, |r| r.is_read_closed())) {
+            return false;
+        }
         // Bytes of the handshake may still wait here: look, do not take.
         let mut byte = [0u8; 1];
         let mut buf = ReadBuf::new(&mut byte);
         let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        return match pc.stream.get_ref().tcp_ref().poll_peek(&mut cx, &mut buf) {
+        return match tcp.poll_peek(&mut cx, &mut buf) {
             Poll::Pending => true,
             Poll::Ready(Ok(n)) => n > 0,
             Poll::Ready(Err(_)) => false,
@@ -1499,7 +1506,8 @@ impl ZapTransport {
         if let Some(at) = next {
             tokio::time::sleep_until(at).await;
         }
-        let made = self.dial_peer_stream(&key.1, DIAL_TIMEOUT).await;
+        let timeout = self.rpc_timeout.max(DIAL_TIMEOUT_MIN);
+        let made = self.dial_peer_stream(&key.1, timeout).await;
         let outcome = {
             let mut dials = self.dials.lock().unwrap();
             let dial = dials.entry(key.clone()).or_default();
@@ -1554,12 +1562,13 @@ impl ZapTransport {
         let mut pools = self.pools.lock().unwrap();
         let list = pools.get_mut(addr)?;
         list.retain(|c| {
-            if c.used {
-                c.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(c)
+            // The server closes a connection that stays silent.
+            let idle = if c.used {
+                MAX_POOL_IDLE
             } else {
-                // The server closes a connection that stays silent.
-                c.last_used.elapsed() < SERVER_IDLE_TIMEOUT / 2
-            }
+                SERVER_IDLE_TIMEOUT / 2
+            };
+            c.last_used.elapsed() <= idle && pooled_conn_is_live(c)
         });
         let found = list
             .iter()
@@ -2203,7 +2212,7 @@ pub struct QuasarBackend {
     transport: Arc<ZapTransport>,
     state: StdRwLock<ClusterState>,
     write_mu: AsyncMutex<()>,
-    /// One writer catch-up at a time. Never held together with `write_mu`.
+    /// One writer catch-up at a time. Taken before `write_mu`, never after.
     catch_up_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: watch::Sender<Option<(i64, i64)>>,
@@ -4370,6 +4379,8 @@ impl QuasarBackend {
         // cache the old round's result for a different view.
         // A term claim is local. After a replication failure the writer also
         // needs a confirmed batch before it can advertise readiness again.
+        // A batch in flight ends before the claim: a newer term would fail it.
+        let _writes = self.write_mu.lock().await;
         let new_term = self
             .claim_selected_term(self.next_term(max_term), membership)
             .await
@@ -5352,7 +5363,20 @@ impl QuasarBackend {
                 answer = &mut rx => return answer.unwrap_or_else(|_| abandoned()),
                 turn = self.catch_up_mu.lock() => turn,
             };
-            let synced = self.catch_up_writer().await;
+            let term = match self.catch_up_writer().await {
+                Ok(term) => term,
+                Err(e) => {
+                    // Nothing is written, so no write lock is needed. Every
+                    // write queued now fails with this catch-up; one another
+                    // batch holds is answered by that batch.
+                    let failed = std::mem::take(&mut *self.group.lock().unwrap());
+                    for slot in failed {
+                        let _ = slot.tx.send(Err(e.clone()));
+                    }
+                    drop(turn);
+                    return rx.await.unwrap_or_else(|_| abandoned());
+                }
+            };
             drop(turn);
             let _wg = tokio::select! {
                 biased;
@@ -5366,10 +5390,7 @@ impl QuasarBackend {
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
             // The term or the writer moved between the catch-up and the lock.
-            if synced
-                .as_ref()
-                .is_ok_and(|t| self.synced_term() != Some(*t))
-            {
+            if self.synced_term() != Some(term) {
                 continue;
             }
             let batch = {
@@ -5383,7 +5404,7 @@ impl QuasarBackend {
                 drop(queued);
                 return Err(BackendError::NoLeader);
             }
-            self.commit_group(batch, synced).await;
+            self.commit_group(batch, term).await;
         }
     }
 
@@ -5392,12 +5413,8 @@ impl QuasarBackend {
         self.group_max.store(n, Ordering::Relaxed);
     }
 
-    /// The caller holds `write_mu`.
-    async fn commit_group(
-        self: &Arc<Self>,
-        batch: Vec<GroupSlot>,
-        synced: Result<u64, BackendError>,
-    ) {
+    /// The caller holds `write_mu` as the writer synced under `term`.
+    async fn commit_group(self: &Arc<Self>, batch: Vec<GroupSlot>, term: u64) {
         if batch.is_empty() {
             return;
         }
@@ -5405,10 +5422,6 @@ impl QuasarBackend {
             for slot in batch {
                 let _ = slot.tx.send(Err(e.clone()));
             }
-        };
-        let term = match synced {
-            Ok(t) => t,
-            Err(e) => return fail_all(batch, e),
         };
         let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
         let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);

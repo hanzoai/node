@@ -294,3 +294,79 @@ async fn a_catch_up_that_a_failed_write_overlaps_does_not_count() {
     assert_eq!(b.synced_term(), None);
     StorageBackend::stop(&b).await;
 }
+
+#[tokio::test]
+async fn a_term_is_not_claimed_while_a_batch_holds_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_writer(dir.path()).await;
+    end_loops(&b);
+    b.state.write().unwrap().writer_synced_term = 0;
+    let term = b.state.read().unwrap().term;
+    let held = b.write_mu.lock().await;
+    let catch_up = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.ensure_writer_synced().await })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!catch_up.is_finished());
+    assert_eq!(b.state.read().unwrap().term, term);
+    drop(held);
+    assert!(catch_up.await.unwrap().unwrap() > term);
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_failed_catch_up_answers_without_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    // No member answers: this node cannot become the writer.
+    let b = open_beside(dir.path(), "n0", "127.0.0.1:1").await;
+    end_loops(&b);
+    let _held = b.write_mu.lock().await;
+    let write = b.grouped(GroupOp::Delete {
+        key: "/k".into(),
+        revision: 0,
+    });
+    let got = tokio::time::timeout(Duration::from_secs(20), write)
+        .await
+        .expect("a write that cannot proceed waited on the write lock");
+    assert!(matches!(got, Err(BackendError::NoLeader)), "{got:?}");
+    assert!(b.group.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unused_connection_the_peer_closed_is_not_handed_out() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            // Bytes the client has not read, then the close.
+            let _ = s.write_all(b"x").await;
+        }
+    });
+    let budget = Duration::from_secs(5);
+    let t = ZapTransport::new(budget);
+    t.dialed(None, &addr, tokio::time::Instant::now() + budget)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(t.take_pooled(&addr, true).is_none());
+    t.close().await;
+}
+
+#[tokio::test]
+async fn a_stalled_dial_ends_with_the_rpc_timeout() {
+    let tls = peer_tls();
+    // Accepts and never starts the handshake in time.
+    let (addr, accepts) = slow_peer(&tls, Duration::from_secs(60)).await;
+    let t = ZapTransport::with_peer_tls(Duration::from_millis(500), Some(&tls)).unwrap();
+    let end = tokio::time::Instant::now() + Duration::from_secs(6);
+    while accepts.load(Ordering::SeqCst) < 2 {
+        assert!(tokio::time::Instant::now() < end, "the dial never ended");
+        let budget = Duration::from_millis(100);
+        assert!(t
+            .call(&addr, MSG_HEARTBEAT_REQ, Vec::new(), budget)
+            .await
+            .is_err());
+    }
+    t.close().await;
+}
