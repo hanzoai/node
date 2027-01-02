@@ -1,6 +1,6 @@
 name: CI/CD
 # The one pipeline for hanzod and hanzo-chain. It runs on our own runners against
-# git.hanzo.ai; there is no GitHub CI. Each Linux architecture is built on a runner
+# git.zt; there is no GitHub CI. Each Linux architecture is built on a runner
 # of that architecture from the same commit, never emulated; macOS (arm64, amd64)
 # and Windows (amd64), which no runner of ours is, are cross-built with Zig.
 #

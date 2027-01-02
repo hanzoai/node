@@ -1,5 +1,5 @@
 # Hanzo CI/CD — hanzo-chain and hanzod images. Test gate and per-arch release binaries are
-# .hanzo/workflows/cicd.yml, which runs natively on git.hanzo.ai runners; there is no GitHub CI.
+# .hanzo/workflows/cicd.yml, which runs natively on git.zt runners; there is no GitHub CI.
 
 crates:
   - kv

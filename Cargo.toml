@@ -5,7 +5,7 @@ members = ["chain", "chain/poai", "chain/steward", "daemon", "o11y", "zap"]
 [workspace.package]
 edition = "2021"
 authors = ["Hanzo AI, Inc."]
-repository = "https://git.hanzo.ai/hanzoai/node"
+repository = "https://git.zt/hanzoai/node"
 license = "Apache-2.0 OR MIT"
 
 [profile.release]

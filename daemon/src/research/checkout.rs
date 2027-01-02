@@ -33,10 +33,12 @@ impl Checkout {
     pub fn new(repo: &str, commit: &str, token: &str) -> Result<Self, String> {
         let mut path = repo.trim();
         for prefix in [
+            "https://git.zt/",
+            "git@git.zt:",
             "https://git.hanzo.ai/",
+            "https://factory.hanzo.ai/",
             "git@git.hanzo.ai:",
             "git@git.hanzo.zt:",
-            "git@git.zt:",
         ] {
             path = path.strip_prefix(prefix).unwrap_or(path);
         }
