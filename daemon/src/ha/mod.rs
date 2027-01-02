@@ -5690,7 +5690,7 @@ mod tests {
 
     #[test]
     fn compat_2380_is_opt_in_only_and_default_fails_closed() {
-        let legacy_endpoint = "quasar:///tmp/quasar-data?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=30s&rpc-timeout=20s&sync=true";
+        let legacy_endpoint = "quasar:///tmp/quasar-data?node-id=a&listen=0.0.0.0:2380&advertise=192.0.2.2:2380&peers=b@192.0.2.1:2380,a@192.0.2.2:2380,c@192.0.2.3:2380&quorum=2&heartbeat-interval=500ms&lease-timeout=30s&rpc-timeout=20s&sync=true";
         let base_legacy = &[
             ("HANZO_HA_ENABLED", "1"),
             ("HANZO_HA_BACKEND", "quasar"),

@@ -2971,14 +2971,14 @@ fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
     assert!(rerr_off.contains(":2380") && rerr_off.contains(":9999"), "{rerr_off}");
 
     // Opt-in compat_2380 permits transitional :2380 listen & peer ports during Phase A rolling upgrade.
-    let legacy_unit_dsn = "quasar:///tmp/q?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2";
+    let legacy_unit_dsn = "quasar:///tmp/q?node-id=a&listen=0.0.0.0:2380&advertise=192.0.2.2:2380&peers=b@192.0.2.1:2380,a@192.0.2.2:2380,c@192.0.2.3:2380&quorum=2";
     assert!(parse_quasar_dsn(legacy_unit_dsn).is_err());
     let compat_parsed = parse_quasar_dsn_with_compat(legacy_unit_dsn, true)
         .expect("compat_2380=true must parse legacy :2380 DSN");
     assert_eq!(compat_parsed.listen_addr, "0.0.0.0:2380");
-    assert_eq!(compat_parsed.advertise_addr, "10.0.0.57:2380");
-    assert_eq!(compat_parsed.peer_addr("dgx").as_deref(), Some("10.0.0.19:2380"));
-    assert_eq!(compat_parsed.peer_addr("van").as_deref(), Some("10.0.0.235:2380"));
+    assert_eq!(compat_parsed.advertise_addr, "192.0.2.2:2380");
+    assert_eq!(compat_parsed.peer_addr("b").as_deref(), Some("192.0.2.1:2380"));
+    assert_eq!(compat_parsed.peer_addr("c").as_deref(), Some("192.0.2.3:2380"));
 }
 
 #[tokio::test]
