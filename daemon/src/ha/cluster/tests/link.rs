@@ -271,11 +271,11 @@ async fn a_peer_that_answers_revision_0_to_a_repair_gets_the_snapshot() {
             tokio::spawn(async move {
                 let mut br = BufReader::new(s);
                 while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
-                    let first = req.msg_type == MSG_APPEND_REQ
+                    let lags = req.msg_type == MSG_APPEND_REQ
                         && appends.fetch_add(1, Ordering::SeqCst) < 2;
                     let resp = AppendResp {
-                        ok: !first,
-                        need_sync: first,
+                        ok: !lags,
+                        need_sync: lags,
                         revision: match appends.load(Ordering::SeqCst) {
                             1 => 2,
                             _ => 0,
