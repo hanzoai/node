@@ -58,7 +58,8 @@ jobs:
       - name: Prepare draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          FACTORY_TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GITHUB_TOKEN || secrets.GH_PAT }}
+          FACTORY_API_URL: ${{ vars.FACTORY_API_URL || 'https://factory.hanzo.ai/v1' }}
         run: bash .hanzo/scripts/publish.sh --ensure-draft
 
   build:
@@ -86,7 +87,8 @@ jobs:
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          FACTORY_TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GITHUB_TOKEN || secrets.GH_PAT }}
+          FACTORY_API_URL: ${{ vars.FACTORY_API_URL || 'https://factory.hanzo.ai/v1' }}
         run: bash .hanzo/scripts/publish.sh dist/${{ matrix.arch }}
 
   # macOS (Apple silicon arm64 + Intel amd64, required for universal macOS Hanzo
@@ -142,7 +144,8 @@ jobs:
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          FACTORY_TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GITHUB_TOKEN || secrets.GH_PAT }}
+          FACTORY_API_URL: ${{ vars.FACTORY_API_URL || 'https://factory.hanzo.ai/v1' }}
         run: bash .hanzo/scripts/publish.sh dist/darwin-${{ matrix.arch }}
 
   # Windows x86_64 (required for Windows Hanzo Desktop NSIS/MSIX). Cross-built
@@ -189,7 +192,8 @@ jobs:
       - name: Publish to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          FACTORY_TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GITHUB_TOKEN || secrets.GH_PAT }}
+          FACTORY_API_URL: ${{ vars.FACTORY_API_URL || 'https://factory.hanzo.ai/v1' }}
         run: bash .hanzo/scripts/publish.sh dist/windows-amd64
 
   release:
@@ -201,7 +205,8 @@ jobs:
         with: { fetch-depth: 1 }
       - name: Verify required assets and publish the draft
         env:
-          GH_PAT: ${{ secrets.GH_PAT }}
+          FACTORY_TOKEN: ${{ secrets.FACTORY_TOKEN || secrets.GITHUB_TOKEN || secrets.GH_PAT }}
+          FACTORY_API_URL: ${{ vars.FACTORY_API_URL || 'https://factory.hanzo.ai/v1' }}
         run: bash .hanzo/scripts/publish.sh --publish
       - name: Mirror release to Factory-native hanzo.sh/releases (S3)
         env:
