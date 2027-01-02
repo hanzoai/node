@@ -88,6 +88,7 @@ mod profiles;
 #[allow(dead_code)]
 mod public_rlvr;
 mod queue;
+mod realtime_proxy;
 mod reconcile;
 mod research;
 mod routes;

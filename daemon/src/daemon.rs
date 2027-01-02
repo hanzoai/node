@@ -923,12 +923,18 @@ pub(crate) mod tests {
     async fn engine_lifecycle_admin_routes_require_bearer_over_http() {
         let d = test_daemon();
         for target in [
+            "/v1/ai/load",
             "/v1/ai/unload",
             "/v1/ai/reload",
             "/v1/ai/restart",
+            "/v1/ai/spec",
+            "/v1/ai/swap",
+            "/v1/engine/load",
             "/v1/engine/unload",
             "/v1/engine/reload",
             "/v1/engine/restart",
+            "/v1/engine/spec",
+            "/v1/engine/swap",
         ] {
             let (Reply::Whole(r), _) = d.handle(Via::Http, req("POST", target)).await else {
                 panic!("expected whole reply for {target}");
@@ -938,6 +944,100 @@ pub(crate) mod tests {
                 "unauthenticated HTTP POST {target} must require bearer auth"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn realtime_audio_prefill_and_vision_routes_pass_loopback_inference_gate() {
+        let d = test_daemon();
+        for (method, target, want_sub) in [
+            ("GET", "/v1/ai/realtime", "ai"),
+            ("GET", "/v1/ai/voice", "ai"),
+            ("POST", "/v1/ai/audio/speech", "ai"),
+            ("GET", "/v1/ai/audio/catalog", "ai"),
+            ("GET", "/v1/ai/audio/voices", "ai"),
+            ("POST", "/v1/ai/audio/voices/clone", "ai"),
+            ("DELETE", "/v1/ai/audio/voices/v1", "ai"),
+            ("POST", "/v1/ai/chat/prefill", "ai"),
+            ("GET", "/v1/ai/chat/prefill/pf_1", "ai"),
+            ("POST", "/v1/ai/vision/sessions", "ai"),
+            ("DELETE", "/v1/ai/vision/sessions/vs_1", "ai"),
+            ("GET", "/v1/engine/realtime", "ai"),
+            ("POST", "/v1/engine/audio/speech", "ai"),
+            ("POST", "/v1/engine/chat/prefill", "ai"),
+            ("POST", "/v1/engine/vision/sessions", "ai"),
+        ] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req(method, target)).await else {
+                panic!("expected whole reply for {method} {target}");
+            };
+            assert_eq!(
+                r.status, 200,
+                "loopback HTTP {method} {target} must bypass bearer auth and hit {want_sub}, got {}",
+                r.status
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(doc["subsystem"], want_sub);
+        }
+
+        // Top-level inference routes bypass bearer auth on loopback and dispatch directly to
+        // local `hanzo-engine` (never falling through to cloud /v1).
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock.local_addr().unwrap().port();
+        let mock_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut s, _)) = mock.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let first = head.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("");
+                    let body = serde_json::json!({
+                        "upstream": "mock-hanzo-engine",
+                        "method": method,
+                        "target": target,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        d.engine.set_port_for_test(Some(mock_port));
+
+        for (method, top) in [
+            ("GET", "/v1/realtime"),
+            ("GET", "/v1/voice"),
+            ("GET", "/v1/audio/catalog"),
+            ("GET", "/v1/audio/voices"),
+            ("POST", "/v1/audio/voices/clone"),
+            ("DELETE", "/v1/audio/voices/v1"),
+            ("POST", "/v1/audio/transcriptions"),
+            ("POST", "/v1/chat/prefill"),
+            ("GET", "/v1/chat/prefill/pf_1"),
+            ("POST", "/v1/vision/sessions"),
+            ("DELETE", "/v1/vision/sessions/vs_1"),
+        ] {
+            let (Reply::Whole(r), _) = d.handle(Via::Http, req(method, top)).await else {
+                panic!("expected whole reply for {method} {top}");
+            };
+            assert_eq!(
+                r.status, 200,
+                "top-level loopback {method} {top} must dispatch directly to hanzo-engine, got {}",
+                r.status
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(doc["upstream"], "mock-hanzo-engine");
+            assert_eq!(doc["method"], method);
+            assert_eq!(doc["target"], top);
+        }
+        mock_srv.abort();
     }
 
     #[tokio::test]
