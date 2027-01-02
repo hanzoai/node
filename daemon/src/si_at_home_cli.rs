@@ -1275,7 +1275,7 @@ fn is_game_process_name(raw: &str) -> bool {
         return false;
     }
     let base = trimmed
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(trimmed);
     let lower = base.to_ascii_lowercase();

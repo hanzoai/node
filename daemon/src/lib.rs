@@ -126,8 +126,11 @@ fn config() -> serde_json::Value {
 
 /// Start the embedded `hanzod` daemon on a background thread.
 /// Returns 0 on success (including when already running), non-zero on error.
+///
+/// # Safety
+/// `data_dir` must be null or point to a NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int {
+pub unsafe extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int {
     let mut guard = match handle_cell().lock() {
         Ok(g) => g,
         Err(_) => return -1,
@@ -545,8 +548,11 @@ pub extern "C" fn hanzod_ffi_status_json() -> *mut c_char {
 }
 
 /// Frees a string returned by `hanzod_ffi_status_json`.
+///
+/// # Safety
+/// `ptr` must be null or an unfreed pointer returned by `hanzod_ffi_status_json`.
 #[no_mangle]
-pub extern "C" fn hanzod_ffi_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn hanzod_ffi_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         unsafe {
             drop(CString::from_raw(ptr));
