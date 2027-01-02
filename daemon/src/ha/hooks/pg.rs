@@ -16,20 +16,28 @@ use super::{is_cross_arch, local_arch, normalize_arch, Backend, BackupLabel, Box
 use crate::ha::pg_tls::{conninfo_of, pairs};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// A synchronous standby that never exists: a commit waits for it forever.
 const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
 
+// pg_subscription is shared across databases. A disabled subscription still
+// owns its copy. Suppress the entire physical row, including the backup read.
+macro_rules! physical_query {
+    ($($sql:expr),+ $(,)?) => {
+        concat!($($sql,)+ " WHERE NOT EXISTS (SELECT oid FROM pg_catalog.pg_subscription)")
+    };
+}
+
 /// What the hook runs to read the timeline its volume's base backup began on, and whether its role is a superuser. It
 /// calls the one function a superuser provisions (`provision.sql`) rather than `pg_read_file`, which reads any file of
 /// the data directory and which its role holds no `EXECUTE` on.
-const BACKUP_TIMELINE: &str = "SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')";
+const BACKUP_TIMELINE: &str = physical_query!("SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')");
 
 /// What the hook runs to know whether the engine is a standby, and whether its role is a superuser.
 const IN_RECOVERY: &str = "SELECT pg_is_in_recovery()::text, current_setting('is_superuser')";
+const PHYSICAL_RECOVERY: &str = physical_query!("SELECT pg_is_in_recovery()::text, current_setting('is_superuser')");
 
 /// What the hook runs to drop the writers already connected. The function (`provision.sql`) ends the sessions of
 /// roles that are not superusers, the hook's own role's excepted, and no others; its role holds no right to end a session itself.
@@ -158,15 +166,39 @@ macro_rules! timeline_sql {
     };
 }
 
-/// What the hook runs in `ReplicationMode::Logical` to inspect `pg_stat_subscription` lag/state,
-/// read-only GUC, WAL timeline, and unprivileged role check (does NOT require `pg_is_in_recovery()`).
-const LOGICAL_POSITION: &str = "SELECT current_setting('default_transaction_read_only'), \
-    COALESCE(COUNT(*) FILTER (WHERE pid IS NOT NULL), 0)::text, \
-    COALESCE((MAX(GREATEST(COALESCE(latest_end_lsn, '0/0'::pg_lsn), COALESCE(received_lsn, '0/0'::pg_lsn))) - '0/0'::pg_lsn)::numeric::text, '0'), \
-    COALESCE(SUM(GREATEST(0, COALESCE(pg_wal_lsn_diff(received_lsn, latest_end_lsn), 0)))::bigint::text, '0'), \
-    substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8), \
+/// A fresh hook session must see the fence both in effect and in the loaded
+/// file defaults. A session override alone is no proof of a configured fence.
+const LOGICAL_SETTINGS: &str = "SELECT current_setting('is_superuser'), \
+    current_setting('default_transaction_read_only'), current_setting('transaction_read_only'), \
+    current_setting('synchronous_standby_names'), \
+    max(reset_val) FILTER (WHERE name = 'default_transaction_read_only'), \
+    max(reset_val) FILTER (WHERE name = 'synchronous_standby_names') \
+    FROM pg_catalog.pg_settings WHERE name IN ('default_transaction_read_only', 'synchronous_standby_names') \
+    AND source = 'configuration file' AND NOT pending_restart";
+
+#[derive(Default)]
+struct LogicalSettings {
+    superuser: String,
+    read_only: bool,
+    sync: bool,
+    live_read_only: bool,
+    live_sync: bool,
+}
+
+/// One row per enabled subscription. Only the main apply worker reports the
+/// receive and reply offsets. Neither offset proves a physical replay position.
+const LOGICAL_POSITION: &str = "SELECT CASE WHEN current_setting('transaction_read_only') = 'on' \
+    THEN current_setting('default_transaction_read_only') ELSE 'off' END, \
+    COUNT(s.pid)::text, \
+    COALESCE((MAX(s.received_lsn) - '0/0'::pg_lsn)::text, '0'), \
+    CASE WHEN COUNT(*) > 0 AND COUNT(s.pid) = COUNT(*) \
+         AND COUNT(s.received_lsn) = COUNT(*) AND COUNT(s.latest_end_lsn) = COUNT(*) \
+         AND bool_and(s.received_lsn >= s.latest_end_lsn) \
+         THEN SUM(pg_wal_lsn_diff(s.received_lsn, s.latest_end_lsn))::text END, \
+    CASE WHEN NOT pg_is_in_recovery() THEN substr(pg_walfile_name(pg_current_wal_flush_lsn()), 1, 8) END, \
     current_setting('is_superuser') \
-    FROM pg_stat_subscription WHERE relid IS NULL";
+    FROM pg_catalog.pg_subscription sub LEFT JOIN pg_catalog.pg_stat_subscription s \
+    ON s.subid = sub.oid AND s.worker_type = 'apply' WHERE sub.subenabled";
 
 pub struct PgBackend<S: Sql> {
     pub sql: S,
@@ -181,7 +213,7 @@ pub struct PgBackend<S: Sql> {
     /// Active replication mode (`Physical` for same-arch streaming; `Logical` for cross-arch).
     pub replication_mode: Arc<RwLock<ReplicationMode>>,
     /// Latest aggregate logical replication lag in bytes (observed from `pg_stat_subscription`).
-    logical_lag: Arc<AtomicU64>,
+    logical_lag: RwLock<Option<u64>>,
     pub settle: Duration,
 }
 
@@ -225,7 +257,7 @@ impl<S: Sql> PgBackend<S> {
             replication_slots: Vec::new(),
             arch: local_arch(),
             replication_mode: Arc::new(RwLock::new(ReplicationMode::Physical)),
-            logical_lag: Arc::new(AtomicU64::new(0)),
+            logical_lag: RwLock::new(None),
             settle: Duration::from_secs(10),
         }
     }
@@ -254,18 +286,34 @@ impl<S: Sql> PgBackend<S> {
 
     pub fn set_replication_mode(&self, mode: ReplicationMode) {
         *self.replication_mode.write().unwrap() = mode;
+        *self.logical_lag.write().unwrap() = None;
+    }
+
+    async fn logical_settings(&self) -> Result<LogicalSettings, HookError> {
+        let rows = self.sql.rows(LOGICAL_SETTINGS).await?;
+        let row = rows.first().filter(|r| r.len() == 6).ok_or_else(|| HookError::Engine("no logical fence settings".into()))?;
+        Ok(LogicalSettings {
+            superuser: row[0].clone(),
+            live_read_only: row[1] == "on" && row[2] == "on",
+            live_sync: row[3] == FENCED_SYNC,
+            read_only: row[4] == "on",
+            sync: row[5] == FENCED_SYNC,
+        })
     }
 
     /// Queries `pg_stat_subscription` lag/state + read-only GUC for `ReplicationMode::Logical`
     /// without requiring `pg_is_in_recovery() == true`.
-    async fn logical_role_position(&self) -> Result<(Role, u64, Option<u64>, u64), HookError> {
+    async fn logical_role_position(&self) -> Result<(Role, u64, Option<u64>), HookError> {
+        *self.logical_lag.write().unwrap() = None;
         let r = self.sql.rows(LOGICAL_POSITION).await?;
         let row = r
             .first()
             .filter(|r| r.len() == 6)
             .ok_or_else(|| HookError::Engine("no logical subscription row".into()))?;
         unprivileged(row.get(5).map(String::as_str))?;
-        let read_only = row[0] == "on";
+        if row[0] != "on" {
+            return Err(HookError::Engine("logical follower is not read-only".into()));
+        }
         let active_subs = row[1]
             .parse::<u64>()
             .map_err(|_| HookError::Engine(format!("bad logical subscription count {:?}", row[1])))?;
@@ -274,15 +322,14 @@ impl<S: Sql> PgBackend<S> {
             .next()
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(|| HookError::Engine(format!("bad logical lsn {:?}", row[2])))?;
-        let lag = row[3]
-            .split('.')
-            .next()
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(|| HookError::Engine(format!("bad logical lag {:?}", row[3])))?;
+        let lag = if active_subs == 0 || row[3].is_empty() {
+            None
+        } else {
+            Some(row[3].parse::<u64>().map_err(|_| HookError::Engine(format!("bad logical lag {:?}", row[3])))?)
+        };
         let timeline = u64::from_str_radix(&row[4], 16).ok().filter(|t| *t > 0);
-        self.logical_lag.store(lag, Ordering::SeqCst);
-        let role = if read_only || active_subs > 0 { Role::Replica } else { Role::Primary };
-        Ok((role, pos, timeline, lag))
+        *self.logical_lag.write().unwrap() = lag;
+        Ok((Role::Replica, pos, timeline))
     }
 
     /// Physical streaming follow (`primary_conninfo`). Enforces the hard cross-arch guard
@@ -332,12 +379,25 @@ impl<S: Sql> PgBackend<S> {
         Ok((row[0] == "true", row.get(1).cloned()))
     }
 
-    /// Whether the engine is a standby; and the first thing every operation that widens what the engine does
-    /// asks, so a role that is a superuser changes nothing.
+    async fn physical_row(&self, sql: &str, columns: usize) -> Result<Vec<String>, HookError> {
+        self.current_replication_mode().require_physical()?;
+        let mut rows = self.sql.rows(sql).await?;
+        if rows.is_empty() {
+            // Hook::position sampled the mode before the query. Refuse this
+            // observation so a logical offset can never be reported as WAL.
+            self.set_replication_mode(ReplicationMode::Logical);
+        }
+        self.current_replication_mode().require_physical()?;
+        let row = rows.pop().filter(|row| rows.is_empty() && row.len() == columns)
+            .ok_or_else(|| HookError::Engine("invalid physical SQL result".into()))?;
+        unprivileged(row.last().map(String::as_str))?;
+        Ok(row)
+    }
+
+    // Keep state() independent of the catalog so fencing remains possible.
     async fn in_recovery(&self) -> Result<bool, HookError> {
-        let (standby, superuser) = self.state().await?;
-        unprivileged(superuser.as_deref())?;
-        Ok(standby)
+        let row = self.physical_row(PHYSICAL_RECOVERY, 2).await?;
+        row[0].parse().map_err(|_| HookError::Engine("invalid recovery status".into()))
     }
 }
 
@@ -352,7 +412,7 @@ pub(crate) fn quote_lit(s: &str) -> String {
 }
 
 /// What the hook runs to read role, WAL position, WAL timeline, and whether its role is a superuser.
-const PHYSICAL_POSITION: &str = concat!(
+const PHYSICAL_POSITION: &str = physical_query!(
     "SELECT pg_is_in_recovery()::text, ",
     "(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, ",
     timeline_sql!(),
@@ -361,7 +421,7 @@ const PHYSICAL_POSITION: &str = concat!(
 
 /// What the hook runs to read role, WAL position, WAL timeline, backup label, and whether its role is a superuser
 /// in a single round trip (reducing PQ TLS handshakes and PG session count when `reseed_above` is set).
-const POSITION_WITH_BACKUP: &str = concat!(
+const POSITION_WITH_BACKUP: &str = physical_query!(
     "SELECT pg_is_in_recovery()::text, ",
     "(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_flush_lsn() END - '0/0'::pg_lsn)::numeric::text, ",
     timeline_sql!(),
@@ -419,22 +479,22 @@ impl<S: Sql> Backend for PgBackend<S> {
     }
 
     fn logical_lag_bytes(&self) -> Option<u64> {
-        (self.current_replication_mode() == ReplicationMode::Logical)
-            .then(|| self.logical_lag.load(Ordering::SeqCst))
+        if self.current_replication_mode() == ReplicationMode::Logical {
+            *self.logical_lag.read().unwrap()
+        } else {
+            None
+        }
     }
 
     fn role_position(&self) -> BoxFut<'_, Result<(Role, u64, Option<u64>), HookError>> {
         Box::pin(async move {
             if self.current_replication_mode() == ReplicationMode::Logical {
-                let (role, pos, timeline, _lag) = self.logical_role_position().await?;
-                return Ok((role, pos, timeline));
+                return self.logical_role_position().await;
             }
             // Primary / non-recovery reads the active WAL segment timeline via pg_walfile_name();
             // standbys read pg_control_checkpoint() in O(1) rather than scanning pg_wal via
             // pg_ls_waldir() (which stats every WAL segment and leaks backends under load).
-            let r = self.sql.rows(PHYSICAL_POSITION).await?;
-            let row = r.first().filter(|r| r.len() == 4).ok_or_else(|| HookError::Engine("no position row".into()))?;
-            unprivileged(row.get(3).map(String::as_str))?;
+            let row = self.physical_row(PHYSICAL_POSITION, 4).await?;
             let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
             let pos = row[1]
                 .split('.')
@@ -459,9 +519,7 @@ impl<S: Sql> Backend for PgBackend<S> {
     /// the function that reads it (`provision.sql`) gets an error.
     fn restored_from(&self) -> BoxFut<'_, Result<Option<BackupLabel>, HookError>> {
         Box::pin(async move {
-            let r = self.sql.rows(BACKUP_TIMELINE).await?;
-            let row = r.first().filter(|r| r.len() == 2).ok_or_else(|| HookError::Engine("no backup label row".into()))?;
-            unprivileged(row.get(1).map(String::as_str))?;
+            let row = self.physical_row(BACKUP_TIMELINE, 2).await?;
             parse_backup_label(&row[0])
         })
     }
@@ -470,13 +528,12 @@ impl<S: Sql> Backend for PgBackend<S> {
         &self,
     ) -> BoxFut<'_, Result<(Role, u64, Option<u64>, Result<Option<BackupLabel>, HookError>), HookError>> {
         Box::pin(async move {
-            match self.sql.rows(POSITION_WITH_BACKUP).await {
-                Ok(r) => {
-                    let row = r
-                        .first()
-                        .filter(|r| r.len() == 5)
-                        .ok_or_else(|| HookError::Engine("no position row".into()))?;
-                    unprivileged(row.get(4).map(String::as_str))?;
+            if self.current_replication_mode() == ReplicationMode::Logical {
+                let (role, pos, _) = self.logical_role_position().await?;
+                return Ok((role, pos, None, Ok(None)));
+            }
+            match self.physical_row(POSITION_WITH_BACKUP, 5).await {
+                Ok(row) => {
                     let role = if row[0] == "true" { Role::Replica } else { Role::Primary };
                     let pos = row[1]
                         .split('.')
@@ -516,11 +573,24 @@ impl<S: Sql> Backend for PgBackend<S> {
             if standby {
                 return Ok(()); // a standby refuses writes by being one
             }
-            self.sql.exec_any("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-            self.sql.exec_any(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
-            self.sql.exec_any("SELECT pg_reload_conf()").await?;
-            self.settled("default_transaction_read_only", |v| v == "on").await?;
-            self.settled("synchronous_standby_names", |v| v.contains("hanzo_fenced")).await?;
+            // A failed inspection must never prevent fencing. A logical follower
+            // that already has both settings still has to evict existing writers.
+            let settings = if self.current_replication_mode() == ReplicationMode::Logical {
+                self.logical_settings().await.unwrap_or_default()
+            } else {
+                LogicalSettings::default()
+            };
+            if !settings.read_only {
+                self.sql.exec_any("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
+            }
+            if !settings.sync {
+                self.sql.exec_any(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
+            }
+            if !settings.read_only || !settings.sync || !settings.live_read_only || !settings.live_sync {
+                self.sql.exec_any("SELECT pg_reload_conf()").await?;
+                self.settled("default_transaction_read_only", |v| v == "on").await?;
+                self.settled("synchronous_standby_names", |v| v.contains("hanzo_fenced")).await?;
+            }
             // Drop the writers already connected: the sessions of roles that are not superusers. A role that holds
             // no right to the function (`provision.sql` not run, or an older one) fences without it, and says so;
             // any other error is the fence failing.
@@ -580,11 +650,15 @@ impl<S: Sql> Backend for PgBackend<S> {
                 // Switch to ReplicationMode::Logical, enforce default_transaction_read_only=on for app
                 // roles while logical apply workers run, and inspect pg_stat_subscription lag/state.
                 self.set_replication_mode(ReplicationMode::Logical);
-                let (_standby, superuser) = self.state().await?;
-                unprivileged(superuser.as_deref())?;
-                self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-                self.sql.exec("SELECT pg_reload_conf()").await?;
-                self.settled("default_transaction_read_only", |v| v == "on").await?;
+                let settings = self.logical_settings().await?;
+                unprivileged(Some(&settings.superuser))?;
+                if !settings.read_only {
+                    self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
+                }
+                if !settings.read_only || !settings.live_read_only {
+                    self.sql.exec("SELECT pg_reload_conf()").await?;
+                    self.settled("default_transaction_read_only", |v| v == "on").await?;
+                }
                 let _ = self.logical_role_position().await?;
                 return Ok(());
             }
@@ -699,10 +773,15 @@ pub(crate) mod tests {
         pub down: bool,
         /// Active logical replication subscriptions (pg_stat_subscription apply workers).
         pub logical_active_subs: u64,
+        pub subscription_disabled: bool,
+        pub catalog_denied: bool,
+        pub physical_queries: usize,
         /// Latest received/end LSN reported by pg_stat_subscription in logical standby mode.
         pub logical_received_lsn: u64,
         /// Aggregate logical replication lag in bytes reported by pg_stat_subscription.
         pub logical_lag_bytes: u64,
+        pub logical_offsets_missing: bool,
+        pub configured: std::collections::HashMap<String, String>,
         pub pending: Vec<(String, Option<String>)>,
         pub live: std::collections::HashMap<String, String>,
         pub log: Vec<String>,
@@ -716,6 +795,7 @@ pub(crate) mod tests {
         p.live.insert("default_transaction_read_only".into(), if recovery { "on".into() } else { "off".into() });
         p.live.insert("synchronous_standby_names".into(), "ANY 1 (*)".into());
         p.live.insert("primary_conninfo".into(), "".into());
+        p.configured = p.live.clone();
         Fake(Arc::new(Mutex::new(p)))
     }
 
@@ -764,11 +844,9 @@ pub(crate) mod tests {
                 let pend: Vec<_> = p.pending.drain(..).collect();
                 let reset = if p.recovery { "on" } else { "off" };
                 for (k, v) in pend {
-                    match v {
-                        Some(v) => p.live.insert(k, v),
-                        None => p.live.insert(k, reset.to_string()),
-                    };
+                    p.configured.insert(k, v.unwrap_or_else(|| reset.to_string()));
                 }
+                p.live = p.configured.clone();
             } else if sql.starts_with("SELECT pg_promote") {
                 p.recovery = false;
                 p.timeline += 1;
@@ -788,20 +866,44 @@ pub(crate) mod tests {
 
         fn rows<'a>(&'a self, sql: &'a str) -> BoxFut<'a, Result<Vec<Vec<String>>, HookError>> {
             Box::pin(async move {
-                let p = self.0.lock().unwrap();
+                let mut p = self.0.lock().unwrap();
                 if p.down {
                     return Err(HookError::Engine("fake: down".into()));
+                }
+                if sql.contains("NOT EXISTS (SELECT oid FROM pg_catalog.pg_subscription)") {
+                    p.physical_queries += 1;
+                    if p.catalog_denied {
+                        return Err(HookError::Engine("catalog read denied (SQLSTATE 42501)".into()));
+                    }
+                    if p.subscription_disabled || p.logical_active_subs != 0 {
+                        return Ok(Vec::new());
+                    }
+                }
+                if sql == LOGICAL_SETTINGS {
+                    let ro = &p.live["default_transaction_read_only"];
+                    return Ok(vec![vec![
+                        if is_super(&p) { "on" } else { "off" }.into(),
+                        ro.clone(),
+                        ro.clone(),
+                        p.live["synchronous_standby_names"].clone(),
+                        p.configured["default_transaction_read_only"].clone(),
+                        p.configured["synchronous_standby_names"].clone(),
+                    ]]);
                 }
                 if sql == LOGICAL_POSITION {
                     let su = if is_super(&p) { "on" } else { "off" }.to_string();
                     let ro = p.live.get("default_transaction_read_only").cloned().unwrap_or_else(|| "off".into());
-                    let lag = if p.logical_active_subs == 0 { 0 } else { p.logical_lag_bytes };
+                    let lag = if p.logical_active_subs == 0 || p.logical_offsets_missing {
+                        String::new()
+                    } else {
+                        p.logical_lag_bytes.to_string()
+                    };
                     return Ok(vec![vec![
                         ro,
                         p.logical_active_subs.to_string(),
-                        p.logical_received_lsn.to_string(),
-                        lag.to_string(),
-                        format!("{:08X}", p.timeline),
+                        if p.logical_active_subs == 0 { 0 } else { p.logical_received_lsn }.to_string(),
+                        lag,
+                        if p.recovery { String::new() } else { format!("{:08X}", p.timeline) },
                         su,
                     ]]);
                 }
@@ -829,10 +931,10 @@ pub(crate) mod tests {
                     let b = p.backup_raw.clone().unwrap_or_else(|| p.backup.map(|t| t.to_string()).unwrap_or_default());
                     return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), b, su]]);
                 }
-                if sql == IN_RECOVERY {
+                if sql == IN_RECOVERY || sql == PHYSICAL_RECOVERY {
                     return Ok(vec![vec![p.recovery.to_string(), su]]);
                 }
-                if sql.starts_with("SELECT pg_is_in_recovery()::text,") && sql.ends_with("current_setting('is_superuser')") {
+                if sql == PHYSICAL_POSITION {
                     return Ok(vec![vec![p.recovery.to_string(), p.lsn.to_string(), format!("{:08X}", p.timeline), su]]);
                 }
                 Err(HookError::Engine(format!("fake: unhandled {sql}")))
@@ -847,7 +949,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_hook_reads_the_data_directory_through_one_function_and_holds_no_grant_on_pg_read_file() {
-        assert_eq!(BACKUP_TIMELINE, "SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser')");
+        assert!(BACKUP_TIMELINE.starts_with("SELECT hanzo_ha.backup_label_timeline(), current_setting('is_superuser') WHERE "));
         assert!(!BACKUP_TIMELINE.contains("pg_read_file"));
         let code = provisioned();
         assert!(code.contains("CREATE OR REPLACE FUNCTION hanzo_ha.backup_label_timeline() RETURNS text"));
@@ -1168,7 +1270,7 @@ pub(crate) mod tests {
         sent.extend(log);
 
         assert!(sent.len() >= 12, "{sent:?}");
-        for sql in [IN_RECOVERY, BACKUP_TIMELINE, PHYSICAL_POSITION, POSITION_WITH_BACKUP, LOGICAL_POSITION, DROP_WRITERS] {
+        for sql in [IN_RECOVERY, PHYSICAL_RECOVERY, BACKUP_TIMELINE, PHYSICAL_POSITION, POSITION_WITH_BACKUP, LOGICAL_POSITION, DROP_WRITERS] {
             sent.push(sql.to_string());
         }
         for sql in sent {
@@ -1732,6 +1834,195 @@ pub(crate) mod tests {
             assert_eq!(s.live["default_transaction_read_only"], "on");
             assert_eq!(s.log.len(), before, "refusal must precede all engine writes");
         }
+    }
+
+    #[tokio::test]
+    async fn logical_demotion_keeps_both_fences_without_reloading_on_every_follow() {
+        let f = fake(false, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (*)", None).with_replication_mode(ReplicationMode::Logical);
+        let addr = "10.0.0.57:5432";
+        b.fence_writes().await.unwrap();
+        b.follow(addr).await.unwrap();
+        {
+            let mut p = f.0.lock().unwrap();
+            assert_eq!(p.live["default_transaction_read_only"], "on");
+            assert_eq!(p.live["synchronous_standby_names"], FENCED_SYNC);
+            assert_eq!(p.log.iter().filter(|q| q.starts_with("ALTER SYSTEM")).count(), 2);
+            assert_eq!(p.log.iter().filter(|q| q.as_str() == "SELECT pg_reload_conf()").count(), 1);
+            p.log.clear();
+        }
+        for _ in 0..2 {
+            b.fence_writes().await.unwrap();
+            b.follow(addr).await.unwrap();
+        }
+        assert_eq!(f.0.lock().unwrap().log, [DROP_WRITERS, DROP_WRITERS]);
+        // Drift in the persistent synchronous fence must still be repaired.
+        {
+            let mut p = f.0.lock().unwrap();
+            p.configured.insert("synchronous_standby_names".into(), "ANY 1 (*)".into());
+            p.log.clear();
+        }
+        b.fence_writes().await.unwrap();
+        b.follow(addr).await.unwrap();
+        assert_eq!(b.make_writable(&promotion()).await.unwrap_err().status(), 501);
+        let p = f.0.lock().unwrap();
+        assert_eq!(p.configured["synchronous_standby_names"], FENCED_SYNC);
+        assert_eq!(p.log.len(), 3);
+        assert!(p.log[0].starts_with("ALTER SYSTEM SET synchronous_standby_names"));
+        assert_eq!(p.log[1], "SELECT pg_reload_conf()");
+        assert_eq!(p.log[2], DROP_WRITERS);
+    }
+
+    #[tokio::test]
+    async fn logical_follow_distinguishes_effective_and_configured_defaults() {
+        let addr = "10.0.0.57:5432";
+        for (live, configured) in [("on", "off"), ("off", "on"), ("off", "off"), ("on", "on")] {
+            let f = fake(false, 100);
+            {
+                let mut p = f.0.lock().unwrap();
+                p.live.insert("default_transaction_read_only".into(), live.into());
+                p.configured.insert("default_transaction_read_only".into(), configured.into());
+            }
+            let b = PgBackend::new(f.clone(), "ANY 1 (*)", None).with_replication_mode(ReplicationMode::Logical);
+            b.follow(addr).await.unwrap();
+            b.follow(addr).await.unwrap();
+            let mut expected = Vec::new();
+            if configured == "off" {
+                expected.push("ALTER SYSTEM SET default_transaction_read_only = 'on'");
+            }
+            if configured == "off" || live == "off" {
+                expected.push("SELECT pg_reload_conf()");
+            }
+            let p = f.0.lock().unwrap();
+            assert_eq!(p.log, expected, "effective {live}, configured {configured}");
+            assert!(p.unchecked.is_empty());
+            assert_eq!(p.live["default_transaction_read_only"], "on");
+            assert_eq!(p.configured["default_transaction_read_only"], "on");
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_follow_checks_the_role_even_on_a_noop_or_between_statements() {
+        for after in [0, 1] {
+            let f = fake(false, 100);
+            {
+                let mut p = f.0.lock().unwrap();
+                p.su_after = Some(after);
+                if after == 0 {
+                    p.live.insert("default_transaction_read_only".into(), "on".into());
+                    p.configured = p.live.clone();
+                }
+            }
+            let b = PgBackend::new(f.clone(), "ANY 1 (*)", None).with_replication_mode(ReplicationMode::Logical);
+            let err = b.follow("10.0.0.57:5432").await.unwrap_err();
+            assert!(err.message().contains("must not be a superuser"));
+            assert_eq!(f.0.lock().unwrap().log.len(), after);
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_lag_requires_complete_offsets_and_never_enables_subscriptions() {
+        assert!(LOGICAL_POSITION.contains("s.worker_type = 'apply'"));
+        assert!(LOGICAL_POSITION.contains("WHERE sub.subenabled"));
+        let f = fake(false, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (*)", None).with_replication_mode(ReplicationMode::Logical);
+        assert_eq!(b.logical_lag_bytes(), None);
+        assert!(b.role_position().await.is_err(), "a writable logical follower is unsafe");
+        b.follow("10.0.0.57:5432").await.unwrap();
+        assert_eq!(b.role_position().await.unwrap(), (Role::Replica, 0, Some(1)));
+        assert_eq!(b.logical_lag_bytes(), None);
+        for (workers, missing, expected) in [(1, false, Some(0)), (2, true, None), (0, false, None)] {
+            {
+                let mut p = f.0.lock().unwrap();
+                p.logical_active_subs = workers;
+                p.logical_received_lsn = 100;
+                p.logical_offsets_missing = missing;
+            }
+            b.follow("10.0.0.57:5432").await.unwrap();
+            assert_eq!(b.logical_lag_bytes(), expected);
+        }
+        let p = f.0.lock().unwrap();
+        assert_eq!(p.log, ["ALTER SYSTEM SET default_transaction_read_only = 'on'", "SELECT pg_reload_conf()"]);
+    }
+
+    #[tokio::test]
+    async fn persisted_subscriptions_survive_physical_defaults_and_never_authorize_writes() {
+        for disabled in [false, true] {
+            let f = fake(false, 500);
+            {
+                let mut p = f.0.lock().unwrap();
+                p.subscription_disabled = disabled;
+                p.logical_active_subs = if disabled { 0 } else { 1 };
+                p.logical_received_lsn = 21;
+            }
+            // Each entry point starts with a fresh backend, as after a restart.
+            let backend = || PgBackend::new(f.clone(), "ANY 1 (*)", Some(follow()));
+            let b = backend();
+            assert_eq!(b.role_position().await.unwrap_err().status(), 501);
+            assert_eq!(b.replication_mode(), ReplicationMode::Logical);
+            assert_eq!(backend().make_writable(&promotion()).await.unwrap_err().status(), 501);
+            assert_eq!(backend().restored_from().await.unwrap_err().status(), 501);
+            assert!(f.0.lock().unwrap().log.is_empty());
+            b.fence_writes().await.unwrap();
+            let (role, pos, _) = b.role_position().await.unwrap();
+            assert_eq!((role, pos), (Role::Replica, if disabled { 0 } else { 21 }));
+            {
+                let mut p = f.0.lock().unwrap();
+                assert_eq!(p.live["default_transaction_read_only"], "on");
+                assert_eq!(p.live["synchronous_standby_names"], FENCED_SYNC);
+                assert!(p.log.iter().any(|q| q == DROP_WRITERS));
+                p.recovery = true;
+                p.log.clear();
+            }
+            assert_eq!(backend().follow_physical("192.0.2.1:5432", Some(&local_arch())).await.unwrap_err().status(), 501);
+            assert_eq!(backend().make_writable(&promotion()).await.unwrap_err().status(), 501);
+            let p = f.0.lock().unwrap();
+            assert!(p.recovery && p.log.is_empty());
+            assert_eq!(p.live["primary_conninfo"], "");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_subscriber_with_a_backup_label_never_proves_physical_reseed() {
+        use crate::ha::hooks::{Fence, FenceRecord, Hook};
+
+        let d = tempfile::tempdir().unwrap();
+        let fence = Fence::new(d.path().join("fence"));
+        let record = FenceRecord { epoch: 1, holder: "a".into(), reseed_above: Some(1), fenced_at_unix: None };
+        fence.persist(record.clone()).unwrap();
+        let f = fake(true, 500);
+        {
+            let mut p = f.0.lock().unwrap();
+            p.timeline = 2;
+            p.backup = Some(2);
+            p.subscription_disabled = true;
+        }
+        let h = Hook::new("evo", fence, PgBackend::new(f.clone(), "ANY 1 (*)", None));
+        assert_eq!(h.position().await.unwrap_err().status(), 501);
+        let p = h.position().await.unwrap();
+        assert_eq!((p.role, p.replication_mode), (Role::Replica, ReplicationMode::Logical));
+        assert!(!p.ready && !p.reseeded && p.timeline.is_none());
+        let (_, _, timeline, label) = h.backend.role_position_and_backup().await.unwrap();
+        assert!(timeline.is_none() && label.unwrap().is_none());
+        assert_eq!(h.promote(&promotion()).await.unwrap_err().status(), 501);
+        assert_eq!(h.read_fence().unwrap(), record);
+        let p = f.0.lock().unwrap();
+        assert_eq!(p.physical_queries, 1);
+        assert!(p.recovery && p.log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn denied_subscription_catalog_blocks_promotion_but_never_blocks_the_fence() {
+        let f = fake(false, 500);
+        f.0.lock().unwrap().catalog_denied = true;
+        let b = PgBackend::new(f.clone(), "ANY 1 (*)", None);
+        assert!(b.role_position().await.is_err());
+        assert!(b.make_writable(&promotion()).await.is_err());
+        b.fence_writes().await.unwrap();
+        let p = f.0.lock().unwrap();
+        assert_eq!(p.live["default_transaction_read_only"], "on");
+        assert_eq!(p.live["synchronous_standby_names"], FENCED_SYNC);
+        assert_eq!(p.unchecked, p.log);
     }
 
     #[tokio::test]

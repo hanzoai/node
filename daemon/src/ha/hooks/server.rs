@@ -273,9 +273,15 @@ impl HookConfig {
                         ));
                     }
                 };
-                let arch = get("HANZO_HA_NODE_ARCH")
-                    .or_else(|| get("HANZO_NODE_ARCH"))
-                    .unwrap_or_else(super::local_arch);
+                // The engine hook and the lease must describe the same native CPU.
+                let arch = super::local_arch();
+                for key in ["HANZO_HA_NODE_ARCH", "HANZO_NODE_ARCH"] {
+                    if let Some(value) = get(key) {
+                        if super::ensure_same_arch_for_physical(Some(&value), &arch).is_err() {
+                            return Err(format!("{key} does not match the native SQL architecture"));
+                        }
+                    }
+                }
                 let sql = PgSessions { conninfo_file: PathBuf::from(file), timeout: Duration::from_secs(5) };
                 Ok(Arc::new(Hook::new(
                     &self.node,
@@ -964,6 +970,32 @@ mod tests {
         assert!(build(Some(good)).is_ok());
         let err = build(Some("host={host} port={port} sslmode=require")).unwrap_err();
         assert!(err.contains("HANZO_HA_PG_FOLLOW_CONNINFO") && err.contains("verify-full"), "{err}");
+    }
+
+    #[test]
+    fn pg_arch_settings_cannot_override_the_native_cpu() {
+        let cfg = HookConfig {
+            service: "pg",
+            bind: HookBind::Http("127.0.0.1:0".parse().unwrap()),
+            token_file: "/t".into(),
+            node: "a".into(),
+            fence_file: "/f".into(),
+        };
+        let native = crate::ha::hooks::local_arch();
+        let (alias, other) = if native == "arm64" { ("aarch64", "amd64") } else { ("x86_64", "arm64") };
+        let build = |ha: &str, node: &str| {
+            cfg.build(&|k| match k {
+                "HANZO_HA_PG_CONNINFO_FILE" => Some("/run/hanzo/pg.conninfo".into()),
+                "HANZO_HA_NODE_ARCH" => Some(ha.to_owned()),
+                "HANZO_NODE_ARCH" => Some(node.to_owned()),
+                _ => None,
+            }).map(|_| ())
+        };
+        assert!(build(alias, &native).is_ok());
+        for invalid in ["", "unknown", other] {
+            assert!(build(invalid, &native).is_err());
+            assert!(build(alias, invalid).is_err());
+        }
     }
 
     #[test]
