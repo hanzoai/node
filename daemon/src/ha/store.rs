@@ -11,7 +11,7 @@ use crate::ha::hardstate::{self, Fault, MAX_TERM};
 use crate::ha::wal::ReplayStats;
 use crate::ha::zap::{SnapshotData, SyncResp, WalRecord, MSG_COMPACT, MSG_LOG_ENTRY};
 use crate::ha::zapdb_store::ZapdbWal;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
@@ -202,6 +202,30 @@ struct StoreInner {
     generation: u64,
     log: Vec<Arc<Entry>>,
     keys: BTreeMap<String, Vec<Arc<Entry>>>,
+    // The newest entries compaction dropped from `log`, for replication alone.
+    // Reads never see them; a restart or an installed snapshot empties them.
+    tail: VecDeque<Arc<WalRecord>>,
+    tail_bytes: usize,
+}
+
+const TAIL_ENTRIES: usize = 8_192;
+const TAIL_BYTES: usize = 16 << 20;
+
+/// The most one message of a catch-up carries.
+pub(super) const SYNC_PIECE: usize = 1 << 20;
+
+fn record_bytes(rec: &WalRecord) -> usize {
+    rec.key.len() + rec.value.as_ref().map_or(0, Vec::len)
+}
+
+/// Where a log ends: logs are ordered by the term of their last entry, then by
+/// its revision. An empty log has no term.
+pub(super) fn position(last_entry_term: u64, revision: i64) -> (u64, i64) {
+    if revision <= 0 {
+        (0, 0)
+    } else {
+        (last_entry_term, revision)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -215,6 +239,8 @@ pub struct MvccStore {
     inner: RwLock<StoreInner>,
     current_revision: AtomicI64,
     compact_revision: AtomicI64,
+    /// See [`Self::serves_from`].
+    serves_from: AtomicI64,
     term: AtomicU64,
     last_entry_term: AtomicU64,
     closed: AtomicBool,
@@ -281,6 +307,7 @@ impl MvccStore {
             inner: RwLock::new(loaded.inner),
             current_revision: AtomicI64::new(loaded.cur_rev),
             compact_revision: AtomicI64::new(loaded.compact_rev),
+            serves_from: AtomicI64::new(loaded.compact_rev),
             term: AtomicU64::new(loaded.term),
             last_entry_term: AtomicU64::new(loaded.last_entry_term),
             closed: AtomicBool::new(false),
@@ -396,6 +423,8 @@ impl MvccStore {
         self.set_term(loaded.term);
         self.compact_revision
             .store(loaded.compact_rev, Ordering::Release);
+        self.serves_from
+            .store(loaded.compact_rev, Ordering::Release);
         self.current_revision
             .store(loaded.cur_rev, Ordering::Release);
         self.last_entry_term
@@ -415,6 +444,29 @@ impl MvccStore {
 
     pub fn compact_revision(&self) -> i64 {
         self.compact_revision.load(Ordering::Acquire)
+    }
+
+    /// The oldest revision [`Self::sync_payload`] holds an entry for. Takes no
+    /// lock, so a heartbeat never waits for a compaction or an install.
+    pub fn serves_from(&self) -> i64 {
+        self.serves_from.load(Ordering::Acquire)
+    }
+
+    /// Moves each time the store's contents are replaced.
+    pub(super) fn generation(&self) -> u64 {
+        self.inner.read().unwrap().generation
+    }
+
+    /// The term of the entry at `revision`, or 0 when it is no longer held.
+    pub(super) fn term_at(&self, revision: i64) -> u64 {
+        let inner = self.inner.read().unwrap();
+        if let Ok(i) = inner.log.binary_search_by_key(&revision, |e| e.revision) {
+            return inner.log[i].term;
+        }
+        inner
+            .tail
+            .binary_search_by_key(&revision, |r| r.revision)
+            .map_or(0, |i| inner.tail[i].term)
     }
 
     pub fn meta(&self) -> (u64, i64, u64, i64) {
@@ -1146,6 +1198,8 @@ impl MvccStore {
             self.current_revision.store(cur_rev, Ordering::Release);
             self.last_entry_term.store(last_term, Ordering::Release);
             self.compact_revision.store(crev, Ordering::Release);
+            let oldest = inner.tail.front().map_or(crev, |r| r.revision);
+            self.serves_from.store(oldest, Ordering::Release);
             final_rev = cur_rev;
         }
 
@@ -1210,9 +1264,10 @@ impl MvccStore {
             })?
     }
 
-    /// Replaces the whole store with `snap`. A snapshot below this store's own
-    /// height is refused and leaves the store as it was (`Ok(false)`): installing
-    /// it would erase committed entries this replica holds. The check runs under
+    /// Replaces the whole store with `snap`. A snapshot whose log ends before
+    /// this store's (see [`position`]) is refused and leaves the store as it was
+    /// (`Ok(false)`). One from a later term may end at a lower revision: it cuts
+    /// back entries no majority took, which only the caller can know. The check runs under
     /// the commit lock, so a commit that lands first is never overwritten.
     pub fn install_snapshot(&self, snap: &SnapshotData) -> Result<bool, BackendError> {
         if snap.term > MAX_TERM
@@ -1236,7 +1291,11 @@ impl MvccStore {
             .commit_lock()
             .map_err(|e| BackendError::Internal(e.to_string()))?;
         self.admit()?;
-        if snap.current_revision < self.current_revision.load(Ordering::Acquire) {
+        let held = position(
+            self.last_entry_term.load(Ordering::Acquire),
+            self.current_revision.load(Ordering::Acquire),
+        );
+        if position(snap.last_entry_term, snap.current_revision) < held {
             return Ok(false);
         }
         self.wal.install_snapshot(snap).map_err(|e| {
@@ -1254,6 +1313,7 @@ impl MvccStore {
             inner.generation = inner.generation.wrapping_add(1);
             self.set_term(term);
             self.compact_revision.store(crev, Ordering::Release);
+            self.serves_from.store(crev, Ordering::Release);
             self.current_revision.store(rev, Ordering::Release);
             self.last_entry_term.store(last_term, Ordering::Release);
             rev
@@ -1462,7 +1522,13 @@ impl MvccStore {
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
         enum Plan {
             Empty { term: u64, compact_rev: i64, cur_rev: i64 },
-            Entries { term: u64, compact_rev: i64, cur_rev: i64, arcs: Vec<Arc<Entry>> },
+            Entries {
+                term: u64,
+                compact_rev: i64,
+                cur_rev: i64,
+                dropped: Vec<Arc<WalRecord>>,
+                arcs: Vec<Arc<Entry>>,
+            },
             Snapshot {
                 term: u64,
                 compact_rev: i64,
@@ -1479,7 +1545,16 @@ impl MvccStore {
             let compact_rev = self.compact_revision.load(Ordering::Acquire);
             let term = self.term.load(Ordering::Acquire);
 
-            if force_snapshot || (compact_rev > 0 && from_rev < compact_rev) {
+            // Below the compaction point the tail supplies what the log
+            // dropped; a member with no entry at all takes the snapshot.
+            let reaches = from_rev >= compact_rev
+                || from_rev > 0
+                    && inner
+                        .tail
+                        .front()
+                        .is_some_and(|r| r.revision <= from_rev + 1);
+
+            if force_snapshot || !reaches {
                 let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
                     self.collect_snapshot_arcs(&inner);
                 Plan::Snapshot {
@@ -1493,13 +1568,45 @@ impl MvccStore {
             } else if from_rev >= cur_rev {
                 Plan::Empty { term, compact_rev, cur_rev }
             } else {
-                match log_index_after(from_rev, compact_rev) {
-                    Ok(start_idx) if start_idx <= inner.log.len() => Plan::Entries {
-                        term,
-                        compact_rev,
-                        cur_rev,
-                        arcs: inner.log[start_idx..].iter().map(Arc::clone).collect(),
-                    },
+                match log_index_after(from_rev.max(compact_rev - 1), compact_rev) {
+                    Ok(start_idx) if start_idx <= inner.log.len() => {
+                        // One piece, and never less than two entries: the
+                        // first repeats the asker's last.
+                        let (mut count, mut bytes) = (0usize, 0usize);
+                        let mut fits = |size: usize| {
+                            let fits = count < 2 || bytes + size <= SYNC_PIECE;
+                            if fits {
+                                count += 1;
+                                bytes += size;
+                            }
+                            fits
+                        };
+                        let skip = inner.tail.partition_point(|r| r.revision <= from_rev);
+                        let dropped: Vec<_> = inner
+                            .tail
+                            .range(skip..)
+                            .take_while(|r| fits(record_bytes(r)))
+                            .cloned()
+                            .collect();
+                        let arcs = if dropped.len() < inner.tail.len() - skip {
+                            Vec::new()
+                        } else {
+                            inner.log[start_idx..]
+                                .iter()
+                                .take_while(|e| {
+                                    fits(e.key.len() + e.value.as_ref().map_or(0, |v| v.len()))
+                                })
+                                .map(Arc::clone)
+                                .collect()
+                        };
+                        Plan::Entries {
+                            term,
+                            compact_rev,
+                            cur_rev,
+                            dropped,
+                            arcs,
+                        }
+                    }
                     _ => {
                         let (sterm, scompact, scur, slast, floor_arcs, log_arcs) =
                             self.collect_snapshot_arcs(&inner);
@@ -1527,13 +1634,23 @@ impl MvccStore {
                 snapshot: None,
                 entries: Vec::new(),
             },
-            Plan::Entries { term, compact_rev, cur_rev, arcs } => SyncResp {
+            Plan::Entries {
+                term,
+                compact_rev,
+                cur_rev,
+                dropped,
+                arcs,
+            } => SyncResp {
                 term,
                 compact_revision: compact_rev,
                 current_revision: cur_rev,
                 is_snapshot: false,
                 snapshot: None,
-                entries: arcs.iter().map(|e| e.to_wal_record_with(&self.wal)).collect(),
+                entries: dropped
+                    .iter()
+                    .map(|r| (**r).clone())
+                    .chain(arcs.iter().map(|e| e.to_wal_record_with(&self.wal)))
+                    .collect(),
             },
             Plan::Snapshot {
                 term,
@@ -2013,6 +2130,8 @@ impl Loaded {
             generation: 0,
             log: Vec::new(),
             keys: BTreeMap::new(),
+            tail: VecDeque::new(),
+            tail_bytes: 0,
         };
         let mut term: u64 = 0;
         let mut compact_rev: i64 = 0;
@@ -2059,6 +2178,8 @@ impl Loaded {
             generation: 0,
             log: Vec::new(),
             keys: BTreeMap::new(),
+            tail: VecDeque::new(),
+            tail_bytes: 0,
         };
         let mut term: u64 = 0;
         let mut compact_rev: i64 = 0;
@@ -2114,6 +2235,8 @@ fn load_snapshot_owned_into(
 ) {
     inner.keys.clear();
     inner.log.clear();
+    inner.tail.clear();
+    inner.tail_bytes = 0;
     if snap.term > *term {
         *term = snap.term;
     }
@@ -2165,6 +2288,8 @@ fn load_snapshot_into(
 ) {
     inner.keys.clear();
     inner.log.clear();
+    inner.tail.clear();
+    inner.tail_bytes = 0;
     if snap.term > *term {
         *term = snap.term;
     }
@@ -2294,7 +2419,30 @@ fn apply_compact_into(
     if let Ok(idx) = log_index_after(revision, *compact_rev) {
         if idx > 1 {
             let cut = (idx - 1).min(inner.log.len());
-            inner.log.drain(0..cut);
+            // Only what is kept is copied: readers wait for this lock.
+            let (mut skip, mut bytes) = (cut, 0);
+            for e in inner.log[..cut].iter().rev().take(TAIL_ENTRIES) {
+                bytes += e.key.len() + e.value.as_ref().map_or(0, |v| v.len());
+                if bytes > TAIL_BYTES {
+                    break;
+                }
+                skip -= 1;
+            }
+            if skip > 0 {
+                inner.tail.clear();
+                inner.tail_bytes = 0;
+            }
+            for e in inner.log.drain(0..cut).skip(skip) {
+                let rec = e.to_wal_record();
+                inner.tail_bytes += record_bytes(&rec);
+                inner.tail.push_back(Arc::new(rec));
+                while inner.tail.len() > TAIL_ENTRIES || inner.tail_bytes > TAIL_BYTES {
+                    let Some(old) = inner.tail.pop_front() else {
+                        break;
+                    };
+                    inner.tail_bytes -= record_bytes(&old);
+                }
+            }
             if inner.log.capacity() > inner.log.len().max(1024) * 2 {
                 inner.log.shrink_to_fit();
             }
@@ -2554,6 +2702,48 @@ mod fault_tests {
             .into_iter()
             .map(|kv| (kv.key, kv.mod_revision, kv.value))
             .collect()
+    }
+
+    fn compact_at(store: &Arc<MvccStore>, revision: i64) {
+        let (compaction, ..) = store.prepare_compact(1, revision).unwrap();
+        store.commit_records(&[compaction]).unwrap();
+    }
+
+    #[test]
+    fn entries_compaction_dropped_still_reach_a_member_until_a_restart() {
+        let (dir, store) = open_with(6);
+        compact_at(&store, 5);
+        assert_eq!((store.serves_from(), store.compact_revision()), (1, 5));
+        let sync = store.sync_payload(2, false);
+        assert!(!sync.is_snapshot);
+        let revisions: Vec<_> = sync.entries.iter().map(|r| r.revision).collect();
+        assert_eq!((revisions, sync.compact_revision), (vec![3, 4, 5, 6], 5));
+        assert_eq!(store.term_at(2), 1);
+        assert!(store.sync_payload(0, false).is_snapshot);
+        store.close().unwrap();
+        drop(store);
+        let reopened = MvccStore::open(dir.path(), true).unwrap();
+        assert_eq!(reopened.serves_from(), 5);
+        assert!(reopened.sync_payload(2, false).is_snapshot);
+    }
+
+    #[test]
+    fn a_sync_answers_one_piece_and_never_leaves_a_gap() {
+        let (_dir, store) = open_with(0);
+        let half = "x".repeat(SYNC_PIECE / 2);
+        for i in 1..=5 {
+            store.commit_records(&[entry(1, i, "/big", &half)]).unwrap();
+        }
+        store.commit_records(&[entry(1, 6, "/k", "v")]).unwrap();
+        let revisions = |from| -> Vec<i64> {
+            let sync = store.sync_payload(from, false);
+            sync.entries.iter().map(|r| r.revision).collect()
+        };
+        assert_eq!(revisions(1), vec![2, 3]);
+        assert_eq!(revisions(3), vec![4, 5]);
+        assert_eq!(revisions(4), vec![5, 6]);
+        compact_at(&store, 5);
+        assert_eq!(revisions(2), vec![3, 4]);
     }
 
     fn poison_commit_lock(store: &Arc<MvccStore>) {
