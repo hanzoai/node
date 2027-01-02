@@ -14,14 +14,18 @@
 
 use super::{is_cross_arch, local_arch, normalize_arch, Backend, BackupLabel, BoxFut, Call, HookError, ReplicationMode, Role};
 use crate::ha::pg_tls::{conninfo_of, pairs};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// A synchronous standby that never exists: a commit waits for it forever.
 const FENCED_SYNC: &str = "FIRST 1 (hanzo_fenced)";
+
+/// A fenced or following engine opens every transaction read only.
+const READ_ONLY: (&str, &str) = ("default_transaction_read_only", "on");
 
 /// What the hook runs to read the timeline its volume's base backup began on, and whether its role is a superuser. It
 /// calls the one function a superuser provisions (`provision.sql`) rather than `pg_read_file`, which reads any file of
@@ -182,6 +186,8 @@ pub struct PgBackend<S: Sql> {
     pub replication_mode: Arc<RwLock<ReplicationMode>>,
     /// Latest aggregate logical replication lag in bytes (observed from `pg_stat_subscription`).
     logical_lag: Arc<AtomicU64>,
+    /// The settings `hold` wrote and saw live; empty once writable.
+    held: Mutex<BTreeMap<&'static str, &'static str>>,
     pub settle: Duration,
 }
 
@@ -226,6 +232,7 @@ impl<S: Sql> PgBackend<S> {
             arch: local_arch(),
             replication_mode: Arc::new(RwLock::new(ReplicationMode::Physical)),
             logical_lag: Arc::new(AtomicU64::new(0)),
+            held: Mutex::new(BTreeMap::new()),
             settle: Duration::from_secs(10),
         }
     }
@@ -323,6 +330,32 @@ impl<S: Sql> PgBackend<S> {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Writes `settings` and waits until they are live. Settings this backend already wrote and still sees live are
+    /// left alone: a hold repeats with every lease check, and each write reloads the engine.
+    async fn hold(&self, settings: &[(&'static str, &'static str)], checked: bool) -> Result<(), HookError> {
+        let mut held = {
+            let h = self.held.lock().unwrap();
+            settings.iter().all(|(k, v)| h.get(k) == Some(v))
+        };
+        for (name, value) in settings {
+            held = held && self.setting(name).await? == *value;
+        }
+        if held {
+            return Ok(());
+        }
+        for (name, value) in settings {
+            let sql = format!("ALTER SYSTEM SET {name} = {}", quote_lit(value));
+            if checked { self.sql.exec(&sql).await? } else { self.sql.exec_any(&sql).await? }
+        }
+        let reload = "SELECT pg_reload_conf()";
+        if checked { self.sql.exec(reload).await? } else { self.sql.exec_any(reload).await? }
+        for (name, value) in settings {
+            self.settled(name, |v| v == *value).await?;
+        }
+        self.held.lock().unwrap().extend(settings.iter().copied());
+        Ok(())
     }
 
     /// Whether the engine is a standby, and what the session says of its role.
@@ -516,11 +549,7 @@ impl<S: Sql> Backend for PgBackend<S> {
             if standby {
                 return Ok(()); // a standby refuses writes by being one
             }
-            self.sql.exec_any("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-            self.sql.exec_any(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(FENCED_SYNC))).await?;
-            self.sql.exec_any("SELECT pg_reload_conf()").await?;
-            self.settled("default_transaction_read_only", |v| v == "on").await?;
-            self.settled("synchronous_standby_names", |v| v.contains("hanzo_fenced")).await?;
+            self.hold(&[READ_ONLY, ("synchronous_standby_names", FENCED_SYNC)], false).await?;
             // Drop the writers already connected: the sessions of roles that are not superusers. A role that holds
             // no right to the function (`provision.sql` not run, or an older one) fences without it, and says so;
             // any other error is the fence failing.
@@ -546,6 +575,7 @@ impl<S: Sql> Backend for PgBackend<S> {
             if self.in_recovery().await? {
                 return Err(HookError::Engine("still in recovery after pg_promote".into()));
             }
+            self.held.lock().unwrap().clear();
             self.sql.exec("ALTER SYSTEM RESET default_transaction_read_only").await?;
             self.sql
                 .exec(&format!("ALTER SYSTEM SET synchronous_standby_names = {}", quote_lit(&self.sync_names)))
@@ -582,9 +612,7 @@ impl<S: Sql> Backend for PgBackend<S> {
                 self.set_replication_mode(ReplicationMode::Logical);
                 let (_standby, superuser) = self.state().await?;
                 unprivileged(superuser.as_deref())?;
-                self.sql.exec("ALTER SYSTEM SET default_transaction_read_only = 'on'").await?;
-                self.sql.exec("SELECT pg_reload_conf()").await?;
-                self.settled("default_transaction_read_only", |v| v == "on").await?;
+                self.hold(&[READ_ONLY], true).await?;
                 let _ = self.logical_role_position().await?;
                 return Ok(());
             }
@@ -1053,6 +1081,35 @@ pub(crate) mod tests {
         let log = f.0.lock().unwrap().log.clone();
         assert!(log.last().is_some_and(|l| l == "SELECT pg_reload_conf()"), "{log:?}");
         assert!(!log.iter().any(|l| l.contains("ensure_slot")), "{log:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fence_that_holds_is_not_written_again() {
+        let f = fake(false, 100);
+        let b = PgBackend::new(f.clone(), "ANY 1 (sql_0)", None);
+        let reloads = || f.0.lock().unwrap().log.iter().filter(|l| l.starts_with("SELECT pg_reload_conf")).count();
+        let drops = || f.0.lock().unwrap().log.iter().filter(|l| *l == DROP_WRITERS).count();
+        for _ in 0..3 {
+            b.fence_writes().await.unwrap();
+        }
+        assert_eq!((reloads(), drops()), (1, 3), "the settings stand; writers are dropped every time");
+
+        // A setting changed behind the fence is put back.
+        f.0.lock().unwrap().live.insert("default_transaction_read_only".into(), "off".into());
+        b.fence_writes().await.unwrap();
+        assert_eq!(reloads(), 2);
+        assert_eq!(f.0.lock().unwrap().live["default_transaction_read_only"], "on");
+
+        // A promotion clears the settings from the file, so the next fence writes them whatever is live.
+        b.make_writable(&promotion()).await.unwrap();
+        {
+            let mut p = f.0.lock().unwrap();
+            p.log.clear();
+            p.live.insert("default_transaction_read_only".into(), "on".into());
+            p.live.insert("synchronous_standby_names".into(), FENCED_SYNC.into());
+        }
+        b.fence_writes().await.unwrap();
+        assert_eq!(reloads(), 1);
     }
 
     #[tokio::test]
