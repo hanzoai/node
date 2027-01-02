@@ -2047,6 +2047,21 @@ impl Ha {
                 .as_ref()
                 .map(|qz| {
                     let (last_height, active_watch_subscribers, active_connections) = (qz.metrics)();
+                    let opcodes = {
+                        let mut ranges = vec!["0x39-0x3D"];
+                        if self.peer_rpc_slot.is_attached() {
+                            ranges.push("0x50-0x51");
+                        }
+                        if self.rns_router_slot.is_attached() {
+                            ranges.push("0x55-0x56");
+                        }
+                        if self.chain_rpc_slot.is_attached()
+                            || self.sandbox_rpc_slot.is_attached()
+                        {
+                            ranges.push("0x82-0x83");
+                        }
+                        ranges.join(",")
+                    };
                     json!({
                         "running": true,
                         "listen": qz.listen_addr.to_string(),
@@ -2056,21 +2071,7 @@ impl Ha {
                         "crypto_suite": CANONICAL_PQ_CRYPTO_SUITE,
                         "kem": CANONICAL_PQ_KEM,
                         "sig": CANONICAL_PQ_SIG,
-                        "opcodes": {
-                            let mut ranges = vec!["0x39-0x3D"];
-                            if self.peer_rpc_slot.is_attached() {
-                                ranges.push("0x50-0x51");
-                            }
-                            if self.rns_router_slot.is_attached() {
-                                ranges.push("0x55-0x56");
-                            }
-                            if self.chain_rpc_slot.is_attached()
-                                || self.sandbox_rpc_slot.is_attached()
-                            {
-                                ranges.push("0x82-0x83");
-                            }
-                            ranges.join(",")
-                        },
+                        "opcodes": opcodes,
                         "quasar_peer_mux": self.peer_rpc_slot.is_attached(),
                         "chain_rpc_mux": self.chain_rpc_slot.is_attached(),
                         "sandbox_rpc_mux": self.sandbox_rpc_slot.is_attached(),

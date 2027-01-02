@@ -26,6 +26,7 @@ mod catalog;
 mod chain;
 #[allow(dead_code)]
 mod chain_native_zap;
+mod ci_runner;
 mod cloud;
 mod cluster;
 mod coding;
@@ -697,6 +698,7 @@ async fn queue_worker() -> std::io::Result<()> {
     let worker = tasks_worker::TasksWorker::new(
         dev_sub,
         research_sub,
+        ci_sub,
         bot_sub,
         team_sub,
         engine,
@@ -905,6 +907,9 @@ async fn run(
         .unwrap_or_else(|| SIGNIN_ORIGIN.into());
     let verifier = Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json")));
     let sandbox_sub = sandbox_vm::SandboxManager::new(ledger.clone());
+    let ci_sub = Arc::new(ci_runner::CiRunnerSub {
+        runner: ci_runner::CiRunner::new(ledger.clone()),
+    });
     ha_sub.attach_sandbox_rpc(sandbox_sub.zap_dispatch(verifier.clone()));
 
     let subs: Vec<Arc<dyn table::Subsystem>> = vec![
@@ -953,6 +958,7 @@ async fn run(
             name: "agents",
         }),
         research_sub,
+        ci_sub,
         bot_sub,
         team_sub,
         Arc::new(cluster::ClusterSub {

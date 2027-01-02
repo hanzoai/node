@@ -158,6 +158,7 @@ impl Table {
             "dev",
             "agent",
             "agents",
+            "ci",
             "research",
             "bot",
             "team",

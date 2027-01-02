@@ -16,6 +16,7 @@ mod capacity;
 mod catalog;
 mod chain;
 pub mod chain_native_zap;
+mod ci_runner;
 mod cloud;
 mod cluster;
 mod coding;
@@ -282,6 +283,9 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                 let verifier =
                     Arc::new(auth::Verifier::new(origin).kept_at(paths::data().join("signin.json")));
                 let sandbox_sub = sandbox_vm::SandboxManager::new(ledger.clone());
+                let ci_sub = Arc::new(ci_runner::CiRunnerSub {
+                    runner: ci_runner::CiRunner::new(ledger.clone()),
+                });
                 ha_sub.attach_sandbox_rpc(sandbox_sub.zap_dispatch(verifier.clone()));
                 let subs: Vec<Arc<dyn table::Subsystem>> = vec![
                     Arc::new(routes::Platform {
@@ -329,6 +333,7 @@ pub extern "C" fn hanzod_ffi_start(data_dir: *const c_char, port: u16) -> c_int 
                         name: "agents",
                     }),
                     research_sub,
+                    ci_sub,
                     bot_sub,
                     team_sub,
                     ha_sub.clone(),
@@ -661,6 +666,9 @@ mod route_conformance_tests {
                 name: "agents",
             }),
             research_sub,
+            Arc::new(ci_runner::CiRunnerSub {
+                runner: ci_runner::CiRunner::new(ledger.clone()),
+            }),
             bot_sub,
             team_sub,
             Arc::new(cluster::ClusterSub {
