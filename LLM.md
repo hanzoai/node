@@ -666,6 +666,13 @@ A member acknowledges nothing it has not first made durable.
 - **A pull asks from one revision back.** The entry the member holds at its own tip comes back with the
   rest; a peer whose entry differs (`conflicts_with_log`) is not stacked on, the peer's snapshot is
   requested instead.
+- **A push names the term of the entry it follows.** A member whose entry there has another term refuses.
+  At its own tip it answers revision -1, which no log matches, and the writer sends a snapshot. A pushed
+  snapshot moves neither the revision nor the last entry's term back, and replaces no tail a majority holds.
+- **A dial has its own time.** One dial per peer and connection kind runs on its own task; callers wait for
+  it as long as their deadlines allow. Failed dials are spaced out, from 50 ms to 1 s.
+- **A writer catches up before it takes `write_mu`** (`catch_up_mu`), then checks term and synced state
+  under it.
 - **Clustered members always fsync** (`sync_writes` is forced on when `is_clustered()`).
 - **A write is sent once.** `ZapTransport::call` repeats idempotent frames (heartbeat, append, sync,
   read index). A forwarded client write uses `call_once`: a request that never left the node is retried by

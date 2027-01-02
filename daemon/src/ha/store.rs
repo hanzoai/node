@@ -1459,6 +1459,18 @@ impl MvccStore {
         self.check_log(records) != LogCheck::Ok
     }
 
+    /// The term of the entry at `rev`, while the log still holds it.
+    pub fn term_at(&self, rev: i64) -> Option<u64> {
+        let inner = self.inner.read().unwrap();
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        let idx = log_index_after(rev - 1, compact_rev).ok()?;
+        inner
+            .log
+            .get(idx)
+            .filter(|e| e.revision == rev)
+            .map(|e| e.term)
+    }
+
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
         enum Plan {
             Empty { term: u64, compact_rev: i64, cur_rev: i64 },
