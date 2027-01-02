@@ -2223,6 +2223,8 @@ struct ClusterState {
     failed_writes: u64,
     /// The highest term a majority is known to hold an entry of.
     confirmed_term: u64,
+    /// The members whose heartbeats say they send a snapshot in pieces.
+    in_pieces: HashSet<String>,
     /// Batches in a row that did not commit, and until when no term is claimed
     /// because of them.
     failures: u32,
@@ -2450,6 +2452,7 @@ impl QuasarBackend {
                 writer_synced_term: 0,
                 failed_writes: 0,
                 confirmed_term: 0,
+                in_pieces: HashSet::new(),
                 failures: 0,
                 paused_until: None,
             }),
@@ -3132,11 +3135,32 @@ impl QuasarBackend {
         term != 0 && (st.confirmed_term == term || reported >= self.quorum())
     }
 
-    fn note_confirmed(&self, from: &str, term: u64) {
-        if self.is_remote_member(from) {
-            let mut st = self.state.write().unwrap();
-            st.confirmed_term = st.confirmed_term.max(term);
+    fn note_confirmed(&self, from: &str, term: Option<u64>) {
+        if !self.is_remote_member(from) {
+            return;
         }
+        let mut st = self.state.write().unwrap();
+        match term {
+            Some(term) => {
+                st.confirmed_term = st.confirmed_term.max(term);
+                st.in_pieces.insert(from.to_string());
+            }
+            None => {
+                st.in_pieces.remove(from);
+            }
+        }
+    }
+
+    /// The term of the last entry of the member at `addr`, as its last
+    /// heartbeat says.
+    fn last_term_at(&self, addr: &str) -> u64 {
+        self.state
+            .read()
+            .unwrap()
+            .alive
+            .values()
+            .find(|p| p.addr == addr)
+            .map_or(0, |p| p.last_entry_term)
     }
 
     fn position_of(&self, st: &ClusterState, id: &str) -> (u64, i64) {
@@ -3906,6 +3930,18 @@ impl QuasarBackend {
             // The commit reached the store. Recheck the read below.
         } else if let Some(bft) = &self.bft {
             self.catch_up_bft_from(bft, peer_addr, target, mode).await?;
+        } else if self.needs_snapshot(peer_addr) {
+            // A snapshot takes longer than a read has. The heartbeat's pull,
+            // which has no limit, brings it.
+            let mut revisions = self.store.subscribe_rev();
+            mode.wait(self, async {
+                while self.store.current_revision() < target {
+                    if revisions.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await?;
         } else {
             let start = Instant::now();
             let waiting = mode.wait(self, self.confirmed_gate(target, mode)).await;
@@ -3985,14 +4021,44 @@ impl QuasarBackend {
         Ok(guard)
     }
 
-    /// Whether the member `id` no longer holds the entry that follows `rev`.
+    /// Whether the member `id` no longer holds the entry at `rev`.
     fn compacted_past(&self, id: &str, rev: i64) -> bool {
         self.state
             .read()
             .unwrap()
             .alive
             .get(id)
-            .is_some_and(|p| p.compact_revision > rev + 1)
+            .is_some_and(|p| p.compact_revision > rev.max(0))
+    }
+
+    /// Whether catching up from `addr` takes its snapshot: part of it is here,
+    /// or it no longer holds the entry a pull starts from.
+    fn needs_snapshot(&self, addr: &str) -> bool {
+        if self
+            .partial
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.addr == addr)
+        {
+            return true;
+        }
+        let id = self
+            .state
+            .read()
+            .unwrap()
+            .alive
+            .values()
+            .find(|p| p.addr == addr)
+            .map(|p| p.id.clone());
+        id.is_some_and(|id| self.compacted_past(&id, self.store.current_revision() - 1))
+    }
+
+    /// Whether this member is to pull from `id` what follows `rev`: `id` no
+    /// longer holds it and sends a snapshot in pieces. One that does not pushes
+    /// its snapshot instead.
+    fn pulls_from(&self, id: &str, rev: i64) -> bool {
+        self.state.read().unwrap().in_pieces.contains(id) && self.compacted_past(id, rev)
     }
 
     fn sync_timeout_for(&self, peer_addr: &str, from_rev: i64, force_snapshot: bool) -> Duration {
@@ -4252,15 +4318,7 @@ impl QuasarBackend {
     /// True when a majority holds the term the log of the member at
     /// `peer_addr` ends in.
     fn tail_backed(&self, peer_addr: &str) -> bool {
-        let term = self
-            .state
-            .read()
-            .unwrap()
-            .alive
-            .values()
-            .find(|p| p.addr == peer_addr)
-            .map_or(0, |p| p.last_entry_term);
-        self.backed(term)
+        self.backed(self.last_term_at(peer_addr))
     }
 
     /// Installs a snapshot pulled from a peer, if its log ends after this
@@ -4329,7 +4387,12 @@ impl QuasarBackend {
             let decode =
                 |e: io::Error| BackendError::Internal(format!("quasar decode sync resp: {e}"));
             let Some(mut piece) = decode_snapshot_piece(&frame.payload) else {
-                *self.partial.lock().unwrap() = None;
+                // Entries from another member leave this one's part in place.
+                let mut held = self.partial.lock().unwrap();
+                if held.as_ref().is_some_and(|p| p.addr == peer_addr) {
+                    *held = None;
+                }
+                drop(held);
                 return decode_sync_resp(&frame.payload).map(Some).map_err(decode);
             };
             let bytes = {
@@ -5114,7 +5177,13 @@ impl QuasarBackend {
     async fn prepare_peer_repair(&self, revision: i64, mut req: AppendReq) -> Option<PeerRepair> {
         let store = Arc::clone(&self.store);
         tokio::task::spawn_blocking(move || {
-            let sync = store.sync_payload(revision, false);
+            let mut sync = store.sync_payload(revision, false);
+            // Without the term of the entry the piece follows, a forked log
+            // would take it.
+            let prev_term = store.term_at(revision);
+            if !sync.is_snapshot && revision > 0 && prev_term == 0 {
+                sync = store.sync_payload(revision, true);
+            }
             let mut through = None;
             let snapshot = if sync.is_snapshot {
                 Some(encode_snapshot_payload(&sync.snapshot?))
@@ -5128,7 +5197,7 @@ impl QuasarBackend {
                 }
                 req.records = batch;
                 req.prev_rev = revision;
-                req.prev_term = store.term_at(revision);
+                req.prev_term = prev_term;
                 None
             };
             Some(PeerRepair {
@@ -5280,10 +5349,15 @@ impl QuasarBackend {
 
     /// Majority read barrier. A read is served only after a quorum (this node
     /// plus `quorum - 1` peers) has answered, and only once the local store has
-    /// caught up to the highest revision any of them holds. Every acknowledged
-    /// write reached a quorum, so any quorum intersects it: a deposed or
-    /// partitioned writer cannot gather the answers and fails closed, and a
-    /// reader on any node sees every write acknowledged before the read began.
+    /// caught up to the log among them that ends last. Every acknowledged write
+    /// reached a quorum, so any quorum intersects it: a deposed or partitioned
+    /// writer cannot gather the answers and fails closed, and a reader on any
+    /// node sees every write acknowledged before the read began.
+    ///
+    /// A replica holds a batch before its writer has confirmed it. So when no
+    /// answer is ahead, `quorum - 1` peers must also hold this log's last entry,
+    /// or it could still be cut back. A log that forked from one that ends later
+    /// serves nothing until it is replaced.
     async fn ensure_linearizable_read(self: &Arc<Self>) -> Result<(), BackendError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(BackendError::NoLeader);
@@ -5305,9 +5379,12 @@ impl QuasarBackend {
         }
         let timeout = self.cfg.rpc_timeout.min(Duration::from_secs(2));
         let mut timing = ReadLatency::new(tokio::time::Instant::now(), timeout, needed);
+        // What this read sees if no peer is ahead.
+        let (_, tip, tip_term, _) = self.store.meta();
         for _ in 0..4 {
             let mut acks = 0usize;
-            let mut best: Option<(String, i64)> = None;
+            let mut holders = 0usize;
+            let mut best: Option<(String, (u64, i64))> = None;
             let mut max_term = 0u64;
             let started = tokio::time::Instant::now();
             let deadline = started + timeout;
@@ -5315,21 +5392,37 @@ impl QuasarBackend {
             for peer in &remotes {
                 replies.push(self.read_index_peer(peer, deadline, &timing));
             }
-            while let Some(ans) = replies.next().await {
+            // Set once a quorum has answered that does not yet hold the tip.
+            let mut settle: Option<tokio::time::Instant> = None;
+            loop {
+                let ans = tokio::select! {
+                    ans = replies.next() => ans,
+                    _ = tokio::time::sleep_until(settle.unwrap_or(deadline)),
+                        if settle.is_some() => None,
+                };
+                let Some(ans) = ans else { break };
                 if let Some((addr, rev, term, last)) = ans {
                     acks += 1;
                     max_term = max_term.max(term);
-                    // Entries past a majority's log from an earlier term were
-                    // never confirmed: there is nothing to wait for.
+                    // An older member does not say where its log ends: its
+                    // heartbeat does.
+                    let last = last.unwrap_or_else(|| self.last_term_at(&addr));
+                    if tip == 0 || (last == tip_term && rev >= tip) {
+                        holders += 1;
+                    }
+                    let at = position(last, rev);
                     let (_, mine, mine_term, _) = self.store.meta();
-                    let lonely = last.is_some_and(|last| {
-                        position(last, rev) <= position(mine_term, mine) && self.backed(mine_term)
-                    });
-                    if !lonely && best.as_ref().is_none_or(|(_, r)| rev > *r) {
-                        best = Some((addr, rev));
+                    if at > position(mine_term, mine) && best.as_ref().is_none_or(|(_, b)| at > *b)
+                    {
+                        best = Some((addr, at));
                     }
                     if acks >= needed {
-                        break;
+                        if best.is_some() || holders >= needed {
+                            break;
+                        }
+                        settle.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + self.cfg.heartbeat_interval / 2
+                        });
                     }
                 }
             }
@@ -5340,7 +5433,7 @@ impl QuasarBackend {
                 timing.report(false);
                 return Err(BackendError::NoLeader);
             }
-            if acks >= needed {
+            if acks >= needed && (best.is_some() || holders >= needed) {
                 if max_term > 0 {
                     let raised = {
                         let mut st = self.state.write().unwrap();
@@ -5359,8 +5452,15 @@ impl QuasarBackend {
                     term: self.state.read().unwrap().term,
                     membership,
                 };
-                if let Some((addr, rev)) = best {
-                    if rev > self.store.current_revision() {
+                if let Some((addr, at)) = best {
+                    let (_, mine, mine_term, _) = self.store.meta();
+                    if at > position(mine_term, mine) {
+                        let rev = at.1;
+                        // A later term that ends no higher: this log forked.
+                        if rev <= mine {
+                            timing.report(false);
+                            return Err(BackendError::NoLeader);
+                        }
                         let pulling = tokio::time::Instant::now();
                         let result = self.catch_up_confirmed(&addr, rev, mode).await;
                         timing.caught_up(pulling);
@@ -5379,6 +5479,10 @@ impl QuasarBackend {
                 return Err(BackendError::NoLeader);
             }
             tokio::time::sleep(self.cfg.heartbeat_interval / 2).await;
+            if acks >= needed {
+                // The writer has yet to confirm the tip: ask again.
+                continue;
+            }
             let probing = tokio::time::Instant::now();
             self.probe_peers().await;
             timing.probed(probing);
@@ -6521,9 +6625,12 @@ impl QuasarBackend {
         if req.prev_rev > local_rev {
             // A writer that no longer holds what follows would push its whole
             // store in one message. This member pulls it in pieces instead.
-            if self.compacted_past(&req.writer_id, local_rev) {
+            if self.pulls_from(&req.writer_id, local_rev - 1) {
                 return refusal("quasar: behind the writer's log: pulling");
             }
+            // The repair starts one entry back, so that it repeats the last one
+            // held here: a log that forked from the writer's is then refused
+            // and not extended.
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,
                 flags: 0,
@@ -6531,7 +6638,7 @@ impl QuasarBackend {
                 payload: encode_append_resp(&AppendResp {
                     need_sync: true,
                     term: local_term,
-                    revision: local_rev,
+                    revision: (local_rev - 1).max(0),
                     ..Default::default()
                 }),
             };
@@ -6541,7 +6648,7 @@ impl QuasarBackend {
             && req.prev_term != 0
             && req.prev_term != local_last_term
         {
-            if self.compacted_past(&req.writer_id, 0) {
+            if self.pulls_from(&req.writer_id, 0) {
                 return refusal("quasar: forked from the writer's log: pulling");
             }
             return ZapFrame {

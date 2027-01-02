@@ -4401,6 +4401,8 @@ async fn advisory_pull_fixture(periodic: bool) {
         let _ = server.await;
         return;
     }
+    // n0 is the writer the group follows, and n1 holds an entry it lacks.
+    b.state.write().unwrap().voted_for = "n0".into();
     let slow = tokio::spawn({
         let b = b.clone();
         async move { b.probe_peers().await }
@@ -4444,8 +4446,12 @@ async fn a_writer_rejects_a_sync_reply_short_of_the_advertised_tail() {
     let b = QuasarBackend::open(c).await.unwrap();
     end_loops(&b);
     b.ingest_heartbeat(beat("n1", 1)).await;
+    // n0 is the writer the group follows, and n1 holds an entry it lacks.
+    b.state.write().unwrap().voted_for = "n0".into();
     let result = b.ensure_writer_synced().await;
     assert!(matches!(result, Err(BackendError::NoLeader)), "{result:?}");
+    let why = b.sync_error.lock().unwrap().clone();
+    assert!(why.contains("catch-up from n1"), "{why}");
     assert_eq!(b.state.read().unwrap().writer_synced_term, 0);
     assert_eq!(b.store.current_revision(), 0);
     StorageBackend::stop(&b).await;

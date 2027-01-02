@@ -664,7 +664,13 @@ A member acknowledges nothing it has not first made durable.
 - **Catch-up is in pieces** of at most 1 MiB (`SYNC_PIECE`): entries are committed piece by piece, and a
   snapshot received in part is kept, so a broken connection goes on where it stopped. Compaction keeps the
   last 8192 entries it drops (16 MiB at most) for replication, until a restart. A member the writer could
-  only send a snapshot pulls it itself.
+  only send a snapshot pulls it itself; a read or a forward never pulls a snapshot, its limit would cut it
+  off, and waits for the heartbeat's pull. A writer whose heartbeat has no trailing field is answered
+  `need_sync` as before.
+- **A read is served from a tail a majority holds.** When no answer to the read barrier is ahead, `quorum - 1`
+  peers must hold the member's last entry. A member forked from a log that ends later serves no read until it
+  is replaced. A repair starts one entry before the receiver's tip and carries that term, or is a snapshot.
+  Watches on a replica are not held to this: they deliver what it has applied, and end if it is replaced.
 - **A snapshot install is one write.** `ZapdbWal::install_snapshot` removes the keys the snapshot does not
   carry and writes the ones it does in a single journaled batch with the meta: a crash leaves the previous
   store or the snapshot, never a mix.

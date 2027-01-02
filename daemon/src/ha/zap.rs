@@ -877,7 +877,9 @@ pub fn encode_heartbeat_confirmed(m: &HeartbeatMsg, confirmed_term: u64) -> Vec<
     payload
 }
 
-pub fn heartbeat_confirmed(b: &[u8]) -> u64 {
+/// None from a member that does not name it: one that neither takes nor sends a
+/// snapshot in pieces.
+pub fn heartbeat_confirmed(b: &[u8]) -> Option<u64> {
     let read = || -> io::Result<u64> {
         let mut r = BinReader::new(b);
         r.str()?;
@@ -890,7 +892,7 @@ pub fn heartbeat_confirmed(b: &[u8]) -> u64 {
         r.u32()?;
         r.u64()
     };
-    read().unwrap_or(0)
+    read().ok()
 }
 
 #[derive(Debug, Clone, Default)]

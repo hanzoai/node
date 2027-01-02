@@ -46,7 +46,8 @@ async fn confirm(via: &Arc<QuasarBackend>, key: &str) {
     let mut attempt = 0;
     loop {
         // A new key each time: an unknown outcome may have created the last.
-        let put = via.create(&format!("{key}.{attempt}"), b"v".to_vec(), 0);
+        let name = format!("{key}.{attempt}");
+        let put = via.create(&name, b"v".to_vec(), 0);
         if matches!(
             tokio::time::timeout(Duration::from_secs(3), put).await,
             Ok(Ok(_))
@@ -140,13 +141,17 @@ async fn a_writer_restarted_twice_while_a_member_is_far_behind() {
 
     let (stop, writes) = writer(Arc::clone(&n1));
     let n2 = group.start(2).await;
+    // n2 applies nothing until both restarts are over.
+    let apply = n2.sync_mu.lock().await;
     let mut n0 = n0;
     for round in 0..2 {
+        assert!(n2.store.current_revision() < 5_000, "n2 is not behind");
         StorageBackend::stop(&n0).await;
         drop(n0);
         n0 = group.start(0).await;
         confirm(&n1, &format!("/after-restart/{round}")).await;
     }
+    drop(apply);
     stop.store(true, Ordering::SeqCst);
     let mut keys = writes.await.unwrap();
     assert!(!keys.is_empty());
@@ -157,14 +162,17 @@ async fn a_writer_restarted_twice_while_a_member_is_far_behind() {
     }
 }
 
-/// Entries in `store` that no other member has, in a term above all of theirs,
-/// as a writer leaves them when nobody answers it.
-fn lonely_tail(store: &Arc<MvccStore>) {
-    let (term, rev, _, _) = store.meta();
+/// Claims a term on `n` and gives it entries in that term that no other member
+/// has, as a writer leaves them when nobody answers it. The caller holds
+/// `n.sync_mu`, so that nothing is cut back meanwhile.
+async fn lonely_tail(n: &Arc<QuasarBackend>) {
+    let term = n.state.read().unwrap().term + 7;
+    n.claim_term(term).await.unwrap();
+    let rev = n.store.current_revision();
     let records: Vec<_> = (1..=334)
-        .map(|i| tail(term + 7, rev + i, &format!("/lonely/{i}"), "v"))
+        .map(|i| tail(term, rev + i, &format!("/lonely/{i}"), "v"))
         .collect();
-    store.commit_records(&records).unwrap();
+    n.store.commit_records(&records).unwrap();
 }
 
 #[tokio::test]
@@ -178,19 +186,20 @@ async fn a_member_alone_with_a_tail_nobody_confirmed_cuts_it_back() {
         equal(&[&n0, &n1, &n2], &[]).await;
 
         let (stop, writes) = writer(Arc::clone(&n1));
+        let apply = n2.sync_mu.lock().await;
+        lonely_tail(&n2).await;
+        confirm(&n1, "/after").await;
+        // While it holds the tail it serves no read.
+        let read = n2.get("/lonely/1", 0, false).await;
+        assert!(matches!(read, Err(BackendError::NoLeader)), "{read:?}");
         if restarts {
             StorageBackend::stop(&n2).await;
+            drop(apply);
             drop(n2);
-            let store = MvccStore::open(group.dirs[2].path(), true).unwrap();
-            lonely_tail(&store);
-            store.close().unwrap();
-            drop(store);
             n2 = group.start(2).await;
         } else {
-            let _apply = n2.sync_mu.lock().await;
-            lonely_tail(&n2.store);
+            drop(apply);
         }
-        confirm(&n1, "/after").await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         stop.store(true, Ordering::SeqCst);
         let keys = writes.await.unwrap();
@@ -203,7 +212,8 @@ async fn a_member_alone_with_a_tail_nobody_confirmed_cuts_it_back() {
     }
 }
 
-/// `of`'s sync answers, up to `left` of them; after that the connection ends.
+/// `of`'s answers. Of sync requests it answers `left`; after that the
+/// connection ends.
 async fn cut_peer(of: Arc<QuasarBackend>, left: Arc<AtomicUsize>) -> String {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -214,8 +224,8 @@ async fn cut_peer(of: Arc<QuasarBackend>, left: Arc<AtomicUsize>) -> String {
                 let mut br = BufReader::new(s);
                 while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
                     let take = |n: usize| n.checked_sub(1);
-                    if req.msg_type != MSG_SYNC_REQ
-                        || left
+                    if req.msg_type == MSG_SYNC_REQ
+                        && left
                             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
                             .is_err()
                     {
@@ -262,4 +272,118 @@ async fn a_snapshot_cut_off_part_way_goes_on_where_it_stopped() {
     assert!(b.partial.lock().unwrap().is_none());
     StorageBackend::stop(&b).await;
     StorageBackend::stop(&of).await;
+}
+
+#[tokio::test]
+async fn a_read_is_served_only_when_a_majority_holds_the_tail() {
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let of = open_node(dirs[0].path(), "n1").await;
+    let addr = cut_peer(Arc::clone(&of), Arc::new(AtomicUsize::new(0))).await;
+    let b = open_beside(dirs[1].path(), "n2", &addr).await;
+    end_loops(&b);
+    let held = tail(1, 1, "/x", "unconfirmed");
+    b.store.commit_records(std::slice::from_ref(&held)).unwrap();
+
+    // No other member holds the entry.
+    let read = b.get("/x", 0, false).await;
+    assert!(matches!(read, Err(BackendError::NoLeader)), "{read:?}");
+
+    // A majority does.
+    of.store.commit_records(&[held]).unwrap();
+    assert!(b.get("/x", 0, false).await.unwrap().1.is_some());
+
+    // A later term wrote something else at the same revision.
+    let later = open_node(dirs[2].path(), "n1").await;
+    let fork = tail(2, 1, "/x", "confirmed");
+    later.store.commit_records(&[fork]).unwrap();
+    let mut peers = b.peers();
+    peers[1].addr = cut_peer(Arc::clone(&later), Arc::new(AtomicUsize::new(0))).await;
+    b.apply_membership_local(peers, 1);
+    let read = b.get("/x", 0, false).await;
+    assert!(matches!(read, Err(BackendError::NoLeader)), "{read:?}");
+    for n in [&b, &of, &later] {
+        StorageBackend::stop(n).await;
+    }
+}
+
+#[tokio::test]
+async fn a_read_leaves_a_snapshot_to_the_pull_that_has_no_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    // n1 no longer holds the entries this member lacks.
+    let mut ahead = beat("n1", 5);
+    ahead.compact_revision = 4;
+    b.ingest_heartbeat(ahead).await;
+    let read = b.catch_up_confirmed("127.0.0.1:1", 5, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(b.pull_mu.try_lock().is_ok(), "the read took the pull");
+    let records: Vec<_> = (1..=5)
+        .map(|i| tail(1, i, &format!("/k/{i}"), "v"))
+        .collect();
+    b.store.commit_records(&records).unwrap();
+    read.await.unwrap();
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_writer_that_sends_no_pieces_is_asked_for_a_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n2").await;
+    end_loops(&b);
+    let held: Vec<_> = (1..=3)
+        .map(|i| tail(1, i, &format!("/k/{i}"), "v"))
+        .collect();
+    b.store.commit_records(&held).unwrap();
+    let mut writer = beat("n1", 9);
+    writer.compact_revision = 8;
+    let next = || vec![tail(1, 9, "/n", "v")];
+
+    // Its heartbeat has no trailing field: it will push its snapshot.
+    b.handle_heartbeat(&encode_heartbeat(&writer)).await;
+    let r = send(&b, frame_req("n1", 1, 8, 1, next())).await;
+    // One back from the last entry held, which the repair then repeats.
+    assert!(r.need_sync && r.revision == 2, "{r:?}");
+
+    // A repair from there that disagrees at the last entry is refused.
+    let forked = vec![tail(1, 3, "/other", "v"), tail(1, 4, "/n", "v")];
+    let r = send(&b, frame_req("n1", 1, 2, 0, forked)).await;
+    assert!(!r.ok && !r.need_sync, "{r:?}");
+    assert_eq!(b.store.current_revision(), 3);
+
+    // One that sends pieces is pulled from instead.
+    b.handle_heartbeat(&encode_heartbeat_confirmed(&writer, 1)).await;
+    let r = send(&b, frame_req("n1", 1, 8, 1, next())).await;
+    assert!(!r.ok && !r.need_sync, "{r:?}");
+    StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_repair_without_the_term_it_follows_is_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_node(dir.path(), "n0").await;
+    end_loops(&b);
+    // More entries than the tail keeps behind a compaction.
+    let records: Vec<_> = (1..=8_200)
+        .map(|i| tail(1, i, &format!("/k/{i}"), "v"))
+        .collect();
+    b.store.commit_records(&records).unwrap();
+    let (compaction, ..) = b.store.prepare_compact(1, 8_200).unwrap();
+    b.store.commit_records(&[compaction]).unwrap();
+    let from = b.store.serves_from();
+    assert!(from > 1, "nothing left the tail");
+    let req = || AppendReq {
+        writer_id: "n0".into(),
+        term: 1,
+        prev_rev: 8_200,
+        ..Default::default()
+    };
+    // The entry before the oldest one held: its term is gone.
+    let repair = b.prepare_peer_repair(from - 1, req()).await.unwrap();
+    assert!(repair.snapshot.is_some());
+    let repair = b.prepare_peer_repair(from, req()).await.unwrap();
+    assert!(repair.snapshot.is_none());
+    assert_eq!(decode_append_req(&repair.append).unwrap().prev_term, 1);
+    StorageBackend::stop(&b).await;
 }
