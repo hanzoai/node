@@ -1586,6 +1586,12 @@ impl ZapTransport {
         // Prune expired or peer-closed sockets at the bottom of the LIFO pool
         // so steady-state traffic cannot pin stale FDs in CLOSE_WAIT.
         list.retain(|c| c.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(c));
+        // A new connection has a caller waiting for it: a used one makes room.
+        if list.len() >= PEER_POOL_SIZE && !pc.used {
+            if let Some(i) = list.iter().position(|c| c.used) {
+                list.remove(i);
+            }
+        }
         if list.len() < PEER_POOL_SIZE {
             list.push(pc);
         }
@@ -1917,15 +1923,13 @@ impl ZapTransport {
             }
             let earlier = fate;
             // A retry takes no connection that has carried a request before.
-            let mut pooled = self.take_pooled(addr, attempt > 0);
             let mut pc = loop {
-                if let Some(c) = pooled {
+                if let Some(c) = self.take_pooled(addr, attempt > 0) {
                     break c;
                 }
                 if let Err(err) = self.dialed(None, addr, call_start_deadline).await {
                     return Err(CallFail { fate, err });
                 }
-                pooled = self.take_pooled(addr, true);
             };
 
             let deadline = call_deadline;

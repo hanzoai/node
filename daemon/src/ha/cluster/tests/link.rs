@@ -90,6 +90,37 @@ async fn a_dial_outlives_the_caller_that_gave_up_and_is_the_only_one() {
 }
 
 #[tokio::test]
+async fn a_new_connection_is_kept_when_the_pool_is_full_of_used_ones() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((s, _)) = l.accept().await {
+            open.push(s);
+        }
+    });
+    let budget = Duration::from_secs(5);
+    let t = ZapTransport::new(budget);
+    for _ in 0..PEER_POOL_SIZE {
+        let stream = t.dial_peer_stream(&addr, budget).await.unwrap();
+        t.put_pooled(
+            &addr,
+            PooledConn {
+                stream: BufReader::new(stream),
+                write_buf: Vec::new(),
+                last_used: Instant::now(),
+                used: true,
+            },
+        );
+    }
+    t.dialed(None, &addr, tokio::time::Instant::now() + budget)
+        .await
+        .unwrap();
+    assert!(t.take_pooled(&addr, true).is_some());
+    t.close().await;
+}
+
+#[tokio::test]
 async fn failed_dials_are_spaced_out() {
     let tls = peer_tls();
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
