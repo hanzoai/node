@@ -10,7 +10,7 @@
 //! - `agents`: `{ harness, model, cwd (basename/repo only), pid, age_s }`
 //!
 //! Strictly NEVER collects prompt contents, raw argv, env vars, tokens, or secrets.
-//! Posts to `POST /v1/research/scientists/heartbeat` and ignores 404/405/501
+//! Posts to `POST /v1/science/scientists/heartbeat` and ignores 404/405/501
 //! gracefully with backoff until Cloud rolls the endpoint.
 
 use super::{now_secs, TasksWorker};
@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(super) const SCIENTIST_HEARTBEAT_PATH: &str = "/v1/research/scientists/heartbeat";
+pub(super) const SCIENTIST_HEARTBEAT_PATH: &str = "/v1/science/scientists/heartbeat";
 const DEFAULT_ENGINE_PORT: u16 = 36900;
 const MAX_REPORTED_AGENTS: usize = 64;
 const DEFAULT_HEARTBEAT_TTL_SECS: u32 = 120;
@@ -39,7 +39,7 @@ pub(super) struct LocalAgentSample {
     pub age_s: u64,
 }
 
-/// Wire payload matching Cloud `POST /v1/research/scientists/heartbeat` (`ScientistHeartbeatIn`).
+/// Wire payload matching Cloud `POST /v1/science/scientists/heartbeat` (`ScientistHeartbeatIn`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(super) struct ScientistHeartbeatIn {
     pub host: String,
@@ -625,7 +625,7 @@ pub(super) fn post_all_scientist_heartbeats(
 
 impl TasksWorker {
     /// Fires a non-blocking, zero-overlap passive scan of local scientist agents and
-    /// loaded `:36900` engine models and reports them to `/v1/research/scientists/heartbeat`.
+    /// loaded `:36900` engine models and reports them to `/v1/science/scientists/heartbeat`.
     /// Never blocks or fails the main fleet heartbeat loop.
     pub(super) fn spawn_scientist_telemetry(self: &Arc<Self>, token: String) {
         let now = now_secs();
@@ -800,7 +800,7 @@ mod tests {
         assert_eq!(seen.len(), 3);
         assert!(seen[0]
             .0
-            .starts_with("POST /v1/research/scientists/heartbeat HTTP/1.1"));
+            .starts_with("POST /v1/science/scientists/heartbeat HTTP/1.1"));
         assert!(seen[0].1.contains("\"agent_id\":\"claude-code:89925\""));
         assert!(seen[0].1.contains("\"harness\":\"claude-code\""));
         assert!(seen[1].1.contains("\"agent_id\":\"hanzod:engine\""));

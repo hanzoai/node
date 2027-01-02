@@ -321,7 +321,7 @@ async fn registration_and_status_advertise_vm_gpu_and_microvm_execution_class() 
                 .split_whitespace()
                 .nth(1)
                 .unwrap_or("");
-            let resp = if path == "/v1/network/nodes/register" {
+            let resp = if path == "/v1/mesh/cohort/register" {
                 *cap_c.lock().unwrap() = serde_json::from_str(&body).ok();
                 json!({ "ok": true }).to_string()
             } else {

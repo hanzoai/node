@@ -482,7 +482,7 @@ impl MockNetworkCloud {
                 };
 
                 let (status, resp_body) = match (method.as_str(), path.as_str()) {
-                    ("POST", "/v1/network/nodes/register") => {
+                    ("POST", "/v1/mesh/cohort/register") => {
                         regs_c.fetch_add(1, Ordering::SeqCst);
                         let v: Value = serde_json::from_str(&body_str).unwrap_or_default();
                         // Enforce flat wire contract matching Cloud CommunityNodeRegisterIn
@@ -505,13 +505,13 @@ impl MockNetworkCloud {
                             .to_string(),
                         )
                     }
-                    ("POST", "/v1/network/nodes/heartbeat") => {
+                    ("POST", "/v1/mesh/cohort/heartbeat") => {
                         hb_c.fetch_add(1, Ordering::SeqCst);
                         let v: Value = serde_json::from_str(&body_str).unwrap_or_default();
                         let count = v["heartbeats"].as_array().map(|a| a.len()).unwrap_or(0);
                         (200, json!({ "recorded": count }).to_string())
                     }
-                    ("POST", "/v1/network/tasks/lease") => {
+                    ("POST", "/v1/mesh/tasks/lease") => {
                         ls_c.fetch_add(1, Ordering::SeqCst);
                         if let Some(lease) = nl_c.lock().unwrap().take() {
                             (200, lease.to_string())
@@ -519,7 +519,7 @@ impl MockNetworkCloud {
                             (404, json!({ "error": "no matching task" }).to_string())
                         }
                     }
-                    ("POST", "/v1/network/tasks/submit") => {
+                    ("POST", "/v1/mesh/tasks/submit") => {
                         sub_c.fetch_add(1, Ordering::SeqCst);
                         let req: SubmitReceiptRequest =
                             serde_json::from_str(&body_str).expect("valid SubmitReceiptRequest");
@@ -869,7 +869,7 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
             };
 
             let resp_body = match (method.as_str(), path.as_str()) {
-                ("GET", "/v1/network/settlements") => records_payload.to_string(),
+                ("GET", "/v1/mesh/settlements") => records_payload.to_string(),
                 ("POST", "/rpc") => {
                     let v: Value = serde_json::from_str(&body_str).unwrap();
                     assert_eq!(v["jsonrpc"], "2.0");
@@ -915,7 +915,7 @@ fn settlement_client_fail_closed_validation_and_idempotent_ack_flow() {
                         other => panic!("unexpected rpc method {other}"),
                     }
                 }
-                ("POST", "/v1/admin/network/settlements/ack") => {
+                ("POST", "/v1/admin/mesh/settlements/ack") => {
                     ack_c.fetch_add(1, Ordering::SeqCst);
                     let v: Value = serde_json::from_str(&body_str).unwrap();
                     assert_eq!(v["chain_id"], HANZO_L1_MAINNET_CHAIN_ID);

@@ -66,7 +66,7 @@ impl SettlementKind {
     }
 }
 
-/// Signed settlement record returned by Cloud `GET /v1/network/settlements`.
+/// Signed settlement record returned by Cloud `GET /v1/mesh/settlements`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SettlementRecord {
     pub settlement_id: String,
@@ -699,7 +699,7 @@ impl SettlementClient {
             );
         }
         let token = self.cfg.admin_token.as_deref();
-        http_get_json(api, token, "/v1/network/settlements")
+        http_get_json(api, token, "/v1/mesh/settlements")
     }
 
     fn build_finalized_ack_body(
@@ -1256,7 +1256,7 @@ impl SettlementClient {
             http_post_json(
                 api,
                 token,
-                "/v1/admin/network/settlements/ack",
+                "/v1/admin/mesh/settlements/ack",
                 ack_body,
                 &[],
             )?;
