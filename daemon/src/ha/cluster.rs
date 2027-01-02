@@ -2283,6 +2283,9 @@ pub struct QuasarBackend {
     /// is passed over for the role.
     serving: StdMutex<HashMap<String, Serving>>,
     partial: StdMutex<Option<Partial>>,
+    /// The member whose log a read found this one forks from, and where this
+    /// log ended then (revision, last entry term).
+    forked: StdMutex<Option<(String, (i64, u64))>>,
     images: StdMutex<Vec<Image>>,
     /// The last reason this node could not become a synced writer.
     sync_error: StdMutex<String>,
@@ -2464,6 +2467,7 @@ impl QuasarBackend {
             group_max: std::sync::atomic::AtomicUsize::new(group_max),
             serving: StdMutex::new(HashMap::new()),
             partial: StdMutex::new(None),
+            forked: StdMutex::new(None),
             images: StdMutex::new(Vec::new()),
             sync_error: StdMutex::new(String::new()),
             sync_failures: AtomicU64::new(0),
@@ -4032,8 +4036,19 @@ impl QuasarBackend {
     }
 
     /// Whether catching up from `addr` takes its snapshot: part of it is here,
-    /// or it no longer holds the entry a pull starts from.
+    /// a read found this log forked from the one there, or `addr` no longer
+    /// holds the entry a pull starts from.
     fn needs_snapshot(&self, addr: &str) -> bool {
+        let (_, revision, last_term, _) = self.store.meta();
+        if self
+            .forked
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(from, at)| from == addr && *at == (revision, last_term))
+        {
+            return true;
+        }
         if self
             .partial
             .lock()
@@ -4091,7 +4106,9 @@ impl QuasarBackend {
             .await
     }
 
-    /// Reject an obsolete view at every boundary. Only the original periodic
+    /// Reject an obsolete view at every boundary. A new term ends it unless
+    /// it is the peer's own: a writer claims one after a batch that did not
+    /// commit, and its log is still the one to pull. Only the original periodic
     /// network wait may also finish early when a push has supplied this tip.
     fn check_advisory(
         &self,
@@ -4106,8 +4123,10 @@ impl QuasarBackend {
         let Some(current) = st.alive.get(&peer.id) else {
             return Err(BackendError::NoLeader);
         };
+        let peers_term =
+            st.voted_for == peer.id || st.voted_for.is_empty() && current.writer == peer.id;
         if self.membership_rev.load(Ordering::Acquire) != view.membership
-            || st.term != view.term
+            || (st.term != view.term && !peers_term)
             || self.peer_addr(&peer.id).as_deref() != Some(peer.addr.as_str())
             || current.addr != peer.addr
             || current.last_seen.elapsed() > self.cfg.lease_timeout
@@ -4125,6 +4144,7 @@ impl QuasarBackend {
             && self.bft.is_none()
             && !self.halted()
             && view.term != 0
+            && st.term == view.term
             && peer.term == view.term
             && peer.last_entry_term == view.term
             && current.term == view.term
@@ -4262,6 +4282,12 @@ impl QuasarBackend {
                 check()?;
                 if !self.tail_backed(peer_addr) {
                     return Err(commit_err);
+                }
+                // A snapshot takes longer than a read or a forward has: later
+                // ones wait, and the heartbeat's pull brings it.
+                if mode.deadline().is_some() {
+                    *self.forked.lock().unwrap() = Some((peer_addr.to_string(), decided));
+                    return Err(BackendError::NoLeader);
                 }
                 // The entries do not extend this log: ask for the peer's
                 // snapshot instead.

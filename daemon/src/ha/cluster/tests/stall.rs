@@ -226,7 +226,7 @@ async fn cut_peer(of: Arc<QuasarBackend>, left: Arc<AtomicUsize>) -> String {
                     let take = |n: usize| n.checked_sub(1);
                     if req.msg_type == MSG_SYNC_REQ
                         && left
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, take)
                             .is_err()
                     {
                         return;
@@ -325,6 +325,132 @@ async fn a_read_leaves_a_snapshot_to_the_pull_that_has_no_limit() {
     b.store.commit_records(&records).unwrap();
     read.await.unwrap();
     StorageBackend::stop(&b).await;
+}
+
+#[tokio::test]
+async fn a_read_that_finds_a_fork_leaves_the_snapshot_to_the_pull_that_has_no_limit() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let forced = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&forced);
+    // n1 wrote something else at revision 1, in a later term, and went on.
+    tokio::spawn(async move {
+        let theirs = vec![tail(2, 1, "/k", "theirs"), tail(2, 2, "/n", "v")];
+        while let Ok((s, _)) = l.accept().await {
+            let (seen, theirs) = (Arc::clone(&seen), theirs.clone());
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let mut resp = SyncResp {
+                        term: 2,
+                        current_revision: 2,
+                        ..Default::default()
+                    };
+                    if decode_sync_req(&req.payload).unwrap().force_snapshot {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        resp.is_snapshot = true;
+                        resp.snapshot = Some(snapshot_of(2, theirs.clone()));
+                    } else {
+                        resp.entries = theirs.clone();
+                    }
+                    let out = ZapFrame {
+                        msg_type: MSG_SYNC_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_sync_resp(&resp),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_beside(dir.path(), "n2", &addr).await;
+    end_loops(&b);
+    b.store.commit_records(&[tail(1, 1, "/k", "mine")]).unwrap();
+    majority_holds(&b, &addr, 2, 2).await;
+
+    let read = b.catch_up_confirmed(&addr, 2, read_mode(&b)).await;
+    assert!(matches!(read, Err(BackendError::NoLeader)), "{read:?}");
+    // The next read waits, and leaves the pull free.
+    let read = b.catch_up_confirmed(&addr, 2, read_mode(&b));
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(b.pull_mu.try_lock().is_ok(), "the read took the pull");
+    assert_eq!(forced.load(Ordering::SeqCst), 0);
+
+    b.catch_up_from(&addr, 2, false).await.unwrap();
+    read.await.unwrap();
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"theirs"[..]));
+    StorageBackend::stop(&b).await;
+}
+
+/// A writer claims a new term after each batch that did not commit, and a
+/// snapshot takes longer than that. The other member installs it all the same
+/// and then confirms a write.
+#[tokio::test]
+async fn a_snapshot_pull_outlives_the_terms_its_writer_claims() {
+    let (dw, df) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let of = open_node(dw.path(), "n1").await;
+    end_loops(&of);
+    let value = "x".repeat(600 << 10);
+    for i in 1..=6 {
+        let rec = tail(1, i, &format!("/big/{i}"), &value);
+        of.store.commit_records(&[rec]).unwrap();
+    }
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let b = open_beside(df.path(), "n2", &addr).await;
+    end_loops(&b);
+    let mut writer = beat("n1", 6);
+    writer.writer_id = "n1".into();
+    b.ingest_heartbeat(writer.clone()).await;
+
+    // A new term before each piece, heard of by an append or, as before the
+    // last piece, by a heartbeat only.
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (seen, follower, source) = (Arc::clone(&asked), Arc::clone(&b), Arc::clone(&of));
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let mut br = BufReader::new(s);
+            while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                let term = 1 + n as u64;
+                if n % 2 == 1 {
+                    assert!(append(&follower, "n1", term, vec![]).await.ok);
+                } else {
+                    writer.term = term;
+                    follower.ingest_heartbeat(writer.clone()).await;
+                }
+                let req_id = req.req_id;
+                let out = ZapFrame {
+                    req_id,
+                    ..source.handle_frame(req).await
+                };
+                if write_frame_async(br.get_mut(), &out).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let peer = b.state.read().unwrap().alive["n1"].clone();
+    let pull = AdvisoryPull {
+        guard: b.pull_mu.lock().await,
+        peer,
+        membership: 0,
+        term: 1,
+        force: true,
+    };
+    b.advisory_pull(pull, false).await;
+    // 3.6 MiB is four pieces.
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+    assert_eq!(b.store.current_revision(), 6);
+    let next = vec![tail(5, 7, "/after", "v")];
+    assert!(append(&b, "n1", 5, next).await.ok);
+    StorageBackend::stop(&b).await;
+    StorageBackend::stop(&of).await;
 }
 
 #[tokio::test]

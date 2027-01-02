@@ -665,8 +665,9 @@ A member acknowledges nothing it has not first made durable.
   snapshot received in part is kept, so a broken connection goes on where it stopped. Compaction keeps the
   last 8192 entries it drops (16 MiB at most) for replication, until a restart. A member the writer could
   only send a snapshot pulls it itself; a read or a forward never pulls a snapshot, its limit would cut it
-  off, and waits for the heartbeat's pull. A writer whose heartbeat has no trailing field is answered
-  `need_sync` as before.
+  off, and waits for the heartbeat's pull, also after it finds that the log forked. A pull goes on through
+  the terms its writer claims; another member's term ends it. A writer whose heartbeat has no trailing
+  field is answered `need_sync` as before.
 - **A read is served from a tail a majority holds.** When no answer to the read barrier is ahead, `quorum - 1`
   peers must hold the member's last entry. A member forked from a log that ends later serves no read until it
   is replaced. A repair starts one entry before the receiver's tip and carries that term, or is a snapshot.
