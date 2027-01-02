@@ -188,7 +188,7 @@ pub fn open_set(
     {
         return Err("receipt: bad pinned keys".into());
     }
-    if set.is_empty() || set.len() % CERT_ENTRY != 0 {
+    if set.is_empty() || !set.len().is_multiple_of(CERT_ENTRY) {
         return Err("receipt: signature set is not whole entries".into());
     }
     let msg = message(domain, body);

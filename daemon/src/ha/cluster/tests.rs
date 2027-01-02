@@ -13,6 +13,7 @@ use crate::ha::zap::{write_frame_async, SnapshotData};
 use crate::ha::zapdb_store::ZapdbWal;
 use std::path::Path;
 
+mod link;
 mod lost_answer;
 mod read_budget;
 use read_budget::read_mode;
@@ -278,6 +279,18 @@ fn cfg(dir: &Path, id: &str) -> QuasarConfig {
 
 async fn open_node(dir: &Path, id: &str) -> Arc<QuasarBackend> {
     QuasarBackend::open(cfg(dir, id)).await.unwrap()
+}
+
+/// n0 as the caught up writer: n1 has reported once and neither peer answers.
+async fn open_writer(dir: &Path) -> Arc<QuasarBackend> {
+    let (s1, s2) = (silent_peer().await, silent_peer().await);
+    let mut c = cfg(dir, "n0");
+    c.peers = vec![peer("n0", "127.0.0.1:1"), peer("n1", &s1), peer("n2", &s2)];
+    c.rpc_timeout = Duration::from_millis(300);
+    let b = QuasarBackend::open(c).await.unwrap();
+    b.ingest_heartbeat(hello("n1", &s1)).await;
+    b.ensure_writer_synced().await.unwrap();
+    b
 }
 
 async fn restart(b: Arc<QuasarBackend>, dir: &Path, id: &str) -> Arc<QuasarBackend> {
@@ -936,15 +949,14 @@ async fn cancelling_a_read_removes_only_its_reply_slot() {
     });
     let (mut peer, _) = listener.accept().await.unwrap();
     let (req, _) = read_frame_async(&mut peer).await.unwrap().unwrap();
-    let slot = transport.mux_slot(MuxLane::Control, &addr);
-    let mux = Arc::clone(slot.lock().await.as_ref().unwrap());
+    let mux = Arc::clone(&transport.mux_peers.lock().unwrap()[&addr]);
     assert!(mux.pending.lock().unwrap().contains_key(&req.req_id));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(mux.pending.lock().unwrap().is_empty());
     let deadline = tokio::time::Instant::now() + budget;
     let current = transport
-        .get_or_dial_mux(MuxLane::Control, &addr, deadline, false)
+        .get_or_dial_mux(MuxLane::Control, &addr, deadline)
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&mux, &current));
@@ -959,7 +971,7 @@ async fn concurrent_redials_share_one_replacement_and_preserve_inflight_replies(
     let transport = ZapTransport::new(budget);
     let deadline = tokio::time::Instant::now() + budget;
     let old = transport
-        .get_or_dial_mux(MuxLane::Control, &addr, deadline, false)
+        .get_or_dial_mux(MuxLane::Control, &addr, deadline)
         .await
         .unwrap();
     let (mut peer, _) = listener.accept().await.unwrap();
@@ -967,8 +979,8 @@ async fn concurrent_redials_share_one_replacement_and_preserve_inflight_replies(
     old.pending.lock().unwrap().insert(7, tx);
     old.retired.store(true, Ordering::Release);
     let (first, second) = tokio::join!(
-        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline, false),
-        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline, false)
+        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline),
+        transport.get_or_dial_mux(MuxLane::Control, &addr, deadline)
     );
     let first = first.unwrap();
     assert!(!Arc::ptr_eq(&first, &old));
@@ -2415,7 +2427,8 @@ async fn a_batch_that_did_not_commit_answers_no_caller_from_its_own_state() {
         });
         answers.push(rx);
     }
-    b.commit_group(slots).await;
+    let term = b.ensure_writer_synced().await.unwrap();
+    b.commit_group(slots, term).await;
     for (i, rx) in answers.into_iter().enumerate() {
         let got = rx.await.unwrap();
         assert!(
@@ -2462,7 +2475,8 @@ async fn a_batch_that_had_nothing_to_commit_still_answers_each_write_on_its_own(
         });
         answers.push(rx);
     }
-    b.commit_group(slots).await;
+    let term = b.ensure_writer_synced().await.unwrap();
+    b.commit_group(slots, term).await;
     let mut got = Vec::new();
     for rx in answers {
         got.push(rx.await.unwrap());
@@ -2957,14 +2971,14 @@ fn dsn_enforces_strict_majority_quorum_and_supports_auto_keyword() {
     assert!(rerr_off.contains(":2380") && rerr_off.contains(":9999"), "{rerr_off}");
 
     // Opt-in compat_2380 permits transitional :2380 listen & peer ports during Phase A rolling upgrade.
-    let legacy_unit_dsn = "quasar:///tmp/q?node-id=evo&listen=0.0.0.0:2380&advertise=10.0.0.57:2380&peers=dgx@10.0.0.19:2380,evo@10.0.0.57:2380,van@10.0.0.235:2380&quorum=2";
+    let legacy_unit_dsn = "quasar:///tmp/q?node-id=a&listen=0.0.0.0:2380&advertise=192.0.2.2:2380&peers=b@192.0.2.1:2380,a@192.0.2.2:2380,c@192.0.2.3:2380&quorum=2";
     assert!(parse_quasar_dsn(legacy_unit_dsn).is_err());
     let compat_parsed = parse_quasar_dsn_with_compat(legacy_unit_dsn, true)
         .expect("compat_2380=true must parse legacy :2380 DSN");
     assert_eq!(compat_parsed.listen_addr, "0.0.0.0:2380");
-    assert_eq!(compat_parsed.advertise_addr, "10.0.0.57:2380");
-    assert_eq!(compat_parsed.peer_addr("dgx").as_deref(), Some("10.0.0.19:2380"));
-    assert_eq!(compat_parsed.peer_addr("van").as_deref(), Some("10.0.0.235:2380"));
+    assert_eq!(compat_parsed.advertise_addr, "192.0.2.2:2380");
+    assert_eq!(compat_parsed.peer_addr("b").as_deref(), Some("192.0.2.1:2380"));
+    assert_eq!(compat_parsed.peer_addr("c").as_deref(), Some("192.0.2.3:2380"));
 }
 
 #[tokio::test]
@@ -3500,7 +3514,7 @@ fn peer_repair_yields_and_preserves_wire_bytes() {
 #[tokio::test]
 async fn a_grouped_lease_cas_returns_its_answer_while_the_writer_is_busy() {
     let dir = tempfile::tempdir().unwrap();
-    let b = open_node(dir.path(), "n0").await;
+    let b = open_writer(dir.path()).await;
     let held = b.write_mu.lock().await;
     for applied in [Some(true), Some(false), None] {
         let cas = b.grouped(GroupOp::Update {

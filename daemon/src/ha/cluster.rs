@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -176,6 +176,13 @@ const MAX_POOL_IDLE: Duration = Duration::from_secs(300);
 // `MuxPeerConn` per peer (`MuxLane::Write`) so write bursts never thrash the
 // socket pool or head-of-line block heartbeats.
 const PEER_POOL_SIZE: usize = 4;
+/// A dial runs on its own task with the rpc timeout, and no less than this,
+/// however long its callers wait.
+const DIAL_TIMEOUT_MIN: Duration = Duration::from_secs(2);
+/// The wait before dialing again after a failed dial, doubled for each further
+/// failure up to `DIAL_WAIT_MAX`.
+const DIAL_WAIT: Duration = Duration::from_millis(50);
+const DIAL_WAIT_MAX: Duration = Duration::from_secs(1);
 const POOL_EVICT_INTERVAL: Duration = Duration::from_secs(5);
 // Idle pooling does not constrain concurrent RPCs. A slow minority must not
 // accumulate a socket (and a Pure-PQ handshake) per read that already won
@@ -744,6 +751,8 @@ struct PooledConn {
     stream: BufReader<PeerStream>,
     write_buf: Vec<u8>,
     last_used: Instant,
+    /// Whether a request has gone over it since it was dialed.
+    used: bool,
 }
 
 struct MuxPeerConn {
@@ -930,6 +939,23 @@ struct Answer {
 /// means it is still open. Writing a request into a dead connection is the one
 /// way a call can be lost without the caller learning whether it was received.
 fn pooled_conn_is_live(pc: &PooledConn) -> bool {
+    if !pc.used {
+        let tcp = pc.stream.get_ref().tcp_ref();
+        // A close behind unread handshake bytes shows only in the readiness.
+        let ready = futures_util::FutureExt::now_or_never(tcp.ready(Interest::READABLE));
+        if ready.is_some_and(|r| r.map_or(true, |r| r.is_read_closed())) {
+            return false;
+        }
+        // Bytes of the handshake may still wait here: look, do not take.
+        let mut byte = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut byte);
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        return match tcp.poll_peek(&mut cx, &mut buf) {
+            Poll::Pending => true,
+            Poll::Ready(Ok(n)) => n > 0,
+            Poll::Ready(Err(_)) => false,
+        };
+    }
     if !pc.stream.buffer().is_empty() {
         return false;
     }
@@ -940,9 +966,21 @@ fn pooled_conn_is_live(pc: &PooledConn) -> bool {
     )
 }
 
-type MuxPeerSlot = Arc<AsyncMutex<Option<Arc<MuxPeerConn>>>>;
+/// How a dial ended, for every caller that waited for it.
+type Dialed = Result<(), (io::ErrorKind, String)>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The dials to one peer for one kind of connection: a multiplexed lane, or
+/// the pool (`None`).
+#[derive(Default)]
+struct Dial {
+    /// The dial under way.
+    running: Option<watch::Receiver<Option<Dialed>>>,
+    failures: u32,
+    /// The next dial starts no sooner than this.
+    next: Option<tokio::time::Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MuxLane {
     /// Memory-answered control/read RPCs (`MSG_HEARTBEAT_REQ`, `MSG_READ_INDEX_REQ`).
     Control,
@@ -965,8 +1003,10 @@ fn mux_lane_for(msg_type: u8) -> Option<MuxLane> {
 struct ZapTransport {
     rpc_timeout: Duration,
     pools: StdMutex<HashMap<String, Vec<PooledConn>>>,
-    mux_peers: StdMutex<HashMap<String, MuxPeerSlot>>,
-    write_mux_peers: StdMutex<HashMap<String, MuxPeerSlot>>,
+    mux_peers: StdMutex<HashMap<String, Arc<MuxPeerConn>>>,
+    write_mux_peers: StdMutex<HashMap<String, Arc<MuxPeerConn>>>,
+    dials: StdMutex<HashMap<(Option<MuxLane>, String), Dial>>,
+    dialing: StdMutex<JoinSet<()>>,
     req_seq: AtomicU32,
     closed: AtomicBool,
     bound_addr: StdMutex<Option<SocketAddr>>,
@@ -1079,6 +1119,8 @@ impl ZapTransport {
             pools: StdMutex::new(HashMap::new()),
             mux_peers: StdMutex::new(HashMap::new()),
             write_mux_peers: StdMutex::new(HashMap::new()),
+            dials: StdMutex::new(HashMap::new()),
+            dialing: StdMutex::new(JoinSet::new()),
             req_seq: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             bound_addr: StdMutex::new(None),
@@ -1366,71 +1408,173 @@ impl ZapTransport {
         }
     }
 
-    fn mux_slot(&self, lane: MuxLane, addr: &str) -> MuxPeerSlot {
-        let map_lock = match lane {
+    fn mux_map(&self, lane: MuxLane) -> &StdMutex<HashMap<String, Arc<MuxPeerConn>>> {
+        match lane {
             MuxLane::Control => &self.mux_peers,
             MuxLane::Write => &self.write_mux_peers,
-        };
-        let mut map = map_lock.lock().unwrap();
-        Arc::clone(
-            map.entry(addr.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None))),
-        )
+        }
+    }
+
+    fn live_mux(&self, lane: MuxLane, addr: &str) -> Option<Arc<MuxPeerConn>> {
+        self.mux_map(lane)
+            .lock()
+            .unwrap()
+            .get(addr)
+            .filter(|c| c.is_live() && !c.retired.load(Ordering::Acquire))
+            .cloned()
     }
 
     async fn get_or_dial_mux(
-        &self,
+        self: &Arc<Self>,
         lane: MuxLane,
         addr: &str,
         deadline: tokio::time::Instant,
-        force_fresh: bool,
     ) -> io::Result<Arc<MuxPeerConn>> {
-        let slot = self.mux_slot(lane, addr);
-        let timeout_err = || {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("quasar dial lock {addr} timed out"),
-            )
-        };
-        let mut guard = tokio::time::timeout_at(deadline, slot.lock())
-            .await
-            .map_err(|_| timeout_err())?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(timeout_err());
+        if let Some(conn) = self.live_mux(lane, addr) {
+            return Ok(conn);
         }
-        if !force_fresh {
-            if let Some(existing) = guard.as_ref() {
-                if existing.is_live() && !existing.retired.load(Ordering::Acquire) {
-                    return Ok(Arc::clone(existing));
-                }
-            }
-        }
-        if let Some(old) = guard.take() {
-            if force_fresh || !old.is_live() {
-                old.mark_dead();
-            }
-        }
-        let peer_stream = self.dial_peer_stream(addr, remaining).await?;
-        let conn = MuxPeerConn::from_stream(peer_stream);
-        *guard = Some(Arc::clone(&conn));
-        Ok(conn)
+        self.dialed(Some(lane), addr, deadline).await?;
+        self.mux_map(lane)
+            .lock()
+            .unwrap()
+            .get(addr)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "quasar transport closed"))
     }
 
-    fn take_pooled(&self, addr: &str) -> Option<PooledConn> {
-        let mut pools = self.pools.lock().unwrap();
-        let mut found = None;
-        let mut remove_entry = false;
-        if let Some(list) = pools.get_mut(addr) {
-            while let Some(pc) = list.pop() {
-                if pc.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(&pc) {
-                    found = Some(pc);
-                    break;
+    /// Waits until `deadline` for the dial to `addr` of this kind, starting one
+    /// if none is under way. A caller that gives up leaves the dial running.
+    async fn dialed(
+        self: &Arc<Self>,
+        lane: Option<MuxLane>,
+        addr: &str,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
+        let mut outcome = self.start_dial(lane, addr);
+        let done = tokio::time::timeout_at(deadline, async {
+            outcome.wait_for(Option::is_some).await.map(|o| o.clone())
+        })
+        .await;
+        match done {
+            Ok(Ok(Some(Err((kind, why))))) => Err(io::Error::new(kind, why)),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "quasar transport closed",
+            )),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("quasar dial {addr} timed out"),
+            )),
+        }
+    }
+
+    fn start_dial(
+        self: &Arc<Self>,
+        lane: Option<MuxLane>,
+        addr: &str,
+    ) -> watch::Receiver<Option<Dialed>> {
+        let key = (lane, addr.to_string());
+        let mut dials = self.dials.lock().unwrap();
+        // A dial can have ended since the caller looked for a connection.
+        if lane.is_some_and(|l| self.live_mux(l, addr).is_some()) {
+            return watch::channel(Some(Ok(()))).1;
+        }
+        let dial = dials.entry(key.clone()).or_default();
+        if let Some(running) = &dial.running {
+            if running.has_changed().is_ok() {
+                return running.clone();
+            }
+        }
+        let (tx, rx) = watch::channel(None);
+        dial.running = Some(rx.clone());
+        let next = dial.next;
+        let mut dialing = self.dialing.lock().unwrap();
+        if !self.closed.load(Ordering::Acquire) {
+            while dialing.try_join_next().is_some() {}
+            dialing.spawn(Arc::clone(self).run_dial(key, next, tx));
+        }
+        rx
+    }
+
+    async fn run_dial(
+        self: Arc<Self>,
+        key: (Option<MuxLane>, String),
+        next: Option<tokio::time::Instant>,
+        tx: watch::Sender<Option<Dialed>>,
+    ) {
+        if let Some(at) = next {
+            tokio::time::sleep_until(at).await;
+        }
+        let timeout = self.rpc_timeout.max(DIAL_TIMEOUT_MIN);
+        let made = self.dial_peer_stream(&key.1, timeout).await;
+        let outcome = {
+            let mut dials = self.dials.lock().unwrap();
+            let dial = dials.entry(key.clone()).or_default();
+            dial.running = None;
+            match made {
+                Ok(stream) => {
+                    dial.failures = 0;
+                    dial.next = None;
+                    self.keep(key.0, &key.1, stream);
+                    Ok(())
+                }
+                Err(e) => {
+                    let wait = DIAL_WAIT
+                        .saturating_mul(1 << dial.failures.min(5))
+                        .min(DIAL_WAIT_MAX);
+                    dial.failures = dial.failures.saturating_add(1);
+                    dial.next = Some(tokio::time::Instant::now() + wait);
+                    Err((e.kind(), e.to_string()))
                 }
             }
-            remove_entry = list.is_empty();
+        };
+        let _ = tx.send(Some(outcome));
+    }
+
+    /// Puts a new connection where callers of its kind look for one.
+    fn keep(&self, lane: Option<MuxLane>, addr: &str, stream: PeerStream) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
         }
-        if remove_entry {
+        match lane {
+            Some(lane) => {
+                let conn = MuxPeerConn::from_stream(stream);
+                self.mux_map(lane)
+                    .lock()
+                    .unwrap()
+                    .insert(addr.to_string(), conn);
+            }
+            None => self.put_pooled(
+                addr,
+                PooledConn {
+                    stream: BufReader::with_capacity(16 * 1024, stream),
+                    write_buf: Vec::new(),
+                    last_used: Instant::now(),
+                    used: false,
+                },
+            ),
+        }
+    }
+
+    /// `unused` takes only a connection no request has gone over.
+    fn take_pooled(&self, addr: &str, unused: bool) -> Option<PooledConn> {
+        let mut pools = self.pools.lock().unwrap();
+        let list = pools.get_mut(addr)?;
+        list.retain(|c| {
+            // The server closes a connection that stays silent.
+            let idle = if c.used {
+                MAX_POOL_IDLE
+            } else {
+                SERVER_IDLE_TIMEOUT / 2
+            };
+            c.last_used.elapsed() <= idle && pooled_conn_is_live(c)
+        });
+        let found = list
+            .iter()
+            .rposition(|c| !unused || !c.used)
+            .map(|i| list.remove(i));
+        if list.is_empty() {
             pools.remove(addr);
         }
         found
@@ -1448,6 +1592,12 @@ impl ZapTransport {
         // Prune expired or peer-closed sockets at the bottom of the LIFO pool
         // so steady-state traffic cannot pin stale FDs in CLOSE_WAIT.
         list.retain(|c| c.last_used.elapsed() <= MAX_POOL_IDLE && pooled_conn_is_live(c));
+        // A new connection has a caller waiting for it: a used one makes room.
+        if list.len() >= PEER_POOL_SIZE && !pc.used {
+            if let Some(i) = list.iter().position(|c| c.used) {
+                list.remove(i);
+            }
+        }
         if list.len() < PEER_POOL_SIZE {
             list.push(pc);
         }
@@ -1526,20 +1676,11 @@ impl ZapTransport {
         }
     }
 
-    async fn dial(&self, addr: &str, timeout: Duration) -> io::Result<PooledConn> {
-        let peer_stream = self.dial_peer_stream(addr, timeout).await?;
-        Ok(PooledConn {
-            stream: BufReader::with_capacity(16 * 1024, peer_stream),
-            write_buf: Vec::new(),
-            last_used: Instant::now(),
-        })
-    }
-
     /// Request/response exchange that may be repeated: heartbeats, appends,
     /// syncs and read barriers are all idempotent. A failed exchange is tried
     /// once more on a fresh connection.
     async fn call(
-        &self,
+        self: &Arc<Self>,
         addr: &str,
         msg_type: u8,
         payload: Vec<u8>,
@@ -1562,7 +1703,7 @@ impl ZapTransport {
     /// One attempt, never repeated: for requests that are not idempotent. The
     /// failure says whether the request may have reached the peer.
     async fn call_once(
-        &self,
+        self: &Arc<Self>,
         addr: &str,
         msg_type: u8,
         payload: Vec<u8>,
@@ -1582,7 +1723,7 @@ impl ZapTransport {
     }
 
     async fn exchange(
-        &self,
+        self: &Arc<Self>,
         addr: &str,
         msg_type: u8,
         payload: Vec<u8>,
@@ -1595,7 +1736,7 @@ impl ZapTransport {
 
     #[allow(clippy::too_many_arguments)]
     async fn exchange_inner(
-        &self,
+        self: &Arc<Self>,
         addr: &str,
         msg_type: u8,
         payload: Vec<u8>,
@@ -1652,10 +1793,7 @@ impl ZapTransport {
                 };
                 let start_deadline = deadline;
 
-                let mux = match self
-                    .get_or_dial_mux(lane, addr, deadline, attempt > 0)
-                    .await
-                {
+                let mux = match self.get_or_dial_mux(lane, addr, deadline).await {
                     Ok(c) => c,
                     Err(err) => return Err(CallFail { fate, err }),
                 };
@@ -1683,15 +1821,13 @@ impl ZapTransport {
                 match write_res {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        mux.mark_dead();
+                        // A write cut short has already ended the connection.
+                        // One that was only retired still owes other replies.
                         // If the cached connection died before our write completed and
                         // we haven't redialed yet, redial once even for `attempts == 1`
                         // (`Fate` is still `NotSent`).
                         if fate == Fate::NotSent && attempt + 1 == attempts {
-                            if let Ok(fresh) = self
-                                .get_or_dial_mux(lane, addr, deadline, true)
-                                .await
-                            {
+                            if let Ok(fresh) = self.get_or_dial_mux(lane, addr, deadline).await {
                                 let (tx2, rx2) = oneshot::channel();
                                 fresh.pending.lock().unwrap().insert(req_id, tx2);
                                 let _pending2 = PendingReply(&fresh, req_id);
@@ -1729,7 +1865,6 @@ impl ZapTransport {
                                     }
                                     break;
                                 }
-                                fresh.mark_dead();
                             }
                         }
                         last_err = Some(e);
@@ -1793,17 +1928,14 @@ impl ZapTransport {
                 break;
             }
             let earlier = fate;
-            let pooled = if attempt == 0 {
-                self.take_pooled(addr)
-            } else {
-                None
-            };
-            let mut pc = match pooled {
-                Some(c) => c,
-                None => match self.dial(addr, remaining_start).await {
-                    Ok(c) => c,
-                    Err(err) => return Err(CallFail { fate, err }),
-                },
+            // A retry takes no connection that has carried a request before.
+            let mut pc = loop {
+                if let Some(c) = self.take_pooled(addr, attempt > 0) {
+                    break c;
+                }
+                if let Err(err) = self.dialed(None, addr, call_start_deadline).await {
+                    return Err(CallFail { fate, err });
+                }
             };
 
             let deadline = call_deadline;
@@ -1844,6 +1976,7 @@ impl ZapTransport {
                         ));
                         continue;
                     }
+                    pc.used = true;
                     self.put_pooled(addr, pc);
                     return Ok(Answer {
                         frame: resp,
@@ -1881,23 +2014,11 @@ impl ZapTransport {
         }
         let mut inbound = std::mem::take(&mut *self.inbound.lock().unwrap());
         inbound.shutdown().await;
+        let mut dialing = std::mem::take(&mut *self.dialing.lock().unwrap());
+        dialing.shutdown().await;
         self.pools.lock().unwrap().clear();
-        let mut slots: Vec<MuxPeerSlot> = self
-            .mux_peers
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, s)| s)
-            .collect();
-        slots.extend(
-            self.write_mux_peers
-                .lock()
-                .unwrap()
-                .drain()
-                .map(|(_, s)| s),
-        );
-        for slot in slots {
-            if let Some(conn) = slot.lock().await.take() {
+        for lane in [MuxLane::Control, MuxLane::Write] {
+            for (_, conn) in self.mux_map(lane).lock().unwrap().drain() {
                 conn.mark_dead();
             }
         }
@@ -2046,6 +2167,9 @@ struct ClusterState {
     peer_probing: HashSet<String>,
     current_writer: String,
     writer_synced_term: u64,
+    /// Writes of this node that failed to replicate. A catch-up that one of
+    /// them overlaps does not count.
+    failed_writes: u64,
 }
 
 pub fn parse_peer_addr_overrides(raw: &str) -> HashMap<String, String> {
@@ -2088,6 +2212,8 @@ pub struct QuasarBackend {
     transport: Arc<ZapTransport>,
     state: StdRwLock<ClusterState>,
     write_mu: AsyncMutex<()>,
+    /// One writer catch-up at a time. Taken before `write_mu`, never after.
+    catch_up_mu: AsyncMutex<()>,
     /// Revisions this node has proposed and not yet committed locally.
     inflight: watch::Sender<Option<(i64, i64)>>,
     /// Writes waiting for the next group commit.
@@ -2266,8 +2392,10 @@ impl QuasarBackend {
                 peer_probing: HashSet::new(),
                 current_writer: String::new(),
                 writer_synced_term: 0,
+                failed_writes: 0,
             }),
             write_mu: AsyncMutex::new(()),
+            catch_up_mu: AsyncMutex::new(()),
             inflight: watch::Sender::new(None),
             group: StdMutex::new(Vec::new()),
             group_seq: AtomicU64::new(0),
@@ -4133,20 +4261,52 @@ impl QuasarBackend {
             .map_err(|e| BackendError::Internal(format!("quasar decode sync resp: {e}")))
     }
 
+    /// The term this node writes under, while it is the caught up writer.
+    fn synced_term(&self) -> Option<u64> {
+        let membership = self.membership_rev.load(Ordering::Acquire);
+        if self.bft.is_none() && !self.selected_writer(membership) {
+            return None;
+        }
+        let st = self.state.read().unwrap();
+        (st.writer_synced_term != 0
+            && st.writer_synced_term == st.term
+            && (self.bft.is_some() || st.voted_for == self.cfg.node_id))
+            .then_some(st.term)
+    }
+
     async fn ensure_writer_synced(self: &Arc<Self>) -> Result<u64, BackendError> {
+        if let Some(term) = self.synced_term() {
+            return Ok(term);
+        }
+        let _one = self.catch_up_mu.lock().await;
+        self.catch_up_writer().await
+    }
+
+    /// The write lock, held by the caught up writer. The catch-up runs before
+    /// the lock is taken; term and synced state are checked again under it.
+    async fn lock_writer(
+        self: &Arc<Self>,
+    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, u64), BackendError> {
+        for _ in 0..3 {
+            let term = self.ensure_writer_synced().await?;
+            let guard = self.write_mu.lock().await;
+            if self.synced_term() == Some(term) {
+                return Ok((guard, term));
+            }
+        }
+        Err(BackendError::NoLeader)
+    }
+
+    /// The caller holds `catch_up_mu`.
+    async fn catch_up_writer(self: &Arc<Self>) -> Result<u64, BackendError> {
         let membership = self.membership_rev.load(Ordering::Acquire);
         if self.bft.is_none() && !self.selected_writer(membership) {
             return Err(BackendError::NoLeader);
         }
-        {
-            let st = self.state.read().unwrap();
-            if st.writer_synced_term != 0
-                && st.writer_synced_term == st.term
-                && (self.bft.is_some() || st.voted_for == self.cfg.node_id)
-            {
-                return Ok(st.term);
-            }
+        if let Some(term) = self.synced_term() {
+            return Ok(term);
         }
+        let failed_writes = self.state.read().unwrap().failed_writes;
 
         self.probe_round(true, None).await;
         if self.bft.is_none() && !self.selected_writer(membership) {
@@ -4201,6 +4361,10 @@ impl QuasarBackend {
         }
 
         if let Some((bp, force_snap)) = best_peer {
+            // A batch still being written is not pulled back from a replica.
+            if self.writing(bp.revision) {
+                self.own_write(bp.revision).await;
+            }
             if let Err(e) = self.sync_writer_tail(&bp, force_snap).await {
                 self.note_sync(Some(format!(
                     "cannot become writer: catch-up from {} (revision {}, local {}) failed: {e}",
@@ -4215,6 +4379,8 @@ impl QuasarBackend {
         // cache the old round's result for a different view.
         // A term claim is local. After a replication failure the writer also
         // needs a confirmed batch before it can advertise readiness again.
+        // A batch in flight ends before the claim: a newer term would fail it.
+        let _writes = self.write_mu.lock().await;
         let new_term = self
             .claim_selected_term(self.next_term(max_term), membership)
             .await
@@ -4229,6 +4395,7 @@ impl QuasarBackend {
             if st.term != new_term
                 || st.voted_for != self.cfg.node_id
                 || membership != self.membership_rev.load(Ordering::Acquire)
+                || failed_writes != st.failed_writes
             {
                 return Err(BackendError::NoLeader);
             }
@@ -4244,9 +4411,9 @@ impl QuasarBackend {
         if self.bft.is_some() {
             return self.catch_up_from(&peer.addr, peer.revision, force).await;
         }
-        // A writer holds write_mu. Only bound admission, never cancel a
-        // started pull or durable apply. On contention a new round must
-        // re-evaluate the tail and quorum before any record is prepared.
+        // Only bound admission, never cancel a started pull or durable apply.
+        // On contention a new round must re-evaluate the tail and quorum before
+        // any record is prepared.
         let budget = self.cfg.rpc_timeout.min(Duration::from_secs(2));
         let guard = tokio::time::timeout(budget, self.pull_mu.lock())
             .await
@@ -4392,9 +4559,13 @@ impl QuasarBackend {
         records: Vec<WalRecord>,
     ) -> Result<(), BackendError> {
         if let Some(ref bft) = self.bft {
-            return self
+            let written = self
                 .replicate_and_certify_bft(bft, term, prev_rev, prev_term, records)
                 .await;
+            if written.is_err() {
+                self.state.write().unwrap().failed_writes += 1;
+            }
+            return written;
         }
         // Claim the revisions before any replica can acknowledge them. Until
         // this node has committed them locally, an append from another writer
@@ -4422,7 +4593,11 @@ impl QuasarBackend {
             // claims a new term and catches up first, so a revision is never
             // written again under a term that may already hold a different
             // entry for it.
-            self.state.write().unwrap().writer_synced_term = 0;
+            {
+                let mut st = self.state.write().unwrap();
+                st.writer_synced_term = 0;
+                st.failed_writes += 1;
+            }
             self.note_sync(Some("writer could not confirm a replicated commit".into()));
         } else {
             self.note_sync(None);
@@ -5173,25 +5348,50 @@ impl QuasarBackend {
         };
         // Another batch can take this operation while we wait. Its reply is
         // final; waiting for unrelated writes to release the mutex can time
-        // out an already committed lease renewal. Keep the guard for callers
-        // cancelled before their operation is taken.
-        let _wg = tokio::select! {
-            biased;
-            answer = &mut rx => return answer.unwrap_or_else(|_| {
-                Err(BackendError::OutcomeUnknown("group commit abandoned".into()))
-            }),
-            guard = self.write_mu.lock() => guard,
+        // out an already committed lease renewal. `queued` takes the operation
+        // back if the caller is cancelled before it is taken.
+        let abandoned = || {
+            Err(BackendError::OutcomeUnknown(
+                "group commit abandoned".into(),
+            ))
         };
         loop {
+            // Catch up before taking the write lock. Once started it is not
+            // cut short by this write's answer.
+            let turn = tokio::select! {
+                biased;
+                answer = &mut rx => return answer.unwrap_or_else(|_| abandoned()),
+                turn = self.catch_up_mu.lock() => turn,
+            };
+            let term = match self.catch_up_writer().await {
+                Ok(term) => term,
+                Err(e) => {
+                    // Nothing is written, so no write lock is needed. Every
+                    // write queued now fails with this catch-up; one another
+                    // batch holds is answered by that batch.
+                    let failed = std::mem::take(&mut *self.group.lock().unwrap());
+                    for slot in failed {
+                        let _ = slot.tx.send(Err(e.clone()));
+                    }
+                    drop(turn);
+                    return rx.await.unwrap_or_else(|_| abandoned());
+                }
+            };
+            drop(turn);
+            let _wg = tokio::select! {
+                biased;
+                answer = &mut rx => return answer.unwrap_or_else(|_| abandoned()),
+                guard = self.write_mu.lock() => guard,
+            };
             match rx.try_recv() {
                 Ok(done) => return done,
                 // The batch that took this write was abandoned part-way.
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    return Err(BackendError::OutcomeUnknown(
-                        "group commit abandoned".into(),
-                    ))
-                }
+                Err(oneshot::error::TryRecvError::Closed) => return abandoned(),
                 Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            // The term or the writer moved between the catch-up and the lock.
+            if self.synced_term() != Some(term) {
+                continue;
             }
             let batch = {
                 let mut q = self.group.lock().unwrap();
@@ -5204,7 +5404,7 @@ impl QuasarBackend {
                 drop(queued);
                 return Err(BackendError::NoLeader);
             }
-            self.commit_group(batch).await;
+            self.commit_group(batch, term).await;
         }
     }
 
@@ -5213,7 +5413,8 @@ impl QuasarBackend {
         self.group_max.store(n, Ordering::Relaxed);
     }
 
-    async fn commit_group(self: &Arc<Self>, batch: Vec<GroupSlot>) {
+    /// The caller holds `write_mu` as the writer synced under `term`.
+    async fn commit_group(self: &Arc<Self>, batch: Vec<GroupSlot>, term: u64) {
         if batch.is_empty() {
             return;
         }
@@ -5221,10 +5422,6 @@ impl QuasarBackend {
             for slot in batch {
                 let _ = slot.tx.send(Err(e.clone()));
             }
-        };
-        let term = match self.ensure_writer_synced().await {
-            Ok(t) => t,
-            Err(e) => return fail_all(batch, e),
         };
         let ops: Vec<GroupOp> = batch.iter().map(|s| s.op.clone()).collect();
         let (records, prev_rev, prev_term, results) = self.store.prepare_group(term, &ops);
@@ -5563,11 +5760,9 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
+            let (_wg, term) = match self.lock_writer().await {
+                Ok(locked) => locked,
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }
@@ -5656,11 +5851,9 @@ impl QuasarBackend {
                 }
             }
 
-            let _wg = self.write_mu.lock().await;
-            let term = match self.ensure_writer_synced().await {
-                Ok(t) => t,
+            let (_wg, term) = match self.lock_writer().await {
+                Ok(locked) => locked,
                 Err(BackendError::NoLeader) if allow_forward => {
-                    drop(_wg);
                     self.wait_retry().await?;
                     continue;
                 }

@@ -500,9 +500,10 @@ async fn reset_child_scheduling_priority_avoids_elevated_inheritance() {
             !child_ionice.starts_with("realtime"),
             "child must never inherit realtime ioprio: {child_ionice}"
         );
-        if own_class == 3 {
+        // A detached child always takes the default disk priority.
+        if !detached && own_class == 3 {
             assert_eq!(child_ionice, "idle");
-        } else if own_class == 2 && own_level >= 4 {
+        } else if !detached && own_class == 2 && own_level >= 4 {
             assert_eq!(child_ionice, format!("best-effort: prio {own_level}"));
         } else {
             assert_eq!(child_ionice, "best-effort: prio 4");
