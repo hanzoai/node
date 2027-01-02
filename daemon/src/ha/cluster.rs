@@ -74,6 +74,10 @@ pub const HA_CLUSTER_MEMBERS_KEY: &str = "/hanzo/ha/cluster/members";
 const GROUP_MAX: usize = 256;
 /// Transfer budget for large monolithic Quasar snapshot / compacted sync frames (~150-200 MB over ZT links).
 const SNAPSHOT_TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long no other snapshot is sent to a member that did not take one:
+/// doubled with every further failure, up to the second value.
+const SNAPSHOT_PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 /// A forwarded write has its answer already. Bound only the local catch-up.
 const CATCH_UP_MAX_WAIT: Duration = Duration::from_secs(10);
 
@@ -2184,6 +2188,9 @@ struct ClusterState {
     peer_probing: HashSet<String>,
     current_writer: String,
     writer_synced_term: u64,
+    /// Writes of this node that failed to replicate. A catch-up that one of
+    /// them overlaps does not count.
+    failed_writes: u64,
 }
 
 pub fn parse_peer_addr_overrides(raw: &str) -> HashMap<String, String> {
@@ -2255,6 +2262,9 @@ pub struct QuasarBackend {
     pull_mu: AsyncMutex<()>,
     probe_mu: AsyncMutex<()>,
     peer_limits: StdRwLock<HashMap<String, PeerLimits>>,
+    /// Members that did not take a snapshot: until when none is sent, and how
+    /// long that pause is.
+    snapshot_pause: StdMutex<HashMap<String, (Instant, Duration)>>,
     forward_slots: Semaphore,
     closed: AtomicBool,
     /// Set when this member's own storage failed. A halted member sends no
@@ -2406,6 +2416,7 @@ impl QuasarBackend {
                 peer_probing: HashSet::new(),
                 current_writer: String::new(),
                 writer_synced_term: 0,
+                failed_writes: 0,
             }),
             write_mu: AsyncMutex::new(()),
             catch_up_mu: AsyncMutex::new(()),
@@ -2422,6 +2433,7 @@ impl QuasarBackend {
             pull_mu: AsyncMutex::new(()),
             probe_mu: AsyncMutex::new(()),
             peer_limits: StdRwLock::new(peer_limits),
+            snapshot_pause: StdMutex::new(HashMap::new()),
             forward_slots: Semaphore::new(MAX_FORWARD_WRITES),
             closed: AtomicBool::new(false),
             halted: AtomicBool::new(false),
@@ -3087,22 +3099,75 @@ impl QuasarBackend {
             >= self.quorum()
     }
 
-    /// True when a majority of members, not counting this one, last reported
-    /// a tail at or after `rev` that `snap` holds. Only then does no majority
-    /// hold what this member has at `rev` instead.
-    fn snapshot_backed(&self, snap: &SnapshotData, rev: i64) -> bool {
+    /// True when a majority of members, not counting this one, hold what
+    /// `snap` holds: each is in `past`, or last reported a tail at or after
+    /// `rev` that `snap` holds. Only then does no majority hold what this
+    /// member has at `rev` instead.
+    fn snapshot_backed(&self, snap: &SnapshotData, rev: i64, past: &HashSet<String>) -> bool {
         let quorum = self.quorum();
         let st = self.state.read().unwrap();
         st.alive
             .values()
             .filter(|q| {
                 q.id != self.cfg.node_id
-                    && q.revision >= rev
-                    && q.last_seen.elapsed() <= self.cfg.lease_timeout
-                    && holds(snap, q.revision, q.last_entry_term)
+                    && (past.contains(&q.id)
+                        || (q.revision >= rev
+                            && q.last_seen.elapsed() <= self.cfg.lease_timeout
+                            && holds(snap, q.revision, q.last_entry_term)))
             })
             .count()
             >= quorum
+    }
+
+    /// The members that report a later revision than `snap`'s and answer that
+    /// they hold its last entry. The report alone does not show that: a member
+    /// of a version that appends without checking the previous term can end in
+    /// the snapshot's term above another entry. A member that has compacted the
+    /// entry away is not asked.
+    async fn holders_past(&self, snap: &SnapshotData) -> HashSet<String> {
+        let (rev, term) = (snap.current_revision, snap.last_entry_term);
+        let ahead: Vec<PeerInfo> = {
+            let remotes = self.remote_peers();
+            let st = self.state.read().unwrap();
+            remotes
+                .into_iter()
+                .filter(|p| {
+                    st.alive.get(&p.id).is_some_and(|q| {
+                        q.revision > rev
+                            && q.compact_revision < rev
+                            && q.last_seen.elapsed() <= self.cfg.lease_timeout
+                    })
+                })
+                .collect()
+        };
+        // From one revision back: the entry at `rev` comes first.
+        let ask = encode_sync_req(&SyncReq {
+            from_rev: rev - 1,
+            force_snapshot: false,
+        });
+        let timeout = self.cfg.rpc_timeout.min(Duration::from_secs(2));
+        let mut asked = JoinSet::new();
+        for peer in ahead {
+            let (transport, ask) = (Arc::clone(&self.transport), ask.clone());
+            asked.spawn(async move {
+                let answer = transport.call(&peer.addr, MSG_SYNC_REQ, ask, timeout).await;
+                (peer.id, answer)
+            });
+        }
+        let mut holders = HashSet::new();
+        while let Some(done) = asked.join_next().await {
+            let Ok((id, Ok(frame))) = done else { continue };
+            if frame.msg_type == MSG_SYNC_RESP
+                && decode_sync_resp(&frame.payload).is_ok_and(|resp| {
+                    resp.entries
+                        .iter()
+                        .any(|r| r.revision == rev && r.term == term)
+                })
+            {
+                holders.insert(id);
+            }
+        }
+        holders
     }
 
     /// The writer this member follows: the first electable member, except that
@@ -4343,6 +4408,7 @@ impl QuasarBackend {
         if let Some(term) = self.synced_term() {
             return Ok(term);
         }
+        let failed_writes = self.state.read().unwrap().failed_writes;
 
         self.probe_round(true, None).await;
         if self.bft.is_none() && !self.selected_writer(membership) {
@@ -4429,6 +4495,7 @@ impl QuasarBackend {
             if st.term != new_term
                 || st.voted_for != self.cfg.node_id
                 || membership != self.membership_rev.load(Ordering::Acquire)
+                || failed_writes != st.failed_writes
             {
                 return Err(BackendError::NoLeader);
             }
@@ -4592,9 +4659,13 @@ impl QuasarBackend {
         records: Vec<WalRecord>,
     ) -> Result<(), BackendError> {
         if let Some(ref bft) = self.bft {
-            return self
+            let written = self
                 .replicate_and_certify_bft(bft, term, prev_rev, prev_term, records)
                 .await;
+            if written.is_err() {
+                self.state.write().unwrap().failed_writes += 1;
+            }
+            return written;
         }
         // Claim the revisions before any replica can acknowledge them. Until
         // this node has committed them locally, an append from another writer
@@ -4622,7 +4693,11 @@ impl QuasarBackend {
             // claims a new term and catches up first, so a revision is never
             // written again under a term that may already hold a different
             // entry for it.
-            self.state.write().unwrap().writer_synced_term = 0;
+            {
+                let mut st = self.state.write().unwrap();
+                st.writer_synced_term = 0;
+                st.failed_writes += 1;
+            }
             self.note_sync(Some("writer could not confirm a replicated commit".into()));
         } else {
             self.note_sync(None);
@@ -4992,6 +5067,24 @@ impl QuasarBackend {
         .unwrap_or_default()
     }
 
+    fn snapshot_paused(&self, id: &str) -> bool {
+        self.snapshot_pause
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|(until, _)| Instant::now() < *until)
+    }
+
+    /// `id` did not take a snapshot.
+    fn pause_snapshots(&self, id: &str) {
+        let (first, most) = SNAPSHOT_PAUSE;
+        let mut paused = self.snapshot_pause.lock().unwrap();
+        let pause = paused
+            .get(id)
+            .map_or(first, |(_, last)| last.saturating_mul(2).min(most));
+        paused.insert(id.to_string(), (Instant::now() + pause, pause));
+    }
+
     /// Goes by a peer's answer to `req`: a peer that lags is brought up to date
     /// and gets the records again. The result speaks for the answered append and
     /// for what is sent from here on, not for an earlier attempt.
@@ -5018,6 +5111,10 @@ impl QuasarBackend {
         // says so with `NO_MATCH`, or with revision 0 after naming a later one.
         let mut from = resp.revision;
         loop {
+            // Asked before the snapshot is built: it holds the whole store.
+            if self.snapshot_paused(&peer.id) && self.store.needs_snapshot(from) {
+                return PeerReply::Refused;
+            }
             let Some(repair) = self.prepare_peer_repair(from, req.clone()).await else {
                 return PeerReply::Refused;
             };
@@ -5030,18 +5127,23 @@ impl QuasarBackend {
                     .await
                 {
                     Ok(f) if f.msg_type == MSG_APPEND_RESP => f,
-                    _ => return PeerReply::Refused,
+                    _ => {
+                        self.pause_snapshots(&peer.id);
+                        return PeerReply::Refused;
+                    }
                 };
                 let Ok(sr) = decode_append_resp(&snap_resp.payload) else {
+                    self.pause_snapshots(&peer.id);
                     return PeerReply::Refused;
                 };
                 if !sr.ok {
-                    return if sr.stale_term {
-                        PeerReply::Stale(sr.term)
-                    } else {
-                        PeerReply::Refused
-                    };
+                    if sr.stale_term {
+                        return PeerReply::Stale(sr.term);
+                    }
+                    self.pause_snapshots(&peer.id);
+                    return PeerReply::Refused;
                 }
+                self.snapshot_pause.lock().unwrap().remove(&peer.id);
             }
             return match self
                 .transport
@@ -5392,7 +5494,11 @@ impl QuasarBackend {
         // final; waiting for unrelated writes to release the mutex can time
         // out an already committed lease renewal. `queued` takes the operation
         // back if the caller is cancelled before it is taken.
-        let abandoned = || Err(BackendError::OutcomeUnknown("group commit abandoned".into()));
+        let abandoned = || {
+            Err(BackendError::OutcomeUnknown(
+                "group commit abandoned".into(),
+            ))
+        };
         loop {
             // Catch up before taking the write lock. Once started it is not
             // cut short by this write's answer.
@@ -5415,7 +5521,10 @@ impl QuasarBackend {
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
             // The term or the writer moved between the catch-up and the lock.
-            if synced.as_ref().is_ok_and(|t| self.synced_term() != Some(*t)) {
+            if synced
+                .as_ref()
+                .is_ok_and(|t| self.synced_term() != Some(*t))
+            {
                 continue;
             }
             let batch = {
@@ -6350,10 +6459,7 @@ impl QuasarBackend {
         } else {
             self.store.term_at(req.prev_rev)
         };
-        if req.prev_rev > 0
-            && req.prev_term != 0
-            && held_term.is_some_and(|t| t != req.prev_term)
-        {
+        if req.prev_rev > 0 && req.prev_term != 0 && held_term.is_some_and(|t| t != req.prev_term) {
             // Behind that point a snapshot cannot take this member back.
             if req.prev_rev < local_rev {
                 return refusal("quasar: append follows an entry this member does not hold");
@@ -6488,6 +6594,15 @@ impl QuasarBackend {
             }
         };
 
+        // Members that have written on since the snapshot was taken are asked
+        // before the lock: it is never held across a call to another node.
+        let (_, held_rev, held_term, _) = self.store.meta();
+        let mut past = HashSet::new();
+        if replaces_tail(&snap, held_rev, held_term)
+            && !self.snapshot_backed(&snap, held_rev, &past)
+        {
+            past = self.holders_past(&snap).await;
+        }
         let _sync_guard = self.sync_mu.lock().await;
         // A pushed snapshot may only move this replica forward, in revision and
         // in the term of its last entry, and replaces the tail held here only
@@ -6496,7 +6611,7 @@ impl QuasarBackend {
         if snap.current_revision < held_rev
             || snap.last_entry_term < held_term
             || (replaces_tail(&snap, held_rev, held_term)
-                && !self.snapshot_backed(&snap, held_rev))
+                && !self.snapshot_backed(&snap, held_rev, &past))
         {
             return ZapFrame {
                 msg_type: MSG_APPEND_RESP,

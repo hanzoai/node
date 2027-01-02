@@ -1471,6 +1471,16 @@ impl MvccStore {
             .map(|e| e.term)
     }
 
+    /// Whether `sync_payload(from_rev, false)` answers with a snapshot.
+    pub fn needs_snapshot(&self, from_rev: i64) -> bool {
+        let inner = self.inner.read().unwrap();
+        let cur_rev = self.current_revision.load(Ordering::Acquire);
+        let compact_rev = self.compact_revision.load(Ordering::Acquire);
+        (compact_rev > 0 && from_rev < compact_rev)
+            || (from_rev < cur_rev
+                && !log_index_after(from_rev, compact_rev).is_ok_and(|i| i <= inner.log.len()))
+    }
+
     pub fn sync_payload(&self, from_rev: i64, force_snapshot: bool) -> SyncResp {
         enum Plan {
             Empty { term: u64, compact_rev: i64, cur_rev: i64 },

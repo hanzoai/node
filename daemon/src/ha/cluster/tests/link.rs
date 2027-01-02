@@ -418,3 +418,272 @@ async fn a_writer_catches_up_without_holding_the_write_lock() {
     let _ = write.await;
     StorageBackend::stop(&b).await;
 }
+
+/// n2 behind a link: every snapshot on its way there is counted, and `first`
+/// runs before it arrives.
+async fn behind_a_counting_link(
+    of: Arc<QuasarBackend>,
+    first: impl Fn() + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let (seen, first) = (Arc::clone(&snapshots), Arc::new(first));
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (of, seen, first) = (Arc::clone(&of), Arc::clone(&seen), Arc::clone(&first));
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let req_id = req.req_id;
+                    if req.msg_type == MSG_SNAPSHOT {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        first();
+                    }
+                    let mut resp = of.handle_frame(req).await;
+                    resp.req_id = req_id;
+                    if write_frame_async(br.get_mut(), &resp).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, snapshots)
+}
+
+/// The writer n0 and the member n1, both listening, and n2, which holds a fork
+/// at revision 2 and asks them at their addresses.
+async fn writer_member_and_fork(
+    dirs: [&std::path::Path; 3],
+    log: &[WalRecord],
+    member: &[WalRecord],
+) -> [Arc<QuasarBackend>; 3] {
+    let a = open_node(dirs[0], "n0").await;
+    let c = open_node(dirs[1], "n1").await;
+    let b = open_node(dirs[2], "n2").await;
+    for m in [&a, &b, &c] {
+        end_loops(m);
+    }
+    a.store.commit_records(log).unwrap();
+    a.store.set_term(6);
+    c.store.commit_records(member).unwrap();
+    let held = vec![log[0].clone(), tail(3, 2, "/j", "J")];
+    assert!(send(&b, frame_req("n0", 3, 0, 0, held)).await.ok);
+    let at = |m: &Arc<QuasarBackend>| m.bound_peer_addr().unwrap().to_string();
+    let peers = vec![
+        peer("n0", &at(&a)),
+        peer("n1", &at(&c)),
+        peer("n2", "127.0.0.1:1"),
+    ];
+    b.apply_membership_local(peers, 0);
+    [a, b, c]
+}
+
+#[tokio::test]
+async fn writes_during_a_repair_leave_it_at_one_snapshot() {
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let log = [
+        tail(1, 1, "/a", "1"),
+        tail(6, 2, "/k", "Y"),
+        tail(6, 3, "/z", "Z"),
+    ];
+    let paths = [dirs[0].path(), dirs[1].path(), dirs[2].path()];
+    let [a, b, c] = writer_member_and_fork(paths, &log, &log).await;
+    report(&b, &["n0", "n1"], 3, 6).await;
+
+    // While the snapshot is on its way the other two write on, and say so.
+    let later = [
+        tail(6, 4, "/n", "N"),
+        tail(6, 5, "/o", "O"),
+        tail(6, 6, "/p", "P"),
+    ];
+    let (writer, member, written, fork) = (
+        Arc::clone(&a),
+        Arc::clone(&c),
+        later.clone(),
+        Arc::clone(&b),
+    );
+    let (addr, snapshots) = behind_a_counting_link(Arc::clone(&b), move || {
+        writer.store.commit_records(&written).unwrap();
+        member.store.commit_records(&written).unwrap();
+        let mut st = fork.state.write().unwrap();
+        for id in ["n0", "n1"] {
+            let q = st.alive.get_mut(id).unwrap();
+            q.revision = 6;
+            q.last_entry_term = 6;
+        }
+    })
+    .await;
+    let n2 = peer("n2", &addr);
+    let budget = Duration::from_secs(5);
+    let new = vec![later[0].clone()];
+    let reply = a
+        .replicate_one_peer_records(&n2, 6, 3, 6, new, budget)
+        .await;
+    assert_eq!(reply, PeerReply::Accepted);
+    let next = vec![tail(6, 7, "/q", "Q")];
+    let reply = a
+        .replicate_one_peer_records(&n2, 6, 6, 6, next, budget)
+        .await;
+    assert_eq!(reply, PeerReply::Accepted);
+
+    assert_eq!(snapshots.load(Ordering::SeqCst), 1);
+    assert_eq!(b.store.current_revision(), 7);
+    assert_eq!(value_of(&b, "/k").as_deref(), Some(&b"Y"[..]));
+    assert_eq!(value_of(&b, "/j"), None, "the repair kept the fork");
+    for m in [a, b, c] {
+        StorageBackend::stop(&m).await;
+    }
+}
+
+/// A member can end in the snapshot's term above another entry than the
+/// snapshot's last one.
+#[tokio::test]
+async fn a_later_report_counts_only_with_the_snapshots_last_entry() {
+    let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+    let log = [
+        tail(1, 1, "/a", "1"),
+        tail(6, 2, "/k", "Y"),
+        tail(6, 3, "/z", "Z"),
+    ];
+    let other = [
+        log[0].clone(),
+        log[1].clone(),
+        tail(4, 3, "/x", "X"),
+        tail(6, 4, "/n", "N"),
+    ];
+    let paths = [dirs[0].path(), dirs[1].path(), dirs[2].path()];
+    let [a, b, c] = writer_member_and_fork(paths, &log, &other).await;
+    a.store.commit_records(&[tail(6, 4, "/n", "N")]).unwrap();
+    report(&b, &["n0", "n1"], 4, 6).await;
+    let snap = encode_snapshot_payload(&snapshot_of(6, log.to_vec()));
+    let r = decode_append_resp(&b.handle_install_snapshot(&snap).await.payload).unwrap();
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(value_of(&b, "/j").as_deref(), Some(&b"J"[..]));
+    for m in [a, b, c] {
+        StorageBackend::stop(&m).await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_snapshot_is_not_sent_again_at_once() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&snapshots);
+    // It asks for a snapshot after every append, and takes none.
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let seen = Arc::clone(&seen);
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let resp = if req.msg_type == MSG_SNAPSHOT {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        AppendResp {
+                            err_msg: "snapshot would erase committed entries".into(),
+                            ..Default::default()
+                        }
+                    } else {
+                        AppendResp {
+                            need_sync: true,
+                            revision: NO_MATCH,
+                            ..Default::default()
+                        }
+                    };
+                    let out = ZapFrame {
+                        msg_type: MSG_APPEND_RESP,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload: encode_append_resp(&resp),
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let a = open_node(dir.path(), "n0").await;
+    end_loops(&a);
+    a.store.commit_records(&[tail(1, 1, "/a", "1")]).unwrap();
+    let n1 = peer("n1", &addr);
+    let replicate = || {
+        let new = vec![tail(1, 2, "/n", "N")];
+        a.replicate_one_peer_records(&n1, 1, 1, 1, new, Duration::from_secs(2))
+    };
+    // One now, none during the pause, one after it, and then a longer pause.
+    for (wait, sent) in [(0, 1), (0, 1), (1100, 2), (1100, 2), (1100, 3)] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        assert_eq!(replicate().await, PeerReply::Refused);
+        assert_eq!(snapshots.load(Ordering::SeqCst), sent, "after {wait} ms");
+    }
+    StorageBackend::stop(&a).await;
+}
+
+/// A write that fails while the writer catches up leaves it unsynced.
+#[tokio::test]
+async fn a_catch_up_that_a_failed_write_overlaps_does_not_count() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let asked = Arc::new(Notify::new());
+    let answer = Arc::new(Notify::new());
+    let (pulled, go) = (Arc::clone(&asked), Arc::clone(&answer));
+    // A member that is ahead, answers the pull when told to and refuses appends.
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (pulled, go) = (Arc::clone(&pulled), Arc::clone(&go));
+            tokio::spawn(async move {
+                let mut br = BufReader::new(s);
+                while let Ok(Some((req, _))) = read_frame_async(&mut br).await {
+                    let (msg_type, payload) = match req.msg_type {
+                        MSG_SYNC_REQ => {
+                            pulled.notify_one();
+                            go.notified().await;
+                            let resp = SyncResp {
+                                term: 1,
+                                current_revision: 1,
+                                entries: vec![tail(1, 1, "/a", "1")],
+                                ..Default::default()
+                            };
+                            (MSG_SYNC_RESP, encode_sync_resp(&resp))
+                        }
+                        MSG_APPEND_REQ => {
+                            (MSG_APPEND_RESP, encode_append_resp(&AppendResp::default()))
+                        }
+                        _ => continue,
+                    };
+                    let out = ZapFrame {
+                        msg_type,
+                        flags: 0,
+                        req_id: req.req_id,
+                        payload,
+                    };
+                    if write_frame_async(br.get_mut(), &out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let b = open_beside(dir.path(), "n0", &addr).await;
+    end_loops(&b);
+    b.ingest_heartbeat(beat("n1", 1)).await;
+    let catch_up = {
+        let b = Arc::clone(&b);
+        tokio::spawn(async move { b.ensure_writer_synced().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .unwrap();
+    let lost = vec![tail(1, 1, "/b", "2")];
+    assert!(b.replicate_batch_to_quorum(1, 0, 0, lost).await.is_err());
+    answer.notify_one();
+    let got = catch_up.await.unwrap();
+    assert!(matches!(got, Err(BackendError::NoLeader)), "{got:?}");
+    assert_eq!(b.synced_term(), None);
+    StorageBackend::stop(&b).await;
+}

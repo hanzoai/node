@@ -669,7 +669,9 @@ A member acknowledges nothing it has not first made durable.
 - **A push names the term of the entry it follows.** A member whose entry there has another term refuses.
   At its own tip it answers revision -1, which no log matches, and the writer sends a snapshot. A pushed
   snapshot moves neither the revision nor the last entry's term back. It replaces the tail held only when a
-  majority of the other members report a tail the snapshot holds, at or after that revision.
+  majority of the other members report a tail the snapshot holds, at or after that revision. A member
+  whose report is past the snapshot counts when it answers a sync with the snapshot's last entry. A member
+  that did not take a snapshot is sent none for 1 s, doubling to 60 s.
 - **A dial has its own time.** One dial per peer and connection kind runs on its own task; callers wait for
   it as long as their deadlines allow. Failed dials are spaced out, from 50 ms to 1 s.
 - **A writer catches up before it takes `write_mu`** (`catch_up_mu`), then checks term and synced state
